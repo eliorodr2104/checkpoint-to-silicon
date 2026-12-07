@@ -401,8 +401,45 @@ static void plan_index(char *out, size_t size, unsigned per, unsigned first, uns
     else snprintf(out, size, "%u * (layer - %u) + %u", per, first, base);
 }
 
+static void write_workspace(FILE *f, bool reuse)
+{
+    // check_driver proved there is one mixer at a time. Attention stores KV before returning; the next mixer can
+    // start after its pool phases have finished. The MoE prefetcher owns expert slots, not these activation arrays.
+    fprintf(f, "\n#ifndef MODEL_REUSE_WORKSPACE\n#define MODEL_REUSE_WORKSPACE %d\n#endif\n", reuse);
+    fputs("struct driver_attention_scratch {\n"
+          "    float query[BLOCK][MODEL_Q], mixed[BLOCK][MODEL_Q], key[BLOCK][MODEL_KV], value[BLOCK][MODEL_KV];\n"
+          "};\n"
+          "struct driver_ffn_scratch {\n"
+          "    float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];\n"
+          "};\n"
+          "struct driver_workspace {\n"
+          "    float x[BLOCK][MODEL_WIDTH], normalized[BLOCK][MODEL_WIDTH], residual[BLOCK][MODEL_WIDTH];\n"
+          "    float cosine[BLOCK][MODEL_HEAD_WIDTH / 2], sine[BLOCK][MODEL_HEAD_WIDTH / 2];\n"
+          "#if MODEL_REUSE_WORKSPACE\n"
+          "    union {\n"
+          "#endif\n"
+          "    struct driver_attention_scratch attention;\n"
+          "    struct driver_ffn_scratch ffn;\n"
+          "#if MODEL_REUSE_WORKSPACE\n"
+          "    };\n"
+          "#endif\n"
+          "};\n"
+          "// Static activation arrays only. The mapped weights, KV, temporary buffers and RSS are separate.\n"
+          "enum {\n"
+          "    DRIVER_ATTENTION_BYTES = sizeof(struct driver_attention_scratch),\n"
+          "    DRIVER_FFN_BYTES = sizeof(struct driver_ffn_scratch),\n"
+          "    DRIVER_WORKSPACE_SEPARATE_BYTES = sizeof(float) * BLOCK * (3 * MODEL_WIDTH + MODEL_HEAD_WIDTH)\n"
+          "                                      + DRIVER_ATTENTION_BYTES + DRIVER_FFN_BYTES,\n"
+          "    DRIVER_WORKSPACE_BYTES = sizeof(struct driver_workspace),\n"
+          "    DRIVER_WORKSPACE_SAVED_BYTES = DRIVER_WORKSPACE_SEPARATE_BYTES - DRIVER_WORKSPACE_BYTES\n"
+          "};\n"
+          "_Static_assert(DRIVER_WORKSPACE_SAVED_BYTES == (MODEL_REUSE_WORKSPACE ?\n"
+          "               (DRIVER_ATTENTION_BYTES < DRIVER_FFN_BYTES ? DRIVER_ATTENTION_BYTES : DRIVER_FFN_BYTES) : 0),\n"
+          "               \"driver workspace: unexpected scratch size\");\n", f);
+}
+
 // forward.h: the driver. A write's sum is applied by the next norm's per-token pass (norm_tokens), as one pool round.
-static void write_forward(const struct composition *c, const char *path, bool gpu)
+static void write_forward(const struct composition *c, const char *path, bool gpu, bool reuse)
 {
     FILE *f = fopen(path, "w");
     check(f, "lower: cannot write %s", path);
@@ -432,18 +469,20 @@ static void write_forward(const struct composition *c, const char *path, bool gp
                            "tables have the model's one inner width\");\n", e->top_k, (e->hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP, name);
             }
         }
+    write_workspace(f, reuse);
     fputs("\n// T <= BLOCK consecutive tokens from position through all layers; each matrix is read once for the whole block.\n"
           "// logits: NULL, or MODEL_READOUT values for the last token (all = false), or T rows of them.\n"
           "static void block_step(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
           "                       float *logits, bool all)\n{\n"
-          "    static float x[BLOCK][MODEL_WIDTH], normalized[BLOCK][MODEL_WIDTH], query[BLOCK][MODEL_Q],\n"
-          "        mixed[BLOCK][MODEL_Q], residual[BLOCK][MODEL_WIDTH], key[BLOCK][MODEL_KV], value[BLOCK][MODEL_KV],\n"
-          "        hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN], cosine[BLOCK][MODEL_HEAD_WIDTH / 2],\n"
-          "        sine[BLOCK][MODEL_HEAD_WIDTH / 2];\n"
+          "    _Alignas(64) static struct driver_workspace work;\n"
+          "    float (*x)[MODEL_WIDTH] = work.x, (*normalized)[MODEL_WIDTH] = work.normalized;\n"
+          "    float (*residual)[MODEL_WIDTH] = work.residual;\n"
+          "    float (*hidden)[MODEL_HIDDEN] = work.ffn.hidden, (*up)[MODEL_HIDDEN] = work.ffn.up;\n"
           "    check(T && T <= BLOCK, \"invalid block\");\n"
           "    step = (typeof(step)){.ids = ids, .position = position, .format = model->format, .frequency = model->work->frequency,\n"
-          "                          .x = x, .normalized = normalized, .residual = residual, .query = query, .mixed = mixed,\n"
-          "                          .key = key, .value = value, .cosine = cosine, .sine = sine, .hidden = hidden, .up = up};\n"
+          "                          .x = x, .normalized = normalized, .residual = residual, .query = work.attention.query,\n"
+          "                          .mixed = work.attention.mixed, .key = work.attention.key, .value = work.attention.value,\n"
+          "                          .cosine = work.cosine, .sine = work.sine, .hidden = hidden, .up = up};\n"
           "    per_token(step_embed, T);  // embed\n", f);
     bool pending = false;  // a write's sum not applied yet
     unsigned plan = 0, row[64] = {0};
@@ -593,6 +632,9 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     const struct reference *r = &q->values;
     const struct model *m = r->model;
     const struct composition *c = m->composition;
+    const char *plan = getenv("MODELC_MEMORY_PLAN");
+    check(!plan || !strcmp(plan, "0") || !strcmp(plan, "1"), "MODELC_MEMORY_PLAN: expected 0 or 1");
+    const bool reuse = plan && plan[0] == '1';
     const unsigned tile = q->bits[0] & QUANT_TABLE ? TABLE_PANEL : 4;
     struct readout_order words = {.count = c->readout, .vocab = c->readout};
     if (keep) {
@@ -606,6 +648,7 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     }
     words.padded = (words.count + tile - 1) / tile * tile;
     if (lower_general_kind(c)) {
+        if (reuse) fputs("lower: the general driver keeps its own workspace layout\n", stderr);
         const size_t bytes = lower_general(q, schedule_path, weights_path, &words);
         free(words.ids);
         return bytes;
@@ -711,7 +754,7 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     const char *lacks = metal_lacks(m->composition, q->bits, q->count);
     emit_gpu_rule(out, m->composition, q->bits, q->count);
     char *forward = path_sibling(schedule_path, "forward.h");
-    write_forward(m->composition, forward, !lacks);
+    write_forward(m->composition, forward, !lacks, reuse);
     free(forward);
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");
