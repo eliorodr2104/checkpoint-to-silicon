@@ -17,12 +17,13 @@
 
 ## CTX-SELECT · Page summaries and selected attention
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** page selection · **Stage** experimental · **Tiny** synthetic attention parity and counterexample · **Real** pending · **Depends on** [CTX-BASE](#ctx-base)
+**Priority** P3 · **Models** long-context dense and MoE · **Area** page selection · **Stage** experimental · **Tiny** native FP16 selection, rewind and fallback verified · **Real** pending · **Depends on** [CTX-BASE](#ctx-base)
 
 - **EN** Build page summaries and score/select pages in RAM. Require exact output below the selection threshold or with unlimited K. Tune K, recent window and dense layers on the long panels, then time 30B at 32k.
 - **IT** Costruisci riepiloghi per pagina e seleziona l’attenzione in RAM. Richiedi output esatto sotto la soglia o con K illimitato. Regola K, finestra recente e layer densi sui pannelli lunghi, poi misura il 30B a 32k.
 - **ES-VE** Construye resúmenes por página y selecciona la atención en RAM. Exige una salida exacta por debajo del umbral o con K ilimitado. Ajusta K, ventana reciente y capas densas con paneles largos y mide el 30B a 32k.
 - **Evidence** The FP16 [page-selection replay](../../tools/context_select.py) estimates attention from int8 page summaries and compares it with a separate dense oracle. It handles grouped query heads, causal and sliding bounds, sink mass and rewind. In a three-query fixture it read 170 group rows against 362 for dense and retained at least 99.55% of token attention mass. A constructed counterexample retained under 1%. These describe attention outputs in the replay. A native quality gate on long prompts is still required. [Reproducible cases](../../tests/test_context_select.py)
+- **Implementation and next check** Dense FP16 attention can select pages before loading their K/V rows for one configured layer. The paired scorer evaluates both policies from the same prefix and counts steps that actually selected pages. Acceptance requires long-context quality and latency at matched memory. [Page tests](../../tests/test_attention_pages.c)
 
 <a id="ctx-trace"></a>
 
@@ -50,23 +51,25 @@
 
 ## CTX-PREFETCH · KV prefetch one layer ahead
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** KV prefetch · **Stage** experimental · **Tiny** previous-token page prediction on a native dense trace · **Real** 32k decode pending · **Depends on** [CTX-TRACE](#ctx-trace), [CTX-SPILL](#ctx-spill) for SSD reads
+**Priority** P3 · **Models** long-context dense and MoE · **Area** KV prefetch · **Stage** validation · **Tiny** 64 addresses and byte-identical attention on fixture · **Real** 32k decode pending · **Depends on** [CTX-TRACE](#ctx-trace), [CTX-SPILL](#ctx-spill) for SSD reads
 
 - **EN** Compare previous-token and optional query hints on the trace. Report recall and matched ABBA decode at 32k with identical output.
 - **IT** Confronta sulla traccia i suggerimenti dal token precedente e, se utile, dalla query. Riporta richiamo e misure ABBA di decode a 32k con output identico.
 - **ES-VE** Compara en la traza las pistas del token anterior y, si vale la pena, de la consulta. Registra cuántas predicciones aciertan y mide decode ABBA a 32k con la misma salida.
 - **Evidence** Replay `--previous-token` predicts optional page requests using the previous query in the same attention state and head. A rewind discards the prediction. On a 72-token native trace from the second tiny Qwen2 layer, one optional page plus one recent page predicted 91 of 112 optional requests (81.25%). With one 8 KiB slot, this covered 91 of 112 capacity misses. At 64 MiB all 80 KiB of referenced slots fit, leaving zero capacity misses. These counts describe the demand trace. SSD reads, shared-service contention with experts and latency at 32k still need qualification. [Causal replay](../../tools/context_select.py) · [Prediction and rewind tests](../../tests/test_context_select.py) [Storage service example](../../runtime/tech/ngram.c) · [Expert prefetch](inkling.md#ink-prefetch)
+- **Implementation and next check** The preceding FFN can hint RAM reads using the last optional pages for the selected layer. A matched comparison requires nonzero native hint counters. The SSD variant depends on CTX-SPILL. Measure useful overlap and excess traffic at 32k. [Native page hints](../../runtime/tech/attention.c)
 
 <a id="ctx-options"></a>
 
 ## CTX-OPTIONS · Gated context options
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** gated KV policies · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-SELECT](#ctx-select), [CTX-QUALIFY](#ctx-qualify)
+**Priority** P3 · **Models** long-context dense and MoE · **Area** gated KV policies · **Stage** experimental · **Tiny** paired quality gate rejects incomplete or inactive variants · **Real** pending · **Depends on** [CTX-SELECT](#ctx-select), [CTX-QUALIFY](#ctx-qualify)
 
 - **EN** Evaluate warm int4, hierarchical summaries, old-page quantization, calibrated streaming heads, eviction and merging. Choose each retained-token budget from the long-context quality gate and report per-option gains.
 - **IT** Valuta int4 nel tier caldo, riepiloghi gerarchici, quantizzazione delle pagine vecchie, head streaming calibrate, espulsione e fusione. Scegli la quota di token trattenuti dal gate lungo e riporta il guadagno per opzione.
 - **ES-VE** Evalúa int4 en el nivel cálido, resúmenes jerárquicos, cuantización de páginas viejas, cabezas de streaming calibradas, descarte y fusión. Escoge cuántos tokens conservar según el gate de contexto largo y reporta lo ganado por cada opción.
 - **Evidence** The proposed long-context gate compares paired target NLL (≤0.01 nat/token) and exact match (within one row) against the dense all-resident baseline on every panel and length. Require bit-identical output below the selection threshold and for changes to residency alone. [Long panel generator](../../tools/long_panels.py) · [Measured quality protocol](../en/measurements/protocol.md)
+- **Implementation and next check** The paired gate groups native rows by task, panel and length, checks NLL and exact-match loss and requires the candidate to execute. A 512-token superpage contains 32 closed 16-token leaves. The hierarchy discards a node only if its bound cannot enter the flat top-K. On a synthetic query it avoided 128 of 202 leaf evaluations with identical output and deterministic ties. Optional summaries yield to the flat path under pressure. Warm int4, calibrated streaming heads and eviction or merging require long-context evidence. [Gate](../../tools/long_panels.py)
 
 <a id="ctx-qualify"></a>
 
@@ -105,31 +108,34 @@
 
 ## MODEL-OPTIONS · Optional MoE and Qwen4 runtime features
 
-**Priority** P3 · **Models** Qwen4 and applicable MoE · **Area** runtime and quality · **Stage** planned · **Tiny** some inputs available · **Real** qualification pending · **Depends on** [MODEL-QWEN4](#model-qwen4), [INK-MTP](inkling.md#ink-mtp), [CTX-SELECT](#ctx-select)
+**Priority** P3 · **Models** Qwen4 and applicable MoE · **Area** runtime and quality · **Stage** conditional · **Tiny** some inputs available · **Real** qualification pending · **Depends on** [MODEL-QWEN4](#model-qwen4), [INK-MTP](inkling.md#ink-mtp), [CTX-SELECT](#ctx-select)
 
 - **EN** Qualify the Qwen4 indexer, applicable vendor draft heads, opt-in low-weight miss skipping, and shared NVFP4 kernels independently. Reuse shared technologies and report speed and KL per option before changing defaults.
 - **IT** Qualifica separatamente indexer Qwen4, draft head disponibili, skip opzionale dei miss a peso basso e kernel NVFP4 condivisi. Riusa le tecnologie comuni e riporta velocità e KL per opzione prima di cambiare i default.
 - **ES-VE** Valida por separado el indexador Qwen4, los cabezales de propuestas disponibles, el descarte opcional de fallos con peso bajo y los kernels NVFP4 compartidos. Reutiliza tecnologías comunes y registra velocidad y KL por opción antes de cambiar los valores por defecto.
 - **Evidence** Each option has its own quality and speed qualification. Inkling DSpark and next-layer prefetch have their own records. [Existing route and skip logic](../../runtime/tech/moe.c) · [DSpark validation](inkling.md#ink-mtp) · [Expert prefetch](inkling.md#ink-prefetch)
+- **Implementation and next check** The low-weight skip study streams one full vocabulary row from each distribution, checks all 257 positions and rejects missing probability mass. The timing report records skipped experts and labels teacher-forced records that lack a logit checksum. The tool’s expert-only allowance is separate from the total runtime cap. The vendor indexer, applicable draft heads and shared NVFP4 option require the corresponding composition, weights and separate quality and speed evidence under §11 P3. [MoE comparison](../../tools/moe_matrix.py)
 
 <a id="model-compare"></a>
 
 ## MODEL-COMPARE · Idle-machine energy and quality comparison
 
-**Priority** P0 · **Models** qualified dense and MoE models · **Area** benchmark · **Stage** active · **Tiny** matched generation protocol tested with fixtures · **Real** final matched comparison pending · **Depends on** available compatible checkpoint and backend for the baseline, independent gate for the final comparison
+**Priority** P0 · **Models** qualified dense and MoE models · **Area** benchmark · **Stage** validation · **Tiny** matched output and request energy receipts tested · **Real** final matched comparison pending · **Depends on** available compatible checkpoint and backend for the baseline, independent gate for the final comparison
 
 - **EN** Record the available baseline early with MLX, llama.cpp or Ollama where the architecture is supported. After qualification, repeat it, measure NEON and GPU decode energy and compare the qualified models with Ollama/llama.cpp using the matched Q4_K_M baseline. Match prompts, context, memory, output and quality. Report prefill, decode, RAM, CPU/GPU, system energy and model files separately.
 - **IT** Raccogli subito la baseline disponibile con MLX, llama.cpp o Ollama dove è supportata l’architettura. Dopo la qualifica ripetila, misura l’energia di decode NEON e GPU e confronta i modelli qualificati con Ollama/llama.cpp usando una baseline Q4_K_M comparabile. Allinea prompt, contesto, memoria, output e qualità. Riporta separatamente prefill, decode, RAM, CPU/GPU, energia di sistema e file.
 - **ES-VE** Toma una referencia inicial con MLX, llama.cpp u Ollama donde se admita la arquitectura. Tras la validación repítela, mide la energía de decode en NEON y GPU y compara los modelos validados con Ollama/llama.cpp usando una referencia Q4_K_M comparable. Iguala prompt, contexto, memoria, salida y calidad. Reporta por separado prefill, decode, RAM, CPU/GPU, energía total y archivos.
 - **Evidence** The external comparison harness now requests greedy generation from both engines, records prompt and continuation counts and excludes mismatched or truncated rounds from aggregates. A native-only study retains teacher-forced decode. Reports preserve raw counters and optional Ollama tag digests. Source-weight equivalence, token ID equality and matched quality still require evidence. Earlier comparisons used different models and protocols. [Protocol tests](../../tests/test_bench_compare.py) The final GGUF is about 18.6 GB and requires separate download approval. [Comparison protocol](../en/measurements/protocol.md) · [Prior comparisons](../en/measurements/results.md#comparison-with-ollama-on-qwen25-05b) · [Benchmark tool](../../tools/bench_compare.py) · [Energy instrument](../../tools/energy.c)
+- **Implementation and next check** The harness can require identical generated output and attach system energy per request. A baseline engine still needs an equivalent checkpoint and tokenizer. Match quality, prompt, context, continuation and load before comparing energy and throughput. [External comparison](../../tools/bench_compare.py)
 
 <a id="model-ablation"></a>
 
 ## MODEL-ABLATION · Attribute gains with matched, paired runs
 
-**Priority** P0 · **Models** supported models · **Area** measurement · **Stage** active · **Tiny** harness checks · **Real** Q4 and controller switches measured at 4 GiB, whole-driver ablation pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P0 · **Models** supported models · **Area** measurement · **Stage** validation · **Tiny** direct/interpreted block equality and cap pairing tested · **Real** Q4 and controller switches measured at 4 GiB, whole-driver ablation pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Capture an initial baseline and repeat after qualification. Isolate specialization, kernels, fusions, scheduling, expert residency and tuning at fixed payload. For quantization hold the checkpoint, byte budget, calibration and evaluation inputs fixed. Report paired samples and output parity.
 - **IT** Raccogli una baseline iniziale e ripetila dopo la qualifica. Isola specializzazione, kernel, fusioni, scheduling, residenza e tuning con lo stesso payload. Per la quantizzazione fissa checkpoint, budget, calibrazione e input di valutazione. Pubblica campioni appaiati e parità.
 - **ES-VE** Toma una referencia inicial y repítela tras la validación. Aísla especialización, kernels, fusiones, planificación, residencia y ajuste con los mismos pesos. Para cuantización fija checkpoint, presupuesto, calibración y entradas de evaluación. Reporta las muestras pareadas y la paridad.
 - **Evidence** The generated Q4 kernel and controller scheduling were each isolated on the same real Inkling payload at 4 GiB. [Fixed-weight runtime comparison](../measurements/evidence.md#retained-inkling-runtime-comparisons) ABBA comparisons measure two native configurations. Isolating AOT codegen needs a comparable generic driver with identical arithmetic and kernels. External engine comparisons combine several factors. [Benchmark tooling](../../tools/bench_compare.py) · [External baseline](#model-compare)
+- **Implementation and next check** Lowering with `MODELC_BLOCK_PROGRAM=1` produces a switchable block driver. The test compares direct calls and a table-driven block with the same operators, weights, buffers and outer schedule. `--candidate-memory` isolates the process memory cap. The real quantization comparison needs alternate payloads at equal byte budget. [Paired harness](../../tools/bench_ablation.py)

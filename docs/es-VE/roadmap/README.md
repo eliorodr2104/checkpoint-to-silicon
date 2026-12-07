@@ -8,6 +8,8 @@ El primer paso es terminar la compilación real de Inkling 2 Mini y comprobarla 
 
 Cada ficha incluye prioridad, dependencias, criterios de aceptación en español y pruebas. `Tiny` identifica lo verificado con un modelo pequeño de prueba. `Real` corresponde al checkpoint a la escala prevista. `Implemented` indica que el código está disponible. `Complete` cierra el trabajo descrito en la ficha. `Deferred` pasa las pruebas a una fase posterior. Los tiempos de compilación y las estimaciones de velocidad sirven para comparar.
 
+La vista por estado agrupa en **Pendiente de mediciones** las fichas que ya tienen una ruta de comparación. Cada ficha enlaza el código e indica qué prueba falta para validarlo.
+
 ## Cómo cambia el orden de trabajo con la revisión de arquitectura
 
 El primer experimento parte de un solo checkpoint ya enlazado. Mide por separado el prefill con un prompt nuevo y el decode greedy. Conserva los pesos y repite las mismas entradas con 6 y 8 GiB de memoria del runtime. El límite de 4 GiB durante la compilación corresponde a otro proceso. Una referencia externa temprana da contexto. La calidad para publicar se comprueba en los cinco dominios reservados.

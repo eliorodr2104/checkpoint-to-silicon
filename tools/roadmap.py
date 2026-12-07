@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / 'docs' / 'roadmap'
 STAGES = {
     'active': 'In progress · In corso · En curso',
+    'validation': 'Awaiting measurements · In attesa delle misure · Pendiente de mediciones',
     'implemented': 'Implemented · Implementato · Implementado',
     'planned': 'Planned · In programma · Previsto',
     'blocked': 'Blocked · Bloccato · Bloqueado',

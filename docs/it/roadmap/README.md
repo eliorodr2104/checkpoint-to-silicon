@@ -8,6 +8,8 @@ Si parte dalla build reale di Inkling 2 Mini e dalle verifiche native. Decode e 
 
 Ogni scheda riporta priorità, dipendenze, criteri di accettazione in italiano e prove. `Tiny` indica le verifiche sui modelli di prova. `Real` indica quelle sul checkpoint alla scala prevista. `Implemented` segnala che il codice c’è. `Complete` chiude il lavoro descritto nella scheda. `Deferred` rimanda le verifiche a una fase successiva. Tempi di build e stime di velocità servono per il confronto.
 
+La vista per stato raggruppa sotto **In attesa delle misure** i ticket per cui è già disponibile il percorso di confronto. Ogni scheda collega il codice alla prova che serve per qualificarlo.
+
 ## Come la revisione cambia l’ordine dei lavori
 
 Il primo esperimento parte da un solo checkpoint già collegato. Separa il prefill su prompt nuovo dal decode greedy, conserva il payload e ripeti gli stessi input a 6 e 8 GiB di memoria del runtime. Il limite di 4 GiB della compilazione riguarda un processo diverso. Una baseline esterna iniziale dà un termine di confronto. La qualità per il rilascio si verifica sui cinque domini riservati.

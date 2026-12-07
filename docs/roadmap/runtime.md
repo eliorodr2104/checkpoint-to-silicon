@@ -17,12 +17,13 @@
 
 ## RUN-MEMORY · Total runtime memory and pressure
 
-**Priority** P0 · **Models** dense, MoE, Inkling · **Area** memory · **Stage** implemented · **Tiny** verified · **Real** 6/8 GiB runs pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P0 · **Models** dense, MoE, Inkling · **Area** memory · **Stage** implemented · **Tiny** verified · **Real** matched short M4 runs at 4, 6 and 8 GiB · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Include fixed state, core, KV, workspaces and experts in `MODEL_MEMORY`, and compare peak RSS with the budget plus 2%. Check page-ins, pressure handling and output stability in the real 6/8 GiB sessions.
 - **IT** Includi stato fisso, pesi principali, KV, scratch ed esperti in `MODEL_MEMORY`. Confronta il picco RSS con il budget più il 2%. Verifica page-in, reazione alla pressione e stabilità dell’output nelle sessioni reali a 6 e 8 GiB.
 - **ES-VE** Incluye estado fijo, pesos principales, KV, buffers y expertos en `MODEL_MEMORY`. Compara el pico de RSS con el presupuesto más 2%. Revisa las cargas de páginas, la respuesta a presión y la salida en las sesiones reales de 6 y 8 GiB.
 - **Evidence** Dense and looped tiny passed at 64 MiB and MoE tiny at 96 MiB. An older real run under an expert/KV budget of 8 GiB reached 9.46 GB RSS. [Total memory accounting](../../runtime/native.c) · [Budget-and-score tests](../../tests/features.sh) · [Cache overview](../en/runtime/context-and-cache.md)
+- **Implementation and next check** The retained binary completed matched short runs at three total memory limits. The number of bytes requested for expert reads and the main-thread wait changed sharply with the cap. [M4 comparison](../measurements/inkling-runtime.md)
 
 <a id="run-tests"></a>
 
@@ -50,12 +51,13 @@
 
 ## RUN-TOOLS · Clear Inkling behavior in tooling
 
-**Priority** P2 · **Models** Inkling 2 Mini · **Area** CLI and tools · **Stage** active · **Tiny** chat config fallback implemented · **Real** tool audit pending · **Depends on** none
+**Priority** P2 · **Models** Inkling 2 Mini · **Area** CLI and tools · **Stage** implemented · **Tiny** padded and unpadded vocabulary checks passed · **Real** retained binary and checkpoint metadata agree · **Depends on** none
 
 - **EN** Check `check_*.py`, `bench_compare.py` and `replay.py` with Inkling. Each relevant path must support its configuration or exit with a clear reason. Cover nested vocabulary, context and stop IDs.
 - **IT** Verifica `check_*.py`, `bench_compare.py` e `replay.py` con Inkling. Ogni percorso deve gestirne la configurazione o spiegare chiaramente il rifiuto. Includi vocabolario, contesto e stop ID annidati.
 - **ES-VE** Revisa `check_*.py`, `bench_compare.py` y `replay.py` con Inkling. Cada ruta pertinente debe aceptar su configuración o explicar claramente por qué se detiene. Incluye vocabulario, contexto e ID de parada anidados.
 - **Evidence** Chat and the frontend read stop IDs in generation, top-level and nested config order. The client can read a missing context limit from the binary. When the allowance expires during reasoning, the client reports the stop cause and keeps incomplete turns out of history. Six CLI fixtures cover stdout, stderr, metadata and subsequent turns. [Regression](../../tests/test_chat_run.py) [Chat entry point](../../frontend/chat/run.py) · [Checkpoint helper](../../tools/model_spec.py) · [Interfaces](../en/interfaces/cli-and-chat.md)
+- **Implementation and next check** Metadata validation uses the unpadded readout. The retained binary and checkpoint agree on 200,058 valid IDs and a 32,768-token context. The checkpoint specifies stop ID 200006. Unsupported reference tools route looped models to the appropriate checker. [Checkpoint metadata](../../tools/model_spec.py) · [Chat regression](../../tests/test_chat_run.py)
 
 <a id="run-metal"></a>
 
@@ -78,17 +80,19 @@
 - **IT** Valida la scelta dell’int16 per token su tutti i pannelli. Confronta i casi ancora aperti per KIVI/SMOPA e FMOPA FP32 con il percorso per il contesto lungo. Mantieni i test di output esatto per la distribuzione ai worker SME e il lavoro spostato dal thread principale al pool.
 - **ES-VE** Valida la selección de int16 por token en todos los paneles. Compara los casos pendientes de KIVI/SMOPA y FMOPA en FP32 con la ruta actual de contexto largo. Conserva las pruebas de salida exacta para el reparto entre hilos SME y el trabajo que pasó del hilo principal al pool.
 - **Evidence** With `MODEL_SME_OUTLIERS=1`, eligible int8 down projections promote a 32-token tile to int16 when its rotated peak exceeds eight times its RMS in a quantization span. On a synthetic 67-token affine Q4 projection, the selected tiles matched the existing narrow or wide kernels bit for bit and reduced error by more than fivefold on the constructed outlier. The real cost of scanning and rerunning short tile groups, and the five-domain quality effect, remain open. The int16 operand limit now checks that the integer dot fits in int32. Four of 256 tested spans needed one fewer level. [Outlier regression](../../tests/test_sme_outliers.c) · [Accumulator regression](../../tests/test_sme_ring.c) SMOPA int8 scores cover decode with int8 keys and some prefill paths from 8,192 positions. Expert int16 tuning has a tiny result in [CMP-TUNE](compiler.md#cmp-tune). The NEON verification epilogue remains a separate low-gain candidate. [SME attention implementation](../../runtime/tech/sme_attention.c) · [Execution units](../en/hardware/execution-units.md)
+- **Implementation and next check** Measure separately the precision choice, activation and synchronization work. The opt-in softcapped epilogue computes the activation in SME worker tiles and avoids writing the full up intermediate. Two operand widths and partial 33/67-token tiles agreed bit for bit with the scalar oracle on M4. The comparison harness requires a positive count of executed capped batches. End-to-end tests still require a matching model, five panels and a workload which executes the SME path. [SME fixtures](../../tests/test_sme_outliers.c)
 
 <a id="run-gpu-kernels"></a>
 
 ## RUN-GPU-KERNELS · Metal epilogue, tiles and attention
 
-**Priority** P2 · **Models** Inkling and shared Metal paths · **Area** Metal · **Stage** planned · **Tiny** component baseline available · **Real** pending · **Depends on** [INK-PREFILL](inkling.md#ink-prefill)
+**Priority** P2 · **Models** Inkling and shared Metal paths · **Area** Metal · **Stage** experimental · **Tiny** paired Metal expert tile and FP32 oracle tested on M4 · **Real** pending · **Depends on** [INK-PREFILL](inkling.md#ink-prefill)
 
 - **EN** When a qualifying GPU driver is available, compare the fused SiLU·up/int8 epilogue, tile shapes and simdgroup attention against the same CPU and GPU baselines. Require parity and report total wall time including transfers.
 - **IT** Quando è disponibile un driver GPU qualificato, confronta l’epilogo fuso SiLU·up/int8, le forme dei tile e l’attenzione simdgroup con le stesse baseline CPU e GPU. Richiedi parità e riporta il tempo totale inclusi i trasferimenti.
 - **ES-VE** Cuando haya un driver GPU validado, compara el epílogo fusionado SiLU·up/int8, las formas de los bloques y la atención simdgroup con las mismas referencias CPU y GPU. Exige paridad y registra el tiempo total, incluyendo transferencias.
 - **Evidence** The 1,037-token hybrid tiny test took 297.41 ms end to end for 15.00 ms of GPU work. Its matched CPU result was 70.45 ms. [Timing scope](inkling.md#ink-prefill) · [Hybrid test](../../tests/check_hybrid.py) · [Prefill kernels](../../runtime/prefill.metal)
+- **Implementation and next check** A two-token Metal tile reuses decoded expert weights before moving to the next row. On M4 the scalar and paired tiles agreed at 2, 3 and 4 bits. Fused epilogue and simdgroup attention are separate candidates gated by an end-to-end hybrid profile. [Metal parity tests](../../tests/test_metal_ops.m)
 
 <a id="run-format"></a>
 
@@ -105,12 +109,13 @@
 
 ## RUN-EXPERT-LOCALITY · Predict expert prefetch from routing transitions
 
-**Priority** P1 · **Models** routed and looped MoE · **Area** expert residency · **Stage** experimental · **Tiny** offline trace checks · **Real** qualification pending · **Depends on** [INK-PREFETCH](inkling.md#ink-prefetch), [RUN-MEMORY](runtime.md#run-memory)
+**Priority** P1 · **Models** routed and looped MoE · **Area** expert residency · **Stage** validation · **Tiny** streaming, mixed hidden widths and pressure tested · **Real** qualification pending · **Depends on** [INK-PREFETCH](inkling.md#ink-prefetch), [RUN-MEMORY](runtime.md#run-memory)
 
 - **EN** Train forecasts on training traces and evaluate unseen validation rows. Compare marginal frequency, previous token, preceding routed application and previous visit of a shared layer. Qualify an exact prefetch policy at matched 6/8 GiB with miss time, wasted reads, p50/p95/p99, footprint, swap and token parity.
 - **IT** Stima le transizioni sul train e valutale sul valid. Confronta frequenza, token precedente, applicazione precedente e visita precedente del layer condiviso. Per promuovere il prefetch misura attese, byte inutili, p50/p95/p99, footprint, swap e parità dei token a 6/8 GiB.
 - **ES-VE** Estima las transiciones con entrenamiento y evalúalas con validación. Compara frecuencia, token anterior, aplicación anterior y visita anterior de la misma capa. Para activar la lectura anticipada mide esperas, bytes desperdiciados, p50/p95/p99, huella, swap y paridad a 6/8 GiB.
 - **Evidence** At lowering, `MODELC_EXPERT_ORDER=miss-density` ranks prefix-eligible experts by calibration uses per aligned resident byte, assuming equal cost per miss. Ternary experts still need a decode slot. On a held-out tiny trace with 768 assignments, a 256 KiB prefix and three slots reduced simulated misses from 470 to 352 and requested bytes from 7,700,480 to 5,767,168. With a 768 KiB prefix and 16 slots, misses increased from one to three. Runtime latency and physical I/O require a paired measurement. [Physical layout regression](../../tests/test_expert_order.c) `MODEL_PREFETCH_HISTORY=1` learns transitions between real application visits and affects prefetch only. The streaming tiny test preserved logits. A separate real 4 GiB comparison recorded about 10.05 GB of expert reads in 16 steps under the existing policy. A real paired trial of the history predictor remains open. [Fixed-weight runtime comparison](../measurements/evidence.md#retained-inkling-runtime-comparisons) The CLI observes the reference router. The offline scorer conditions on the first selected expert and predicts top-k; its recall measures agreement, while physical I/O depends on extent widths, residency and the runtime. Compare frequency and miss time saved per resident byte before enabling prefetch. Keep approximate routing (MODEL_SKIP) separate. [Trace producer](../../src/reference/routing.c) · [Held-out scorer](../../tools/routing_locality.py)
+- **Implementation and next check** Demand reads can begin during activation preparation. History storage is reserved before leasing expert slots. One eligible victim is waited on when slots are busy and activation strides use the actual expert shape. Check matched token output and exposed waits against the retained binary. [Retained native instructions](../measurements/inkling-runtime.md)
 
 <a id="run-persistent-sched"></a>
 
@@ -123,14 +128,16 @@
 - **ES-VE** Separa trabajo útil, inactividad, sincronización, enrutamiento y E/S. Prueba dependencias locales en una región frecuente. Conserva las barreras que protegen las reducciones, el enrutamiento, la causalidad y el estado. Compara ABBA, paridad, energía y memoria.
 - **Evidence** On real Inkling the chained controller increased decode time in both ABBA blocks at 4 GiB. It stays opt-in. [Fixed-weight runtime comparison](../measurements/evidence.md#retained-inkling-runtime-comparisons) The opt-in decode setting `MODEL_CACHE_MESSAGE_SOURCES=1` computes normalized snapshots once per loop restart for a single token when memory permits. The same weighted residual reduction consumes them throughout that pass. For eligible independent BF16 controllers, `MODEL_MESSAGE_CHAIN=1` runs each down projection, gates and blend in one work unit. The fixture checks that the triplet uses one pool dispatch instead of two, with identical intermediates and outputs. The region offers at most three independent units. End-to-end latency and energy remain open. [Dispatch and alias test](../../tests/test_message_schedule.c) [Loop runtime](../../runtime/tech/loop.c) · [Cache and restart test](../../tests/test_attention_bf16.c)
 - **Profile** In the documented Inkling profile, 405 pool phases include 49.3 ms work and 19.4 ms between phases. The latter is a ceiling on what eliminating all gaps could save for that run. 2.56 GB/token is estimated operand traffic. [Decode evidence](inkling.md#ink-decode)
+- **Implementation and next check** The chained controller remains opt-in after its negative 4 GiB result. Compare an independent region or change the pipeline only when it has a concrete dependency that can be removed. [Retained controller comparison](../measurements/evidence.md#retained-inkling-runtime-comparisons)
 
 <a id="run-adaptive-plan"></a>
 
 ## RUN-ADAPTIVE-PLAN · Choose among precompiled schedules under load
 
-**Priority** P2 · **Models** supported compositions · **Area** runtime policy · **Stage** experimental · **Tiny** fixture policy and memory boundaries verified · **Real** qualification pending · **Depends on** [CMP-KERNEL-IR](compiler.md#cmp-kernel-ir), [CMP-PARETO](compiler.md#cmp-pareto)
+**Priority** P2 · **Models** supported compositions · **Area** runtime policy · **Stage** validation · **Tiny** exact expert prefetch hysteresis, pressure and recovery verified · **Real** qualification pending · **Depends on** [CMP-KERNEL-IR](compiler.md#cmp-kernel-ir), [CMP-PARETO](compiler.md#cmp-pareto)
 
 - **EN** Choose among validated variants for short decode, prompt prefill and pressure changes. Measure dispatch, transfers and synchronization by region. Check hysteresis, fallback, thermal behavior, latency tails, energy and cap compliance on workload transitions.
 - **IT** Scegli fra varianti validate per decode breve, prefill e pressione di memoria. Misura invio, trasferimenti e sincronizzazioni per regione. Verifica isteresi, fallback, temperatura, code di latenza, energia e rispetto del limite al cambio del carico.
 - **ES-VE** Selecciona variantes validadas para decode corto, prefill y presión de memoria. Mide envío, transferencias y sincronización por región. Comprueba histéresis, respaldo, temperatura, colas de latencia, energía y cumplimiento del límite cuando cambia la carga.
 - **Evidence** Opt into request-level selection with `MODEL_ADAPTIVE_PLAN=1` on a binary with measured, full Metal prefill. The runtime budgets KV, temporary hidden states and format-specific shadow storage, and drops cached prefixes when switching execution paths. A fixture verifies the one-byte memory boundary, pressure and two-request recovery. Split and hybrid compositions still use their tuned policies. End-to-end timing and energy on dense hardware remain open. [Policy test](../../tests/test_adaptive_prefill.c) Tiny hybrid prefill at 1,037 tokens took 297.41 ms versus 70.45 ms on CPU. Measure end-to-end transitions before extending offload. [Hybrid prefill](inkling.md#ink-prefill) · [Host tuner](../../src/lower/tune.c)
+- **Implementation and next check** With exact routing, the runtime can choose full, reduced or disabled speculative expert reads from actual consumption and unused evictions. Pressure limits the horizon and the policy probes for recovery. The fixture checks output, counters and the unchanged fixed path. Compare tails, bytes, energy and waits at each cap. [Runtime test](../../tests/test_expert_io.c)

@@ -8,6 +8,8 @@ Start with the real Inkling 2 Mini build and its native checks. Measure decode a
 
 The linked records give the priority, dependencies, acceptance criteria and supporting measurements. `Tiny` is fixture evidence. `Real` tracks the checkpoint at its intended scale. `Implemented` indicates that the code exists, while `Complete` closes the scope named in that record. `Deferred` records scheduled for later keep their own acceptance criteria. Build times and throughput estimates serve as comparison points.
 
+The status view groups measurement-ready work under **Awaiting measurements**. Each record links the code and names the comparison that can qualify it.
+
 ## How the architectural review changes the order of work
 
 The first experiment uses a single linked checkpoint. Separate fresh prefill from greedy decode, preserve the payload and test the same inputs at 6 and 8 GiB of runtime memory. The compiler’s 4 GiB cap describes a different process. An early external baseline gives context; the independent five-domain gate still determines release quality.

@@ -6,12 +6,13 @@
 
 ## INK-BUILD · Reproducible 4 GiB host build
 
-**Priority** P0 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** active · **Tiny** verified · **Real** linked under 4 GiB; native search complete, full gate deferred · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** validation · **Tiny** verified · **Real** linked under 4 GiB; native search complete, full gate deferred · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
 
 - **EN** Finish the real build within 4 GiB and retain `schedule.h`, `forward.h`, core weights and expert weights. Relink a runtime-only change and compare native scores on the same weights. Record C search, native search and sampled gate coverage separately.
 - **IT** Completa la build reale entro 4 GiB e conserva `schedule.h`, `forward.h`, pesi principali e pesi degli esperti. Ricollega una modifica al solo runtime e confronta gli score nativi sugli stessi pesi. Registra separatamente i pannelli C, quelli nativi e la copertura del gate a campione.
 - **ES-VE** Termina la compilación real dentro de 4 GiB y guarda `schedule.h`, `forward.h`, los pesos principales y los de los expertos. Vuelve a enlazar un cambio que solo afecte al runtime y compara los puntajes nativos con los mismos pesos. Anota por separado la búsqueda C, la nativa y la cobertura del gate por muestreo.
 - **Evidence** The final schedule and packed operands were relinked in 13.73 s, including 8.7 s at the linker. The new binary preserved the original core and expert hashes. [Fixed-weight runtime comparison](../measurements/evidence.md#retained-inkling-runtime-comparisons) Tiny relink took 5.3 s and reproduced eight score rows. The resumed real run reused both teacher baselines, sensitivity and all calibrated segments. Its local log (`data/builds/inkling-4g/resume-score/compile.log`) records all 90 C-candidate search rows, 31.91 s for lowering, 10.3 s for the first link and host tuning (9,289.6 s) and the final link (8.5 s). The final executable and expert sidecar occupy 10,907,837,344 bytes. Peak sampled group RSS was 3,901 MiB. The KV comparison completed in 1,886.1 s, including 695.83 s for two quality score calls over 32,760 next-token positions. The [emitted expert formats](../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) give the actual P0/T1/2/3/4-bit allocation before final tuning. [Run measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Retained artifacts and relink](../en/compiler/pipeline.md) · [Link regression](../../tests/link.sh)
+- **Implementation and next check** The retained runtime can link directly from the authenticated lowered headers and weight blobs. Record the input digests before each relink. A new quantization plan or emitted schedule needs its own lowering. A fresh end-to-end cold run at the same cap is still required to establish repeatability. [Runtime and payload](../measurements/inkling-runtime.md)
 
 <a id="ink-gate"></a>
 
@@ -28,23 +29,25 @@
 
 ## INK-REFIT · Router refit experiment
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** quality · **Stage** experimental · **Tiny** BF16 round-trip verified, numerical gap above target · **Real** pending · **Depends on** [INK-GATE](#ink-gate)
+**Priority** P1 · **Models** Inkling 2 Mini · **Area** quality · **Stage** experimental · **Tiny** router input replay reproduced every native assignment · **Real** pending · **Depends on** [INK-GATE](#ink-gate)
 
 - **EN** Compare `MODELC_MOE_REFIT=1` with the checkpoint router using the same widths and all five panels. Keep the existing default until both native/C agreement and the native quality gate pass.
 - **IT** Confronta `MODELC_MOE_REFIT=1` con il router del checkpoint a parità di larghezze sui cinque pannelli. Mantieni il default finché passano sia il confronto nativo/C sia il gate nativo.
 - **ES-VE** Compara `MODELC_MOE_REFIT=1` con el router del checkpoint usando los mismos bits y los cinco paneles. Mantén el valor por defecto hasta que pasen tanto la comparación nativa/C como el gate nativo.
 - **Evidence** Tiny round-trips the shared BF16 routers. The residual-plane native/C median was 0.003751 nat against a 0.002 limit. [Refit implementation](../../src/quant/calibrate.c) · [Native refit regression](../../tests/test_inkling_native.c)
+- **Implementation and next check** The report fingerprints the calibration and gate cohorts and counts fitted routers. On tiny, all eight routers round-tripped through BF16. Matching the native inputs reproduced all 6,016 native choices. Independent forwards differed on 111 choices. The residual-plane median gap was 0.003751 nat against the 0.002 limit. The first divergence is the precision of the embedding lookup. Rounding the native embedding to FP16 matched all 24,064 C lookup values but worsened the median score gap to 0.006844 nat. The first Q projection on identical input matched a scalar reconstruction of the native residual planes on all 24,064 outputs. Retain the current arithmetic and compare identical widths on the five panels before promoting refit. [Native test](../../tests/test_inkling_native.c)
 
 <a id="ink-decode"></a>
 
 ## INK-DECODE · Decode kernels and synchronization
 
-**Priority** P0 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** matched short CPU decode at 4 GiB, 6/8 GiB pending · **Depends on** [INK-BUILD](#ink-build)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** fixed sequence at 4/6/8 GiB and greedy at 6/8 GiB · **Depends on** [INK-BUILD](#ink-build)
 
 - **EN** Profile serial work, short-context attention, grouped small matrices, BF16, routing and worker tails. Compare 4 threads and all cores at fixed memory. Keep exact outputs and improvements that survive matched ABBA timings. Include the optional controller fusion and pool wait when measuring them.
 - **IT** Profila il lavoro seriale, l’attenzione a contesto breve, le piccole matrici raggruppate, BF16, routing e attese dei worker. Confronta quattro thread e tutti i core a memoria fissa. Conserva gli output esatti e i guadagni confermati dalle sequenze ABBA, includendo fusione dei controller e attesa del pool se misurate.
 - **ES-VE** Perfila el trabajo en serie, la atención con contexto corto, las matrices pequeñas agrupadas, BF16, el enrutamiento y la espera de los hilos. Compara cuatro hilos con todos los núcleos a memoria fija. Conserva la salida exacta y los avances confirmados por mediciones ABBA, incluyendo la fusión de controladores y la espera del pool si se prueban.
 - **Evidence** Two ABBA blocks on the retained 4 GiB binary measured 5.18 to 5.19 tok/s for generated Q4 and 5.10 to 4.43 tok/s for chained controllers on 16 teacher-forced steps. Output checksums agreed. [Request and memory settings](../measurements/evidence.md#retained-inkling-runtime-comparisons) Earlier real reference 14.5 tok/s and 405 phases/token. Synthetic full-shape controller projections and blend went from 52.28 to 32.06 µs with identical outputs. Tiny forced hardware wait was slower and remains optional. Implemented optimizations include exact exponential, a larger phase profiler, shared BF16 projection reads and relative-bias tiles. [MoE decode measurement](../en/measurements/results.md#partial-moe-results) · [Controller](../../runtime/tech/loop.c) · [Attention/BF16 parity](../../tests/test_attention_bf16.c) · [Pool wait test](../../tests/test_pool_wait.c)
+- **Implementation and next check** See the native counters for expert bytes and waits, and the difference between teacher-forced continuation and greedy generation. [M4 decode](../measurements/inkling-runtime.md)
 
 <a id="ink-prefetch"></a>
 
@@ -105,9 +108,10 @@
 
 ## INK-PREFILL · Fresh prefill, prefix reuse and hybrid Metal
 
-**Priority** P0 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** short NEON prompt measured at 4 GiB, matched 1,024-token hybrid pending · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** short prefill at 4/6/8 GiB, long hybrid comparison pending · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
 
 - **EN** Compare fresh 1,024-token CPU/SME and hybrid Metal prefill on the real model at matched memory and quality. Measure prefix reuse separately and account for transfers, synchronization and fallback. Qualify the full GPU driver before choosing automatic offload.
 - **IT** Confronta sul modello reale il prefill a freddo di 1.024 token su CPU/SME e Metal ibrido, a memoria e qualità uguali. Misura il riuso del prefisso a parte e conteggia trasferimenti, sincronizzazione e fallback. Qualifica il driver GPU completo prima dell’uso automatico.
 - **ES-VE** Compara en el modelo real el prefill en frío de 1.024 tokens en CPU/SME y Metal híbrido, a igual memoria y calidad. Mide aparte la reutilización del prefijo y cuenta transferencias, sincronización y fallback. Valida el driver completo para GPU antes de activarlo automáticamente.
 - **Evidence** On the retained 4 GiB binary, 16 fresh prompt tokens with NEON took approximately 1.45 s at the median in the Q4 comparison. [Short prompt measurements](../measurements/evidence.md#retained-inkling-runtime-comparisons) Five offloads dispatched with matching tiny scores in KV 0/4/5. At 1,037 tokens the combined hybrid took 297.41 ms versus 70.45 ms on CPU, and GPU device time was 15.00 ms. Automatic Inkling prefill remains on CPU. [Hybrid measurements](../measurements/evidence.md#small-fixtures-and-targeted-comparisons) · [Hybrid dispatch and parity test](../../tests/check_hybrid.py)
+- **Implementation and next check** The short CPU prompts identify exposure to expert I/O. The longer matched hybrid experiment must record GPU command count, data movement and complete request time. [M4 prefill](../measurements/inkling-runtime.md)
