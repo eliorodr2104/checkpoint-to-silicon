@@ -329,19 +329,14 @@ unsigned *read_widths(const struct model *m, const char *file)
     const struct json *projection_version = json_get(root, "expert_projection_version");
     if (projection_version)
         check(projection_version->type == JSON_NUMBER && projection_version->number == 1
-              && experts && m->experts && m->composition->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1,
-              "%s: projection version 1 needs a looped-text expert collection", file);
+              && experts && moe_projection_supported(m),
+              "%s: projection version 1 needs a stacked sigmoid-routed looped-text collection", file);
     if (experts && m->experts)
         check(experts->type == JSON_ARRAY && experts->count >= m->layers, "%s: incomplete expert width table", file);
     for (size_t l = 0; l < (m->experts ? m->layers : 0); ++l) {
         const struct op *moe;
         const size_t slot = calibrate_collection(m->composition, (unsigned)l, &moe);
         check(slot != SIZE_MAX, "%s: layer %zu has no expert collection", file, l);
-        if (projection_version)
-            check(moe->p.moe.score == SCORE_SIGMOID && !moe->p.moe.shared_hidden
-                  && moe->p.moe.experts == m->experts && moe->p.moe.hidden == m->expert_hidden
-                  && op_binding(m->composition, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor,
-                  "%s: layer %zu needs the same stacked sigmoid-routed collection for expert projection version 1", file, l);
         const struct json *row = experts ? experts->items + l : NULL;
         check(!row || (row->type == JSON_ARRAY && row->count == m->experts), "%s: incomplete expert widths for layer %zu", file, l);
         for (size_t e = 0; e < m->experts; ++e) {

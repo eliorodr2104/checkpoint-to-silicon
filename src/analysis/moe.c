@@ -66,6 +66,7 @@ struct moe_domains {
     double baseline[LANGUAGES], baseline_bytes;
     size_t measured_widths, measured_by_domain[LANGUAGES];
     bool per_width;
+    uint8_t *evidence;  // one domain mask per measured expert/width, requiring at least the prior's route count
     double values[];  // domain x layer x expert: exposure scales, or a full row of local errors per width
 };
 
@@ -73,7 +74,10 @@ static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const 
 {
     const size_t units = (size_t)s->layers * s->experts;
     const unsigned widths = parts ? EXPERT_WIDTHS : 1;
-    struct moe_domains *d = checked_malloc(sizeof(*d) + LANGUAGES * units * widths * sizeof(double));
+    const size_t value_count = LANGUAGES * units * widths, evidence_bytes = parts ? units * widths : 0;
+    struct moe_domains *d = checked_malloc(sizeof(*d) + value_count * sizeof(double) + evidence_bytes);
+    d->evidence = parts ? (uint8_t *)(d->values + value_count) : NULL;
+    if (parts) memset(d->evidence, 0, evidence_bytes);
     d->per_width = parts != NULL, d->measured_widths = 0;
     memset(d->measured_by_domain, 0, sizeof(d->measured_by_domain));
     size_t total_rows = 0;
@@ -107,6 +111,7 @@ static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const 
                     const double local = part * (double)total_rows / (double)rows[g];
                     values[w] = evidence * local + (1 - evidence) * prior;
                     ++d->measured_by_domain[g];
+                    if (uses >= DOMAIN_PRIOR_ROUTES) d->evidence[option] |= (uint8_t)(1u << g);
                 }
             }
         }
@@ -302,6 +307,82 @@ double moe_unit_bytes(const struct model *m, size_t u, unsigned bits)
     const struct tensor *t = m->composition->matrices[u].binding->tensor;
     const size_t columns = (size_t)t->shape[t->rank - 1];
     return (double)pack_bytes(tensor_elements(t) / columns, columns, bits);
+}
+
+bool moe_projection_supported(const struct model *m)
+{
+    const struct composition *c = m->composition;
+    if (!m->experts || c->checkpoint_layout != CHECKPOINT_LOOPED_TEXT_V1) return false;
+    for (unsigned l = 0; l < m->layers; ++l) {
+        const struct op *moe;
+        if (calibrate_collection(c, l, &moe) == SIZE_MAX || moe->p.moe.score != SCORE_SIGMOID || moe->p.moe.shared_hidden
+            || moe->p.moe.experts != m->experts || moe->p.moe.hidden != m->expert_hidden
+            || !op_binding(c, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor) return false;
+    }
+    return true;
+}
+
+static double adjacent_scalar_error(const struct moe_domains *d, size_t count, size_t e, unsigned width, unsigned domain)
+{
+    const size_t lo = width - EXPERT_MIN_BITS;
+    const uint8_t *evidence = d->evidence + e * EXPERT_WIDTHS + lo;
+    if (!(evidence[0] & evidence[1] & (1u << domain))) return NAN;
+    const double *error = d->values + (domain * count + e) * EXPERT_WIDTHS + lo;
+    return error[0] - error[1];  // measured scalar change, used only to choose which expert to test
+}
+
+size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *baseline, double room,
+                                  struct moe_projection_candidate *out, size_t *aligned_expert_bytes)
+{
+    const struct moe_sensitivity *t = s->moe;
+    const struct moe_domains *d = t->domains;
+    const struct model *m = t->model;
+    *aligned_expert_bytes = 0;
+    if (!d || !d->evidence || !moe_projection_supported(m)) return 0;
+    const size_t core = matrix_count(m), count = s->count - core;
+    const unsigned *widths = baseline + core;
+    double matrix_bytes = 0;
+    for (size_t u = 0; u < s->count; ++u) {
+        const double bytes = moe_unit_bytes(m, u, baseline[u]);
+        matrix_bytes += bytes;
+        if (u >= core) *aligned_expert_bytes += (size_t)bytes;
+    }
+    if (matrix_bytes > room) return 0;
+
+    size_t used = 0;
+    for (unsigned g = 0; g < LANGUAGES; ++g) {
+        struct moe_projection_candidate best = {SIZE_MAX, SIZE_MAX, 1u << g};
+        double signal = 0;
+        for (unsigned b = 2; b < 4; ++b) {
+            const double extra = moe_unit_bytes(m, core, expert_projection_v1(b, b + 1)) - moe_unit_bytes(m, core, b);
+            size_t trade = SIZE_MAX;
+            double trade_signal = 0;
+            if (extra) {
+                const double saving = moe_unit_bytes(m, core, b + 1) - moe_unit_bytes(m, core, expert_projection_v1(b + 1, b));
+                if (saving != extra) continue;  // an equal raw bit exchange can still change the aligned sidecar size
+                trade_signal = INFINITY;
+                for (size_t e = 0; e < count; ++e)
+                    if (widths[e] == b + 1) {
+                        const double change = adjacent_scalar_error(d, count, e, b, g);
+                        if (change >= 0 && change < trade_signal) trade = e, trade_signal = change;
+                    }
+                if (trade == SIZE_MAX) continue;
+            }
+            for (size_t e = 0; e < count; ++e)
+                if (widths[e] == b) {
+                    const double change = adjacent_scalar_error(d, count, e, b, g);
+                    if (change > signal && change > trade_signal) {
+                        best.expert = e, best.trade = trade, signal = change;
+                    }
+                }
+        }
+        if (best.expert == SIZE_MAX) continue;
+        size_t i = 0;
+        while (i < used && (out[i].expert != best.expert || out[i].trade != best.trade)) ++i;
+        if (i == used) out[used++] = best;
+        else out[i].domains |= best.domains;
+    }
+    return used;
 }
 
 unsigned *moe_ranks(const struct moe_sensitivity *t)

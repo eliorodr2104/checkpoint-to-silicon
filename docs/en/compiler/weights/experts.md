@@ -72,6 +72,14 @@ On the least-used quarter of experts in an earlier real layer-8 probe, measured 
 
 Ordinary streamed MoE enables router refit by default. Inkling can opt in with `MODELC_MOE_REFIT=1`. The looped refit pairs the candidate's quantized activations with teacher router logits and fits one shared router per stored layer by ridge regression. Lowering stores the fitted BF16 router and keeps the separate selection bias. The 4 GiB build above used the checkpoint router. [Fit and targets](../../../../src/quant/calibrate.c) · [Router regression](../../../../src/quant/experts.c) · [Lowering](../../../../src/lower/general.c#L91)
 
+## Can one expert use two widths?
+
+A gated expert first projects the same input through gate and up, combines their outputs, then projects the result down. The version-1 expert layout keeps gate and up at one affine width and lets down use another. For example, an entry `{"gate":3,"up":3,"down":4}` spends an extra bit per down weight. The candidate must declare `"expert_projection_version":1`. Uniform experts retain their scalar descriptors. The loader checks the collection shape, router semantics and stacked checkpoint binding before accepting this layout. A mixed expert currently runs on NEON. Other experts keep their eligible backends. [Format](../../../../runtime/expert_format.h) · [Example candidate](../../../../tests/fixtures/tiny-inkling2-projection.json)
+
+The packed extent includes all three projections and is aligned to 16 KiB. Changing one width can therefore leave the file size unchanged or add a whole alignment unit. `c2si bits --domain-alloc candidates --projection-candidates on`, with an ordinary weight budget and checkpoint, proposes a small set of equal-byte alternatives to the pooled baseline. It uses measured scalar differences within a calibration domain to choose *where to try* a width change. It can trade a down-width increase in one expert against a decrease in a second expert. Actual per-projection quality comes from scoring those candidates. [Candidate generation](../../../../src/analysis/moe.c) · [Domain and alignment tests](../../../../tests/test_domain_alloc.c)
+
+In the looped tiny fixture, eight of 64 experts changed and the complete expert sidecar still occupied 1,048,576 bytes. With NEON, resident and streamed weights produced identical scores. Across 376 synthetic next-token positions the NEON score differed from C by −0.018683 nat/token, or −0.003545 with residual planes. CPU+SME with the default precision differed by −0.026496, outside the 0.025 bound. These checks cover packing, dispatch and arithmetic. Independent five-domain quality against the original checkpoint still determines admission. [Native fixture](../../../../tests/test_table_native.c) · [CMP-DOMAIN-ALLOC](../../../roadmap/compiler.md#cmp-domain-alloc)
+
 ---
 
 [Handbook](../../README.md) · [Previous · Mixed precision](mixed-precision.md) · [Next · Matrix reuse](matrix-reuse.md)

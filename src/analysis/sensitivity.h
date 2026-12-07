@@ -106,6 +106,15 @@ void moe_range(const struct sensitivity *s, double *lo, double *hi);
 unsigned *moe_allocate(const struct sensitivity *s, double room);
 // Optional caller storage for (1 + LANGUAGES) width vectors: pooled baseline, then each domain. Returns the chosen widths.
 unsigned *moe_allocate_candidates(const struct sensitivity *s, double room, unsigned *plans);
+bool moe_projection_supported(const struct model *model);
+struct moe_projection_candidate {
+    size_t expert, trade;  // flattened expert IDs, trade == SIZE_MAX for a same-extent upgrade
+    unsigned domains;     // training domains that proposed these same two changes
+};
+// A bounded list of unmeasured tests against the pooled plan, with exact unchanged padded expert bytes.
+// The caller reserves LANGUAGES candidate records. Indices address the expert portion of baseline.
+size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *baseline, double room,
+                                  struct moe_projection_candidate *out, size_t *aligned_expert_bytes);
 double moe_min_bytes(const struct sensitivity *s);  // the smallest bytes the offered options reach (fixed bytes not counted)
 // ",\n \"moe_sensitivity\": {...}": the predicted KL of widths, per layer its factor, the head's and the embedding's KL, the probes.
 void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths);

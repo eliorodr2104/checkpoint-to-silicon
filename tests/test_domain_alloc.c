@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/analysis/sensitivity.h"
+#include "../src/compile.h"
 #include "../src/eval/eval.h"
 #include "../src/ir/composition.h"
 #include "../src/quant/sequential.h"
@@ -23,8 +25,100 @@ static void check_proxy(const struct sensitivity *s, const unsigned *widths, con
     free(text);
 }
 
+static double plan_bytes(const struct model *m, const unsigned *widths)
+{
+    double bytes = 0;
+    for (size_t i = 0; i < widths_count(m); ++i) bytes += moe_unit_bytes(m, i, widths[i]);
+    return bytes;
+}
+
+static void check_projection_candidates(void)
+{
+    enum { CORE = 3, E = 4, UNITS = CORE + E };
+    struct tensor stacked = {0};
+    struct binding row[SLOT_COUNT] = {[SLOT_EXPERT_GATE_UP - SLOT_ROUTER] = {.tensor = &stacked}};
+    struct binding *binding[1] = {row};
+    unsigned kind[1] = {0};
+    struct op moe_op = {.tech = TECH_MOE, .p.moe = {.score = SCORE_SIGMOID, .experts = E, .hidden = 512}};
+    struct block block = {.ops = &moe_op, .count = 1};
+    struct matrix_entry matrices[CORE] = {{.label = "head", .layer = -1},
+        {.label = "0.experts", .layer = 0, .binding = row + SLOT_EXPERT_GATE_UP - SLOT_ROUTER},
+        {.label = "embedding", .layer = -1}};
+    struct composition c = {.checkpoint_layout = CHECKPOINT_LOOPED_TEXT_V1, .layers = 1, .matrix_count = CORE,
+        .matrices = matrices, .block_of = kind, .blocks = &block, .block_count = 1, .bindings = binding};
+    struct model m = {.layers = 1, .experts = E, .expert_hidden = 512, .width = 512, .vocab = 256, .composition = &c};
+    double pooled[E * EXPERT_WIDTHS];
+    struct moe_sensitivity moe = {.model = &m, .layers = 1, .experts = E, .errors = pooled};
+    struct sensitivity s = {.count = UNITS, .moe = &moe};
+    const unsigned baseline[UNITS] = {4,4,4,2,3,2,3};
+    const double room = plan_bytes(&m, baseline);
+    uint64_t routes[LANGUAGES * E];
+    const size_t rows[LANGUAGES] = {2,2,2,2,2};
+    double parts[E * EXPERT_WIDTHS * LANGUAGES];
+    const double signal[LANGUAGES][E] = {{12, 1, 5, 2}, {12, 1, 5, 2}, {4, 3, 10, 1},
+                                         {30, 2, 20, 1}, {30, 2, 20, 1}};
+    for (size_t i = 0; i < E * EXPERT_WIDTHS; ++i) pooled[i] = i % EXPERT_WIDTHS == 2 ? 10 : 1;
+    for (size_t i = 0; i < E * EXPERT_WIDTHS * LANGUAGES; ++i) parts[i] = NAN;
+    for (unsigned g = 0; g < LANGUAGES; ++g)
+        for (size_t e = 0; e < E; ++e) {
+            routes[g * E + e] = g == 4 ? 1 : 32;
+            parts[(e * EXPERT_WIDTHS + 2) * LANGUAGES + g] = signal[g][e] + 1;
+            if (g != 3) parts[(e * EXPERT_WIDTHS + 3) * LANGUAGES + g] = 1;
+        }
+    struct moe_projection_candidate proposals[LANGUAGES];
+    size_t expert_bytes;
+    moe_domain_uses(&moe, rows, routes);
+    assert(!moe_projection_candidates(&s, baseline, room, proposals, &expert_bytes));
+    moe_domain_errors(&moe, rows, routes, parts);
+    assert(!moe_projection_candidates(&s, baseline, room - 1, proposals, &expert_bytes));
+    const size_t n = moe_projection_candidates(&s, baseline, room, proposals, &expert_bytes);
+    assert(n == 2 && proposals[0].expert == 0 && proposals[0].trade == 1 && proposals[0].domains == 3);
+    assert(proposals[1].expert == 2 && proposals[1].trade == 3 && proposals[1].domains == 4);
+    assert(expert_bytes == 2 * (moe_unit_bytes(&m, CORE, 2) + moe_unit_bytes(&m, CORE, 3)));
+    for (size_t i = 0; i < n; ++i) {
+        unsigned plan[UNITS];
+        memcpy(plan, baseline, sizeof(plan));
+        plan[CORE + proposals[i].expert] = expert_projection_v1(2, 3);
+        plan[CORE + proposals[i].trade] = expert_projection_v1(3, 2);
+        assert(plan_bytes(&m, plan) == room);
+        char path[] = "build/projection-plan.XXXXXX";
+        int fd = mkstemp(path);
+        assert(fd >= 0);
+        FILE *out = fdopen(fd, "w");
+        assert(out);
+        fputc('{', out);
+        widths_json(out, &m, plan, NULL);
+        fputc('}', out);
+        assert(!fclose(out));
+        unsigned *loaded = read_widths(&m, path);
+        assert(!memcmp(plan, loaded, sizeof(plan)));
+        free(loaded);
+        assert(!unlink(path));
+    }
+
+    m.width = 64, m.expert_hidden = moe_op.p.moe.hidden = 32;
+    assert(moe_projection_candidates(&s, baseline, plan_bytes(&m, baseline), proposals, &expert_bytes) == 2);
+    assert(proposals[0].expert == 0 && proposals[0].trade == SIZE_MAX);
+    assert(proposals[1].expert == 2 && proposals[1].trade == SIZE_MAX);
+
+    // At this real-sized geometry, exchanging 3- and 4-bit down projections adds one aligned page.
+    m.width = 2304, m.expert_hidden = moe_op.p.moe.hidden = 1152;
+    const unsigned unbalanced[UNITS] = {4,4,4,3,4,3,4};
+    for (unsigned g = 0; g < 3; ++g)
+        for (size_t e = 0; e < E; ++e) {
+            parts[(e * EXPERT_WIDTHS + 3) * LANGUAGES + g] = signal[g][e] + 1;
+            parts[(e * EXPERT_WIDTHS + 4) * LANGUAGES + g] = 1;
+        }
+    moe_domain_errors(&moe, rows, routes, parts);
+    assert(!moe_projection_candidates(&s, unbalanced, plan_bytes(&m, unbalanced), proposals, &expert_bytes));
+    moe_op.p.moe.score = SCORE_SOFTMAX;
+    assert(!moe_projection_candidates(&s, baseline, plan_bytes(&m, baseline), proposals, &expert_bytes));
+    free(moe.domains);
+}
+
 int main(void)
 {
+    check_projection_candidates();
     enum { CORE = 2, EXPERTS = 3, UNITS = CORE + EXPERTS };
     struct composition composition = {.matrix_count = CORE};
     struct model model = {.layers = 1, .experts = EXPERTS, .experts_per_token = 1, .expert_hidden = 512,
