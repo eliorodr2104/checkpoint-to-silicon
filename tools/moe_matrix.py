@@ -13,6 +13,7 @@ Before each run: waits for load <= --max-load and free + inactive + purgeable + 
 a run during which swap grew by more than 200 MB is redone (up to 3 tries; the record keeps swap_delta).
 Prepare uses c2si link with schedule.h, forward.h, weights.bin and weights.bin.experts from --keep-build.
 Run uses OUT/new by default and gives both binaries its expert payload unless --experts is supplied.
+The budgets in this legacy matrix cap expert residency (MODEL_BUDGET). The ablate command uses MODEL_MEMORY for total RAM.
 Use a baseline built from the same weights. Only parts A and C require --base. Part D requires NumPy.
 Show reports medians and checks output hashes across runtimes. Scores and tokens should match outside the skip case.
 """
@@ -25,6 +26,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,7 +115,8 @@ def run_one(out, spec, args):
                 mb_tok=round(d['read_bytes'] / 1e6 / steps, 1), wait_ms_tok=round(d.get('wait_ms', 0) / steps, 1),
                 read_ms_tok=round(d['read_ms'] / steps, 1), misses_tok=round(d['misses'] / steps, 1),
                 prefetch_tok=round(d.get('prefetches', 0) / steps, 1), drafts=m['accepted_drafts'],
-                rss_gib=round(m['peak_rss_bytes'] / 2**30, 2), hash=hashlib.md5(out_lines.encode()).hexdigest()[:8])
+                rss_gib=round(m['peak_rss_bytes'] / 2**30, 2), skipped=d.get('skipped', 0),
+                hash=hashlib.md5(out_lines.encode()).hexdigest()[:8] if out_lines else None)
 
 
 def abba(out, name, specs, args):
@@ -131,35 +134,60 @@ def abba(out, name, specs, args):
 
 
 def kl_part(out, args, vocab):
+    def capture(lang, tau, target):
+        gate(args.budgets[0], args.max_load)
+        env = dict(runtime_env(args, args.budgets[0]), MODEL_SKIP=tau)
+        with (out / f'{lang}.257').open('rb') as prompt:
+            subprocess.run([args.new, 'logits', '1'], stdin=prompt, stdout=target, env=env, check=True)
+        if target.tell() != 257 * vocab * 4:
+            raise ValueError(f'{lang}: expected exactly 257 full vocabulary rows')
+        target.seek(0)
+
+    with (out / 'D.jsonl').open('a') as report:
+        for lang in ('en', 'it'):
+            with tempfile.TemporaryFile(dir=out) as baseline:
+                capture(lang, '0', baseline)
+                for tau in args.taus:
+                    baseline.seek(0)
+                    with tempfile.TemporaryFile(dir=out) as candidate:
+                        capture(lang, tau, candidate)
+                        summary = compare_logit_rows(baseline, candidate, vocab, 257)
+                    result = dict(lang=lang, budget=args.budgets[0], tau=tau, positions=257, **summary)
+                    print(json.dumps(result, allow_nan=False), flush=True)
+                    report.write(json.dumps(result, allow_nan=False) + '\n')
+
+
+def compare_logit_rows(baseline, candidate, vocab, rows):
     import numpy as np
 
-    def logits(lang, tau):
-        gate(args.budgets[0], args.max_load)
-        path = out / f'logits.{lang}.{tau}'
-        e = dict(runtime_env(args, args.budgets[0]), MODEL_SKIP=tau)
-        with open(out / f'{lang}.257') as f, open(path, 'wb') as o:
-            subprocess.run([args.new, 'logits', '1'], stdin=f, stdout=o, env=e, check=True)
-        x = np.fromfile(path, dtype=np.float32).reshape(-1, vocab).astype(np.float64)
-        path.unlink()
-        x -= x.max(1, keepdims=True)
-        return x - np.log(np.exp(x).sum(1, keepdims=True))
-
-    with open(out / 'D.jsonl', 'a') as f:
-        for lang in ('en', 'it'):
-            ref = logits(lang, '0')
-            ref_top = ref.argmax(1)
-            p = np.exp(ref)
-            live = p > 0  # Padded or pruned readout IDs appear as -infinity.
-            for tau in args.taus:
-                q = logits(lang, tau)
-                top1 = np.mean(ref_top == q.argmax(1))
-                np.subtract(ref, q, out=q, where=live)
-                np.multiply(p, q, out=q, where=live)
-                kl = q.sum(1, where=live)
-                r = dict(lang=lang, budget=args.budgets[0], tau=tau, kl=round(float(kl.mean()), 5),
-                         kl_max=round(float(kl.max()), 4), top1=round(float(top1), 4))
-                print(json.dumps(r), flush=True)
-                f.write(json.dumps(r) + '\n')
+    total = peak = 0.0
+    hits = 0
+    for _ in range(rows):
+        probabilities = []
+        winners = []
+        for source in (baseline, candidate):
+            raw = source.read(vocab * 4)
+            if len(raw) != vocab * 4:
+                raise ValueError('incomplete vocabulary row')
+            values = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
+            best = int(values.argmax())
+            if not np.isfinite(values[best]):
+                raise ValueError('invalid native logit row')
+            values -= values[best]
+            values -= np.log(np.exp(values).sum())
+            probabilities.append(values)
+            winners.append(best)
+        ref, test = probabilities
+        live = np.isfinite(ref)
+        if not np.isfinite(test[live]).all():
+            raise ValueError('candidate removed a token with positive reference probability')
+        kl = float(np.dot(np.exp(ref[live]), ref[live] - test[live]))
+        total += kl
+        peak = max(peak, kl)
+        hits += winners[0] == winners[1]
+    if baseline.read(1) or candidate.read(1):
+        raise ValueError('unexpected trailing logit rows')
+    return dict(kl=round(total / rows, 5), kl_max=round(peak, 4), top1=round(hits / rows, 4))
 
 
 def run(out, args, vocab):
@@ -196,15 +224,18 @@ def show(out):
             print(f'  {label:5} {lang} {budget:5} {mode:5} | {len(rs)} | {statistics.median(tps):6.2f} '
                   f'[{min(tps):.2f}-{max(tps):.2f}] | {med("prefill_tps"):6.1f} | {med("hit"):.4f} | '
                   f'{med("mb_tok"):6.1f} | {med("wait_ms_tok"):5.1f} | {med("drafts"):4} | '
-                  f'{min(r["load"] for r in rs)}-{max(r["load"] for r in rs)} | {sorted({r["hash"] for r in rs})}')
+                  f'{min(r["load"] for r in rs)}-{max(r["load"] for r in rs)} | {sorted({r.get("hash") or "unverified" for r in rs})}')
         # Bit-identity: every runtime and drafts setting must give the same scores / tokens per (lang, budget, kind)
         # (MODEL_SKIP changes the output by design and is left out).
         kinds = {}
         for (lang, budget, mode, label), rs in groups.items():
             if label != 'skip':
                 kinds.setdefault((lang, budget, mode == 'bench'), set()).update(r['hash'] for r in rs)
-        bad = {k: v for k, v in kinds.items() if len(v) > 1}
-        print('  bit-identical across runtimes:', 'yes' if not bad else f'NO {bad}')
+        # Older teacher-forced runs stored a truncated MD5 of empty stdout.
+        unavailable = any(None in values or 'd41d8cd9' in values for values in kinds.values())
+        bad = {k: v for k, v in kinds.items() if len(v - {None, 'd41d8cd9'}) > 1}
+        verdict = f'NO {bad}' if bad else 'unverified (no output checksum)' if unavailable else 'yes'
+        print('  bit-identical across runtimes:', verdict)
     if (out / 'D.jsonl').exists():
         print('part D (MODEL_SKIP KL against tau 0):')
         print((out / 'D.jsonl').read_text(), end='')
