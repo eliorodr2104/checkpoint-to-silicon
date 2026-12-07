@@ -47,7 +47,7 @@ if mode == "generate":
     steps = 1  # Includes the pass that emitted EOS. The first token came from prefill.
 else:
     assert mode == "bench" and sys.argv[2] == "4"
-    assert ids == [6, 10, 11, 12, 13, 14, 15]
+    assert ids == [6, 10, 11, 12, 13, 14, 15] or (env.get("MOCK_SUITE") and ids == [6, 21, 22, 23, 24, 25, 26])
     steps = 2 if not env.get("MOCK_BAD_STEPS") else 0
 metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=int(env["MODEL_MEMORY"][:-1]) * (1 << 20), weights_bytes=3,
                decode_steps=steps, accepted_drafts=0, prefill_ms=12 - variant,
@@ -136,6 +136,29 @@ class BenchAblation(unittest.TestCase):
         for args in (self.args(candidate_memory="96M"), self.args(candidate_memory="64M", change=None)):
             with self.assertRaisesRegex(ValueError, "vary only the memory"):
                 ablation.run_ablation(args)
+
+    def test_suite_reuses_identity_and_keeps_each_prompt_and_cap_separate(self):
+        other = self.root / "other.ids"
+        other.write_text("6 21 22 23 24 25 26\n")
+        args = self.args(case=[("4", str(other))], also_at=["96M"], warmup=0, reps=1)
+        with patch.dict(os.environ, {"MOCK_SUITE": "1"}), patch.object(ablation, "file_identity", wraps=ablation.file_identity) as digest:
+            report = ablation.run_suite(args)
+        self.assertEqual(self.core.call_count, 1)
+        self.assertEqual(digest.call_count, 2)  # executable and sidecar, once each
+        self.assertEqual([x["memory_budget_bytes"] >> 20 for x in report["cases"]], [64, 64, 96, 96])
+        self.assertEqual(len({x["input"]["sha256"] for x in report["cases"]}), 2)
+        self.assertEqual(len(self.calls()), 32)
+        self.assertTrue(all([x["role"] for x in c["samples"]] == list("ABBA") for c in report["cases"]))
+        other.write_bytes(self.ids.read_bytes())
+        with self.assertRaisesRegex(ValueError, "repeat of an existing prompt"):
+            ablation.run_suite(args)
+
+    def test_cached_identity_rejects_artifact_changes(self):
+        receipts = {}
+        self.assertEqual(ablation.identify(self.experts, lambda: "recorded", receipts), "recorded")
+        self.experts.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed during"):
+            ablation.identify(self.experts, lambda: "unexpected", receipts)
 
     def test_greedy_parity_and_first_token_latency(self):
         self.ids.write_text("4 10 11 12 13\n")

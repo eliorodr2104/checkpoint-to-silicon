@@ -56,6 +56,26 @@ def file_identity(path):
         return {"bytes": size, "sha256": digest_range(file, size)}
 
 
+def stamp(path):
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+def identify(path, read, receipts):
+    if receipts is None:
+        return read()
+    before = stamp(path)
+    if path not in receipts:
+        identity = read()
+        if stamp(path) != before:
+            raise ValueError(f"{path}: artifact changed while establishing identity")
+        receipts[path] = before, identity
+    expected, identity = receipts[path]
+    if before != expected:
+        raise ValueError(f"{path}: artifact changed during the comparison suite")
+    return identity
+
+
 def embedded_payload(path):
     """Hash the operands of a thin arm64 executable, independent of its instructions."""
     operand = None
@@ -296,15 +316,20 @@ def describe(values):
     }
 
 
-def run_ablation(args):
+def request_ids(path):
+    row = list(map(int, path.read_bytes().split()))
+    if not row or row[0] != len(row) - 1 or any(i < 0 for i in row[1:]):
+        raise ValueError(f"{path}: input must be a single COUNT ID ... row with valid nonnegative IDs")
+    return row
+
+
+def run_ablation(args, *, receipts=None, row=None):
     cap = memory_bytes(args.memory)
     second = memory_bytes(args.candidate_memory) if args.candidate_memory is not None else cap
     if args.candidate_memory is not None and (second == cap or args.change or args.candidate):
         raise ValueError("--candidate-memory must vary only the memory limit on one executable")
     budgets = {"A": cap, "B": second}
-    raw_ids = list(map(int, args.input.read_bytes().split()))
-    if not raw_ids or raw_ids[0] != len(raw_ids) - 1 or any(i < 0 for i in raw_ids[1:]):
-        raise ValueError("input must be a single COUNT ID ... row with valid nonnegative IDs")
+    raw_ids = row if row is not None else request_ids(args.input)
     continuation = raw_ids[0] - args.prompt
     teacher = args.mode == "teacher-forced"
     if not (continuation > 0 if teacher else continuation == 0):
@@ -335,15 +360,19 @@ def run_ablation(args):
     envs = {"A": common, "B": candidate}
     artifacts = {}
     clean = {key: value for key, value in os.environ.items() if not key.startswith(("MODEL_", "QWEN_"))}
-    for tag, binary in binaries.items():
-        if tag == "B" and binary.samefile(binaries["A"]):
-            artifacts[tag] = dict(artifacts["A"], path=str(binary))
-            continue
+
+    def binary_identity(binary):
         info = json.loads(subprocess.check_output([binary, "info"], env=clean, timeout=args.timeout))
         core = embedded_payload(binary)
         if numbers(info, "weights_bytes") != core["bytes"]:
             raise ValueError(f"{binary}: info does not match the embedded payload")
-        artifacts[tag] = {"path": str(binary), "binary": file_identity(binary), "core": core, "info": info}
+        return {"path": str(binary), "binary": file_identity(binary), "core": core, "info": info}
+
+    for tag, binary in binaries.items():
+        if tag == "B" and binary.samefile(binaries["A"]):
+            artifacts[tag] = dict(artifacts["A"], path=str(binary))
+            continue
+        artifacts[tag] = identify(binary, lambda: binary_identity(binary), receipts)
     a, b = artifacts["A"], artifacts["B"]
     if a["core"] != b["core"]:
         raise ValueError("the executables do not share an identical embedded weight payload")
@@ -365,7 +394,7 @@ def run_ablation(args):
         if args.experts is None:
             raise ValueError("MoE comparison requires --experts FILE for the common sidecar")
         path = args.experts.resolve()
-        experts = dict(file_identity(path), path=str(path))
+        experts = dict(identify(path, lambda: file_identity(path), receipts), path=str(path))
         if experts["bytes"] != shape["expert_file_bytes"]:
             raise ValueError("the common expert file does not match the binary's declared size")
         common["MODEL_EXPERT_FILE"] = candidate["MODEL_EXPERT_FILE"] = str(path)
@@ -421,6 +450,35 @@ def run_ablation(args):
     }
 
 
+def run_suite(args):
+    prompts = [(args.prompt, args.input)] + [(int(count), Path(path)) for count, path in args.case]
+    memory = [args.memory, *args.also_at]
+    if args.candidate_memory or len({memory_bytes(cap) for cap in memory}) != len(memory):
+        raise ValueError("a suite needs distinct --also-at limits and cannot vary --candidate-memory inside a comparison")
+    prefixes, prepared = set(), []
+    for prompt, path in prompts:
+        ids = request_ids(path)
+        if prompt < 1 or (args.mode == "teacher-forced" and prompt >= ids[0]) or (args.mode == "greedy" and prompt != ids[0]):
+            raise ValueError(f"{path}: prompt length does not match the requested benchmark mode")
+        prefix = tuple(ids[1:prompt + 1])
+        if prefix in prefixes:
+            raise ValueError(f"{path}: repeat of an existing prompt")
+        prefixes.add(prefix)
+        prepared.append((prompt, path, ids))
+    receipts = {}
+    cases = []
+    settings = dict(vars(args), baseline=args.baseline.resolve(), candidate=args.candidate and args.candidate.resolve(),
+                    experts=args.experts and args.experts.resolve())
+    for cap in memory:
+        for prompt, path, row in prepared:
+            one = argparse.Namespace(**dict(settings, input=path, prompt=prompt, memory=cap))
+            cases.append(run_ablation(one, receipts=receipts, row=row))
+    for path, (baseline, _) in receipts.items():
+        if stamp(path) != baseline:
+            raise ValueError(f"{path}: artifact changed during the comparison suite")
+    return {"schema": 1, "suite": "serial-fixed-payload-abba", "cases": cases}
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="bench_compare.py ablate", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -430,9 +488,12 @@ def main(argv):
     parser.add_argument("--input", type=Path, required=True, help="one native COUNT ID ... row")
     parser.add_argument("--mode", choices=("teacher-forced", "greedy"), required=True)
     parser.add_argument("--prompt", type=int, required=True, help="prompt token count")
+    parser.add_argument("--case", nargs=2, action="append", default=[], metavar=("PROMPT", "INPUT"),
+                        help="additional distinct prompt and COUNT ID ... file")
     parser.add_argument("--tokens", type=int, help="generation limit in greedy mode")
     parser.add_argument("--memory", required=True, help="MODEL_MEMORY, such as 6G or 8G")
     parser.add_argument("--candidate-memory", help="vary only the runtime memory budget for B on the same weights")
+    parser.add_argument("--also-at", action="append", default=[], metavar="MEMORY", help="repeat all prompts under this fixed A/B cap")
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--kv", type=int, choices=range(6), default=0)
     parser.add_argument("--control", type=setting, action="append", default=[], metavar="MODEL_NAME=VALUE")
@@ -456,7 +517,8 @@ def main(argv):
     if args.out and args.out.exists():
         parser.error(f"{args.out}: report already exists")
     try:
-        report = json.dumps(run_ablation(args), indent=2, sort_keys=True, allow_nan=False) + "\n"
+        result = run_suite(args) if args.case or args.also_at else run_ablation(args)
+        report = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
         if args.out:
             with args.out.open("x") as output:
                 output.write(report)
