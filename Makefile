@@ -104,6 +104,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan 
 	python3 -B tests/test_bench_compare.py
 	python3 -B tests/test_bench_ablation.py
 	python3 -B tests/test_replay.py
+	python3 -B tests/test_long_gate.py
 	sh tests/check_emitted_kernels.sh
 	python3 -B tools/roadmap.py --check
 

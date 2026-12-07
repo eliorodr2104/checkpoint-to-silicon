@@ -21,12 +21,14 @@ variant. --step scores the targets one token at a time (the decode path).
 """
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPORA = ROOT / 'data' / 'corpora'
@@ -267,32 +269,43 @@ def generate(args):
 
 def score(args):
     tokenizer = Tokenizer(args.modelc, args.model)
-    rows = []
-    for path in args.panels:
-        lines = [json.loads(l) for l in Path(path).read_text().split('\n') if l.strip()]
-        rows += lines[args.skip:args.skip + args.rows] if args.rows else lines
     variants = args.variants.split(',')
-    feed = []
-    for r in rows:
-        prefix, target = tokenizer.ids(r['prefix']), tokenizer.ids(r['target'])
-        ids = prefix + target
-        feed.append('%d %d %s\n' % (len(ids), len(target), ' '.join(map(str, ids))))
+    if not all(variants) or len(set(variants)) != len(variants):
+        sys.exit('score requires distinct, nonempty variants')
+    if args.gate and (variants[0] != 'dense' or len(variants) < 2):
+        sys.exit('--gate requires dense as the first variant and at least one candidate')
+    if args.gate and 'selected' in variants and not args.step:
+        sys.exit('selected attention needs --step for target decode')
+    rows, target_lengths = [], []
     env = dict(os.environ, MODEL_SCORE_VARIANTS=args.variants)
     if args.step: env['MODEL_SCORE_STEP'] = '1'
-    process = subprocess.Popen([args.binary, 'score'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True)
-    process.stdin.write(''.join(feed))
-    process.stdin.close()
-    results, n = {}, 0
-    for line in process.stdout:
-        if not line.startswith('ROW '): continue
-        _, variant, nll, tokens, hits = line.split()
-        r = rows[n // len(variants)]
-        results.setdefault((r['panel'], r['kind'], r['length']), {}).setdefault(variant, []).append(
-            (float(nll), int(tokens), int(hits)))
-        print('row %d %s-%s %dk %s: nll/token %.4f, %s/%s hits' % (n // len(variants), r['panel'], r['kind'],
-              r['length'] // 1024, variant, float(nll) / int(tokens), hits, tokens), file=sys.stderr, flush=True)
-        n += 1
-    if process.wait(): sys.exit('score failed')
+    # A seekable request stream avoids deadlock when many long inputs fill stdin while the scorer is emitting results.
+    with tempfile.TemporaryFile(mode='w+') as feed:
+        for path in args.panels:
+            lines = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+            for r in lines[args.skip:args.skip + args.rows if args.rows else None]:
+                prefix, target = tokenizer.ids(r['prefix']), tokenizer.ids(r['target'])
+                if not prefix or not target:
+                    sys.exit(f'{path}: each row needs prefix and target tokens')
+                ids = prefix + target
+                feed.write(f'{len(ids)} {len(target)} ' + ' '.join(map(str, ids)) + '\n')
+                rows.append(r)
+                target_lengths.append(len(target))
+        if not rows:
+            sys.exit('no panel rows to score')
+        feed.seek(0)
+        with subprocess.Popen([args.binary, 'score'], stdin=feed, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=env, text=True) as process:
+            try:
+                results, selected = read_score_rows(process.stdout, rows, target_lengths, variants)
+            except BaseException:
+                process.kill()
+                raise
+            if process.wait():
+                sys.exit('score failed')
+    if args.gate and 'selected' in variants and (len(selected) != len(rows) or not all(selected)):
+        sys.exit('selected attention did not run on every requested row')
+    failures = []
     print('| panel | kind | length | variant | rows | NLL/token | EM | paired ΔNLL vs %s |' % variants[0])
     print('|---|---|---:|---|---:|---:|---:|---:|')
     for (panel, kind, length), by in sorted(results.items()):
@@ -304,6 +317,41 @@ def score(args):
             delta = (nll - sum(x[0] for x in base)) / tokens
             print('| %s | %s | %dk | %s | %d | %.4f | %d/%d | %+.5f |' % (panel, kind, length // 1024, v, len(got),
                   nll / tokens, em, len(got), delta))
+            if args.gate and (delta > .01 or em + 1 < sum(x[2] == x[1] for x in base)):
+                failures.append(f'{panel}/{kind}/{length}/{v}')
+    if failures:
+        sys.exit('long-context quality gate failed for ' + ', '.join(failures))
+
+
+def read_score_rows(stream, rows, target_lengths, variants):
+    results, selected = {}, []
+    n = 0
+    for line in stream:
+        if not line.startswith('ROW '):
+            hit = re.fullmatch(r'score: page selection applied to (\d+)/(\d+) target positions', line.strip())
+            if hit:
+                index = len(selected)
+                count, total = map(int, hit.groups())
+                if (index >= len(rows) or total != target_lengths[index] or count > total or not n
+                        or variants[(n - 1) % len(variants)] != 'selected' or (n - 1) // len(variants) != index):
+                    sys.exit('page selection counters disagree with the target row')
+                selected.append(count)
+            print(line.rstrip(), file=sys.stderr)
+            continue
+        _, variant, nll, tokens, hits = line.split()
+        i, v = divmod(n, len(variants))
+        nll, tokens, hits = float(nll), int(tokens), int(hits)
+        if (i >= len(rows) or variant != variants[v] or tokens != target_lengths[i] or
+                not math.isfinite(nll) or not 0 <= hits <= tokens):
+            sys.exit(f'unexpected or incomplete native result at row {i}, variant {variants[v]}')
+        r = rows[i]
+        results.setdefault((r['panel'], r['kind'], r['length']), {}).setdefault(variant, []).append((nll, tokens, hits))
+        print(f"row {i} {r['panel']}-{r['kind']} {r['length']} {variant}: nll/token {nll / tokens:.4f}, {hits}/{tokens} hits",
+              file=sys.stderr, flush=True)
+        n += 1
+    if n != len(rows) * len(variants):
+        sys.exit('native scorer returned fewer paired rows than requested')
+    return results, selected
 
 
 def main():
@@ -322,6 +370,7 @@ def main():
     s.add_argument('panels', nargs='+')
     s.add_argument('--model', required=True, help="model directory with the binary's tokenizer")
     s.add_argument('--modelc', default=ROOT / 'build' / 'modelc')
+    s.add_argument('--gate', action='store_true', help='require ΔNLL ≤0.01 nat/token and at most one lost exact-match row per group')
     s.add_argument('--variants', default='dense')
     s.add_argument('--rows', type=int, default=0, help='rows per panel file (0: all)')
     s.add_argument('--skip', type=int, default=0, help='rows skipped first in each file')
