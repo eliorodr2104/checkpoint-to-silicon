@@ -4,6 +4,10 @@ A teacher-forced row contains the prompt and its continuation. A greedy row
 contains only the prompt and requires --tokens. Each timed request starts a
 fresh process. Filesystem caches are left in the host's normal state. Warm-up
 and teacher-forced logit checks are recorded outside the timing summary.
+
+With --plan-reports, compare two compiled plans at the same actual weight
+size, prompt, continuation, KV format and memory limit. Each plan uses its
+own verified sidecar. Logit checks test repeatability within each plan.
 """
 
 import argparse
@@ -316,6 +320,43 @@ def describe(values):
     }
 
 
+def verify_plan_pair(paths, artifacts, receipts):
+    if __package__:
+        from .pareto import digest, load_report
+    else:
+        from pareto import digest, load_report
+
+    cohorts, operand_sizes = [], []
+    for (role, artifact), path in zip(artifacts.items(), paths):
+        path = path.resolve()
+        cohort, entry, report = identify(path, lambda: load_report(path), receipts)
+        if cohort is None or report.get("verification", {}).get("native_c_agrees") is not True:
+            raise ValueError(f"{path}: an identified search cohort with native/C agreement is required")
+        sha = report["sha256"]
+        if (digest(sha.get("binary"), "compiled binary") != artifact["binary"]["sha256"]
+                or entry["payload_sha256"] != artifact["core"]["sha256"]):
+            raise ValueError(f"{path}: report does not match the binary and embedded weights for {role}")
+        sidecar = artifact["sidecar"]
+        size = artifact["core"]["bytes"]
+        if sidecar is not None:
+            if digest(sha.get("experts"), "expert payload") != sidecar["sha256"]:
+                raise ValueError(f"{path}: report does not match the expert sidecar for {role}")
+            size += sidecar["bytes"]
+        if entry["weight_bytes"] != size:
+            raise ValueError(f"{path}: report byte count does not match the embedded weights and sidecar")
+        artifact["compile_report"] = str(path)
+        artifact["search_cohort"] = entry["search_cohort"]
+        artifact["weight_payload_bytes"] = size
+        artifact["distribution_bytes"] = artifact["binary"]["bytes"] + (sidecar["bytes"] if sidecar else 0)
+        cohorts.append(cohort)
+        operand_sizes.append(size)
+    if cohorts[0] != cohorts[1]:
+        raise ValueError("the plans have different checkpoint, target or search cohorts")
+    if operand_sizes[0] != operand_sizes[1]:
+        raise ValueError("plan comparison requires equal actual weight payload bytes")
+    return operand_sizes[0]
+
+
 def request_ids(path):
     row = list(map(int, path.read_bytes().split()))
     if not row or row[0] != len(row) - 1 or any(i < 0 for i in row[1:]):
@@ -332,6 +373,12 @@ def run_ablation(args, *, receipts=None, row=None):
     raw_ids = row if row is not None else request_ids(args.input)
     continuation = raw_ids[0] - args.prompt
     teacher = args.mode == "teacher-forced"
+    plan_reports = getattr(args, "plan_reports", None)
+    if plan_reports and (not teacher or not args.candidate or args.experts or args.change or args.candidate_memory):
+        raise ValueError("--plan-reports requires two executables with their own sidecars, teacher-forced input and common controls")
+    local_receipts = plan_reports and receipts is None
+    if local_receipts:
+        receipts = {}
     if not (continuation > 0 if teacher else continuation == 0):
         raise ValueError("teacher-forced input needs a continuation; greedy input must contain only the prompt")
     request = (" ".join(map(str, raw_ids)) + "\n").encode()
@@ -346,6 +393,10 @@ def run_ablation(args, *, receipts=None, row=None):
         if key in fixed:
             raise ValueError(f"{key} is controlled by this protocol")
         common[key] = value
+    if plan_reports:
+        if common["MODEL_PREFILL"] != "neon" or common["MODEL_DECODE"] != "cpu" or common.get("MODEL_SME_DECODE", "0") != "0":
+            raise ValueError("--plan-reports requires NEON prefill and decode")
+        common["MODEL_SME_DECODE"] = "0"
     candidate = dict(common)
     if args.candidate_memory is not None:
         candidate["MODEL_MEMORY"] = args.candidate_memory
@@ -372,13 +423,16 @@ def run_ablation(args, *, receipts=None, row=None):
         if tag == "B" and binary.samefile(binaries["A"]):
             artifacts[tag] = dict(artifacts["A"], path=str(binary))
             continue
-        artifacts[tag] = identify(binary, lambda: binary_identity(binary), receipts)
+        artifacts[tag] = dict(identify(binary, lambda: binary_identity(binary), receipts))
     a, b = artifacts["A"], artifacts["B"]
-    if a["core"] != b["core"]:
+    if not plan_reports and a["core"] != b["core"]:
         raise ValueError("the executables do not share an identical embedded weight payload")
-    if a["binary"] == b["binary"] and common == candidate:
+    if not plan_reports and a["binary"] == b["binary"] and common == candidate:
         raise ValueError("A and B are identical; select a distinct executable or use --change")
-    for field in ("weights_bytes", "expert_file_bytes", "vocab_size", "readout_rows", "layers", "context_limit"):
+    fields = ("vocab_size", "readout_rows", "layers", "context_limit")
+    if not plan_reports:
+        fields += ("weights_bytes", "expert_file_bytes")
+    for field in fields:
         if a["info"][field] != b["info"][field]:
             raise ValueError(f"native comparison requires matching {field}")
     for tag, artifact in artifacts.items():
@@ -390,7 +444,21 @@ def run_ablation(args, *, receipts=None, row=None):
     if max(raw_ids[1:]) >= shape["vocab_size"] or raw_ids[0] + (0 if teacher else args.tokens) > shape["context_limit"]:
         raise ValueError("input IDs or total context exceed the binary's supported range")
     experts = None
-    if shape["expert_file_bytes"]:
+    if plan_reports:
+        for tag, artifact in artifacts.items():
+            declared = numbers(artifact["info"], "expert_file_bytes")
+            path = Path(artifact["path"] + ".experts").resolve()
+            sidecar = dict(identify(path, lambda: file_identity(path), receipts), path=str(path)) if declared else None
+            if sidecar is not None and sidecar["bytes"] != declared:
+                raise ValueError(f"{path}: sidecar length does not match its executable")
+            artifact["sidecar"] = sidecar
+            if sidecar is not None:
+                envs[tag]["MODEL_EXPERT_FILE"] = str(path)
+        weight_payload_bytes = verify_plan_pair(plan_reports, artifacts, receipts)
+        if a["core"] == b["core"] and (
+                (a["sidecar"] or {}).get("sha256") == (b["sidecar"] or {}).get("sha256")):
+            raise ValueError("plan comparison requires distinct weight payloads")
+    elif shape["expert_file_bytes"]:
         if args.experts is None:
             raise ValueError("MoE comparison requires --experts FILE for the common sidecar")
         path = args.experts.resolve()
@@ -402,12 +470,13 @@ def run_ablation(args, *, receipts=None, row=None):
         raise ValueError("this dense comparison has no expert sidecar")
 
     def trial(role, checksum=False):
-        run = measure(binaries[role], args, envs[role], request, budgets[role], continuation, a["core"]["bytes"], checksum)
+        run = measure(binaries[role], args, envs[role], request, budgets[role], continuation,
+                      artifacts[role]["core"]["bytes"], checksum)
         return {"role": role, **run}
 
     proof = [trial(role, checksum=teacher) for role in "AB"]
     expected = proof[0]["output"]
-    if proof[1]["output"] != expected:
+    if not plan_reports and proof[1]["output"] != expected:
         raise ValueError("A and B failed native output parity on the fixed workload")
     warmup = [trial(role) for role in "AB" * args.warmup]
     samples = [dict(trial(role), block=rep + 1, position=position)
@@ -416,7 +485,8 @@ def run_ablation(args, *, receipts=None, row=None):
         proof.extend(trial(role, checksum=True) for role in "BA")
     elif any(row["output"] != expected for row in warmup + samples):
         raise ValueError("greedy parity changed across repeated requests")
-    if any(row["output"] != expected for row in proof):
+    outputs = {row["role"]: row["output"] for row in proof[:2]}
+    if any(row["output"] != outputs[row["role"]] for row in proof):
         raise ValueError("teacher-forced logit checksum changed across parity checks")
     summary = {}
     for tag in binaries:
@@ -435,7 +505,7 @@ def run_ablation(args, *, receipts=None, row=None):
         for key in paired:
             values = [row[key] if key == "request_wall_ms" else row["native"][key] for row in group]
             paired[key].append(statistics.mean(values[1:3]) - statistics.mean(values[::3]))
-    return {
+    result = {
         "schema": 1, "mode": args.mode, "process": "fresh-per-request", "order": "ABBA",
         "host": {"platform": platform.platform(), "architecture": platform.machine()},
         "input": {"file": str(args.input.resolve()), "sha256": hashlib.sha256(request).hexdigest(),
@@ -445,9 +515,24 @@ def run_ablation(args, *, receipts=None, row=None):
         "memory_budget_bytes_by_role": budgets,
         "repetitions": args.reps, "warmup_per_variant": args.warmup, "max_load": args.max_load,
         "timeout_seconds": args.timeout, "energy_meter": str(args.energy_meter) if args.energy_meter else None,
-        "parity_checks": proof, "warmup": warmup, "samples": samples, "summary": summary,
+        "warmup": warmup, "samples": samples, "summary": summary,
         "paired_delta_b_minus_a": {key: {"blocks": values, "summary": describe(values)} for key, values in paired.items()},
     }
+    if plan_reports:
+        result.update(comparison="equal-weight-plans", weight_payload_bytes=weight_payload_bytes,
+                      cross_plan_logit_checksum_equal=outputs["A"] == outputs["B"],
+                      repeatability_checks=proof, independent_full_gate_required=True)
+    else:
+        result["parity_checks"] = proof
+    if local_receipts:
+        verify_receipts(receipts)
+    return result
+
+
+def verify_receipts(receipts):
+    for path, (baseline, _) in receipts.items():
+        if stamp(path) != baseline:
+            raise ValueError(f"{path}: artifact changed during the comparison suite")
 
 
 def run_suite(args):
@@ -473,17 +558,18 @@ def run_suite(args):
         for prompt, path, row in prepared:
             one = argparse.Namespace(**dict(settings, input=path, prompt=prompt, memory=cap))
             cases.append(run_ablation(one, receipts=receipts, row=row))
-    for path, (baseline, _) in receipts.items():
-        if stamp(path) != baseline:
-            raise ValueError(f"{path}: artifact changed during the comparison suite")
-    return {"schema": 1, "suite": "serial-fixed-payload-abba", "cases": cases}
+    verify_receipts(receipts)
+    suite = "serial-equal-weight-plans-abba" if getattr(args, "plan_reports", None) else "serial-fixed-payload-abba"
+    return {"schema": 1, "suite": suite, "cases": cases}
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="bench_compare.py ablate", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--candidate", type=Path, help="another native binary from the same packed operands")
+    parser.add_argument("--candidate", type=Path, help="another native binary from the same packed operands by default")
+    parser.add_argument("--plan-reports", type=Path, nargs=2, metavar=("A.json", "B.json"),
+                        help="compare different plans at equal weight payload bytes with matching compile reports")
     parser.add_argument("--experts", type=Path, help="single common expert sidecar (required for MoE)")
     parser.add_argument("--input", type=Path, required=True, help="one native COUNT ID ... row")
     parser.add_argument("--mode", choices=("teacher-forced", "greedy"), required=True)

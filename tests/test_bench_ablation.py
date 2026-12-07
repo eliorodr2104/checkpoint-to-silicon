@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_ablation as ablation
+from test_pareto import report as compile_report
 
 
 NATIVE = r'''
@@ -26,18 +27,23 @@ import sys
 
 env = os.environ
 mode = sys.argv[1]
+plan_pair = env.get("MOCK_PLAN_PAIR")
+plan_b = plan_pair and os.path.basename(sys.argv[0]) == "candidate"
+expert_bytes = 2 if plan_b and env.get("MOCK_MORE_EXPERTS") else 1
 if mode == "info":
-    print(json.dumps(dict(weights_bytes=3, expert_file_bytes=1, vocab_size=60, readout_rows=60,
+    print(json.dumps(dict(weights_bytes=3, expert_file_bytes=expert_bytes, vocab_size=60, readout_rows=60,
                           layers=2, context_limit=20, kv_formats=0x3f)))
     sys.exit(0)
 assert env.get("QWEN_MEMORY") is None and env.get("MODEL_MTP_DIR") is None
 assert env["MODEL_DRAFT"] == "0" and env["MODEL_REUSE"] == "0"
-assert env["MODEL_EXPERT_FILE"] == env["MOCK_EXPERTS"]
+assert env["MODEL_EXPERT_FILE"] == (sys.argv[0] + ".experts" if plan_pair else env["MOCK_EXPERTS"])
+if plan_pair:
+    assert env["MODEL_SME_DECODE"] == "0"
 assert env["MODEL_MEMORY"] in ("64M", "96M") and env["MODEL_THREADS"] == "2" and env["MODEL_KV"] == "0"
 assert env["MODEL_PREFILL"] == "neon" and env["MODEL_DECODE"] == "cpu"
 ids = [int(x) for x in sys.stdin.read().split()]
 proof = env.get("MODEL_BENCH_VERIFY_CHECK") == "1"
-variant = int(env["MODEL_UNIT_BYTES"])
+variant = 1 + bool(plan_b) if plan_pair else int(env["MODEL_UNIT_BYTES"])
 with open(env["MOCK_LOG"], "a") as logfile:
     logfile.write(json.dumps(dict(mode=mode, ids=ids, proof=proof, variant=variant)) + "\n")
 if mode == "generate":
@@ -199,6 +205,50 @@ class BenchAblation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identical embedded weight payload"):
             ablation.run_ablation(self.args(candidate=other, change=None))
         self.assertFalse(self.log.exists())
+
+    def test_equal_weight_plans_verify_own_payload_and_report_logit_difference(self):
+        candidate = self.root / "candidate"
+        candidate.write_bytes(self.mock.read_bytes() + b"\n")
+        candidate.chmod(0o700)
+        paths = []
+        self.core.side_effect = lambda binary: {"bytes": 3, "sha256": ("a" if binary == self.mock else "b") * 64}
+        for binary, operand, expert in ((self.mock, "a", b"A"), (candidate, "b", b"B")):
+            side = self.root / (binary.name + ".experts")
+            side.write_bytes(expert)
+            data = compile_report(4, {"en": 2, "code": 3})
+            data["verification"] = {"mode": "search", "native_c_agrees": True}
+            data["sha256"].update(binary=ablation.file_identity(binary)["sha256"], payload=operand * 64,
+                                  experts=ablation.file_identity(side)["sha256"])
+            path = binary.with_suffix(".json")
+            path.write_text(json.dumps(data))
+            paths.append(path)
+        args = self.args(candidate=candidate, plan_reports=paths, change=None, experts=None, reps=1, warmup=0)
+        with patch.dict(os.environ, {"MOCK_PLAN_PAIR": "1", "MOCK_DIVERGE": "1"}):
+            report = ablation.run_ablation(args)
+            self.assertEqual(report["comparison"], "equal-weight-plans")
+            self.assertTrue(report["independent_full_gate_required"])
+            self.assertFalse(report["cross_plan_logit_checksum_equal"])
+            self.assertEqual(report["weight_payload_bytes"], 4)
+            self.assertEqual([x["role"] for x in report["samples"]], list("ABBA"))
+            self.assertEqual([x["role"] for x in report["repeatability_checks"]], list("ABBA"))
+            self.assertNotEqual(report["artifacts"]["A"]["sidecar"], report["artifacts"]["B"]["sidecar"])
+            side.write_bytes(b"X")
+            with self.assertRaisesRegex(ValueError, "does not match the expert sidecar"):
+                ablation.run_ablation(args)
+            side.write_bytes(b"BB")
+            data["weights_bytes"] = 5
+            data["sha256"]["experts"] = ablation.file_identity(side)["sha256"]
+            paths[1].write_text(json.dumps(data))
+            with patch.dict(os.environ, {"MOCK_MORE_EXPERTS": "1"}), self.assertRaisesRegex(ValueError, "equal actual weight"):
+                ablation.run_ablation(args)
+            side.write_bytes(b"B")
+            data["weights_bytes"] = 4
+            data["sha256"]["experts"] = ablation.file_identity(side)["sha256"]
+            data["search_cohort"]["readout_mask_sha256"] = "c" * 64
+            paths[1].write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "different checkpoint, target or search cohorts"):
+                ablation.run_ablation(args)
+        self.assertEqual(len(self.calls()), 8)
 
     def test_reject_bad_checksum_workload_or_control(self):
         with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):
