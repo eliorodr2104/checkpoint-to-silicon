@@ -2407,6 +2407,7 @@ static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned c
 #include "tech/bf16.c"
 
 #ifdef MODEL_EXPERTS
+#include "tech/adaptive_expert_prefetch.h"
 // The expert-tier service reads each expert into a slot on demand or maps it in place. It knows extents and widths only; the router and
 // the expert FFN are the MoE technology's (tech/moe.c). Expert e of a collection's layer is one extent at its table
 // entry: gate, up (hidden rows each), down (MODEL_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
@@ -2527,6 +2528,35 @@ static struct expert_stats {
     uint64_t hits, slot_hits, misses, rounds, bytes, prefetches, prefetch_hits, skipped;
     double read_ms, wait_ms;
 } expert_stats;
+
+static struct {
+    bool enabled;
+    struct expert_prefetch_policy policy;
+    struct {
+        uint64_t mode[EXPERT_PREFETCH_MODES], pressure, useful, waste;
+    } metrics;
+} adaptive_experts;
+
+static unsigned expert_prefetch_limit(void)
+{
+    if (!adaptive_experts.enabled) return tier.prefetch;
+    const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    const bool warning = (level & DISPATCH_MEMORYPRESSURE_WARN) != 0;
+    const bool critical = (level & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+    if (warning || critical || adaptive_experts.policy.pressure_hold) ++adaptive_experts.metrics.pressure;
+    const enum expert_prefetch_mode mode = expert_prefetch_choose(&adaptive_experts.policy, warning, critical);
+    ++adaptive_experts.metrics.mode[mode];
+    return expert_prefetch_cap(mode, tier.prefetch);
+}
+
+static void expert_prefetch_outcome(unsigned slot, bool useful)
+{
+    // Demand that finds an unfinished prefetch may still get partial overlap. Leave it out of the decision.
+    if (!adaptive_experts.enabled || !atomic_load_explicit(tier.ready + slot, memory_order_acquire)) return;
+    if (useful) ++adaptive_experts.metrics.useful;
+    else ++adaptive_experts.metrics.waste;
+    expert_prefetch_observe(&adaptive_experts.policy, useful);
+}
 
 static bool in_prefix(const struct expert_collection *c, unsigned layer, unsigned e)
 {
@@ -2748,6 +2778,7 @@ static void count_uses(const struct expert_collection *c, unsigned layer, const 
 static void evict_slot(unsigned s)
 {
     if (tier.owner[s] < 0) return;
+    if (tier.fetched[s]) expert_prefetch_outcome(s, false);
     tier.slot_of[tier.owner[s]] = -1;
     tier.evicted += MODEL_EXPERT_SLOT_BYTES, tier.ghost[tier.owner[s]] = tier.evicted + 1;
     tier.owner[s] = -1, tier.fetched[s] = false;
@@ -2835,7 +2866,11 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
         int s = tier.slot_of[expert_entry(c, layer, e)];
         if (s >= 0) {
             ++expert_stats.slot_hits;
-            if (tier.fetched[s]) ++expert_stats.prefetch_hits, tier.fetched[s] = false;
+            if (tier.fetched[s]) {
+                ++expert_stats.prefetch_hits;
+                expert_prefetch_outcome((unsigned)s, true);
+                tier.fetched[s] = false;
+            }
             tier.used[s] = tier.stamp;
         } else {
             s = victim_slot(true);
@@ -4563,6 +4598,15 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                forecast.predictions, forecast.matches);
         forecast.predictions = forecast.matches = 0;
     }
+    if (adaptive_experts.enabled) {
+        const typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
+        printf(",\"adaptive_expert_prefetch\":{\"normal\":%llu,\"reduced\":%llu,\"off\":%llu,"
+               "\"pressure_or_recovery\":%llu,\"ready_used\":%llu,\"unused_evictions\":%llu}",
+               (unsigned long long)m->mode[EXPERT_PREFETCH_FULL], (unsigned long long)m->mode[EXPERT_PREFETCH_REDUCED],
+               (unsigned long long)m->mode[EXPERT_PREFETCH_OFF], (unsigned long long)m->pressure,
+               (unsigned long long)m->useful, (unsigned long long)m->waste);
+        memset(&adaptive_experts.metrics, 0, sizeof(adaptive_experts.metrics));
+    }
     memset(&expert_stats, 0, sizeof(expert_stats));
 #endif
     puts("}");
@@ -4612,6 +4656,7 @@ int main(int argc, char **argv)
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
+             "For exact MoE decode, adapt expert read-ahead within MODEL_PREFETCH according to pressure and completed reads.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_GENERATED_Q4=0 uses the generic Q4 kernel. Default 1 uses generated kernels where available.\n"
              "MODEL_ATTN_TOP_PAGES=N: experimental FP16 dense selection on MODEL_ATTN_PAGE_LAYER (1-based, default last).\n"
@@ -4750,6 +4795,11 @@ int main(int argc, char **argv)
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
 #ifdef MODEL_EXPERTS
     open_experts(&model);
+    if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
+        if (tier.skip != 0) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
+        else adaptive_experts.enabled = tier.count && tier.prefetch;
+    }
+    open_expert_forecasts();
 #endif
     const char *prefill_on = SETTING("PREFILL") ? SETTING("PREFILL") : "auto";
     check(!strcmp(prefill_on, "auto") || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon")
@@ -4857,8 +4907,10 @@ int main(int argc, char **argv)
     const char *decode_on = SETTING("DECODE") ? SETTING("DECODE") : "cpu";
     if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
         fprintf(stderr, "metal: no GPU path for this model (%s); it runs on the CPU\n", MODEL_GPU_LACKS);
+#ifndef MODEL_EXPERTS
     if (setting("ADAPTIVE_PLAN", 0, 1))
         fputs("adaptive prefill: this binary has no full Metal prefill path\n", stderr);
+#endif
 #endif
 #if MODEL_RESTART_MARGIN == UINT_MAX
     if (score && SETTING("SCORE_VARIANTS")) score_variants(&model, ids, SETTING("SCORE_VARIANTS"));

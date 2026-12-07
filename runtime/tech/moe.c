@@ -268,7 +268,22 @@ static struct {
     const struct expert_collection *collection;
     unsigned layer, source, requested;
     uint64_t predictions, matches;
+    bool history;
 } forecast;
+
+static void open_expert_forecasts(void)
+{
+    forecast.history = tier.skip == 0 && tier.prefetch && tier.count && setting("PREFETCH_HISTORY", 0, 1);
+    if (!forecast.history || !tier.active || forecast.rows) return;
+    const size_t bytes = MODEL_PLAN * sizeof(*forecast.rows), floor = MOE_K * (size_t)MODEL_EXPERT_SLOT_BYTES;
+    if (memory.bounded) {
+        const size_t room = memory_room();
+        if (room < floor || room - floor < page_bytes(bytes)) return;
+    }
+    // Charging workspace can shrink the expert tier. Do it before a batch acquires its weights.
+    forecast.rows = calloc(MODEL_PLAN, sizeof(*forecast.rows));
+    if (forecast.rows) memory_charge(bytes);
+}
 
 static void forget_expert_forecasts(void)
 {
@@ -300,17 +315,10 @@ static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsig
                           unsigned plan, unsigned first_expert)
 {
     if (!tier.prefetch || !tier.count || !next) return;
-    static int history = -1;
-    if (history < 0) history = setting("PREFETCH_HISTORY", 0, 1);
-    if (history && tier.skip == 0) {
-        if (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) return;
-        if (!forecast.rows) {
-            const size_t bytes = MODEL_PLAN * sizeof(*forecast.rows);
-            if (!memory.bounded || page_bytes(bytes) <= memory_room()) {
-                forecast.rows = calloc(MODEL_PLAN, sizeof(*forecast.rows));
-                if (forecast.rows) memory_charge(page_bytes(bytes));
-            }
-        }
+    const unsigned limit = expert_prefetch_limit();
+    if (!limit) return;
+    if (forecast.history) {
+        if (!adaptive_experts.enabled && (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) return;
         if (forecast.rows) {
             struct route_forecast *row = forecast.rows + plan;
             forecast.pending = row;
@@ -320,7 +328,7 @@ static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsig
             forecast.source = first_expert;
             forecast.requested = 0;
             if (row->count && row->source == first_expert) {
-                unsigned n = tier.prefetch < row->count ? tier.prefetch : row->count;
+                const unsigned n = limit < row->count ? limit : row->count;
                 forecast.requested = n;
                 prefetch_experts(c->experts, next_layer, row->experts, n);
                 return;
@@ -329,7 +337,7 @@ static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsig
     }
     struct route r;
     route_token(c, next, next_layer, x, true, &r);
-    prefetch_experts(c->experts, next_layer, r.expert, tier.prefetch < c->top_k ? tier.prefetch : c->top_k);
+    prefetch_experts(c->experts, next_layer, r.expert, limit < c->top_k ? limit : c->top_k);
 }
 
 #if MODEL_GPU_HYBRID
