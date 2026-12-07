@@ -79,6 +79,19 @@ class ParetoTest(unittest.TestCase):
         _, consensus = self.run_archive(*options)
         self.assertEqual(consensus["cohorts"][0]["frontier"], [contender])
 
+    def test_search_only_disagreement_excludes_removed_binary(self):
+        baseline = report(110, {"en": 2, "code": 2})
+        baseline.update(passed_quality_gate=False, verification={"mode": "search", "full_gate": "deferred",
+                                                                "native_c_agrees": True})
+        mismatch = report(100, {"en": 1, "code": 1})
+        mismatch.update(passed_quality_gate=False, verification={"mode": "search", "full_gate": "deferred",
+                                                                "native_c_agrees": False})
+        files = [self.write("baseline", baseline), self.write("mismatch", mismatch)]
+        status, result = self.run_archive(*files)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["cohorts"][0]["frontier"], files[:1])
+        self.assertIn("native/C disagreement", result["excluded"][0]["reason"])
+
     def test_explicit_domain_limit_and_missing_domain(self):
         kept = self.write("kept", report(110, {"en": 4, "code": 5}))
         loses_code = self.write("loses-code", report(100, {"en": 0, "code": 5.1}))

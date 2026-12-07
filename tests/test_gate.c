@@ -96,6 +96,46 @@ static void test_search_cohort(void)
     panels_close(&p);
 }
 
+static void test_search_only_panels(void)
+{
+    char directory[] = "build/search-panels.XXXXXX";
+    assert(mkdtemp(directory));
+    char *tokenizer = path_join(directory, "tokenizer.json");
+    FILE *f = fopen(tokenizer, "w");
+    assert(f);
+    fputs("{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+          "{\"type\":\"Split\",\"behavior\":\"Isolated\",\"pattern\":{\"Regex\":"
+          "\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}|"
+          " ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"}},"
+          "{\"type\":\"ByteLevel\",\"use_regex\":false}]},"
+          "\"model\":{\"type\":\"BPE\",\"vocab\":{\"0\":0,\"1\":1},\"merges\":[]}}", f);
+    assert(!fclose(f));
+    char *test = path_join(directory, "it-test.conllu"), *train = path_join(directory, "it-train.conllu");
+    f = fopen(test, "w");
+    assert(f && fputs("# text = ", f) >= 0);
+    for (unsigned i = 0; i < PANELS * PANEL_ROWS * PANEL_LENGTH; ++i) assert(fputc('0', f) != EOF);
+    assert(!fclose(f) && !file_exists(train));
+
+    struct panels search, full;
+    struct search_cohort a, b;
+    panels_open_search(&search, directory, directory, 1 << 1);
+    assert(search.ids[1] && !search.gate[1]);
+    search_cohort_hash(&search, 2, &a);
+
+    f = fopen(train, "w");
+    assert(f && fputs("# text = ", f) >= 0);
+    for (unsigned i = 0; i < GATE_ROWS * PANEL_LENGTH; ++i) assert(fputc('1', f) != EOF);
+    assert(!fclose(f));
+    panels_open(&full, directory, directory, 1 << 1);
+    assert(full.gate[1] && full.gate[1][0] == 1);
+    search_cohort_hash(&full, 2, &b);
+    assert(!strcmp(a.ids, b.ids) && !strcmp(a.readout_mask, b.readout_mask));
+    panels_close(&full);
+    panels_close(&search);
+    assert(!unlink(train) && !unlink(test) && !unlink(tokenizer) && !rmdir(directory));
+    free(train), free(test), free(tokenizer);
+}
+
 static void synthetic_gate(struct model *m, struct panels *p, float *embedding)
 {
     m->experts = 1;  // 16 rows per teacher batch, with no weight layers needed for the fixture
@@ -493,6 +533,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
     if (argc == 2 && !strcmp(argv[1], "search-cohort")) {
         test_search_cohort();
+        test_search_only_panels();
         puts("test_gate: search cohort fingerprints match the ordered IDs and effective readout mask");
         return 0;
     }
@@ -518,6 +559,7 @@ int main(int argc, char **argv)
     unsetenv("MODELC_REFERENCE_CACHE_FROM");
     test_search_cache(argv[0], NULL, NULL);
     test_search_cohort();
+    test_search_only_panels();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;
 }

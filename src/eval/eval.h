@@ -37,6 +37,7 @@ struct panels {
     const bool *keep;  // borrowed readout mask for the quantized C model's scores
 };
 void panels_open(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
+void panels_open_search(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
 void panels_close(struct panels *panels);
 
 enum { SEARCH_COHORT_VERSION = 1 };

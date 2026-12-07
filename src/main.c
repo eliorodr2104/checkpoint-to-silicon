@@ -27,7 +27,7 @@ static int usage(bool help)
           "                     [--bits BITS.json] [--target host|m2|m3|m4|PROFILE.json] [--report FILE]\n"
           "                     [--sensitivity FILE] [--prefer speed|eco] [--stop PCT] [--languages en,it] [--focus en|it]\n"
           "                     [--reconstruct on|off] [--memory GIB] [--cache DIR] [--keep-build DIR] [--loop-passes N]\n"
-          "                     [--verification full|sample]\n"
+          "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N]\n"
           "       c2si tokenize MODEL_DIR [FILE]\n"
@@ -76,6 +76,7 @@ static int usage(bool help)
           "--verification: full (default) runs the full native gate. sample checks native/C agreement and scores the\n"
           "first gate row per language in prefill and decode. Its report leaves the full gate deferred. In sample mode\n"
           "an observational threshold miss is recorded in the report, and native/C disagreement exits 2.\n"
+          "search checks native/C agreement and records host performance on search inputs, leaving gate rows unscored.\n"
           "--loop-passes: try 2, 3 or 4 passes on a composition with a shared learned loop transition. Width allocation,\n"
           "quality baselines and router targets use the checkpoint's original pass count.\n"
           "inspect: read a Hugging Face model directory (config.json + safetensors), tag every tensor, check shapes, print\n"
@@ -493,8 +494,11 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--cache")) calibrate_cache = argv[i + 1];
             else if (!strcmp(argv[i], "--keep-build") && !strcmp(argv[1], "compile")) o.keep_build = argv[i + 1];
             else if (!strcmp(argv[i], "--verification") && !strcmp(argv[1], "compile")) {
-                check(!strcmp(argv[i + 1], "full") || !strcmp(argv[i + 1], "sample"), "--verification: full or sample");
-                o.sample_verification = !strcmp(argv[i + 1], "sample");
+                const char *mode = argv[i + 1];
+                if (!strcmp(mode, "full")) o.verification = COMPILE_VERIFY_FULL;
+                else if (!strcmp(mode, "sample")) o.verification = COMPILE_VERIFY_SAMPLE;
+                else if (!strcmp(mode, "search")) o.verification = COMPILE_VERIFY_SEARCH;
+                else check(false, "--verification: full, sample or search");
             }
             else if (!strcmp(argv[i], "--loop-passes") && !gate_command) o.loop_passes = parse_loop_passes(argv[i + 1]);
             else if (!strcmp(argv[i], "--domain-alloc")) {

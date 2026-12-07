@@ -258,9 +258,6 @@ def study(path, *, include_frontier=False):
             if canonical in report_paths:
                 raise ValueError("each qualified plan needs a distinct compile report")
             report_paths.add(canonical)
-            verification = report.get("verification", {})
-            if not isinstance(verification, dict) or verification.get("native_c_agrees") is False:
-                raise ValueError("compile report records native/C disagreement")
             record["reported_binary_sha256"] = digest(report["sha256"].get("binary"), "compiled binary")
             if file_identity(schedule.with_name("weights.bin"))["sha256"] != record["payload_sha256"]:
                 raise ValueError("retained core does not match the report's payload digest")

@@ -602,6 +602,7 @@ int compile_model(const struct compile_options *o)
 {
     const double started = seconds();
     double stage = started;
+    const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
     if (o->keep_build)
         check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
               o->keep_build, strerror(errno));
@@ -638,19 +639,20 @@ int compile_model(const struct compile_options *o)
 
     // The gate's reference side, on the checkpoint as published (before any fold), cached per checkpoint and panel.
     struct panels panels;
-    panels_open(&panels, o->model, o->corpora, served);
+    if (search) panels_open_search(&panels, o->model, o->corpora, served);
+    else panels_open(&panels, o->model, o->corpora, served);
     panels.keep = keep;
     struct search_cohort cohort;
     search_cohort_hash(&panels, m.composition->readout, &cohort);
-    struct gate *gate = checked_malloc(sizeof(*gate));
+    struct gate *gate = search ? NULL : checked_malloc(sizeof(*gate));
     stage_time("open, hash and tokenize", &stage);
-    struct gate_teacher teacher;
-    if (o->sample_verification) {
+    struct gate_teacher teacher = {0};
+    if (sample) {
         teacher = gate_sample_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
         if (teacher.rows_scored_per_language)
             fprintf(stderr, "compile: scored %zu teacher rows per language for the first gate row\n", teacher.rows_scored_per_language);
         stage_time("sample reference", &stage);
-    } else {
+    } else if (gate) {
         teacher = gate_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
         stage_time("gate reference", &stage);
     }
@@ -838,7 +840,7 @@ int compile_model(const struct compile_options *o)
             quantized_model_free(&q);
             model_drop_pages(&m);
         }
-        c->gated = true, quality = c->quality;
+        c->gated = gate && !sample, quality = c->quality;
         double shown[LANGUAGES], kls[LANGUAGES];
         for (int lang = 0; lang < LANGUAGES; ++lang)
             shown[lang] = served >> lang & 1 ? quality_gap(&quality, lang) : 0, kls[lang] = served >> lang & 1 ? quality_kl(&quality, lang) : 0;
@@ -909,10 +911,15 @@ int compile_model(const struct compile_options *o)
         for (int lang = 0; lang < LANGUAGES; ++lang) shown[lang] = served >> lang & 1 ? quality_gap(&native, lang) : 0;
         fprintf(stderr, "compile: native perplexity on the search panels %s; NLL gap to the C model %.4f nat\n",
                 gaps_text(shown, served), disagreement);
-        // The gate: the binary as it reads a prompt and as it generates, each under the limit in every language.
         passed = agrees = disagreement <= NATIVE_NLL_TOLERANCE;
         if (first && host) tuning_finish_cache(&tune_cache, &tuning, agrees, cache_tune ? runtime_id : NULL);
-        if (o->sample_verification) {
+        if (search) {
+            fputs("compile: search screening complete; full quality gate deferred\n", stderr);
+            passed = false;
+            break;
+        }
+        // The gate: the binary as it reads a prompt and as it generates, each under the limit in every language.
+        if (sample) {
             fprintf(stderr, "compile: sample perplexity limits %s\n", gaps_text(sample_limits, served));
             for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
                 stage = seconds();
@@ -996,9 +1003,10 @@ int compile_model(const struct compile_options *o)
         chosen = count - 1;
     }
 
-    // Speed and energy, on the host only (another target's binary may not even run here).
+    // Speed and energy use search inputs. In search mode this measurement is independent of the gate.
     struct performance performance;
-    if (host && passed) {
+    const bool measured = host && (passed || (search && agrees));
+    if (measured) {
         const unsigned lang = (unsigned)__builtin_ctz(served);
         stage = seconds();
         performance_measure(o->output, panels.ids[lang], panels.count[lang], &performance);
@@ -1050,7 +1058,10 @@ int compile_model(const struct compile_options *o)
     fprintf(out, ",\n \"native_nll_gap\": %.6f,\n \"native\": {", disagreement);
     quality_json(out, &native);
     fputs("},\n ", out);
-    if (o->sample_verification) {
+    if (search) {
+        fprintf(out, "\"verification\": {\"mode\": \"search\", \"full_gate\": \"deferred\", \"native_c_agrees\": %s}",
+                agrees ? "true" : "false");
+    } else if (sample) {
         fprintf(out, "\"verification\": {\"mode\": \"sample\", \"full_gate\": \"deferred\", \"native_c_agrees\": %s, "
                      "\"sample_within_limits\": %s, \"teacher_source\": \"%s\", \"teacher_rows_scored_per_language\": %zu},\n ",
                 agrees ? "true" : "false", sample_within_limits ? "true" : "false",
@@ -1065,7 +1076,7 @@ int compile_model(const struct compile_options *o)
     target_json(out, &target);
     fputs(",\n \"tuning\": ", out);
     tuning_json(out, &tuning);
-    if (host && passed) fputs(",\n \"performance\": ", out), performance_json(out, &performance);
+    if (measured) fputs(",\n \"performance\": ", out), performance_json(out, &performance);
     fputs(",\n \"sha256\": {\"checkpoint\": [", out);
     for (size_t i = 0; i < m.file_count; ++i) fprintf(out, "%s\"%s\"", i ? ", " : "", checkpoint_hash[i]);
     fputs("]", out);
@@ -1101,7 +1112,8 @@ int compile_model(const struct compile_options *o)
     check(fclose(out) == 0, "cannot write %s", o->report ? o->report : report_path);
     if (!agrees) remove(o->output);  // a binary that disagrees with its own C model is broken whatever its size
     fprintf(stderr, "compile: %s%s, report %s\n", !agrees ? "binary removed: "
-            : o->sample_verification ? "SAMPLED, binary kept: " : passed ? "" : "GATE FAILED, binary kept: ",
+            : search ? "SEARCH SCREENED, binary kept: " : sample ? "SAMPLED, binary kept: "
+            : passed ? "" : "GATE FAILED, binary kept: ",
             agrees ? o->output : "it disagrees with the C model", o->report ? o->report : report_path);
 
     char *forward = path_sibling(schedule, "forward.h");  // lower's driver, one for every attempt
@@ -1137,5 +1149,5 @@ int compile_model(const struct compile_options *o)
     model_close(&m);
     free(keep);
     fprintf(stderr, "time: compile total %.2f s\n", seconds() - started);
-    return (o->sample_verification ? agrees : passed) ? 0 : 2;
+    return ((sample || search) ? agrees : passed) ? 0 : 2;
 }

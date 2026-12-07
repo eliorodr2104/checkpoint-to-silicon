@@ -56,6 +56,12 @@ def reference(rows, domain, tokens):
 
 def load_report(path, panel_consensus=False):
     report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=json_object)
+    if "verification" in report:
+        verification = report["verification"]
+        if not isinstance(verification, dict) or type(verification.get("native_c_agrees")) is not bool:
+            raise ValueError("verification must identify native/C search agreement")
+        if not verification["native_c_agrees"]:
+            raise ValueError("compile report records native/C disagreement on search panels")
     declared = report["languages"]
     if not isinstance(declared, list) or not declared or len(set(declared)) != len(declared) or set(declared) - set(DOMAINS):
         raise ValueError("languages must be a nonempty list of distinct search domains")

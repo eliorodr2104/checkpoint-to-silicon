@@ -78,7 +78,7 @@ bool gate_near(int lang, const char *split, size_t count, size_t first, size_t l
     return false;
 }
 
-void panels_open(struct panels *p, const char *directory, const char *corpora, unsigned mask)
+static void panels_open_mode(struct panels *p, const char *directory, const char *corpora, unsigned mask, bool with_gate)
 {
     memset(p, 0, sizeof(*p));
     p->mask = mask;
@@ -86,10 +86,12 @@ void panels_open(struct panels *p, const char *directory, const char *corpora, u
     for (int lang = 0; lang < LANGUAGES; ++lang) {
         if (!(mask >> lang & 1)) continue;
         p->ids[lang] = corpus_tokens(t, corpora, language_names[lang], "test", p->count + lang);
+        check(p->count[lang] >= PANEL_LENGTH, "eval: %s test corpus too short", language_names[lang]);
         for (int panel = 0; panel < PANELS; ++panel)
             for (int k = 0; k < PANEL_ROWS; ++k)
                 check(start(panel, lang, k, p->count[lang]) + PANEL_LENGTH <= p->count[lang], "eval: %s test corpus too short",
                       language_names[lang]);
+        if (!with_gate) continue;
         size_t count = p->count[lang];
         uint32_t *ids = strcmp(gate_splits[lang], "test") ? corpus_tokens(t, corpora, language_names[lang], gate_splits[lang], &count)
                                                           : p->ids[lang];
@@ -102,6 +104,16 @@ void panels_open(struct panels *p, const char *directory, const char *corpora, u
         if (ids != p->ids[lang]) free(ids);
     }
     tokenizer_close(t);
+}
+
+void panels_open(struct panels *p, const char *directory, const char *corpora, unsigned mask)
+{
+    panels_open_mode(p, directory, corpora, mask, true);
+}
+
+void panels_open_search(struct panels *p, const char *directory, const char *corpora, unsigned mask)
+{
+    panels_open_mode(p, directory, corpora, mask, false);
 }
 
 void panels_close(struct panels *p)
