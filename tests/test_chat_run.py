@@ -97,6 +97,15 @@ class ChatTest(unittest.TestCase):
         self.assertIsNone(next(replies, None))
         return code, stdout.getvalue(), stderr.getvalue(), requests, messages
 
+    def test_native_vocab_uses_logical_rows_of_a_padded_checkpoint(self):
+        self.config = {'model_type': 'inkling2_loop', 'text_config': {'vocab_size': 320, 'unpadded_vocab_size': 300, 'eos_token_id': 2}}
+        self.write_config()
+        self.assertEqual(read_text_spec(self.folder).vocab, 300)
+        self.config['text_config']['unpadded_vocab_size'] = 321
+        self.write_config()
+        with self.assertRaisesRegex(ValueError, 'unpadded'):
+            read_text_spec(self.folder)
+
     def test_budget_exhausted_during_reasoning(self):
         code, out, err, _, _ = self.cli(['--max-tokens', '32'], [[THINK, *([SECRET] * 31)]], stdin='from stdin')
         self.assertEqual((code, out.strip()), (1, ''))

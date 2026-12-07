@@ -61,9 +61,13 @@ def read_text_spec(folder):
     context = text.get('max_position_embeddings') or text.get('model_max_length') or config.get('max_position_embeddings')
     if type(vocab) is not int or vocab <= 0 or context is not None and (type(context) is not int or context <= 0):
         raise ValueError('invalid checkpoint vocabulary or context length')
+    # The checkpoint can pad physical embedding rows beyond its valid token IDs.
+    readout = text.get('unpadded_vocab_size', vocab)
+    if type(readout) is not int or not 1 <= readout <= vocab:
+        raise ValueError('invalid unpadded checkpoint vocabulary')
     # Compiled decoders keep the first eight configured IDs, before deduplication.
     sources = (config,) if text is config else (config, text)
-    return TextSpec(vocab, context, stop_ids(folder, vocab, *sources, limit=8))
+    return TextSpec(readout, context, stop_ids(folder, readout, *sources, limit=8))
 
 
 def native_context(spec, info):
