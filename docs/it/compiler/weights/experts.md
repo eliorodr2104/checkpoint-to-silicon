@@ -1,18 +1,75 @@
-# Quali esperti perdono bit?
+# Quali esperti usano meno bit?
 
 [English](../../../en/compiler/weights/experts.md) · **Italiano** · [Español VE](../../../es-VE/compiler/weights/experts.md)
 
-Inkling 2 Mini distribuisce gli esperti di 20 layer in NVFP4 e di quattro in MXFP8. Il lettore decodifica i valori pubblicati con le scale di blocco e separa le proiezioni gate, up e down. Sono questi valori a definire il riferimento iniziale. Un checkpoint in piena precisione precedente alla pubblicazione costituirebbe un altro riferimento.
+Un esperto contiene tre proiezioni: gate, up e down. Il router decide quando usare questo gruppo. Comprimere può cambiare sia la funzione calcolata dall’esperto sia quali esperti partecipano al risultato. In Inkling si osservano entrambi gli effetti.
 
-Il router attiva otto esperti su 128 per applicazione MoE. Il compilatore stima come l’errore sui pesi, a ciascuna larghezza, influisce sulle previsioni di un insieme riservato. Su un MoE ordinario la calibrazione può usare i token inviati al singolo esperto. Su Inkling le visite allo stesso layer condividono le statistiche di ingresso per gate e up. Per down si usa una matrice identità come stima del secondo momento. Anche un esperto usato poco può meritare più byte se è sensibile. Nel budget entrano gli allineamenti e le parti del modello a costo fisso.
+## Quali pesi fanno da riferimento?
 
-| Opzione | Scelta ed effetto |
-|---|---|
-| 2/3/4 bit | La ricerca ordinaria assegna la stessa larghezza alle tre proiezioni di un esperto. Più precisione richiede più spazio. |
-| P0, potatura | Se l’opzione è attiva e l’esperto è idoneo, l’allocatore può eliminarne i pesi. Il router lo esclude prima del top-K. Almeno i primi K esperti per frequenza sono protetti dalla potatura automatica. |
-| T1, ternario | Un esperto poco residente e idoneo può usare tre valori: scala negativa, zero e scala positiva. Cinque cifre ternarie stanno in un byte. In lettura vengono espanse per il kernel a 2 bit. |
-| Ricalibrazione del router | Usa i punteggi del router di riferimento per adattare quello candidato. È attiva di default sul MoE ordinario in streaming, facoltativa su Inkling con loop. |
+Inkling 2 Mini distribuisce gli esperti di 20 layer in NVFP4 e di quattro in MXFP8. `nvfp4_widen` moltiplica ciascun codice E2M1 per la scala E4M3 del suo gruppo di 16 coefficienti e per il fattore dell’esperto (`amax / denominatore`). `mxfp8_widen` moltiplica i valori E4M3 per `2^(byte_scala − 127)` per gruppi di 32. `stacked_expert` separa le righe intercalate di gate e up e legge down a parte.
 
-Con `MODELC_MOE_LOW=3` l’allocatore può valutare P0 e T1. In una prova reale sul quarto di esperti meno usato del layer 8, la divergenza KL era circa 0,0027 a 2 bit, 0,0028 in ternario e 0,0038 con potatura. È una misura per quel layer. Per conoscere quanti esperti abbiano cambiato formato e l’effetto sulla qualità nativa dell’intero modello serve il report della relativa build. [Protocollo di misura](../../measurements/protocol.md) · [Dettagli delle prove](../../../measurements/evidence.md)
+Il punto di partenza sono i coefficienti pubblicati e decodificati. Il riferimento C ordinario usa attivazioni in float. Le misure di qualità si riferiscono a quella esecuzione del checkpoint pubblicato. [Decodifica della sorgente](../../../../src/frontend/nvfp4.c) · [Riferimento C](../../../../src/reference/inkling.c) · [Precisione mista](mixed-precision.md)
 
-[Formati di origine](../../../../src/frontend/nvfp4.c) · [Idoneità e allocazione](../../../../src/analysis/moe.c) · [Calibrazione degli esperti](../../../../src/quant/experts.c) · [Routing nativo](../../../../runtime/tech/moe.c) · [Note sulle prove](../../../design/weight-transforms.md)
+## Che cosa misurano il routing e la calibrazione?
+
+Inkling sceglie otto esperti su 128 per applicazione MoE. Nel MoE ordinario in streaming, `weighted_moment` usa gli input inviati all’esperto e pesa ciascuno con il contributo del router elevato a un esponente (default 1). `shrink` combina la stima con un prior comune (default 4.096 token). Gate e up ricevono l’input del router, mentre down usa il risultato intermedio della funzione di gating.
+
+In Inkling, il momento degli input per gate e up è condiviso fra le visite allo stesso layer memorizzato. Down usa il momento identità. Queste statistiche servono ad adattare le tre matrici alla larghezza scelta. [Calibrazione in streaming](../../../../src/quant/experts.c#L69) · [Calibrazione del loop](../../../../src/quant/calibrate.c#L1056)
+
+Separatamente, la sensibilità stima un costo per ogni esperto e larghezza. Un coefficiente per layer avvicina l’errore pesato sull’uscita alla divergenza KL misurata sui dati riservati. La KL misura quanto differiscono le distribuzioni dei token. `unit_options` passa all’allocatore il costo stimato e i byte dell’esperto, arrotondati a 16 KiB.
+
+Un esperto usato poco ma sensibile può mantenere più bit. Nell’allocazione automatica MoE readout ed embedding separato competono a 3 o 4 bit. Le altre proiezioni quantizzate estranee agli esperti usano 4 bit. [Costi e idoneità](../../../../src/analysis/moe.c#L69) · [Protocollo di misura](../../measurements/protocol.md)
+
+## Quando sono ammessi P0 e T1?
+
+`MODELC_MOE_LOW` vale `0` di default. `1` offre P0, `2` offre T1 e `3` offre entrambi. Ogni opzione richiede comunque una stima di sensibilità. La graduatoria parte da zero, usa i conteggi del routing di riferimento per ciascun layer e a parità di conteggio ordina per ID. L’allocatore sceglie fra i formati idonei entro il budget. [Impostazioni della compilazione](../../../../src/compile.c#L106) · [Allocazione](../../../../src/analysis/moe.c#L80)
+
+| Formato | Idoneità automatica e rappresentazione nel runtime |
+| --- | --- |
+| 2/3/4 bit | Le opzioni ordinarie usano la stessa larghezza per gate, up e down di un esperto. |
+| P0, potatura | Protegge le posizioni `0..K−1` dalla potatura automatica. L’esperto rimosso non ha pesi nel file e la sua voce è `{0, 0}`. Il router lo esclude prima del top-K. Inkling usa il bias per la selezione, poi normalizza i punteggi sigmoid senza bias degli esperti scelti e applica il fattore di scala del routing. |
+| T1, ternario | È disponibile oltre il prefisso residente stimato. Con `MODELC_MOE_PREFIX` a 3 GiB e 24 layer di Inkling, l’esperto a 3 bit allineato occupa 3.244.032 byte, quindi la prima posizione idonea è `floor(3 GiB / (24 × 3.244.032 B)) = 41`. Il file conserva codici a tre valori e la lettura dal tier freddo li espande a 2 bit per il calcolo. |
+
+Il prefisso è una stima per l’allocazione. `write_experts` ordina i blocchi di pesi rimasti per il routing del candidato sui dati di calibrazione e alterna i layer per ciascuna posizione in graduatoria. Il budget di esecuzione determina i blocchi residenti. `MODEL_SKIP` è una politica approssimata separata per gli esperti selezionati che mancano in memoria.
+
+Una tabella `experts` esplicita può scegliere i formati direttamente. Deve conservare abbastanza esperti per il top-K di ogni layer. [Disposizione del file](../../../../src/lower/lower.c#L95) · [Routing nativo](../../../../runtime/tech/moe.c) · [Lettura dal tier freddo](../../../../runtime/native.c#L2526)
+
+## Come viene memorizzato un blocco ternario?
+
+Un codice T1 `0`, `1` o `2` rappresenta `−s`, `0` o `+s`, con `s` pari all’unità della riga per il byte di scala del gruppo. Con `s = 0,125`, i codici `0, 2, 1, 0, 2` valgono `−0,125, +0,125, 0, −0,125, +0,125`. In base tre formano il numero 65. `t1_pack` salva `ceil(256 × 65 / 243) = 69` per queste cinque cifre ternarie, la rappresentazione attesa dal decodificatore vettoriale. [Codifica delle cifre ternarie](../../../../src/quant/quant.c#L1260)
+
+Un gruppo di 4 × 64 coefficienti usa 52 byte di cifre ternarie e quattro byte di scala. Le quattro unità FP16 di riga aggiungono 8 byte una volta per tassello. In lettura i byte di zero tornano al valore fisso `2` e i codici vengono espansi nei normali 72 byte per gruppo a 2 bit. [Impacchettamento e decodifica scalare](../../../../src/quant/quant.c#L1248) · [Decodifica nativa](../../../../runtime/native.c#L2329) · [Test di andata e ritorno](../../../../tests/test_moe_small.c)
+
+## Che cosa ha scelto la build Inkling da 10,91 GB?
+
+Lo schedule conservato della compilazione a 4 GiB, prima del tuning finale, emette **237 P0**, **267 T1**, **233 a 2 bit**, **952 a 3 bit** e **1.383 a 4 bit**. Sono 3.072 posizioni di esperti nei layer memorizzati, di cui 2.835 senza potatura. Il file degli esperti occupa 9.951.903.744 byte. Pesi principali impacchettati ed esperti sommano 10.899.679.488 byte.
+
+Il primo eseguibile collegato con il suo file esperti occupa 10.907.837.344 byte. La build ha offerto entrambe le larghezze ridotte, riusato la sensibilità e lasciato disattivata la ricalibrazione del router. [Misure della compilazione](../../../measurements/evidence.md#compilation-with-constrained-memory) · [Trasformazioni dei pesi](../../../design/weight-transforms.md)
+
+Per una build conservata con `--keep-build DIR`, conta le larghezze in `schedule.h`. Le coppie sono `{offset, bits}` e la larghezza `0` conta una posizione potata. Il report della compilazione completata contiene anche `expert_width_counts` ed `experts` per layer. [Generazione dello schedule](../../../../src/lower/lower.c#L162) · [Generazione del report](../../../../src/compile.c#L434)
+
+```sh
+python3 - DIR/schedule.h <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import sys
+
+text = Path(sys.argv[1]).read_text()
+table = text.split('model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {', 1)[1].split('};', 1)[0]
+widths = map(int, re.findall(r'\{\s*\d+\s*,\s*(\d+)\s*\}', table))
+print(dict(sorted(Counter(widths).items())))
+PY
+```
+
+In una prova precedente sul quarto di esperti meno usati del layer 8 reale, la KL era circa 0,0027 a 2 bit, 0,0028 in T1 e 0,0038 con P0. I conteggi sopra descrivono un candidato completo. Sulle 90 righe di ricerca C, la perplexity del codice è salita del 5,531%, sopra la soglia del 5%.
+
+La qualità nativa dell’intero modello in prefill e decode ha un gate separato. [Prova di layer e misure della build](../../../measurements/evidence.md) · [Stato del gate nativo](../../../roadmap/inkling.md#ink-gate)
+
+## Che cosa cambia ricalibrando il router?
+
+Il MoE ordinario in streaming la abilita di default. Inkling può abilitarla con `MODELC_MOE_REFIT=1`. Il fit accoppia le attivazioni quantizzate del candidato con i logit del router di riferimento e calcola un solo router condiviso per layer memorizzato con una regressione ridge. Il lowering salva il router adattato in BF16 e conserva il bias di selezione separato. La build da 4 GiB sopra ha usato il router del checkpoint. [Fit e obiettivi](../../../../src/quant/calibrate.c) · [Regressione del router](../../../../src/quant/experts.c) · [Lowering](../../../../src/lower/general.c#L91)
+
+---
+
+[Indice](../../README.md) · [Prima · Precisione mista](mixed-precision.md) · [Dopo · Riuso delle matrici](matrix-reuse.md)

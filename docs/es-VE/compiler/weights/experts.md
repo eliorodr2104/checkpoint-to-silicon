@@ -2,17 +2,74 @@
 
 [English](../../../en/compiler/weights/experts.md) · [Italiano](../../../it/compiler/weights/experts.md) · **Español VE**
 
-Inkling 2 Mini distribuye los expertos de 20 capas en NVFP4 y los de cuatro capas en MXFP8. El lector decodifica los valores publicados con sus escalas por bloque y separa las proyecciones gate, up y down. Esos valores definen la referencia inicial. Un checkpoint de precisión completa anterior a la publicación sería otra referencia.
+Cada experto contiene las proyecciones gate, up y down. El enrutador decide cuándo usar ese grupo. La compresión puede cambiar tanto lo que calcula cada experto como el conjunto de expertos que interviene en la salida. Inkling permite observar ambos efectos.
 
-El enrutador activa ocho de 128 expertos en cada aplicación de la mezcla de expertos. El compilador estima cómo afecta el error de los pesos a las predicciones sobre datos reservados para cada precisión candidata. En un MoE convencional, la calibración puede usar los tokens enviados a cada experto. En Inkling, las visitas a una misma capa comparten las estadísticas de entrada de gate y up. Para down se usa una matriz identidad como aproximación del segundo momento. Un experto poco frecuente puede merecer más bytes si la salida es sensible a sus errores. El presupuesto incluye la alineación de los expertos y los componentes de tamaño fijo.
+## ¿Qué pesos sirven de referencia?
 
-| Opción | Selección y efecto |
-|---|---|
-| 2/3/4 bits | La búsqueda habitual asigna la misma precisión a las tres proyecciones de un experto. Una precisión mayor ocupa más espacio. |
-| P0, poda | Si se habilita y el experto cumple los requisitos, el asignador puede eliminar sus pesos. El enrutador lo excluye antes de seleccionar los K expertos. Al menos los K más frecuentes quedan protegidos de la poda automática. |
-| T1, ternario | Un experto que suele quedar fuera de la memoria residente puede usar tres valores: escala negativa, cero y escala positiva. Cinco dígitos ternarios caben en un byte. Al leerlos, se expanden para la rutina de 2 bits. |
-| Reajuste del enrutador | Usa los puntajes del enrutador de referencia para ajustar el del candidato. Viene activo en la ruta convencional de expertos por demanda y es opcional en el ciclo de Inkling. |
+Inkling 2 Mini publica los expertos de 20 capas en NVFP4 y los de cuatro en MXFP8. `nvfp4_widen` multiplica cada código E2M1 por la escala E4M3 de su grupo de 16 coeficientes y por un factor del experto (`amax / denominador`). `mxfp8_widen` multiplica los valores E4M3 por `2^(byte_escala − 127)` en grupos de 32. `stacked_expert` separa las filas intercaladas de gate y up y lee down aparte.
 
-Con `MODELC_MOE_LOW=3` el asignador puede evaluar P0 y T1. En una prueba real sobre el cuarto de expertos menos usados de la capa 8, la divergencia KL fue de aproximadamente 0,0027 con 2 bits, 0,0028 con ternario y 0,0038 con poda. La medida compara opciones en esa capa. La cantidad de expertos que cambian de formato y la calidad nativa del modelo completo deben consultarse en el informe de la compilación correspondiente. [Protocolo de medición](../../measurements/protocol.md) · [Evidencia detallada](../../../measurements/evidence.md)
+El punto de partida son los coeficientes publicados después de decodificarlos. La referencia C habitual usa activaciones en punto flotante. Las medidas de calidad se comparan con esa ejecución del checkpoint publicado. [Decodificador de origen](../../../../src/frontend/nvfp4.c) · [Referencia C](../../../../src/reference/inkling.c) · [Precisión mixta](mixed-precision.md)
 
-[Formatos de origen](../../../../src/frontend/nvfp4.c) · [Requisitos y asignación](../../../../src/analysis/moe.c) · [Calibración de expertos](../../../../src/quant/experts.c) · [Enrutamiento nativo](../../../../runtime/tech/moe.c) · [Notas de las pruebas](../../../design/weight-transforms.md)
+## ¿Qué miden el enrutamiento y la calibración?
+
+Inkling selecciona ocho de 128 expertos en cada aplicación de MoE. En un MoE convencional con expertos por demanda, `weighted_moment` usa las entradas enviadas al experto. Pondera cada una con su contribución del enrutamiento elevada a un exponente (1 por defecto). `shrink` combina la estimación con un promedio común (4.096 tokens por defecto). Gate y up reciben la entrada del enrutador.
+
+Down usa el resultado intermedio con la compuerta aplicada. En Inkling, las visitas a una misma capa almacenada comparten el momento de entrada para gate y up. Down se ajusta con la identidad como momento. Esas estadísticas ayudan a ajustar las tres matrices a la precisión elegida. [Ajuste de expertos por demanda](../../../../src/quant/experts.c#L69) · [Ajuste de expertos en el ciclo](../../../../src/quant/calibrate.c#L1056)
+
+Por separado, la sensibilidad estima un costo por experto y precisión. Un coeficiente por capa relaciona el error ponderado en la salida con la divergencia KL de un conjunto reservado. La KL mide cuánto difieren las distribuciones de tokens. `unit_options` entrega ese costo estimado y el tamaño redondeado a 16 KiB al asignador.
+
+Un experto poco frecuente puede conservar más bits si es sensible. En la asignación automática de MoE el cabezal y la tabla de entrada separada compiten a 3 o 4 bits. Las demás proyecciones cuantizadas ajenas a los expertos usan 4 bits. [Costos y requisitos](../../../../src/analysis/moe.c#L69) · [Protocolo de medición](../../measurements/protocol.md)
+
+## ¿Cuándo se pueden elegir P0 y T1?
+
+`MODELC_MOE_LOW` vale `0` por defecto. `1` ofrece P0, `2` ofrece T1 y `3` ofrece ambos. Cada opción necesita una estimación de sensibilidad. Las posiciones del orden de frecuencia empiezan en cero y se basan en cuántas veces el enrutador de referencia eligió a cada experto de la capa. Si hay empate, se ordenan por ID. El asignador decide entre las precisiones disponibles según el presupuesto. [Configuración de compilación](../../../../src/compile.c#L106) · [Asignación](../../../../src/analysis/moe.c#L80)
+
+| Formato | Requisitos automáticos y representación en el runtime |
+| --- | --- |
+| 2/3/4 bits | Las opciones habituales usan la misma precisión en gate, up y down de un experto. |
+| P0, poda | Protege de la poda automática las posiciones `0..K−1`. El experto podado carece de bloque de pesos y su entrada es `{0, 0}`. El enrutador lo excluye antes del top-K. Inkling usa el sesgo para elegir y después normaliza los puntajes sigmoid sin sesgo de los elegidos y les aplica la escala de enrutamiento. |
+| T1, ternario | Se ofrece después del prefijo residente estimado. Con el valor predeterminado de 3 GiB de `MODELC_MOE_PREFIX`, 24 capas de Inkling y 3.244.032 bytes por experto alineado de 3 bits, se puede usar desde `floor(3 GiB / (24 × 3.244.032 B)) = 41`. El archivo guarda códigos de tres valores. Al leerlos del nivel frío, se expanden a códigos de 2 bits para el cálculo. |
+
+Ese prefijo es una estimación para el plan de bits. `write_experts` ordena los bloques restantes según las selecciones del candidato durante la calibración y alterna las capas por cada puesto del orden de frecuencia. El presupuesto durante la ejecución determina qué bloques permanecen en memoria.
+
+`MODEL_SKIP` aplica una política aproximada diferente para las selecciones que no están en memoria. Una tabla `experts` explícita puede elegir formatos directamente. Debe conservar suficientes expertos para el top-K de cada capa. [Disposición de los pesos](../../../../src/lower/lower.c#L95) · [Enrutamiento nativo](../../../../runtime/tech/moe.c) · [Lectura del nivel frío](../../../../runtime/native.c#L2526)
+
+## ¿Cómo cabe un bloque ternario en el archivo?
+
+Los códigos T1 `0`, `1` y `2` representan `−s`, `0` y `+s`, con `s` igual a la unidad de fila por el byte de escala del grupo. Con `s = 0,125`, los códigos `0, 2, 1, 0, 2` significan `−0,125, +0,125, 0, −0,125, +0,125`. En base tres forman el número 65. `t1_pack` guarda `ceil(256 × 65 / 243) = 69` para esos cinco dígitos ternarios, tal como los espera el decodificador vectorial. [Codificación de los dígitos ternarios](../../../../src/quant/quant.c#L1260)
+
+Un grupo de 4 × 64 coeficientes usa 52 bytes de dígitos ternarios y cuatro de escalas. Las cuatro unidades de fila en FP16 suman 8 bytes una sola vez por bloque. El lector recupera los bytes de cero con el valor fijo `2` y expande los códigos al grupo habitual de 72 bytes de 2 bits. [Empaquetado y decodificación escalar](../../../../src/quant/quant.c#L1248) · [Decodificador nativo](../../../../runtime/native.c#L2329) · [Prueba de ida y vuelta](../../../../tests/test_moe_small.c)
+
+## ¿Qué eligió la compilación de Inkling de 10,91 GB?
+
+El plan conservado de la compilación de 4 GiB, antes del ajuste final en el equipo, emitió **237 P0**, **267 T1**, **233 a 2 bits**, **952 a 3 bits** y **1.383 a 4 bits**. Son 3.072 posiciones de experto en las capas almacenadas, con 2.835 sin podar. El archivo de expertos ocupa 9.951.903.744 bytes. Los pesos principales y los de los expertos suman 10.899.679.488 bytes.
+
+El primer ejecutable enlazado y el archivo de expertos suman 10.907.837.344 bytes. La compilación ofreció ambas precisiones bajas, reutilizó la sensibilidad y dejó desactivado el reajuste del enrutador. [Mediciones de compilación](../../../measurements/evidence.md#compilation-with-constrained-memory) · [Transformación de pesos](../../../design/weight-transforms.md)
+
+Para una compilación conservada con `--keep-build DIR`, cuenta los bits en `schedule.h`. Cada par tiene la forma `{offset, bits}` y el valor `0` cuenta una posición podada. El informe de una compilación terminada también contiene `expert_width_counts` y `experts` por capa. [Generación del plan](../../../../src/lower/lower.c#L162) · [Generación del informe](../../../../src/compile.c#L434)
+
+```sh
+python3 - DIR/schedule.h <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import sys
+
+text = Path(sys.argv[1]).read_text()
+table = text.split('model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {', 1)[1].split('};', 1)[0]
+widths = map(int, re.findall(r'\{\s*\d+\s*,\s*(\d+)\s*\}', table))
+print(dict(sorted(Counter(widths).items())))
+PY
+```
+
+En una prueba anterior de la capa 8 real, el cuarto de expertos menos usados dio una KL de aproximadamente 0,0027 con 2 bits, 0,0028 con T1 y 0,0038 con P0. El conteo de arriba sí corresponde a un candidato completo.
+
+En sus 90 filas de búsqueda C, la perplejidad de código subió 5,531%, por encima del umbral de 5%. La calidad de prefill y decode nativos del modelo completo tiene un gate aparte. [Prueba por capa y resultados de compilación](../../../measurements/evidence.md) · [Estado del gate nativo](../../../roadmap/inkling.md#ink-gate)
+
+## ¿Qué cambia al reajustar el enrutador?
+
+El MoE convencional por demanda lo activa por defecto. Inkling permite activarlo con `MODELC_MOE_REFIT=1`. El ajuste empareja activaciones cuantizadas del candidato con los logits del enrutador de referencia y calcula un solo enrutador compartido por capa mediante regresión ridge. El lowering guarda el enrutador ajustado en BF16 y conserva el sesgo de selección aparte. La compilación de 4 GiB usó el enrutador del checkpoint. [Ajuste y objetivos](../../../../src/quant/calibrate.c) · [Regresión del enrutador](../../../../src/quant/experts.c) · [Lowering](../../../../src/lower/general.c#L91)
+
+---
+
+[Índice](../../README.md) · [Anterior · Precisión mixta](mixed-precision.md) · [Siguiente · Reutilización de matrices](matrix-reuse.md)

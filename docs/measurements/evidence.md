@@ -33,7 +33,7 @@ CPU decode on q70 reached 185–230 tok/s with drafting disabled. Greedy draftin
 
 The Qwen3 allocation assigned 2,011 experts to 2 bits, 2,323 to 3 bits and 1,810 to 4 bits. On Inkling, the coldest quarter of experts in a layer-8 probe gave KL divergence of about 0.0027 for two bits, 0.0028 for ternary and 0.0038 for pruning. The probe tests one layer. The full model's code quality requires its own native evaluation. [Per-expert width analysis](../../src/analysis/moe.c) · [Native expert tests](../../tests/test_moe_native.c)
 
-The profiled Inkling mixed-precision decode read approximately 2.56 GB of weights per token across 405 pool phases. The resulting throughput was 37 GB/s over the whole token and 52 GB/s within the timed worker phases. Both the serial time and the bytes read matter when estimating the benefit of a faster kernel. [Runtime profiler](../../runtime/native.c)
+The profiler attributed approximately 2.56 GB of weight operands per token to 405 pool phases in the mixed-precision Inkling decode. Dividing by the elapsed time gives effective rates of 37 GB/s over the whole token and 52 GB/s within the worker phases. Physical DRAM traffic would require a hardware-counter measurement. Both the serial time and the bytes read matter when estimating the benefit of a faster kernel. [Runtime profiler](../../runtime/native.c)
 
 ## What did not transfer to the runtime
 
@@ -52,6 +52,18 @@ The resident-memory guard stopped two attempts around 4,000 MiB RSS. The first p
 | 90 search rows | +2.605% | +4.023% | +5.531% | +1.442% | −0.304% |
 
 The default quality limit is +5% per served panel. Code exceeds it in this search. The [native quality record](../roadmap/inkling.md#ink-gate) identifies what remains to be demonstrated on the linked executable. [Reference cache checks](../../tests/test_gate.c) · [Calibration](../../src/quant/calibrate.c)
+
+### Expert widths in the linked Inkling build
+
+The retained schedule of this 10.91 GB build gives a direct check on which low-width options were selected. Count each entry once in `model_experts[MODEL_LAYERS][MODEL_EXPERTS]` in `schedule.h`. Its pair contains a byte offset and a format tag. Count the tag even when the offset is zero, since an ordinary live expert can start at byte zero. The 24 stored layers contain 128 entries each. The 48 runtime applications revisit some of those entries.
+
+| Emitted representation | P0, removed | T1, ternary | Affine 2-bit | Affine 3-bit | Affine 4-bit | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| Experts | 237 | 267 | 233 | 952 | 1,383 | 3,072 |
+
+The 2,835 surviving entries have distinct starting offsets in the expert file. In layer 8, zero-based IDs 31, 3, 26, 2 and 0 illustrate the five formats in the order shown above. The attention-state indices for the three visits to this layer are 7, 17 and 27 in `model_run` in the generated `forward.h`.
+
+These observations identify the representation and sharing in the linked artifact. They cannot assign a fraction of the code-panel perplexity change to any individual choice. [Follow layer 8](../en/thesis/inkling.md) · [How to inspect the width table](../en/compiler/weights/experts.md) · [Table writer](../../src/lower/lower.c#L108)
 
 ## Small fixtures and targeted comparisons
 

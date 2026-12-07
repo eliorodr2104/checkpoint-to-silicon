@@ -2,12 +2,69 @@
 
 **English** · [Italiano](../../it/compiler/pipeline.md) · [Español VE](../../es-VE/compiler/pipeline.md)
 
-1. **Read and compose.** The compiler maps safetensors read-only, reads configuration and matches a recipe. It binds named tensors to typed operations and constructs their order, including repeated visits and residual connections. Shapes and the supported composition determine which lowering is possible.
-2. **Measure the starting point.** The checkpoint tokenizer prepares the corpora. The floating-point reference scores held-out text with the original weights (decoded source values for packed checkpoints). Separate search rows guide choices. Calibration records the inputs that reach the matrices.
-3. **Choose and fit a representation.** Sensitivity estimates how much changing each width affects output. The allocator spends a byte budget on sensitive matrices or experts. Sequential calibration fits the candidate and feeds its errors into subsequent stages. A quantized C execution scores the result before native lowering. [How weights change](weights/mixed-precision.md)
-4. **Emit the model.** Lowering writes a schedule and a forward driver with dimensions, offsets and operation order. The system toolchain compiles that driver and the shared runtime. Core weights become read-only data in the executable. Routed experts go into an adjacent file that can be streamed. An Inkling application can call the same stored matrix repeatedly.
-5. **Tune and validate.** A host build measures eligible alternatives, such as a pool size or KV format, and links the selected defaults. Named targets use profile defaults. The compiler compares native results with the candidate C execution and the original reference in prefill and decode. Read the exit status and JSON report to establish which quality checks passed. [Evidence levels](../measurements/protocol.md)
+C2Si specializes both the **representation of a checkpoint** and the **program that runs it**. Weight fitting decides which coefficients to store and how. Lowering turns the model's operation sequence, dimensions, and operand locations into C. The system toolchain then compiles that C with the runtime kernels. The example below follows one attention matrix from Qwen2.5-0.5B-Instruct through all three stages.
 
-`--budget` is a weight-storage target in bytes. `--reduction` uses an FP16-equivalent baseline. `--memory` sizes compilation working memory in GiB. Keep a compatible `--cache` and sensitivity table to reuse calibrated work after interruption. Retain the lower outputs with `--keep-build` to relink a runtime change without fitting weights again. A change to the quantizer, inputs or schedule can require new work. [Options and artifacts](../../spec.md)
+## 1. Bind the checkpoint to operations
 
-Implementation · [Recipe tables](../../../src/frontend/recipes.c) · [Tensor binding and composition](../../../src/frontend/compose.c) · [Reference panels](../../../src/eval/eval.c) · [Quantization](../../../src/quant/calibrate.c) · [Lowering](../../../src/lower/lower.c) · [Host tuning](../../../src/lower/tune.c) · [Link and report](../../../src/compile.c)
+This checkpoint declares `model_type=qwen2`, 24 stored layers, width 896, and 14 query heads with two KV heads of width 64. The stored query matrix `model.layers.0.self_attn.q_proj.weight` has 896 rows and 896 columns. The key and value matrices have 128 rows apiece. The embedding and readout share weights. You can inspect this structure before fitting anything. The distinctive dimensions, BF16 checkpoint format, and tied readout are exercised by the model test. [Checkpoint test](../../../tests/test_model.c) · [Recipes](../../../src/frontend/recipes.c)
+
+`main` calls `compile_model`, which calls `model_open`. The loader maps the safetensors data read-only, then `compose` matches the `qwen2` recipe. Its tensor-name pattern binds the query matrix to `SLOT_Q` of the `attn` operation. The resulting composition contains typed operations and an ordered list of layer applications. A plain Qwen block runs the sequence norm, attention, residual write, norm, feed-forward, residual write. In Inkling, the list can visit a stored layer again with the same weights and different attention or convolution state. [CLI](../../../src/main.c) · [Compiler](../../../src/compile.c#L592) · [Loader](../../../src/frontend/model.c#L250) · [Composition](../../../src/frontend/compose.c#L318)
+
+## 2. Fit the data before generating code
+
+The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.
+
+`--bits FILE` can supply the widths directly. The default dense quality search can try more than one plan. MoE requires a size target or a width plan and can assign widths per expert. [Compiler decisions](../../../src/compile.c) · [Evaluation](../../../src/eval/eval.c) · [Mixed precision](weights/mixed-precision.md) · [Experts](weights/experts.md)
+
+`quantize_model` collects input second moments and feeds the effect of earlier quantization into later calibration. For the query matrix, the compact path rotates the weight rows, selects integer codes with GPTQ, and fits the scales and offsets. The runtime later applies the corresponding rotation to each new activation. Fitting the matrix, measuring sensitivity and choosing the width belong to the build because the checkpoint and calibration inputs are already available. `quality_score` then runs the quantized C candidate on the search panels. [Calibration](../../../src/quant/calibrate.c#L1486) · [GPTQ and repair](../../../src/quant/quant.c) · [Scoring](../../../src/eval/eval.c#L158)
+
+## 3. Write the driver and lay out its operands
+
+`lower` appends the packed query matrix to `weights.bin` and places its byte offset and width in a generated layer table. `schedule.h` contains constants such as `MODEL_WIDTH`, `MODEL_HEAD_WIDTH` and `OPERAND_BYTES`, along with operand tables, rotation data, the prefetch plan and capability flags. `write_forward` writes C to `forward.h` using the composition's operation sequence. It emits a loop for the repeated dense block and calls shared functions such as `norm_tokens`, `attention_layer`, and `ffn_layer`. A residual write can be applied by the following normalization pass. The outline below leaves out the generated arguments. [Dense lowering](../../../src/lower/lower.c#L591) · [Forward writer](../../../src/lower/lower.c#L405)
+
+```text
+block_step
+  per_token(step_embed)
+  for each layer
+    norm_tokens
+    attention_layer -> quant_multiply_many(Q, K, V)
+    norm_tokens
+    ffn_layer
+  norm_tokens
+  readout_rows, when logits were requested
+```
+
+The forward writer resolves the operation order at build time. The shared kernels still receive operands and dimensions from the generated program. They use the actual token count, position and weight layout to choose work at runtime.
+
+Inkling's `lower_general` emits calls by block kind and a `model_run` table with a weight row and state index for each application. Its expert payload goes in `weights.bin.experts`, with aligned extents ordered for runtime residency. [General lowering](../../../src/lower/general.c#L261) · [Expert writer](../../../src/lower/lower.c#L108) · [C and assembly](../hardware/assembly-and-c.md)
+
+## 4. Link, tune, and verify what will ship
+
+`runtime_link` makes the generated headers available to Apple Clang as it compiles `runtime/native.c` for macOS arm64. The core payload becomes read-only Mach-O data in `__MODEL,__weights`. An eligible Metal build also embeds the shader library in `__TEXT,__metallib`. After a first link on `--target host`, `tune` measures eligible choices such as thread count and backend crossover. The compiler appends the resulting defaults to the schedule and links again. Named targets use profile defaults. Native validation still runs locally and needs compatible hardware. The real request can still select a backend, cache format, or decode policy within the executable's capabilities. [Linker](../../../src/emit/link.c#L93) · [Tuner](../../../src/lower/tune.c#L1424) · [Runtime phases](../runtime/decode-and-prefill.md)
+
+The final native search score checks agreement with the fitted C model. Then the native gate compares prompt processing and token-by-token decode with the original checkpoint. Read the exit status and JSON report. A quality failure can leave a binary on disk when it agrees with the C model. A disagreement outside the fidelity bound causes the compiler to remove it. The recorded dense runs used separate held-out panels. [Compiler checks](../../../src/compile.c#L869) · [Measurement protocol](../measurements/protocol.md) · [Measured results](../measurements/results.md)
+
+## Inspect the artifacts
+
+Run the example from the repository root with the compiler, checkpoint and corpora already present. `build/qwen-lowered` must be a new directory.
+
+```sh
+MODEL_DIR=data/models/qwen2.5-0.5b-instruct
+build/c2si inspect "$MODEL_DIR"
+build/c2si compile "$MODEL_DIR" -o build/qwen --target host --reduction 70 \
+  --corpora data/corpora --keep-build build/qwen-lowered
+build/qwen info
+```
+
+| Artifact | What it contains |
+|---|---|
+| `schedule.h` and `forward.h` | Model and target constants, offsets, layouts, and the generated calls. Available under `--keep-build`. |
+| `weights.bin` | Packed matrices and auxiliary operands such as biases and norms. The compiler's floating-point work buffers and the original safetensors container are absent from this payload. |
+| `build/qwen` | Native instructions and the mapped core payload. A MoE export also needs `OUTPUT.experts`. The standalone token-ID commands load the compiled model without the original core checkpoint. |
+| `build/qwen.json` and tokenizer copies | Width and quality results, hashes, tuning and available measurements. Available tokenizer and template files are copied alongside an agreeing binary. Text chat still needs matching tokenizer and checkpoint metadata. |
+
+`build/c2si link build/qwen-lowered/schedule.h build/qwen-lowered/weights.bin build/qwen-relinked` reuses the fitted operands for a runtime-only change. A different checkpoint or quantization choice needs new compiler work. The native process still allocates or grows request-dependent state, including KV and expert slots. [CLI and chat](../interfaces/cli-and-chat.md) · [Context and cache](../runtime/context-and-cache.md) · [Build options](../../spec.md)
+
+---
+
+[Handbook](../README.md) · [Previous · Inkling layer 8](../thesis/inkling.md) · [Next · Mixed precision](weights/mixed-precision.md)

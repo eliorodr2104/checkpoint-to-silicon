@@ -26,7 +26,7 @@ quality numbers are relative to that reference execution. [Source decoder](../..
 - **Automatic dense allocation.** Compact 3–6-bit choices compete per matrix under a
   byte or quality target. `MODELC_TABLE=1` also offers table 3-/4-bit on eligible dense
   matrices. Table codes index a learned level table, with a row scale. A `--bits` JSON
-  can request compact 2–8-bit or `"t3"`/`"t4"` for supported matrix shapes. Explicit
+  can request compact 2-, 3-, 4-, 5-, 6- or 8-bit or `"t3"`/`"t4"` for supported matrix shapes. Explicit
   MoE expert widths have their own rules. [Width selection](../../src/compile.c) · [Format layout](../../src/quant/quant.h)
 - **Automatic MoE allocation.** Gate, up and down of a routed expert use one width,
   normally 2, 3 or 4 bits. The head and a separate embedding can each take 3 or 4 bits.
@@ -128,6 +128,8 @@ The relative perplexity increases were +2.605% for EN, +4.023% for IT, +5.531% f
 +1.442% for math. Reasoning improved by 0.304%. The initial executable and expert sidecar
 totalled 10,907,837,344 bytes. The [native quality record](../roadmap/inkling.md#ink-gate)
 tracks the coverage of the final binary.
+
+The retained `model_experts` table resolves the difference between enabling a format and selecting it: 237 entries were pruned, 267 ternary, 233 affine 2-bit, 952 affine 3-bit, and 1,383 affine 4-bit. The [width count](../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) records how it was obtained. The [layer trace](../en/thesis/inkling.md) follows specific entries into selection and execution.
 
 Earlier Inkling layer-8 sensitivity probes measured held-out KL of 0.0038 for P0,
 0.0028 for T1 and 0.0027 for 2-bit on the coldest quarter of experts. Tiny tests
