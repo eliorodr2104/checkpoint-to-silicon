@@ -131,6 +131,8 @@ struct score reference_score(const struct reference *reference, const uint32_t *
 enum { REFERENCE_TOP = 16 };
 struct score reference_score_top(const struct reference *reference, const uint32_t *ids, size_t count, uint32_t *top,
                                  float *logp);
+// Number of complete rows per forward batch at this many predicted positions per row.
+size_t reference_score_batch(const struct reference *reference, size_t tokens);
 // The same for rows sequences of length count each (ids: rows x count), layer-major: scores[row] per row, and top and
 // logp (NULL to skip) rows x (count - 1) x REFERENCE_TOP. Equal to reference_score_top row by row.
 void reference_score_rows(const struct reference *reference, const uint32_t *ids, size_t rows, size_t count,

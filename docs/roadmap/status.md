@@ -11,11 +11,12 @@
 - [MODEL-ABLATION](models.md#model-ablation) · P0 · Attribute gains with matched, paired runs
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Implemented · Implementato · Implementado (14)
+## Implemented · Implementato · Implementado (15)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
 - [CMP-MEMORY](compiler.md#cmp-memory) · P0 · Bound compilation and release file-backed pages
+- [CMP-SAMPLE](compiler.md#cmp-sample) · P1 · Explicit exploratory and full gate modes
 - [CMP-TUNE](compiler.md#cmp-tune) · P1 · Cold KV, SME and draft verification
 - [CTX-BASE](models.md#ctx-base) · P3 · KV formats, dynamic allocation, YaRN and attention compute
 - [CTX-TRACE](models.md#ctx-trace) · P3 · Locality before SSD
@@ -28,10 +29,9 @@
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 
-## Planned · In programma · Previsto (9)
+## Planned · In programma · Previsto (8)
 
 - [CMP-REFERENCE](compiler.md#cmp-reference) · P1 · Reuse weights during cold teacher forward
-- [CMP-SAMPLE](compiler.md#cmp-sample) · P1 · Explicit exploratory and full gate modes
 - [CTX-OPTIONS](models.md#ctx-options) · P3 · Gated context options
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
 - [CTX-SELECT](models.md#ctx-select) · P3 · Page summaries and selected attention

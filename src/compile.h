@@ -28,12 +28,14 @@ struct compile_options {
                               // are held to FOCUS_SLACK times the gate's limit
     bool reconstruct;         // block reconstruction after GPTQ (quant/block.h)
     bool domain_alloc;        // choose expert widths using the optional per-domain routing proxy
+    bool sample_verification; // score the first gate row in both modes, with the full gate deferred
     const char *keep_build;    // a new directory for the files needed to relink, or NULL for a temporary build
     unsigned loop_passes;      // 0 uses the checkpoint's loop count; 2–4 tests a shared learned transition
 };
 
 // Builds options->output, the report and copies of the tokenizer files next to the output (OUTPUT.tokenizer.json,
-// OUTPUT.tokenizer_config.json). Returns 0, or 2 when the quality gate fails (then only the report is written).
+// OUTPUT.tokenizer_config.json). Full mode returns 2 on gate failure. Sample mode
+// returns 2 on native/C disagreement and otherwise records the sample as exploratory.
 int compile_model(const struct compile_options *options);
 // The gate alone on a linked binary (both sides, every served language; reference side cached as in compile). Prints
 // the gate JSON; returns 0 inside the gate, 2 over it.

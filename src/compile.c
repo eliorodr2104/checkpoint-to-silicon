@@ -633,8 +633,17 @@ int compile_model(const struct compile_options *o)
     panels.keep = keep;
     struct gate *gate = checked_malloc(sizeof(*gate));
     stage_time("open, hash and tokenize", &stage);
-    gate_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
-    stage_time("gate reference", &stage);
+    size_t sample_teacher_rows = 0;
+    if (o->sample_verification) {
+        sample_teacher_rows = gate_sample_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash,
+                                                    RUNTIME_DIR "/../build/cache");
+        if (sample_teacher_rows)
+            fprintf(stderr, "compile: scored %zu teacher rows per language for the first gate row\n", sample_teacher_rows);
+        stage_time("sample reference", &stage);
+    } else {
+        gate_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
+        stage_time("gate reference", &stage);
+    }
 
     struct moe_setup moe, *experts = m.experts ? &moe : NULL;
     struct rows english = {0}, italian = {0}, calibration;
@@ -783,7 +792,10 @@ int compile_model(const struct compile_options *o)
     size_t payload;
     struct file_hash *payload_hash = NULL;
     double disagreement;
-    bool passed, agrees, fallback = false;
+    bool passed, agrees, fallback = false, sample_within_limits = true;
+    double sample_limits[LANGUAGES] = {0};
+    for (int lang = 0; lang < LANGUAGES; ++lang)
+        if (weight[lang]) sample_limits[lang] = limit / weight[lang];
     int retries = 0;
     for (bool first = true;; first = false) {
         struct attempt *c = attempts + chosen;
@@ -886,6 +898,27 @@ int compile_model(const struct compile_options *o)
         // The gate: the binary as it reads a prompt and as it generates, each under the limit in every language.
         passed = agrees = disagreement <= NATIVE_NLL_TOLERANCE;
         if (first && host) tuning_finish_cache(&tune_cache, &tuning, agrees, cache_tune ? runtime_id : NULL);
+        if (o->sample_verification) {
+            fprintf(stderr, "compile: sample perplexity limits %s\n", gaps_text(sample_limits, served));
+            for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
+                stage = seconds();
+                gate_sample_native(gate, &panels, o->output, scratch, side);
+                const bool prefill = side == GATE_PREFILL;
+                stage_time(prefill ? "native sample prefill" : "native sample decode", &stage);
+                double gaps[LANGUAGES] = {0};
+                for (int lang = 0; lang < LANGUAGES; ++lang)
+                    if (weight[lang]) {
+                        gaps[lang] = gate_sample_gap(gate, lang, side);
+                        check(isfinite(gaps[lang]), "compile: invalid sample NLL for %s", language_names[lang]);
+                        sample_within_limits = sample_within_limits && gaps[lang] <= sample_limits[lang];
+                    }
+                fprintf(stderr, "compile: sample, %s, native perplexity on 1 x %d tokens per language: %s\n",
+                        prefill ? "prefill" : "decode", PANEL_LENGTH, gaps_text(gaps, served));
+            }
+            fprintf(stderr, "compile: sample %s; full quality gate deferred\n", sample_within_limits ? "within limits" : "OVER the limits");
+            passed = false;
+            break;  // the sample does not steer width selection or certify the executable
+        }
         double worst[LANGUAGES];  // per language, the worse side
         for (int lang = 0; lang < LANGUAGES; ++lang) worst[lang] = -INFINITY;
         for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
@@ -1002,7 +1035,13 @@ int compile_model(const struct compile_options *o)
     fprintf(out, ",\n \"native_nll_gap\": %.6f,\n \"native\": {", disagreement);
     quality_json(out, &native);
     fputs("},\n ", out);
-    gate_json(out, gate, QUALITY_Z);
+    if (o->sample_verification) {
+        fprintf(out, "\"verification\": {\"mode\": \"sample\", \"full_gate\": \"deferred\", \"native_c_agrees\": %s, "
+                     "\"sample_within_limits\": %s, \"teacher_source\": \"%s\", \"teacher_rows_scored_per_language\": %zu},\n ",
+                agrees ? "true" : "false", sample_within_limits ? "true" : "false",
+                sample_teacher_rows ? "scored" : "full_cache", sample_teacher_rows);
+        gate_sample_json(out, gate, sample_limits);
+    } else gate_json(out, gate, QUALITY_Z);
     fputs(",\n \"target\": ", out);
     target_json(out, &target);
     fputs(",\n \"tuning\": ", out);
@@ -1035,7 +1074,8 @@ int compile_model(const struct compile_options *o)
     fputs("}}\n", out);
     check(fclose(out) == 0, "cannot write %s", o->report ? o->report : report_path);
     if (!agrees) remove(o->output);  // a binary that disagrees with its own C model is broken whatever its size
-    fprintf(stderr, "compile: %s%s, report %s\n", passed ? "" : agrees ? "GATE FAILED, binary kept: " : "binary removed: ",
+    fprintf(stderr, "compile: %s%s, report %s\n", !agrees ? "binary removed: "
+            : o->sample_verification ? "SAMPLED, binary kept: " : passed ? "" : "GATE FAILED, binary kept: ",
             agrees ? o->output : "it disagrees with the C model", o->report ? o->report : report_path);
 
     char *forward = path_sibling(schedule, "forward.h");  // lower's driver, one for every attempt
@@ -1071,5 +1111,5 @@ int compile_model(const struct compile_options *o)
     model_close(&m);
     free(keep);
     fprintf(stderr, "time: compile total %.2f s\n", seconds() - started);
-    return passed ? 0 : 2;
+    return (o->sample_verification ? agrees : passed) ? 0 : 2;
 }

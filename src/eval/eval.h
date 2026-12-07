@@ -83,8 +83,16 @@ struct gate {
 // The reference side is reusable for the same checkpoint, composition, reference code and held-out rows.
 void gate_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
                     const char (*checkpoint)[65], const char *directory);
+// First gate row per language. Reuses the full cache if available and only scores
+// the corresponding teacher batches on a miss. Returns 0 on a hit, else rows scored per language.
+size_t gate_sample_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
+                             const char (*checkpoint)[65], const char *directory);
 // side: GATE_PREFILL or GATE_DECODE. grouped requires a runtime with MODELC_SCORE_GROUP_ROWS.
 void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped);
+void gate_sample_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side);
+double gate_sample_gap(const struct gate *gate, int language, int side);
+// "gate_sample" as a JSON member. Limits are nats per token after any focus weighting.
+void gate_sample_json(FILE *out, const struct gate *gate, const double limits[LANGUAGES]);
 // NLL gap per token, binary (side) minus reference, and its paired standard error over the rows.
 double gate_gap(const struct gate *gate, int language, int side, double *error);
 // Mean KL per token (nat), binary (side) from the reference, and the share of tokens whose argmax agrees.

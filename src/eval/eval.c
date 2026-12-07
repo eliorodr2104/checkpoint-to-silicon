@@ -495,8 +495,8 @@ void native_quality(struct quality *native, const struct quality *quality, const
     remove(work);
 }
 
-void gate_reference(struct gate *g, const struct panels *p, const struct reference *reference,
-                    const char (*checkpoint)[65], const char *directory)
+static size_t gate_reference_mode(struct gate *g, const struct panels *p, const struct reference *reference,
+                                  const char (*checkpoint)[65], const char *directory, bool sample)
 {
     // The languages of the mask in order, packed at the front of the arrays (each language's rows contiguous), then
     // moved to their own slots from the last.
@@ -510,7 +510,7 @@ void gate_reference(struct gate *g, const struct panels *p, const struct referen
     char key[65], digest[65], stored[65], *cache = NULL;
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     if (directory && reference_key(reference, p, checkpoint, ids, (size_t)n * GATE_ROWS, producer, key)) {
-        if (!producer) mkdir(directory, 0755);
+        if (!producer && !sample) mkdir(directory, 0755);
         char name[sizeof("gate-.bin") + 64];
         snprintf(name, sizeof(name), "gate-%s.bin", key);
         cache = path_join(directory, name);
@@ -530,7 +530,7 @@ void gate_reference(struct gate *g, const struct panels *p, const struct referen
                 if (producer) fprintf(stderr, "compile: reused gate reference from producer %.64s\n", producer);
                 else fprintf(stderr, "compile: reused gate reference\n");
                 free(ids), free(cache);
-                return;
+                return 0;
             }
         } else if (fd >= 0) close(fd);
     }
@@ -538,6 +538,30 @@ void gate_reference(struct gate *g, const struct panels *p, const struct referen
     check(!producer, "reference cache: cannot identify the original gate rows");
     memset(g, 0, sizeof(*g));
     g->mask = p->mask;
+    if (sample) {
+        // Keep the full gate's first forward batch for each language. Select its first
+        // row after the forward so the teacher sees exactly the same GEMM shapes.
+        const size_t batch = reference_score_batch(reference, PANEL_LENGTH - 1);
+        check(batch && GATE_ROWS % batch == 0, "eval: the gate sample must begin on a teacher batch boundary");
+        const size_t rows = (size_t)n * batch, stride = (PANEL_LENGTH - 1) * REFERENCE_TOP;
+        for (int i = 1; i < n; ++i)
+            memmove(ids + (size_t)i * batch * PANEL_LENGTH, ids + (size_t)i * GATE_ROWS * PANEL_LENGTH,
+                    batch * PANEL_LENGTH * sizeof(*ids));
+        struct score *a = checked_malloc(rows * sizeof(*a));
+        uint32_t *top = checked_malloc(rows * stride * sizeof(*top));
+        float *logp = checked_malloc(rows * stride * sizeof(*logp));
+        reference_score_rows(reference, ids, rows, PANEL_LENGTH, a, top, logp);
+        for (int i = 0; i < n; ++i) {
+            const int lang = order[i];
+            const size_t at = (size_t)i * batch;
+            g->nll[lang][0][GATE_REFERENCE] = a[at].nll;
+            g->tokens[lang][0] = a[at].tokens;
+            memcpy(g->top[lang][0], top + at * stride, sizeof(g->top[lang][0]));
+            memcpy(g->logp[lang][0], logp + at * stride, sizeof(g->logp[lang][0]));
+        }
+        free(logp), free(top), free(a), free(ids), free(cache);
+        return batch;
+    }
     struct score *a = checked_malloc((size_t)n * GATE_ROWS * sizeof(*a));
     reference_score_rows(reference, ids, (size_t)n * GATE_ROWS, PANEL_LENGTH, a, g->top[0][0][0], g->logp[0][0][0]);  // contiguous
     for (int i = n - 1; i >= 0; --i) {
@@ -559,6 +583,19 @@ void gate_reference(struct gate *g, const struct panels *p, const struct referen
         if (fd >= 0) unlink(temp);
         free(temp), free(cache);
     }
+    return GATE_ROWS;
+}
+
+void gate_reference(struct gate *g, const struct panels *p, const struct reference *reference,
+                    const char (*checkpoint)[65], const char *directory)
+{
+    gate_reference_mode(g, p, reference, checkpoint, directory, false);
+}
+
+size_t gate_sample_reference(struct gate *g, const struct panels *p, const struct reference *reference,
+                             const char (*checkpoint)[65], const char *directory)
+{
+    return gate_reference_mode(g, p, reference, checkpoint, directory, true);
 }
 
 static size_t side_rows(const struct gate *g, int side)
@@ -655,6 +692,40 @@ void gate_native(struct gate *g, const struct panels *p, const char *binary, con
     if (side == GATE_DECODE) g->decode_rows = rows;
     remove(work), remove(top);
     free(top);
+}
+
+void gate_sample_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side)
+{
+    char *top = checked_malloc(strlen(work) + sizeof(".top"));
+    sprintf(top, "%s.top", work);
+    gate_batch(g, p, binary, work, top, side, 0, 1, score_groups_independent());
+    remove(work), remove(top);
+    free(top);
+}
+
+double gate_sample_gap(const struct gate *g, int lang, int side)
+{
+    return (g->nll[lang][0][side] - g->nll[lang][0][GATE_REFERENCE]) / g->tokens[lang][0];
+}
+
+void gate_sample_json(FILE *out, const struct gate *g, const double limits[LANGUAGES])
+{
+    fprintf(out, "\"gate_sample\": {\"row_index\": 0, \"input_tokens_per_row\": %d", PANEL_LENGTH);
+    for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
+        fprintf(out, ", \"%s\": {\"rows\": 1", side == GATE_PREFILL ? "prefill" : "decode");
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            if (!(g->mask >> lang & 1)) continue;
+            const double n = g->tokens[lang][0], gap = gate_sample_gap(g, lang, side);
+            fprintf(out, ", \"%s\": {\"nll_reference\": %.6f, \"nll\": %.6f, \"tokens\": %.0f, "
+                         "\"delta_perplexity_pct\": %.3f, \"limit_pct\": %.3f, \"within_limit\": %s, "
+                         "\"kl_nat\": %.6f, \"top1_agreement_pct\": %.3f}",
+                    language_names[lang], g->nll[lang][0][GATE_REFERENCE] / n, g->nll[lang][0][side] / n, n,
+                    100 * expm1(gap), 100 * expm1(limits[lang]), gap <= limits[lang] ? "true" : "false",
+                    g->kl[lang][0][side] / n, 100 * g->agree[lang][0][side] / n);
+        }
+        fputc('}', out);
+    }
+    fputc('}', out);
 }
 
 double gate_gap(const struct gate *g, int lang, int side, double *error)

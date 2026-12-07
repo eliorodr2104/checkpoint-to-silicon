@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../src/common/json.h"
 #include "../src/eval/eval.h"
 
 extern char **environ;
@@ -126,11 +127,23 @@ static void test_search_cache(const char *binary, char *directory, const char *p
     struct gate *g = calloc(1, sizeof(*g));
     p.gate[0] = calloc((size_t)GATE_ROWS * PANEL_LENGTH, sizeof(uint32_t));
     assert(g && p.gate[0]);
+    assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 1);
+    const double sample_nll = g->nll[0][0][GATE_REFERENCE];
+    char sample_top[65], sample_logp[65], full_top[65], full_logp[65];
+    sha256_bytes((const uint8_t *)g->top[0][0], sizeof(g->top[0][0]), sample_top);
+    sha256_bytes((const uint8_t *)g->logp[0][0], sizeof(g->logp[0][0]), sample_logp);
+    assert(g->tokens[0][0] == PANEL_LENGTH - 1 && g->tokens[0][1] == 0);
+    rewinddir(dir);
+    for (struct dirent *entry; (entry = readdir(dir));)
+        assert(strncmp(entry->d_name, "gate-", 5));
     gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
     const double original_nll = g->nll[0][0][0];
+    sha256_bytes((const uint8_t *)g->top[0][0], sizeof(g->top[0][0]), full_top);
+    sha256_bytes((const uint8_t *)g->logp[0][0], sizeof(g->logp[0][0]), full_logp);
+    assert(sample_nll == original_nll && !strcmp(sample_top, full_top) && !strcmp(sample_logp, full_logp));
     head[1] = 0;
     assert(!setenv("MODELC_REFERENCE_CACHE_FROM", pinned, 1));
-    gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
+    assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 0);
     assert(g->nll[0][0][0] == original_nll);
     assert(!unsetenv("MODELC_REFERENCE_CACHE_FROM"));
     rewinddir(dir);
@@ -140,6 +153,8 @@ static void test_search_cache(const char *binary, char *directory, const char *p
             f = fopen(path, "r+b");
             assert(f && !fseek(f, -1, SEEK_END) && fputc('!', f) != EOF && !fclose(f));
             check_cache_refusal(binary, directory, pinned, "gate", "pinned gate record missing or invalid");
+            assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 1);
+            assert(g->nll[0][0][GATE_REFERENCE] < original_nll);
             f = fopen(path, "rb");
             assert(f && !fseek(f, -1, SEEK_END) && fgetc(f) == '!' && !fclose(f));
             gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
@@ -281,11 +296,70 @@ static void test_gate_batches(const char *binary, const char *work, const char *
     gate_native(&grouped, &p, binary, work, GATE_DECODE, true);
     check_calls(calls, SERVED, DECODE_ROWS, 0, false, true);
     unsetenv("QWEN_SKIP");
+
+    // Sample the identical first held-out rows. A prefill/decode mismatch does not
+    // promote the sample to the full gate even with the legacy parity shortcut set.
+    setenv("MODELC_GATE_PARITY", "1", 1);
+    setenv("MODELC_TEST_MISMATCH", "400", 1);
+    const double later = grouped.nll[4][1][GATE_DECODE];
+    gate_sample_native(&grouped, &p, binary, work, GATE_PREFILL);
+    check_calls(calls, SERVED, 1, 0, true, false);
+    gate_sample_native(&grouped, &p, binary, work, GATE_DECODE);
+    check_calls(calls, SERVED, 1, 0, true, true);
+    assert(grouped.nll[4][0][GATE_PREFILL] == 400 && grouped.nll[4][0][GATE_DECODE] == 401);
+    assert(grouped.nll[4][1][GATE_DECODE] == later);
+    char *text = NULL;
+    size_t length;
+    FILE *sample_json = open_memstream(&text, &length);
+    assert(sample_json && fputc('{', sample_json) != EOF);
+    gate_sample_json(sample_json, &grouped, (const double[LANGUAGES]){.05, .05, .05, .05, .05});
+    assert(fputc('}', sample_json) != EOF && !fclose(sample_json));
+    const char *error = NULL;
+    struct json *record = json_parse(text, &error);
+    assert(record && !json_get(record, "gate"));
+    const struct json *sample = json_get(record, "gate_sample");
+    const struct json *prefill = json_get(sample, "prefill"), *decode = json_get(sample, "decode");
+    assert(json_number(prefill, "rows", 0) == 1 && json_number(decode, "rows", 0) == 1);
+    assert(json_bool(json_get(prefill, "en"), "within_limit", false));
+    assert(!json_bool(json_get(decode, "reasoning"), "within_limit", true));
+    assert(!json_get(json_get(decode, "reasoning"), "standard_error_nat"));
+    json_free(record), free(text);
+    unsetenv("MODELC_GATE_PARITY");
     assert(!strcmp(getenv("MODEL_SCORE_STEP"), "caller") && !strcmp(getenv("QWEN_SCORE_STEP"), "legacy"));
     assert(!strcmp(getenv("MODEL_SCORE_TOP"), "caller.top") && !strcmp(getenv("MODELC_SCORE_GROUP_ROWS"), "999"));
     unsetenv("MODEL_SCORE_TOP");
     unsetenv("QWEN_SCORE_STEP");
     unsetenv("MODELC_TEST_MISMATCH");
+}
+
+static void test_sample_teacher(const char *directory)
+{
+    struct model model;
+    model_open(&model, directory);
+    struct reference reference;
+    reference_map(&reference, &model);
+    assert(reference.inkling && reference_score_batch(&reference, PANEL_LENGTH - 1) == 8);
+    struct panels p = {.mask = MASK};
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(MASK >> lang & 1)) continue;
+        p.gate[lang] = checked_malloc((size_t)GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (size_t i = 0; i < (size_t)GATE_ROWS * PANEL_LENGTH; ++i)
+            p.gate[lang][i] = (uint32_t)(31 * i + lang * (i % 7 + 11)) % model.composition->readout;
+    }
+    struct gate *full = checked_malloc(sizeof(*full)), *sample = checked_malloc(sizeof(*sample));
+    gate_reference(full, &p, &reference, NULL, NULL);
+    assert(gate_sample_reference(sample, &p, &reference, NULL, NULL) == 8);
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(MASK >> lang & 1)) continue;
+        assert(full->nll[lang][0][GATE_REFERENCE] == sample->nll[lang][0][GATE_REFERENCE]);
+        assert(full->tokens[lang][0] == sample->tokens[lang][0] && sample->tokens[lang][1] == 0);
+        assert(!memcmp(full->top[lang][0], sample->top[lang][0], sizeof(sample->top[lang][0])));
+        assert(!memcmp(full->logp[lang][0], sample->logp[lang][0], sizeof(sample->logp[lang][0])));
+    }
+    free(sample), free(full);
+    panels_close(&p);
+    reference_close(&reference), model_close(&model);
+    puts("test_gate: the tiny Inkling sample teacher matches the full teacher byte for byte");
 }
 
 static void test_native_quality(const char *binary, const char *work, const char *calls)
@@ -313,6 +387,10 @@ static void test_native_quality(const char *binary, const char *work, const char
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
+    if (argc == 3 && !strcmp(argv[1], "sample-teacher")) {
+        test_sample_teacher(argv[2]);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "reference-cache")) {
         test_search_cache(argv[0], argv[2], argv[3]);
         return 0;

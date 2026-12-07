@@ -433,11 +433,17 @@ void reference_blocks(const struct model *m, const struct reference_layer *y, fl
     timers[TIME_BLOCK] += seconds() - start;
 }
 
+size_t reference_score_batch(const struct reference *r, size_t T)
+{
+    if (r->inkling) return 8;
+    return r->model->experts && T && T < SWEEP_TOKENS ? SWEEP_TOKENS / T : 1;
+}
+
 void reference_sweep(const struct reference *r, const struct stream *s, size_t rows, size_t T, uint64_t *counts,
                      const unsigned *group, uint8_t *trace)
 {
     const struct model *m = r->model;
-    const size_t K = m->experts_per_token, E = m->experts, batch = m->experts && T < SWEEP_TOKENS ? SWEEP_TOKENS / T : 1;
+    const size_t K = m->experts_per_token, E = m->experts, batch = reference_score_batch(r, T);
     float *x = checked_malloc(batch * T * m->width * sizeof(float));
     uint32_t *chosen = counts || trace ? checked_malloc(batch * T * K * sizeof(uint32_t)) : NULL;
     for (unsigned l = 0; l < m->layers; ++l) {
@@ -589,7 +595,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         struct inkling *k = r->inkling;
         if (r->packed) k->packed = r->packed, k->bits = r->bits, k->expert_bits = r->expert_bits;
         // Keep the forward GEMM shape at every budget. inkling_begin can spill its carry into scratch files.
-        const size_t W = r->model->width, T = count - 1, chunk = 8;
+        const size_t W = r->model->width, T = count - 1, chunk = reference_score_batch(r, T);
         const size_t head_bytes = (size_t)k->unpadded * W * sizeof(float);
         const bool tiled = memory_budget && k->unpadded > INKLING_HEAD_BLOCK;
         const bool progress = head_bytes >= (128u << 20) && rows > chunk;

@@ -30,12 +30,12 @@
 
 ## CMP-SAMPLE · Explicit exploratory and full gate modes
 
-**Priority** P1 · **Models** all built text models · **Area** validation · **Stage** planned · **Tiny** existing decode fallback verified · **Real** sampled procedure prepared · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P1 · **Models** all built text models · **Area** validation · **Stage** implemented · **Tiny** sampled compile verified · **Real** comparable sample run externally · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Let the compiler finish with a tuned binary plus an explicitly sampled report. Select rows before computing their teacher, cache matching rows for the full gate, and report real coverage and full-gate status separately. Compare the two modes on one binary.
 - **IT** Fai terminare il compilatore con binario ottimizzato e report esplicitamente a campione. Scegli le righe prima di calcolare il teacher, riusa quelle corrispondenti nel gate completo e riporta separatamente copertura e stato completo. Confronta le modalità sullo stesso binario.
 - **ES-VE** Permite que el compilador termine con un binario afinado y un informe que indique el muestreo. Selecciona las filas antes de calcular la referencia, reutiliza las que coincidan en el gate completo e informa por separado la cobertura y el estado de ese gate. Compara los dos modos con el mismo binario.
-- **Evidence** Existing decode sampling expands to full rows on mismatch. The exploratory procedure uses one row per panel per mode, or 2,555 predictions per side. The ordinary full gate uses 163,520 prefill and 40,880 decode predictions. [Gate implementation](../../src/eval/eval.c) · [Gate regression](../../tests/test_gate.c) · [Measurement protocol](../en/measurements/protocol.md)
+- **Evidence** With `compile --verification sample`, the teacher computes the first full-shape batch for each domain or reuses authenticated full-reference rows. The executable scores the first held-out row in each mode. The report records predictions, domain limits, native/C agreement and `passed_quality_gate: false`. Scores exceeding the sample limits are reported without changing the chosen widths. A tiny five-domain compile exercised this case. Full verification remains the default. Reuse into the full gate currently requires its complete teacher cache. [Gate regression](../../tests/test_gate.c) · [Real exploratory sample](../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
 
 <a id="cmp-reference"></a>
 
