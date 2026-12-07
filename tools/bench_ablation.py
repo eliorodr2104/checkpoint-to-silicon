@@ -39,8 +39,14 @@ VARIANT_SETTINGS = {
     "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CAPPED", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
     "MODEL_SME_FUSED", "MODEL_SME_INT16", "MODEL_SME_INT8_FROM", "MODEL_SME_LUTI", "MODEL_SME_TABLES",
     "MODEL_SME_TOKENS", "MODEL_SME_UNITS", "MODEL_SME_WIDE", "MODEL_SPIN_US", "MODEL_SPLIT_TOKENS",
-    "MODEL_UNIT_BYTES",
+    "MODEL_THREADS", "MODEL_UNIT_BYTES",
 }
+
+
+class ParityError(ValueError):
+    def __init__(self, message, receipt):
+        super().__init__(message)
+        self.receipt = receipt
 
 
 def digest_range(file, size):
@@ -142,7 +148,7 @@ def setting(text):
     return key, value
 
 
-def launch(command, request, environment, timeout):
+def launch(command, request, environment, timeout, *, observe=None):
     """Read output as it arrives, and clean up the child even on a timeout."""
     started = time.monotonic()
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -155,10 +161,16 @@ def launch(command, request, environment, timeout):
             assembly = bytearray()
             lines = []
             try:
+                sampled = 0.0
                 while streams.get_map():
-                    left = started + timeout - time.monotonic()
-                    if left <= 0 or not (ready := streams.select(left)):
+                    now = time.monotonic()
+                    left = started + timeout - now
+                    if left <= 0:
                         raise subprocess.TimeoutExpired(command, timeout)
+                    if observe and now - sampled >= 0.1:
+                        observe(child)
+                        sampled = now
+                    ready = streams.select(min(left, 0.1) if observe else left)
                     for key, event in ready:
                         pipe = key.fileobj
                         if event == selectors.EVENT_WRITE:
@@ -251,7 +263,10 @@ def measure(binary, args, settings, request, cap, continuation, core_bytes, chec
     before = host_conditions()
     if args.max_load is not None and before["load_average"][0] > args.max_load:
         raise ValueError("one-minute load exceeds --max-load before the request")
-    events, wall_ms = launch(command, request, environment, args.timeout)
+    if getattr(args, "observe", None) is None:
+        events, wall_ms = launch(command, request, environment, args.timeout)
+    else:
+        events, wall_ms = launch(command, request, environment, args.timeout, observe=args.observe)
     after = host_conditions()
     if args.max_load is not None and after["load_average"][0] > args.max_load:
         raise ValueError("one-minute load exceeds --max-load after the request")
@@ -404,6 +419,8 @@ def run_ablation(args, *, receipts=None, row=None):
         key, value = args.change
         if key not in VARIANT_SETTINGS or key not in common or common[key] == value:
             raise ValueError("--change must vary one explicit common control for a supported runtime feature")
+        if key == "MODEL_THREADS" and (not re.fullmatch(r"[1-9]\d*", value) or int(value) > 64):
+            raise ValueError("MODEL_THREADS must be between 1 and 64")
         candidate[key] = value
     binaries = {"A": args.baseline.resolve(), "B": (args.candidate or args.baseline).resolve()}
     if args.candidate is not None and args.change:
@@ -475,19 +492,26 @@ def run_ablation(args, *, receipts=None, row=None):
         return {"role": role, **run}
 
     proof = [trial(role, checksum=teacher) for role in "AB"]
+
+    def parity_error(message, samples=()):
+        return ParityError(message, {"schema": 1, "qualified": False, "mode": args.mode,
+                           "input_sha256": hashlib.sha256(request).hexdigest(), "prompt_tokens": args.prompt,
+                           "continuation_tokens": continuation, "artifacts": artifacts, "sidecar": experts,
+                           "controls": envs, "parity_checks": proof, "unqualified_samples": samples})
+
     expected = proof[0]["output"]
     if not plan_reports and proof[1]["output"] != expected:
-        raise ValueError("A and B failed native output parity on the fixed workload")
+        raise parity_error("A and B failed native output parity on the fixed workload")
     warmup = [trial(role) for role in "AB" * args.warmup]
     samples = [dict(trial(role), block=rep + 1, position=position)
                for rep in range(args.reps) for position, role in enumerate("ABBA", 1)]
     if teacher:
         proof.extend(trial(role, checksum=True) for role in "BA")
     elif any(row["output"] != expected for row in warmup + samples):
-        raise ValueError("greedy parity changed across repeated requests")
+        raise parity_error("greedy parity changed across repeated requests", samples)
     outputs = {row["role"]: row["output"] for row in proof[:2]}
     if any(row["output"] != outputs[row["role"]] for row in proof):
-        raise ValueError("teacher-forced logit checksum changed across parity checks")
+        raise parity_error("teacher-forced logit checksum changed across parity checks", samples)
     summary = {}
     for tag in binaries:
         rows = [r for r in samples if r["role"] == tag]

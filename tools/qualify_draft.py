@@ -51,7 +51,7 @@ def parse_turns(events, counts, limit, cap, draft):
     return turns
 
 
-def compare(args):
+def compare(args, *, observe=None):
     args.binary = args.binary.resolve()
     info = json.loads(subprocess.check_output([args.binary, "info"], timeout=args.timeout))
     if not info.get("dspark"):
@@ -77,7 +77,10 @@ def compare(args):
         if role == "B":
             settings["MODEL_MTP_DIR"] = str(args.checkpoint.resolve())
         before = host_conditions()
-        events, wall_ms = launch([args.binary, "serve"], request, settings, args.timeout)
+        if observe is None:
+            events, wall_ms = launch([args.binary, "serve"], request, settings, args.timeout)
+        else:
+            events, wall_ms = launch([args.binary, "serve"], request, settings, args.timeout, observe=observe)
         turns = parse_turns(events, list(map(len, prompts)), args.tokens, caps, role == "B")
         output = [t["ids"] for t in turns]
         if expected is None:
