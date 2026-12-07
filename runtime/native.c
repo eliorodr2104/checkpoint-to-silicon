@@ -568,6 +568,10 @@ static void kv_region(void *base, size_t unit, unsigned per, size_t units, unsig
 struct scratch { char *base; size_t bytes, used, released; bool charged; };
 static struct scratch *scratches[128];
 static _Atomic unsigned scratch_count;
+#if !defined(MODEL_RUN) && !defined(MODEL_EXPERTS)
+#define MODEL_DENSE_PAGE_SELECTION 1
+static struct scratch attention_page_scratch;  // optional, rebuildable from positional FP16 keys
+#endif
 
 static void *scratch_get(struct scratch *s, size_t bytes, size_t total)
 {
@@ -597,16 +601,18 @@ static void *scratch_workspace(struct scratch *s, size_t bytes, size_t total)
     return scratch_get(s, bytes, total);
 }
 
+static void scratch_release(struct scratch *s)
+{
+    const size_t b = page_bytes(s->used);
+    if (b) release_pages(s->base, b);
+    if (s->charged) memory_uncharge(b);
+    s->released = s->released > s->used ? s->released : s->used, s->used = 0;
+}
+
 // Between passes only (no task holds a scratch).
 static void scratch_release_all(void)
 {
-    for (unsigned i = 0; i < scratch_count; ++i) {
-        struct scratch *s = scratches[i];
-        const size_t b = page_bytes(s->used);
-        if (b) release_pages(s->base, b);
-        if (s->charged) memory_uncharge(b);
-        s->released = s->released > s->used ? s->released : s->used, s->used = 0;
-    }
+    for (unsigned i = 0; i < scratch_count; ++i) scratch_release(scratches[i]);
 }
 
 static unsigned rope_scale;  // 0: plain RoPE; k + 1: YaRN at model_yarn_scale[k] (rope_rotate)
@@ -1250,6 +1256,9 @@ struct phase {
     unsigned kv_format;
     struct partial *partials;
     unsigned position, chunks;
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    const uint8_t *attention_pages;  // optional [positional page][KV head] read mask for one token
+#endif
     // Attention options (tech/attention.c; zero for plain causal attention): a window of positions (window), the
     // state a ring of slots rows (row = position % slots), keys widened from position start (SME), per token and head a
     // sink logit (sinks: T x heads) and a relative bias r . proj[:, distance] for distances below extent (relative:
@@ -2861,6 +2870,10 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
 static void memory_fit(void)
 {
     if (!memory.bounded) return;
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    if (attention_page_scratch.used && memory.fixed + memory.scratch + memory.kv + memory.kv_warm > memory.total)
+        scratch_release(&attention_page_scratch);
+#endif
     memory_room();
 #ifdef MODEL_EXPERTS
     if (tier.prefix || tier.slots) expert_fit();
@@ -3899,10 +3912,23 @@ static void score_plan(struct compiled_model *model, unsigned *ids)
 // past the crossing, yarn1: dynamic YaRN), then the span's passes run under the variant. A variant is settings joined
 // by '+' ("kv5+yarn0"); "dense" is the prefix's own. Approximations: the prefix's hidden states are the dense ones
 // (formats then differ only from the span on; a YaRN variant of a prefix past the crossing also keeps the hidden states
-// the prefill computed). MODEL_SCORE_STEP=1 scores the span one token at a time, the decode path generation runs (the
+// the prefill computed). "selected" applies the opt-in FP16 page selector to the target span only.
+// MODEL_SCORE_STEP=1 scores the span one token at a time, the decode path generation runs (the
 // only one that reads KIVI's codes). Prints "ROW VARIANT NLL TOKENS HITS" per row and variant (hits == tokens: the greedy answer
 // is the target), then "SCORE VARIANT NLL/TOKEN TOKENS HITS" per variant.
-struct variant { char name[32]; unsigned format; bool yarn; double loss; unsigned tokens, hits; };
+struct variant { char name[32]; unsigned format; bool yarn, selected; double loss; unsigned tokens, hits; };
+
+static bool score_variant_selected(const char *name, bool stepwise)
+{
+    if (strcmp(name, "selected")) return false;
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    check(stepwise && attention_pages.enabled, "MODEL_SCORE_VARIANTS=selected: requires MODEL_SCORE_STEP and an active FP16 page policy");
+#else
+    (void)stepwise;
+    check(false, "MODEL_SCORE_VARIANTS=selected: requires the simple dense driver");
+#endif
+    return true;
+}
 
 // The FP16 positions [0, N) of base into the empty cache of v, stored as a pass stores them (kv_store).
 static void kv_convert(const struct compiled_model *base, const struct compiled_model *v, unsigned N)
@@ -3939,11 +3965,13 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
         struct variant *v = variants + count;
         *v = (struct variant){.format = KV_FP16, .yarn = yarn_on};
         snprintf(v->name, sizeof(v->name), "%.*s", (int)length, at);
-        for (char *setting = v->name; *setting;) {
+        v->selected = score_variant_selected(v->name, stepwise);
+        for (char *setting = v->name; !v->selected && *setting;) {
             const size_t n = strcspn(setting, "+");
             if (!strncmp(setting, "kv", 2) && n == 3 && setting[2] >= '0' && setting[2] <= '5') v->format = setting[2] - '0';
             else if (!strncmp(setting, "yarn", 4) && n == 5 && (setting[4] == '0' || setting[4] == '1')) v->yarn = setting[4] == '1';
-            else check(n == 5 && !strncmp(setting, "dense", 5), "MODEL_SCORE_VARIANTS: dense, kv0..kv5, yarn0|yarn1 joined by '+'");
+            else check(n == 5 && !strncmp(setting, "dense", 5),
+                       "MODEL_SCORE_VARIANTS: dense, kv0..kv5, yarn0|yarn1 joined by '+', or selected");
             setting += n + (setting[n] == '+');
         }
         check(MODEL_KV_FORMATS >> v->format & 1, "MODEL_SCORE_VARIANTS: a KV format this model's attention does not keep");
@@ -3953,6 +3981,9 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
         at += length + (at[length] == ',');
     }
     check(count, "MODEL_SCORE_VARIANTS: no variant");
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    attention_pages.enabled = false;  // the common prefix uses exact dense attention
+#endif
     const size_t block_bytes = sizeof(float) * BLOCK * MODEL_READOUT;
     float *block = temporary_workspace(block_bytes);
     struct compiled_workspace *work = temporary_workspace(sizeof(*work));
@@ -3996,6 +4027,10 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
 #endif
             const double loss_before = v->loss;
             const unsigned tokens_before = v->tokens, hits_before = v->hits;
+#ifdef MODEL_DENSE_PAGE_SELECTION
+            const size_t selected_before = attention_pages.applied;
+            attention_pages.enabled = v->selected;
+#endif
             for (unsigned i = prefix; i + 1 < total;) {
                 unsigned T = stepwise ? 1 : total - 1 - i < BLOCK ? total - 1 - i : BLOCK;
                 T = rope_pass(&run, i, T);
@@ -4011,6 +4046,14 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
             }
             printf("ROW %s %.12f %u %u\n", v->name, v->loss - loss_before, v->tokens - tokens_before, v->hits - hits_before);
             fflush(stdout);
+#ifdef MODEL_DENSE_PAGE_SELECTION
+            if (v->selected) {
+                fprintf(stderr, "score: page selection applied to %zu/%u target positions\n",
+                        attention_pages.applied - selected_before, target);
+                scratch_release(&attention_page_scratch);
+                attention_pages.enabled = false;
+            }
+#endif
             if (copy) {
                 check(!munmap(work->cache, cache_bytes(model->context, v->format)), "KV: could not release the score variant");
                 memory_uncharge(saved_kv);
@@ -4545,6 +4588,9 @@ int main(int argc, char **argv)
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_GENERATED_Q4=0 uses the generic Q4 kernel. Default 1 uses generated kernels where available.\n"
+             "MODEL_ATTN_TOP_PAGES=N: experimental FP16 dense selection on MODEL_ATTN_PAGE_LAYER (1-based, default last).\n"
+             "Only NEON/CPU one-token steps with MODEL_DRAFT=0. MODEL_ATTN_MIN_TOKENS (default 2048),\n"
+             "MODEL_ATTN_RECENT_PAGES (default 1), MODEL_ATTN_TOP_PAGES=all uses full attention. Serve requires MODEL_REUSE=0.\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
@@ -4659,6 +4705,9 @@ int main(int argc, char **argv)
                 model.format, MODEL_KV_FORMATS);
         model.format = KV_FP16;
     }
+    const char *reuse_for_selection = SETTING("REUSE");
+    const bool independent_requests = !serve || (reuse_for_selection && !strcmp(reuse_for_selection, "0"));
+    attention_pages_open(model.format, independent_requests && !attn_trace);
 #ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
     static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY",
                                                   "MODEL_EXPERT_FILE"};
@@ -4804,7 +4853,14 @@ int main(int argc, char **argv)
             unsigned step = 0;
             if (verify) check(scanf("%u", &step) == 1 && step && step <= DRAFT_MAX + 1, "serve: invalid verify step");
             else check(!strcmp(word, "generate") || !strcmp(word, "bench"), "serve: expected generate, bench or verify");
+#ifdef MODEL_DENSE_PAGE_SELECTION
+            const bool select_pages = attention_pages.enabled;
+            if (verify) attention_pages.enabled = false;
+#endif
             run_tokens(&model, ids, limit, verify || word[0] == 'b', step, &sampler);
+#ifdef MODEL_DENSE_PAGE_SELECTION
+            attention_pages.enabled = select_pages;
+#endif
             fflush(stdout);
         }
     } else if (logits) trace_logits(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid prefix length"));

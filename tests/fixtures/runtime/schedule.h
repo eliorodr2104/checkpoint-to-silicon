@@ -19,14 +19,17 @@
 #define MODEL_ATTENTION_SCALE 0.176776695f
 #define OPERAND_BYTES 0
 #define MODEL_KV_LAYERS 2
+#ifndef TEST_DENSE_ATTENTION_PAGES
 #define MODEL_RING_STATES 1
 #define MODEL_RING_SLOTS 272
 #define MODEL_CONV_FLOATS 1024
 #define MODEL_RELATIVE_MAX 16
 #define MODEL_DYNAMIC_MAX 8
 #define MODEL_RESTART_MARGIN 13
+#endif
 #define MODEL_ROTATION_BLOCK_WIDTH 128
 #define MODEL_PLAN 1
+#ifndef TEST_DENSE_ATTENTION_PAGES
 #define MODEL_EXPERTS 2
 #define MODEL_EXPERTS_PER_TOKEN 1
 #define MODEL_EXPERT_FILE_BYTES 32768
@@ -34,6 +37,7 @@
 #define MODEL_EXPERT_COLLECTIONS 1
 #define MODEL_EXPERT_ENTRIES 4
 #define MODEL_EXPERT_LOW_WIDTHS 1
+#endif
 #if defined(TEST_SME_OUTLIERS) || defined(TEST_EXPERT_IO)
 static const signed char rotation_width[MODEL_WIDTH] = {[0 ... MODEL_WIDTH - 1] = 1};
 static const signed char rotation_hidden[MODEL_HIDDEN] = {[0 ... MODEL_HIDDEN - 1] = 1};
@@ -45,4 +49,6 @@ static const unsigned model_stop_ids[] = {0};
 static const struct weight embedding, head;
 static const size_t output_norm = SIZE_MAX;
 static const struct ahead model_plan[MODEL_PLAN];
+#ifdef MODEL_EXPERTS
 static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS];
+#endif

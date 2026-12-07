@@ -199,6 +199,12 @@ static void attend_group(const struct phase *p, unsigned task)
 #endif
     unsigned row = p->slots ? begin % p->slots : begin;
     for (unsigned tile = begin; tile < end; tile += ATTENTION_TILE) {
+#ifdef MODEL_DENSE_PAGE_SELECTION
+        if (p->attention_pages && !p->attention_pages[(size_t)(tile / ATTENTION_TILE) * MODEL_KV_HEADS + group]) {
+            row += ATTENTION_TILE;  // selection is positional FP16 only
+            continue;
+        }
+#endif
         const unsigned n = end - tile < ATTENTION_TILE ? end - tile : ATTENTION_TILE;
         // KIVI: a tile of a group in codes scores in int8, each head's query times the group's channel scales.
         const bool codes = tile < closed;
@@ -675,6 +681,128 @@ struct attention_c {
     bool value_norm, gate, sink, dynamic;
 };
 
+#ifdef MODEL_DENSE_PAGE_SELECTION
+static struct {
+    bool enabled;
+    unsigned layer, top, recent, threshold;
+    const void *keys;
+    unsigned closed, end;
+    size_t applied;
+} attention_pages;
+
+struct attention_page_bound { kv_t lower[MODEL_HEAD_WIDTH], upper[MODEL_HEAD_WIDTH]; };
+struct attention_page_rank { double score; unsigned page; };
+#endif
+
+static void attention_pages_open(unsigned format, bool mode)
+{
+    const char *top = SETTING("ATTN_TOP_PAGES");
+    if (!top || !strcmp(top, "all")) return;
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *draft = SETTING("DRAFT");
+    if (mode && format == KV_FP16 && !MODEL_RING_STATES && prefill && !strcmp(prefill, "neon") &&
+        decode && !strcmp(decode, "cpu") && draft && !strcmp(draft, "0") && !SETTING("MTP_DIR")) {
+        const unsigned pages = (KV_POSITIONS + ATTENTION_TILE - 1) / ATTENTION_TILE;
+        attention_pages.top = setting("ATTN_TOP_PAGES", 0, pages);
+        const unsigned recent = setting("ATTN_RECENT_PAGES", 1, pages);
+        attention_pages.recent = recent ? recent : 1;
+        attention_pages.threshold = setting("ATTN_MIN_TOKENS", 2048, KV_POSITIONS);
+        const char *layer = SETTING("ATTN_PAGE_LAYER");
+        attention_pages.layer = layer ? number(layer, MODEL_LAYERS, "MODEL_ATTN_PAGE_LAYER: expected a 1-based layer") - 1
+                                     : MODEL_LAYERS - 1;
+        attention_pages.enabled = true;
+        return;
+    }
+#else
+    (void)format, (void)mode;
+#endif
+    fputs("MODEL_ATTN_TOP_PAGES: requires a positional dense FP16 decode, MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu "
+          "MODEL_DRAFT=0 (serve also MODEL_REUSE=0)\n", stderr);
+}
+
+#ifdef MODEL_DENSE_PAGE_SELECTION
+static void attention_page_close(struct attention_page_bound *out, const kv_t *keys)
+{
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8) {
+        float16x8_t lo = vld1q_f16(keys + j), hi = lo;
+        for (unsigned i = 1; i < ATTENTION_TILE; ++i) {
+            const float16x8_t key = vld1q_f16(keys + (size_t)i * MODEL_KV + j);
+            lo = vminq_f16(lo, key), hi = vmaxq_f16(hi, key);
+        }
+        vst1q_f16(out->lower + j, lo), vst1q_f16(out->upper + j, hi);
+    }
+}
+
+static int attention_rank_order(const void *left, const void *right)
+{
+    const struct attention_page_rank *a = left, *b = right;
+    if (a->score != b->score) return a->score > b->score ? -1 : 1;
+    return (a->page > b->page) - (a->page < b->page);
+}
+
+static const uint8_t *attention_page_mask(const struct attention_c *c, const struct compiled_model *model,
+                                          const struct kv_layer *kv, unsigned layer, unsigned T, unsigned position,
+                                          const float *query)
+{
+    if (!attention_pages.enabled || layer != attention_pages.layer || T != 1 || model->format != KV_FP16 ||
+        c->heads != MODEL_HEADS || c->kv_heads != MODEL_KV_HEADS || c->head_width != MODEL_HEAD_WIDTH ||
+        c->window || c->d_rel || c->taps || c->sink || rope_scale || position + 1 < attention_pages.threshold)
+        return NULL;
+
+    const unsigned visible = position / ATTENTION_TILE + 1;
+    const unsigned older = visible > attention_pages.recent ? visible - attention_pages.recent : 0;
+    if (older <= attention_pages.top) return NULL;
+
+    // Reserve room for one layer only. Grow the bounds as complete pages become eligible.
+    const size_t pages = ((size_t)KV_POSITIONS + ATTENTION_TILE - 1) / ATTENTION_TILE;
+    const size_t rank_bytes = attention_pages.top ? pages * sizeof(struct attention_page_rank) : 0;
+    const size_t masks = pages * MODEL_KV_HEADS;
+    const size_t offset = rank_bytes + ((masks + sizeof(kv_t) - 1) & ~(sizeof(kv_t) - 1));
+    const size_t per = attention_pages.top ? sizeof(struct attention_page_bound) * MODEL_KV_HEADS : 0;
+    const size_t bytes = offset + older * per;
+    const size_t used = attention_page_scratch.used;
+    const size_t additional = bytes > used ? page_bytes(bytes) - page_bytes(used) : 0;
+    if (memory.bounded && additional > memory_room()) return NULL;
+    if (!used || kv->keys != attention_pages.keys || position < attention_pages.end) attention_pages.closed = 0;
+    attention_pages.keys = kv->keys;
+    attention_pages.end = position + 1;
+    char *arena = scratch_workspace(&attention_page_scratch, bytes, offset + pages * per);
+    struct attention_page_rank *rank = (void *)arena;
+    uint8_t *mask = (void *)(arena + rank_bytes);
+    memset(mask, 0, (size_t)older * MODEL_KV_HEADS);
+    memset(mask + (size_t)older * MODEL_KV_HEADS, 1, (size_t)(visible - older) * MODEL_KV_HEADS);
+    if (!attention_pages.top) {
+        ++attention_pages.applied;
+        return mask;
+    }
+    struct attention_page_bound *bounds = (void *)(arena + offset);
+    for (unsigned page = attention_pages.closed; page < older; ++page)
+        for (unsigned g = 0; g < MODEL_KV_HEADS; ++g)
+            attention_page_close(bounds + (size_t)page * MODEL_KV_HEADS + g,
+                                 (const kv_t *)kv->keys + (size_t)page * ATTENTION_TILE * MODEL_KV + g * MODEL_HEAD_WIDTH);
+    attention_pages.closed = older;
+    for (unsigned g = 0; g < MODEL_KV_HEADS; ++g) {
+        for (unsigned page = 0; page < older; ++page) {
+            const struct attention_page_bound *b = bounds + (size_t)page * MODEL_KV_HEADS + g;
+            double best = -INFINITY;
+            for (unsigned h = 0; h < GROUP_HEADS; ++h) {
+                const float *q = query + (size_t)(g * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
+                double bound = 0;
+                for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j)
+                    bound += (double)q[j] * (q[j] < 0 ? b->lower[j] : b->upper[j]);
+                if (!isfinite(bound)) return NULL;
+                if (bound > best) best = bound;
+            }
+            rank[page] = (struct attention_page_rank){best, page};
+        }
+        qsort(rank, older, sizeof(*rank), attention_rank_order);
+        for (unsigned i = 0; i < attention_pages.top; ++i) mask[(size_t)rank[i].page * MODEL_KV_HEADS + g] = 1;
+    }
+    ++attention_pages.applied;
+    return mask;
+}
+#endif
+
 static struct { bool active; unsigned layer, written; } attention_trace;
 
 static void attention_trace_vector(const float *row, unsigned count)
@@ -761,6 +889,9 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         struct phase *attention = next_phase();
         *attention = (struct phase){.task = attend_group, .first = {tasks}, .kv = kv, .kv_format = model->format,
                                     .query = query[0], .partials = partials, .position = position, .chunks = chunks};
+#ifdef MODEL_DENSE_PAGE_SELECTION
+        if (attention_pages.enabled) attention->attention_pages = attention_page_mask(c, model, &kv, layer, T, position, query[0]);
+#endif
         if (T == 1 && position < attend_main) run_here(attention);
         else {
             upcoming = pool_after(plan, T);
