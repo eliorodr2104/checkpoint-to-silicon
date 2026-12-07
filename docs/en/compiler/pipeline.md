@@ -10,6 +10,8 @@ This checkpoint declares `model_type=qwen2`, 24 stored layers, width 896, and 14
 
 `main` calls `compile_model`, which calls `model_open`. The loader maps the safetensors data read-only, then `compose` matches the `qwen2` recipe. Its tensor-name pattern binds the query matrix to `SLOT_Q` of the `attn` operation. The resulting composition contains typed operations and an ordered list of layer applications. A plain Qwen block runs the sequence norm, attention, residual write, norm, feed-forward, residual write. In Inkling, the list can visit a stored layer again with the same weights and different attention or convolution state. [CLI](../../../src/main.c) · [Compiler](../../../src/compile.c#L592) · [Loader](../../../src/frontend/model.c#L250) · [Composition](../../../src/frontend/compose.c#L318)
 
+The importer resolves the checkpoint recipe before opening the tensors. The configuration object is parsed once and reused to bind the graph. The recipe declares the expected storage layout and the rule for normalizing top-k expert weights. Both the reference and the emitted operations inherit that rule. A new checkpoint family still needs an explicit recipe for semantics that its tensor shapes cannot identify.
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.

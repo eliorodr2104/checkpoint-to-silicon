@@ -6,6 +6,7 @@
 
 #include "../common/json.h"
 #include "nvfp4.h"
+#include "recipes.h"
 #include "safetensors.h"
 
 static const char *const ROLE_NAMES[ROLE_COUNT] = {
@@ -120,27 +121,18 @@ static void read_stop_ids(struct model *m, const struct json *config)
     if (!m->stop_count && m->roles_absent) stop_ids_from(m, json_get(config, "text_config"));
 }
 
-static void read_config(struct model *m)
+static void read_config(struct model *m, const struct recipe *recipe, const struct json *config, const char *path)
 {
-    char *path = path_join(m->directory, "config.json");
-    char *text = read_text(path, NULL);
-    const char *error = NULL;
-    struct json *config = json_parse(text, &error);
-    check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
-
-    if (json_get(config, "text_config") && !json_get(config, "hidden_size")) {  // dimensions nested (nvfp4.c); no roles
-        m->model_type = checked_strdup(json_string(config, "model_type", ""));
+    const char *type = recipe->model_type;
+    m->model_type = checked_strdup(type);
+    const bool nested = json_get(config, "text_config") && !json_get(config, "hidden_size");
+    check(nested == (recipe->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1),
+          "%s: configuration dimensions disagree with the declared checkpoint layout", path);
+    if (nested) {
         text_config(m, config);
         read_stop_ids(m, config);
-        json_free(config), free(text), free(path);
         return;
     }
-    static const char *const SUPPORTED[] = {"llama", "mistral", "qwen2", "qwen3", "qwen2_moe", "qwen3_moe", "mixtral"};
-    const char *type = json_string(config, "model_type", "");
-    bool supported = false;
-    for (size_t i = 0; i < sizeof(SUPPORTED) / sizeof(*SUPPORTED); ++i) supported |= !strcmp(type, SUPPORTED[i]);
-    check(supported, "%s: unsupported model_type \"%s\"", path, type);
-    m->model_type = checked_strdup(type);
     const struct json *architectures = json_get(config, "architectures");
     m->architecture = checked_strdup(architectures && architectures->type == JSON_ARRAY && architectures->count
                                      && architectures->items[0].type == JSON_STRING ? architectures->items[0].string : type);
@@ -181,11 +173,7 @@ static void read_config(struct model *m)
     m->experts_per_token = config_count(config, "num_experts_per_tok", 0);
     m->expert_hidden = config_count(config, "moe_intermediate_size", m->hidden);
     m->shared_expert_hidden = config_count(config, "shared_expert_intermediate_size", 0);
-    m->norm_topk_prob = !strcmp(type, "mixtral") || json_bool(config, "norm_topk_prob", false);  // transformers defaults
     read_stop_ids(m, config);
-    json_free(config);
-    free(text);
-    free(path);
 }
 
 // Expected shape of a role, as rows x columns (columns 0: a vector of rows entries).
@@ -252,12 +240,21 @@ void model_open(struct model *model, const char *directory)
 {
     memset(model, 0, sizeof(*model));
     model->directory = checked_strdup(directory);
-    read_config(model);
+    char *path = path_join(directory, "config.json");
+    char *text = read_text(path, NULL);
+    const char *error = NULL;
+    struct json *config = json_parse(text, &error);
+    check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
+    const struct recipe *recipe = recipe_for_type(json_string(config, "model_type", ""));
+    read_config(model, recipe, config, path);
     read_checkpoint(model);
     model->tagged = checked_malloc(model->tensor_count * sizeof(*model->tagged));
     for (size_t i = 0; i < model->tensor_count; ++i) model->tagged[i] = tag(model->tensors + i);
     if (!model->roles_absent) validate(model);  // a nested config has no role tags: its composition is the check
-    model->composition = compose(model);
+    model->composition = compose(model, recipe, config, path);
+    json_free(config);
+    free(text);
+    free(path);
 }
 
 void model_drop_pages(const struct model *model)

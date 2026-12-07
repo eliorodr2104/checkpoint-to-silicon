@@ -96,7 +96,6 @@ void text_config(struct model *m, const struct json *config)
     m->experts_per_token = count(text, "num_experts_per_tok");
     m->expert_hidden = m->hidden = count(text, "intermediate_size");
     m->norm_eps = (float)json_number(text, "rms_norm_eps", 1e-6);
-    m->norm_topk_prob = true;
     check(!json_number(text, "n_shared_experts", 0), "config.json: shared experts (not in this frontend)");
 }
 

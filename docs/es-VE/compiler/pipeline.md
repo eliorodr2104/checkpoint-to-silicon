@@ -12,6 +12,8 @@ El embedding y la proyección de salida comparten pesos. Puedes inspeccionar est
 
 `main` llama a `compile_model`, que entrega el checkpoint a `model_open`. El lector mapea los safetensors en modo de solo lectura y `compose` encuentra la receta `qwen2`. El patrón de nombres asocia la matriz con `SLOT_Q` de la operación `attn`. La composición resultante contiene las operaciones con sus tipos y las aplicaciones de capas en orden. Un bloque Qwen ejecuta normalización, atención, escritura residual, normalización, feed-forward y otra escritura. En Inkling, la lista puede volver a la misma capa con los mismos pesos y un estado distinto para atención o convolución. [CLI](../../../src/main.c) · [Compilador](../../../src/compile.c#L592) · [Lector](../../../src/frontend/model.c#L250) · [Composición](../../../src/frontend/compose.c#L318)
 
+El importador identifica la receta del checkpoint antes de abrir los tensores. Lee la configuración una sola vez y reutiliza ese objeto para construir el grafo. La receta declara la disposición de los pesos y la regla de normalización de los pesos top-k del enrutador. Tanto la referencia como los operadores generados usan esa misma regla. Una familia nueva todavía necesita una receta para los aspectos que no se pueden deducir de la forma de los tensores.
+
 ## 2. Ajustar los datos antes de generar código
 
 El compilador tokeniza los corpus locales y mide el checkpoint original en filas reservadas para la validación. Otras filas guían la búsqueda y las de calibración muestran las activaciones que entran a cada proyección. Para Qwen denso, la sensibilidad estima el efecto de elegir entre 3 y 6 bits por matriz. `allocate_widths` usa esas estimaciones para repartir el presupuesto de espacio.

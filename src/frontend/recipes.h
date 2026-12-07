@@ -1,5 +1,5 @@
 // The shape of a recipe (src/frontend/recipes.c): what config.json and the tensor names cannot say about a family.
-// compose() (compose.c) reads it; nothing else does.
+// Model import and composition share one recipe and the same parsed checkpoint configuration.
 #pragma once
 
 #include <stdint.h>
@@ -62,3 +62,8 @@ struct recipe {
 extern const char rope_banded[];
 extern const struct recipe recipes[];
 extern const unsigned recipe_count;
+
+struct json;
+const struct recipe *recipe_for_type(const char *type);
+// The recipe of model->model_type applied to its config.json and tensors; fails naming the first tensor no op binds.
+struct composition *compose(struct model *model, const struct recipe *recipe, const struct json *config, const char *path);

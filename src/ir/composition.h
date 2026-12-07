@@ -130,8 +130,6 @@ struct composition {
     size_t tensors_bound, tensors_ignored;
 };
 
-// The recipe of model->model_type applied to its config.json and tensors; fails naming the first tensor no op binds.
-struct composition *compose(const struct model *model);
 void composition_free(struct composition *composition);
 // The first `layers` stored layers only (a cut of a model, MODELC_LAYERS): their applications and matrices, the
 // model-level ones kept. Not inside or after a loop.

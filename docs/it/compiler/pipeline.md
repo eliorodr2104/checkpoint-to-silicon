@@ -10,6 +10,8 @@ Il checkpoint dichiara `model_type=qwen2`, 24 layer, larghezza 896 e 14 teste di
 
 `main` chiama `compile_model`, che passa il checkpoint a `model_open`. Il loader mappa i safetensors in sola lettura. `compose` trova la ricetta `qwen2` e associa il nome della matrice alla posizione `SLOT_Q` dell’operazione `attn`. Il risultato contiene operazioni tipizzate e la lista ordinata delle applicazioni. Un blocco Qwen esegue normalizzazione, attenzione, scrittura sul residuo, normalizzazione, feed-forward e un’altra scrittura. In Inkling la lista può tornare allo stesso layer, con gli stessi pesi e uno stato distinto per attenzione o convoluzione. [CLI](../../../src/main.c) · [Compilatore](../../../src/compile.c#L592) · [Loader](../../../src/frontend/model.c#L250) · [Composizione](../../../src/frontend/compose.c#L318)
 
+L’importatore sceglie la ricetta del checkpoint prima di aprire i tensori. Legge il file di configurazione una sola volta e usa lo stesso oggetto per costruire il grafo. La ricetta dichiara il layout dei pesi e la regola di normalizzazione dei pesi top-k del router. Il riferimento e gli operatori generati ereditano la stessa regola. Una nuova famiglia richiede ancora una ricetta per gli aspetti semantici che le forme dei tensori non permettono di ricostruire.
+
 ## 2. Adattare i dati prima di generare codice
 
 Il compilatore tokenizza i corpora locali e misura il checkpoint originale su righe riservate al gate. Altre righe guidano la ricerca. Quelle di calibrazione espongono le attivazioni che entrano nelle proiezioni. Per Qwen denso, la sensibilità stima l’effetto di larghezze da 3 a 6 bit. `allocate_widths` usa le stime per distribuire un budget di spazio.

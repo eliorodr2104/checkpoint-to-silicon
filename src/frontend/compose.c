@@ -241,7 +241,7 @@ static bool match(const char *pattern, const char *name, int *numbers, int *foun
     return !*name;
 }
 
-static const struct recipe *recipe_of(const char *type)
+const struct recipe *recipe_for_type(const char *type)
 {
     for (unsigned i = 0; i < recipe_count; ++i)
         if (!strcmp(recipes[i].model_type, type)) return recipes + i;
@@ -315,22 +315,18 @@ static void bind(struct binding *b, const struct tensor *t, const struct recipe_
     *b = (struct binding){t, NULL, row0, p->stride, t->dtype == DTYPE_U8 ? SRC_NVFP4 : t->dtype == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_PLAIN};
 }
 
-struct composition *compose(const struct model *m)
+struct composition *compose(struct model *m, const struct recipe *r, const struct json *config, const char *path)
 {
     struct composition *c = calloc(1, sizeof(*c));
     check(c, "out of memory");
-    const struct recipe *r = recipe_of(m->model_type);
     c->model_type = r->model_type;
     c->checkpoint_layout = r->checkpoint_layout;
-    char *path = path_join(m->directory, "config.json"), *text = read_text(path, NULL);
-    const char *error = NULL;
-    struct json *config = json_parse(text, &error);
-    check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
     const struct json *root = r->root ? json_get(config, r->root) : config;
     check(root && root->type == JSON_OBJECT, "%s: no %s", path, r->root);
     double v[F_FIELDS] = {0};
     bool given[F_FIELDS] = {false};
     read_fields(r, root, v, given);
+    m->norm_topk_prob = v[F_RENORMALIZE] != 0;
     c->layers = count_of(v, F_LAYERS), c->width = count_of(v, F_WIDTH), c->vocab = count_of(v, F_VOCAB);
     c->readout = count_of(v, F_READOUT), c->context = count_of(v, F_CONTEXT), c->tied = v[F_TIED] != 0;
     c->logit_cap = (float)v[F_LOGIT_CAP];
@@ -502,7 +498,6 @@ struct composition *compose(const struct model *m)
         struct matrix_entry *e = c->matrices + c->matrix_count - 1;
         *e = (struct matrix_entry){"embedding", -1, op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)};
     }
-    json_free(config), free(text), free(path);
     return c;
 }
 
