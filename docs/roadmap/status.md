@@ -29,11 +29,10 @@
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 
-## Planned · In programma · Previsto (7)
+## Planned · In programma · Previsto (6)
 
 - [CTX-OPTIONS](models.md#ctx-options) · P3 · Gated context options
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
-- [CTX-SELECT](models.md#ctx-select) · P3 · Page summaries and selected attention
 - [MODEL-COMPARE](models.md#model-compare) · P0 · Idle-machine energy and quality comparison
 - [MODEL-OPTIONS](models.md#model-options) · P3 · Optional MoE and Qwen4 runtime features
 - [RUN-GPU-KERNELS](runtime.md#run-gpu-kernels) · P2 · Metal epilogue, tiles and attention
@@ -43,7 +42,7 @@
 
 —
 
-## Experiments · Esperimenti · Experimentos (12)
+## Experiments · Esperimenti · Experimentos (13)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc) · P1 · Allocate expert widths against the worst calibration domain
@@ -53,6 +52,7 @@
 - [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline) · P2 · Make graph rewrites explicit and test their legality
 - [CMP-REFERENCE](compiler.md#cmp-reference) · P1 · Reuse weights during cold teacher forward
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
+- [CTX-SELECT](models.md#ctx-select) · P3 · Page summaries and selected attention
 - [INK-REFIT](inkling.md#ink-refit) · P1 · Router refit experiment
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions

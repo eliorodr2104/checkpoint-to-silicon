@@ -17,12 +17,12 @@
 
 ## CTX-SELECT · Page summaries and selected attention
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** page selection · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-BASE](#ctx-base)
+**Priority** P3 · **Models** long-context dense and MoE · **Area** page selection · **Stage** experimental · **Tiny** synthetic attention parity and counterexample · **Real** pending · **Depends on** [CTX-BASE](#ctx-base)
 
 - **EN** Build page summaries and score/select pages in RAM. Require exact output below the selection threshold or with unlimited K. Tune K, recent window and dense layers on the long panels, then time 30B at 32k.
 - **IT** Costruisci riepiloghi per pagina e seleziona l’attenzione in RAM. Richiedi output esatto sotto la soglia o con K illimitato. Regola K, finestra recente e layer densi sui pannelli lunghi, poi misura il 30B a 32k.
 - **ES-VE** Construye resúmenes por página y selecciona la atención en RAM. Exige una salida exacta por debajo del umbral o con K ilimitado. Ajusta K, ventana reciente y capas densas con paneles largos y mide el 30B a 32k.
-- **Evidence** Planned int8 min/max summaries close with each page. Choose layers to keep dense by measured attention mass captured by the top-K pages. The current kernel and panel generator are the validation baseline. [Attention kernel](../../runtime/tech/attention.c) · [Long panels](../../tools/long_panels.py)
+- **Evidence** The FP16 [page-selection replay](../../tools/context_select.py) estimates attention from int8 page summaries and compares it with a separate dense oracle. It handles grouped query heads, causal and sliding bounds, sink mass and rewind. In a three-query fixture it read 170 group rows against 362 for dense and retained at least 99.55% of token attention mass. A constructed counterexample retained under 1%. These describe attention outputs in the replay. A native quality gate on long prompts is still required. [Reproducible cases](../../tests/test_context_select.py)
 
 <a id="ctx-trace"></a>
 
