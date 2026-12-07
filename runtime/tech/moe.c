@@ -368,6 +368,25 @@ static bool expert_gpu(const struct moe_c *c, struct weight gate, const unsigned
 // then the chosen experts in id
 // order, read as the slots allow (issue_experts). Experts with TUNE_SME_TOKENS or more tokens run one by one on SME
 // (gate/up and down as a dense FFN's phases); the others gather into groups of up to BLOCK rows (group_flush).
+#ifdef MODEL_TEST_REFIT_TRACE
+static void trace_refit_routes(unsigned layer, unsigned T, const float *x, const struct route *routes, unsigned K)
+{
+    static bool opened;
+    static FILE *out;
+    if (!opened) {
+        const char *path = getenv("MODELC_TEST_REFIT_TRACE_FILE");
+        opened = true;
+        if (path) check((out = fopen(path, "wb")) != NULL, "cannot write refit fixture trace");
+    }
+    if (!out) return;
+    const uint32_t header[] = {layer, T};
+    check(fwrite(header, sizeof(header), 1, out) == 1 && fwrite(x, sizeof(float) * MODEL_WIDTH, T, out) == T,
+          "cannot write refit fixture inputs");
+    for (unsigned t = 0; t < T; ++t)
+        check(fwrite(routes[t].expert, sizeof(unsigned), K, out) == K, "cannot write refit fixture choices");
+}
+#endif
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
@@ -394,6 +413,9 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         *p = (struct phase){.task = route_task, .first = {T}};
         run_pool(p);
     }
+#ifdef MODEL_TEST_REFIT_TRACE
+    trace_refit_routes(layer, T, x[0], routes, c->top_k);
+#endif
     observe_successor(c, w, layer, T, routes);
     unsigned K = c->top_k;
     if (T == 1 && tier.skip > 0) {  // drop cold low-weight experts; the first (largest weight) always stays

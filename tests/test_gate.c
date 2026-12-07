@@ -136,6 +136,40 @@ static void test_search_only_panels(void)
     free(train), free(test), free(tokenizer);
 }
 
+static void test_workload_cohorts(void)
+{
+    const uint32_t ids[] = {4, 0x11223344, 9, 1, 7, 9};
+    uint8_t language[] = {0, 3};
+    const struct rows calibration = {ids, 2, 3};
+    struct panels p = {.mask = (1u << 0) | (1u << 3)};
+    for (unsigned l = 0; l < LANGUAGES; ++l) {
+        if (!(p.mask >> l & 1)) continue;
+        p.gate[l] = checked_malloc((size_t)GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (unsigned i = 0; i < GATE_ROWS * PANEL_LENGTH; ++i) p.gate[l][i] = l * 65536 + i;
+    }
+
+    struct workload_cohorts initial, changed;
+    workload_cohort_hash(&p, calibration, language, &initial);
+    // Independent SHA-256 over the versioned LE64 shape, LE32 IDs and the calibration labels.
+    assert(!strcmp(initial.calibration, "b07ed76ad2cf9f01aa916ed83ef705a7f09e37cd3236462b72f236c69f44cf34"));
+    assert(!strcmp(initial.gate, "55dfc1a0ccf68d7111128b2d2312d445fecee93bc3c61916f12fc2777fe9dc61"));
+    workload_cohort_hash(&p, (struct rows){ids, 3, 2}, NULL, &changed);
+    assert(strcmp(initial.calibration, changed.calibration) && !strcmp(initial.gate, changed.gate));
+    language[0] = 3, language[1] = 0;
+    workload_cohort_hash(&p, calibration, language, &changed);
+    assert(strcmp(initial.calibration, changed.calibration) && !strcmp(initial.gate, changed.gate));
+    language[0] = 0, language[1] = 3;
+    p.gate[0][0] = 1, p.gate[0][1] = 0;
+    workload_cohort_hash(&p, calibration, language, &changed);
+    assert(!strcmp(initial.calibration, changed.calibration) && strcmp(initial.gate, changed.gate));
+    uint32_t *gate = p.gate[3];
+    p.gate[3] = NULL;
+    workload_cohort_hash(&p, calibration, language, &changed);
+    assert(!strcmp(initial.calibration, changed.calibration) && !changed.gate[0]);
+    p.gate[3] = gate;
+    panels_close(&p);
+}
+
 static void synthetic_gate(struct model *m, struct panels *p, float *embedding)
 {
     m->experts = 1;  // 16 rows per teacher batch, with no weight layers needed for the fixture
@@ -533,6 +567,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
     if (argc == 2 && !strcmp(argv[1], "search-cohort")) {
         test_search_cohort();
+        test_workload_cohorts();
         test_search_only_panels();
         puts("test_gate: search cohort fingerprints match the ordered IDs and effective readout mask");
         return 0;
@@ -559,6 +594,7 @@ int main(int argc, char **argv)
     unsetenv("MODELC_REFERENCE_CACHE_FROM");
     test_search_cache(argv[0], NULL, NULL);
     test_search_cohort();
+    test_workload_cohorts();
     test_search_only_panels();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;

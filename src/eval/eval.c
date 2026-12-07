@@ -1,6 +1,7 @@
 #include "eval.h"
 #include "bench.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
@@ -159,6 +160,59 @@ void search_cohort_hash(const struct panels *p, uint32_t readout, struct search_
     for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !p->keep || p->keep[i];
     sha256_bytes(mask, sizeof(header) + (size_t)readout, cohort->readout_mask);
     free(mask);
+}
+
+static void workload_start(CC_SHA256_CTX *sha, unsigned kind, size_t rows, size_t length, unsigned domains)
+{
+    uint64_t shape[] = {WORKLOAD_COHORT_VERSION, kind, rows, length, domains};
+    for (size_t i = 0; i < sizeof(shape) / sizeof(*shape); ++i) shape[i] = OSSwapHostToLittleInt64(shape[i]);
+    CC_SHA256_Init(sha);
+    CC_SHA256_Update(sha, shape, sizeof(shape));
+}
+
+static void workload_ids(CC_SHA256_CTX *sha, const uint32_t *ids, size_t count)
+{
+    uint32_t words[1024];
+    const size_t chunk = sizeof(words) / sizeof(*words);
+    while (count) {
+        const size_t n = count < chunk ? count : chunk;
+        for (size_t i = 0; i < n; ++i) words[i] = OSSwapHostToLittleInt32(ids[i]);
+        CC_SHA256_Update(sha, words, (CC_LONG)(n * sizeof(*words)));
+        ids += n, count -= n;
+    }
+}
+
+static void workload_digest(CC_SHA256_CTX *sha, char hex[65])
+{
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, sha);
+    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+}
+
+void workload_cohort_hash(const struct panels *p, struct rows calibration, const uint8_t *language, struct workload_cohorts *cohorts)
+{
+    CC_SHA256_CTX sha;
+    check(!calibration.count || calibration.length <= SIZE_MAX / calibration.count, "calibration row geometry overflows");
+    // LE64 version, kind, rows, tokens per row and label flag/domain mask. LE32 IDs and then any calibration labels.
+    workload_start(&sha, 1, calibration.count, calibration.length, language != NULL);
+    workload_ids(&sha, calibration.ids, calibration.count * calibration.length);
+    if (language)
+        for (size_t at = 0; at < calibration.count;) {
+            const size_t n = calibration.count - at < (1u << 28) ? calibration.count - at : 1u << 28;
+            CC_SHA256_Update(&sha, language + at, (CC_LONG)n);
+            at += n;
+        }
+    workload_digest(&sha, cohorts->calibration);
+
+    cohorts->gate[0] = '\0';
+    if (!p->mask) return;
+    workload_start(&sha, 2, GATE_ROWS, PANEL_LENGTH, p->mask);
+    for (unsigned l = 0; l < LANGUAGES; ++l)
+        if (p->mask >> l & 1) {
+            if (!p->gate[l]) return;
+            workload_ids(&sha, p->gate[l], GATE_ROWS * PANEL_LENGTH);
+        }
+    workload_digest(&sha, cohorts->gate);
 }
 
 static size_t search_top_count(size_t rows) { return rows * (PANEL_LENGTH - 1) * REFERENCE_TOP; }

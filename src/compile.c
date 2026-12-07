@@ -546,6 +546,13 @@ static void gate_teacher_json(FILE *out, struct gate_teacher teacher)
             teacher.source, teacher.rows_scored_per_language);
 }
 
+static unsigned fitted_router_count(const struct quantized_model *q)
+{
+    unsigned fitted = 0;
+    for (unsigned l = 0; q->routers && l < q->values.model->layers; ++l) fitted += q->routers[l] != NULL;
+    return fitted;
+}
+
 int gate_binary(const struct compile_options *o, const char *binary)
 {
     struct model m;
@@ -707,6 +714,7 @@ int compile_model(const struct compile_options *o)
         double bytes, predicted, gap[LANGUAGES];
         unsigned *widths;
         struct quality quality;
+        unsigned fitted_routers;
         bool lowered, gated;
     } attempts[QUALITY_ATTEMPTS + 1 + GATE_RETRIES];
     int count = 0;
@@ -732,6 +740,7 @@ int compile_model(const struct compile_options *o)
         for (size_t i = 0; i < q.count; ++i) a->bytes += q.packed_bytes[i];
         for (int lang = 0; lang < LANGUAGES; ++lang) a->gap[lang] = quality_gap(&quality, lang);
         a->widths = memcpy(checked_malloc(widths_count(&m) * sizeof(unsigned)), widths, widths_count(&m) * sizeof(unsigned));
+        a->fitted_routers = fitted_router_count(&q);
         a->quality = quality, a->lowered = a->gated = false;
         const double gap = worst_gap(a->gap, weight);
         if (from_quality)
@@ -820,6 +829,7 @@ int compile_model(const struct compile_options *o)
                 if (folds) apply_folds(&r, folds);
                 stage = seconds();
                 quantize_model(&r, calibration, c->widths, &q, &word, moe_options(experts, &m, c->widths));
+                c->fitted_routers = fitted_router_count(&q);
                 stage_time("retry quantize", &stage);
                 c->quality = attempts[0].quality;  // the reference side
                 quality_score(&c->quality, &panels, NULL, &q.values);
@@ -1052,6 +1062,19 @@ int compile_model(const struct compile_options *o)
             if (folds[2 * l + ffn]) fprintf(out, "%s\"%u.%s\"", first ? "" : ", ", l, ffn ? "ffn" : "attention"), first = 0;
     fputs("],\n ", out);
     widths_json(out, &m, attempts[chosen].widths, o->bits && !s.moe ? NULL : &s);
+    struct workload_cohorts inputs;
+    workload_cohort_hash(&panels, calibration, experts ? moe.language : NULL, &inputs);
+    const bool gate_inputs = inputs.gate[0] != '\0';
+    fprintf(out, ",\n \"workload_cohorts\": {\"version\": %d, \"calibration_ids_sha256\": \"%s\","
+                 " \"calibration_rows\": %zu, \"calibration_tokens_per_row\": %zu, \"gate_ids_sha256\": %s%s%s,"
+                 " \"gate_rows_per_domain\": %d, \"gate_tokens_per_row\": %d}",
+            WORKLOAD_COHORT_VERSION, inputs.calibration, calibration.count, calibration.length,
+            gate_inputs ? "\"" : "", gate_inputs ? inputs.gate : "null", gate_inputs ? "\"" : "",
+            gate_inputs ? GATE_ROWS : 0, gate_inputs ? PANEL_LENGTH : 0);
+    if (experts)
+        fprintf(out, ",\n \"router_refit\": {\"enabled\": %s, \"fitted_layers\": %u, \"calibration_weighting\": %u,"
+                     " \"calibration_prior_tokens\": %.17g}", moe.refit ? "true" : "false", attempts[chosen].fitted_routers,
+                moe.options.weighting, moe.options.prior);
     fprintf(out, ",\n \"search_cohort\": {\"version\": %d, \"ids_sha256\": \"%s\", \"readout_mask_sha256\": \"%s\"},\n ",
             SEARCH_COHORT_VERSION, cohort.ids, cohort.readout_mask);
     quality_json(out, &quality);

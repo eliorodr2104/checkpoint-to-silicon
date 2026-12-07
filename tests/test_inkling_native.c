@@ -6,6 +6,8 @@
 // plane) to 0.002 on its median row, where a misplaced tap, window or pass would cost tenths. The decode path (one token at a
 // time) must give the prefill's NLL bit for bit, greedy tokens must not depend on drafts, and expert budgets that force
 // reads (1 byte, half the file) must give the resident run's scores and tokens bit for bit. Usage: test_inkling_native DIR
+// MODELC_TEST_REFIT=1 MODELC_TEST_REFIT_TRACE=1: diagnose the fitted router on the same tiny rows without relaxing gates.
+// The trace compares actual native choices with C choices on native inputs and on the C forward's own inputs.
 // With BITS.json and OUT (a real checkpoint): calibrated on the corpora, the reference and the C model scored
 // on ROWS rows of 128 predicted tokens per language (English test, Italian train, 1,000 tokens apart), then lowered into OUT (schedule.h, weights.bin and its expert file) with the rows in OUT/rows for the binary's
 // `score`, which runs after `c2si link`: this process holds the codes file, as large as the build, until it exits.
@@ -219,6 +221,84 @@ static void check_refit(const struct quantized_model *q, const char *weights)
     printf("test_inkling_native: %u refitted routers changed; all fitted BF16 routers present in C model and payload\n", changed);
 }
 
+static void capture_refit_input(void *context, int slot, const float *x, size_t T, size_t W)
+{
+    if (slot != TAP_MLP) return;
+    float **out = context;
+    assert(*out && T == LENGTH - 1);
+    memcpy(*out, x, T * W * sizeof(float));
+    *out = NULL;
+}
+
+static float *refit_c_inputs(const struct inkling *k, const uint32_t *ids)
+{
+    const size_t A = inkling_applications(k), span = (LENGTH - 1) * (size_t)k->model->width;
+    check(k->model->width <= 256 && A <= 32, "refit input tracing is for the tiny fixture");
+    float *inputs = checked_malloc(TESTS * A * span * sizeof(float));
+    for (unsigned row = 0; row < TESTS; ++row) {
+        struct inkling_state state;
+        inkling_begin(k, &state, ids + row * LENGTH, 1, LENGTH - 1);
+        for (size_t a = 0; a < A; ++a) {
+            const struct application *visit = k->model->composition->run + a;
+            struct inkling_layer layer;
+            inkling_layer_open(k, visit->layer, &layer);
+            float *out = inputs + (row * A + a) * span;
+            const struct inkling_taps taps = {capture_refit_input, NULL, &out};
+            inkling_apply(k, &state, visit, &layer, &taps);
+            assert(!out);
+            inkling_layer_close(&layer);
+            model_drop_pages(k->model);
+        }
+        inkling_state_free(k, &state);
+    }
+    return inputs;
+}
+
+static void refit_compare_routes(const struct inkling *k, const char *path, const float *c_inputs)
+{
+    const size_t W = k->model->width, E = k->model->experts, K = k->model->experts_per_token;
+    const size_t A = inkling_applications(k), T = LENGTH - 1, span = T * W;
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    float *x = checked_malloc(span * sizeof(float)), *logits = checked_malloc(T * E * sizeof(float));
+    float *weight = checked_malloc(T * K * sizeof(float));
+    uint32_t *native = checked_malloc(T * K * sizeof(uint32_t)), *same = checked_malloc(T * K * sizeof(uint32_t));
+    uint32_t *original = checked_malloc(T * K * sizeof(uint32_t));
+    for (unsigned row = 0; row < TESTS; ++row) {
+        size_t changed = 0, same_input = 0, input_choice = 0, first = SIZE_MAX;
+        bool first_same = false, first_input = false;
+        for (size_t a = 0; a < A; ++a) {
+            uint32_t h[2];
+            assert(fread(h, sizeof(h), 1, f) == 1 && h[0] == inkling_layer_of(k, (unsigned)a) && h[1] == T);
+            assert(fread(x, sizeof(float), span, f) == span && fread(native, sizeof(uint32_t), T * K, f) == T * K);
+            struct inkling_layer layer;
+            inkling_layer_open(k, h[0], &layer);
+            tech_linear(c_inputs + (row * A + a) * span, T, &layer.router, NULL, logits);
+            moe_route_sigmoid(logits, T, E, K, layer.router_bias, k->route_scale, NULL, original, weight);
+            tech_linear(x, T, &layer.router, NULL, logits);
+            moe_route_sigmoid(logits, T, E, K, layer.router_bias, k->route_scale, NULL, same, weight);
+            inkling_layer_close(&layer);
+            for (size_t t = 0; t < T; ++t) {
+                const size_t at = t * K, bytes = K * sizeof(uint32_t);
+                const bool route_changed = memcmp(native + at, original + at, bytes) != 0;
+                const bool score_changed = memcmp(native + at, same + at, bytes) != 0;
+                const bool input_changed = memcmp(same + at, original + at, bytes) != 0;
+                changed += route_changed, same_input += score_changed, input_choice += input_changed;
+                if (route_changed && t * A + a < first)
+                    first = t * A + a, first_same = score_changed, first_input = input_changed;
+            }
+        }
+        printf("refit trace row %u: routes changed %zu/%zu, changed on identical input %zu, changed by upstream inputs %zu",
+               row, changed, T * A, same_input, input_choice);
+        if (first < SIZE_MAX)
+            printf(", first token %zu application %zu (identical-input math %s, upstream inputs %s)",
+                   first / A, first % A, first_same ? "changed choice" : "same choice", first_input ? "changed choice" : "same choice");
+        putchar('\n');
+    }
+    assert(fgetc(f) == EOF && !ferror(f) && !fclose(f));
+    free(x), free(logits), free(weight), free(native), free(same), free(original);
+}
+
 static int real(const char *directory, const char *bits, const char *out)
 {
     enum { ROWS = 4, ROW = 129 };
@@ -291,6 +371,7 @@ int main(int argc, char **argv)
     synthetic(ids, TESTS * LENGTH, 2, vocab);
     const struct rows calibration = {calibration_ids, CALIBRATION, LENGTH};
     const bool refit = getenv("MODELC_TEST_REFIT") != NULL;
+    const bool diagnose_refit = refit && getenv("MODELC_TEST_REFIT_TRACE") != NULL;
     struct expert_options options = {.focus = -1};
     float *targets = NULL;
     if (refit) {
@@ -305,6 +386,7 @@ int main(int argc, char **argv)
     free(targets);
     double c_rows[TESTS];  // before lower, which frees the expert codes it copies (whole pages: none on this checkpoint)
     for (int row = 0; row < TESTS; ++row) c_rows[row] = inkling_score(q.values.inkling, ids + row * LENGTH, LENGTH).nll;
+    float *refit_inputs = diagnose_refit ? refit_c_inputs(q.values.inkling, ids) : NULL;
     char dir[] = "build/inkling.XXXXXX";
     assert(mkdtemp(dir));
     char *schedule = path_join(dir, "schedule.h"), *weights = path_join(dir, "weights.bin"), *binary = path_join(dir, "bin");
@@ -316,6 +398,7 @@ int main(int argc, char **argv)
     emit_binary(schedule, weights, binary, "native");
     FILE *f = fopen(schedule, "a");
     fputs("#define RESIDUAL_INPUTS 63\n", f);
+    if (diagnose_refit) fputs("#define MODEL_TEST_REFIT_TRACE 1\n", f);
     fclose(f);
     emit_binary(schedule, weights, precise, "native");
 
@@ -342,7 +425,15 @@ int main(int argc, char **argv)
     }
     check_score_groups(binary, work, dir);
     check_score_chunks(binary, dir, vocab);
+    char *trace = diagnose_refit ? path_join(dir, "refit-route-trace") : NULL;
+    if (trace) assert(!setenv("MODELC_TEST_REFIT_TRACE_FILE", trace, 1));
     score(precise, work, "neon", NULL, exact);
+    if (trace) {
+        assert(!unsetenv("MODELC_TEST_REFIT_TRACE_FILE"));
+        refit_compare_routes(q.values.inkling, trace, refit_inputs);
+        assert(!unlink(trace));
+        free(trace), free(refit_inputs);
+    }
     score(binary, work, "neon", "1", decode);
     for (int row = 0; row < TESTS; ++row) {
         const double c = c_rows[row];
@@ -357,6 +448,7 @@ int main(int argc, char **argv)
     const double predicted = TESTS * (LENGTH - 1);
     printf("test_inkling_native: C model %.6f nat/token, native %+.6f; with residual planes median row %.6f\n",
            c_model / predicted, gap / predicted, median);
+    if (diagnose_refit) fflush(stdout);
     assert(fabs(gap / predicted) <= 0.025 && median <= 0.002 && !memcmp(decode, native, sizeof(native)));
 
     // A prompt that repeats itself (row 0 three times): prompt lookup drafts, some accepted, others rewound.

@@ -45,6 +45,13 @@ struct search_cohort { char ids[65], readout_mask[65]; };
 // Identify the ordered C search inputs and the effective mask over the logit rows, each with a separate digest.
 void search_cohort_hash(const struct panels *panels, uint32_t readout, struct search_cohort *cohort);
 
+enum { WORKLOAD_COHORT_VERSION = 1 };
+struct workload_cohorts { char calibration[65], gate[65]; };
+// Identify ordered calibration rows (and optional domain labels) and gate rows per served domain. A search-only panel
+// has no gate digest.
+void workload_cohort_hash(const struct panels *panels, struct rows calibration, const uint8_t *language,
+                          struct workload_cohorts *cohorts);
+
 // Whether tokens [first, first + length) of a language's split (count tokens long) come within margin tokens of a gate
 // row: calibration that reads a gate split must skip them.
 bool gate_near(int language, const char *split, size_t count, size_t first, size_t length, size_t margin);
