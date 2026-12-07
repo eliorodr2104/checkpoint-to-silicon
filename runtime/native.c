@@ -602,9 +602,15 @@ static unsigned rope_scale;  // 0: plain RoPE; k + 1: YaRN at model_yarn_scale[k
 #define YARN_FROM UINT_MAX
 #endif
 static void rope_rotate(const struct compiled_model *model, unsigned positions, unsigned scale);
+#ifdef MODEL_EXPERTS
+static void forget_expert_forecasts(void);
+#endif
 // Positions from keep on are dead (a rewound or new context): their pages leave the footprint.
 static void kv_rewind(const struct compiled_model *model, unsigned keep)
 {
+#ifdef MODEL_EXPERTS
+    forget_expert_forecasts();  // do not learn across requests or from rolled-back draft tokens
+#endif
     if (keep >= kv_valid) return;
     scratch_release_all();
     if (rope_scale && keep <= YARN_FROM) rope_rotate(model, keep, 0);  // the kept keys back to plain RoPE
@@ -4250,6 +4256,11 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                (unsigned long long)d[i].hits, (unsigned long long)d[i].slot_hits, (unsigned long long)d[i].misses,
                (unsigned long long)d[i].rounds, (unsigned long long)d[i].bytes, (unsigned long long)d[i].prefetches,
                (unsigned long long)d[i].prefetch_hits, (unsigned long long)d[i].skipped, d[i].read_ms, d[i].wait_ms);
+    if (forecast.rows) {
+        printf(",\"history_expert_predictions\":%llu,\"history_expert_matches\":%llu",
+               forecast.predictions, forecast.matches);
+        forecast.predictions = forecast.matches = 0;
+    }
     memset(&expert_stats, 0, sizeof(expert_stats));
 #endif
     puts("}");
@@ -4381,7 +4392,7 @@ int main(int argc, char **argv)
         model.format = KV_FP16;
     }
 #ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
-    static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH",
+    static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY",
                                                   "MODEL_EXPERT_FILE"};
     for (size_t i = 0; i < sizeof(EXPERT_SETTINGS) / sizeof(*EXPERT_SETTINGS); ++i)
         if (getenv(EXPERT_SETTINGS[i])) fprintf(stderr, "%s: this model has no experts; ignored\n", EXPERT_SETTINGS[i]);

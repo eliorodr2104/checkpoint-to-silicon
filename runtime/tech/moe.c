@@ -254,13 +254,75 @@ static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
     group.count = group.rows = 0;
 }
 
+// One observed successor per application. The same stored layer can have different successors on different visits.
+struct route_forecast {
+    unsigned source, count, experts[MOE_K];
+};
+static struct {
+    struct route_forecast *rows, *pending;
+    const struct moe_w *target;
+    const struct expert_collection *collection;
+    unsigned layer, source, requested;
+    uint64_t predictions, matches;
+} forecast;
+
+static void forget_expert_forecasts(void)
+{
+    forecast.pending = NULL;
+    if (forecast.rows) memset(forecast.rows, 0, MODEL_PLAN * sizeof(*forecast.rows));
+}
+
+static void observe_successor(const struct moe_c *c, const struct moe_w *weights, unsigned layer,
+                              unsigned T, const struct route *actual)
+{
+    struct route_forecast *row = forecast.pending;
+    if (!row) return;
+    forecast.pending = NULL;
+    if (T != 1 || weights != forecast.target || layer != forecast.layer || c->experts != forecast.collection) return;
+    forecast.predictions += forecast.requested;
+    for (unsigned i = 0; i < forecast.requested; ++i)
+        for (unsigned k = 0; k < c->top_k; ++k)
+            if (row->experts[i] == actual->expert[k]) { ++forecast.matches; break; }
+    row->source = forecast.source;
+    row->count = c->top_k;
+    memcpy(row->experts, actual->expert, row->count * sizeof(*row->experts));
+}
+
 // Next-application prefetch (decode): the next MoE application's router (next: its weights, NULL when there is
 // none; next_layer: its stored layer, which a loop takes back to its start) on this layer's FFN input predicts its
 // experts; the service reads the cold ones of the first MODEL_PREFETCH of them into free slots now, behind this layer's
 // own reads, so that they overlap this layer's experts and the next attention.
-static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsigned next_layer, const float *x)
+static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsigned next_layer, const float *x,
+                          unsigned plan, unsigned first_expert)
 {
     if (!tier.prefetch || !tier.count || !next) return;
+    static int history = -1;
+    if (history < 0) history = setting("PREFETCH_HISTORY", 0, 1);
+    if (history && tier.skip == 0) {
+        if (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) return;
+        if (!forecast.rows) {
+            const size_t bytes = MODEL_PLAN * sizeof(*forecast.rows);
+            if (!memory.bounded || page_bytes(bytes) <= memory_room()) {
+                forecast.rows = calloc(MODEL_PLAN, sizeof(*forecast.rows));
+                if (forecast.rows) memory_charge(page_bytes(bytes));
+            }
+        }
+        if (forecast.rows) {
+            struct route_forecast *row = forecast.rows + plan;
+            forecast.pending = row;
+            forecast.target = next;
+            forecast.collection = c->experts;
+            forecast.layer = next_layer;
+            forecast.source = first_expert;
+            forecast.requested = 0;
+            if (row->count && row->source == first_expert) {
+                unsigned n = tier.prefetch < row->count ? tier.prefetch : row->count;
+                forecast.requested = n;
+                prefetch_experts(c->experts, next_layer, row->experts, n);
+                return;
+            }
+        }
+    }
     struct route r;
     route_token(c, next, next_layer, x, true, &r);
     prefetch_experts(c->experts, next_layer, r.expert, tier.prefetch < c->top_k ? tier.prefetch : c->top_k);
@@ -328,6 +390,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         *p = (struct phase){.task = route_task, .first = {T}};
         run_pool(p);
     }
+    observe_successor(c, w, layer, T, routes);
     unsigned K = c->top_k;
     if (T == 1 && tier.skip > 0) {  // drop cold low-weight experts; the first (largest weight) always stays
         struct route *r = routes;
@@ -370,7 +433,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (i == loaded) {
             group_flush(plan, out, false);  // the next batch may take its slots
             loaded += issue_experts(experts, layer, used + i, count - i, where + i, pending + i);
-            if (T == 1 && !i) prefetch_next(c, next, next_layer, x[0]);
+            if (T == 1 && !i) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0]);
         }
 #if SME_PREFILL
         const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
