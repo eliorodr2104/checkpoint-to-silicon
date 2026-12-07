@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Compiled binaries against Ollama on the same text, alternating engines round by round.
+"""Compare native binaries and Ollama on raw prompts from the same corpus.
 
-Each round takes a new excerpt of WikiText-2 test (so Ollama cannot reuse its prompt cache): the native
-binaries get its token IDs (`bench PROMPT`, decode over the following tokens; with `:serve`, as requests to one
-persistent `serve` process, loaded like Ollama's model), Ollama gets the same text
-as a raw prompt and generates --decode tokens greedily. Engines run in a fixed order inside a round; the
-order rotates between rounds. Prints best and median tok/s, and the load average seen during the rounds.
+With Ollama, both engines generate greedily. Native-only runs default to
+teacher-forced continuation. Only rounds where every engine reports the
+requested work enter the speed summary. JSON keeps the warm-up and rejected
+rounds, as well as native and Ollama's different timing boundaries.
 
-Use `bench_compare.py ablate --help` for a native-only fixed-payload ABBA comparison.
+Use bench_compare.py ablate --help for the native-only fixed-payload ABBA mode.
 """
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -20,109 +21,319 @@ import time
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+if __package__ in ('', None):
+    sys.path.insert(0, str(ROOT))
+
+from tools.model_spec import hashes, read_text_spec
 
 
-def ollama(host, payload):
-    with urlopen(Request(host + '/api/generate', data=json.dumps(payload).encode()), timeout=600) as response:
-        return json.load(response)
+def ollama(host, payload=None, *, endpoint='/api/generate'):
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = Request(host.rstrip('/') + endpoint, data=body, headers={'Content-Type': 'application/json'})
+    with urlopen(request, timeout=600) as response:
+        reply = json.load(response)
+    if not isinstance(reply, dict):
+        raise ValueError(f'Ollama {endpoint} did not return a JSON object')
+    return reply
 
 
-def main():
-    if sys.argv[1:2] == ["ablate"]:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from bench_ablation import main as ablate
-        return ablate(sys.argv[2:])
+def ollama_artifact(host, tag):
+    names = {tag} if ':' in tag.rsplit('/', 1)[-1] else {tag, tag + ':latest'}
+    try:
+        models = ollama(host, endpoint='/api/tags').get('models') or ()
+    except (OSError, ValueError, AttributeError):
+        models = []
+    for model in (m for m in models if isinstance(m, dict)):
+        name = model.get('name') or model.get('model')
+        if name in names:
+            return {'tag': name, 'digest': model.get('digest'), 'bytes': model.get('size'),
+                    'quantization': (model.get('details') or {}).get('quantization_level')}
+    return {'tag': tag, 'digest': None, 'bytes': None, 'quantization': None}
+
+
+def native_response(lines):
+    tokens = []
+    for line in lines:
+        if line.startswith('TOKEN '):
+            tokens.append(int(line[6:]))
+        elif line.startswith('METRICS '):
+            metrics = json.loads(line[8:])
+            if not isinstance(metrics, dict):
+                raise ValueError('native METRICS must contain an object')
+            return tokens, metrics
+    raise ValueError('native decoder ended without a METRICS line')
+
+
+def sha_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def phase_ms(metrics, key, scale=1):
+    value = metrics.get(key)
+    return value / scale if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+def native_sample(tokens, metrics, mode, decode, stop_ids, tokenizer):
+    greedy = mode == 'greedy'
+    stop = None
+    if greedy:
+        stop = 'eos' if tokens and tokens[-1] in stop_ids else 'length' if len(tokens) == decode else 'unknown'
+    return {'prefill_tokens': metrics.get('prompt_tokens'), 'reused_tokens': metrics.get('reused_tokens', 0),
+            'output_tokens': len(tokens) if greedy else None, 'decode_tokens': max(0, len(tokens) - 1) if greedy else decode,
+            'decode_steps': metrics.get('decode_steps'), 'accepted_drafts': metrics.get('accepted_drafts'),
+            'stop': stop, 'output_text_sha256': sha_text(tokenizer.decode(tokens)) if greedy else None,
+            'prefill_ms': phase_ms(metrics, 'prefill_ms'), 'decode_ms': phase_ms(metrics, 'decode_ms'),
+            'memory': {key: metrics[key] for key in ('peak_rss_bytes', 'footprint_bytes', 'memory_bytes', 'memory_budget_bytes',
+                                                    'kv_capacity_bytes', 'expert_prefix_bytes') if key in metrics}}
+
+
+def external_sample(metrics):
+    output = metrics.get('response')
+    return {'prefill_tokens': metrics.get('prompt_eval_count'), 'output_tokens': metrics.get('eval_count'),
+            'decode_tokens': metrics.get('eval_count'), 'stop': metrics.get('done_reason'),
+            'done': metrics.get('done'), 'model': metrics.get('model'),
+            'output_text_sha256': sha_text(output) if isinstance(output, str) else None,
+            'reasoning_sha256': sha_text(metrics['thinking']) if isinstance(metrics.get('thinking'), str) else None,
+            'prefill_ms': phase_ms(metrics, 'prompt_eval_duration', 1e6), 'decode_ms': phase_ms(metrics, 'eval_duration', 1e6),
+            'load_ms': phase_ms(metrics, 'load_duration', 1e6), 'memory': {}}
+
+
+def rejection_reasons(sample, kind, mode, prompt, decode):
+    reasons = []
+    if type(sample['prefill_tokens']) is not int or sample['prefill_tokens'] != prompt:
+        reasons.append(f"prompt count {sample['prefill_tokens']} differs from {prompt} requested")
+    if kind == 'native':
+        if sample['reused_tokens']:
+            reasons.append(f"native reused {sample['reused_tokens']} prompt tokens")
+        steps = sample['decode_steps']
+        if type(steps) is not int or (mode == 'teacher-forced' and not 0 < steps <= decode):
+            reasons.append('native decode pass count is missing or out of range')
+        if mode == 'greedy' and steps != sample['decode_tokens']:
+            reasons.append('native decode pass count differs from emitted tokens after the first')
+        if mode == 'greedy' and sample['accepted_drafts']:
+            reasons.append('native accepted drafts despite the fixed greedy configuration')
+    elif sample['done'] is not True:
+        reasons.append('Ollama did not confirm completion')
+    if mode == 'greedy':
+        if type(sample['output_tokens']) is not int or sample['output_tokens'] != decode:
+            reasons.append(f"output count {sample['output_tokens']} differs from {decode} requested")
+        if sample['stop'] != 'length':
+            reasons.append(f"generation ended by {sample['stop'] or 'an unknown reason'} instead of the token limit")
+    if not sample['prefill_ms'] or (sample['decode_tokens'] and not sample['decode_ms']):
+        reasons.append('missing or zero elapsed time for measured work')
+    return reasons
+
+
+def binary_spec(text):
+    label, _, rest = text.partition('=')
+    path, *settings = rest.split(':')
+    resident = 'serve' in settings
+    env = {}
+    for setting in (s for s in settings if s != 'serve'):
+        key, sep, value = setting.partition('=')
+        if not sep or not key or not value or key in env:
+            raise ValueError(f'{label}: expected unique NAME=VALUE settings')
+        env[key] = value
+    if not label or not path:
+        raise ValueError('expected LABEL=PATH[:ENV=VALUE][:serve]')
+    return label, path, env, resident
+
+
+def native_request(path, env, server, window, prompt, decode, mode):
+    command, count = ('generate', decode) if mode == 'greedy' else ('bench', prompt)
+    request = f'{len(window)} ' + ' '.join(map(str, window)) + '\n'
+    if server:
+        server.stdin.write(f'{command} {count}\n' + request)
+        server.stdin.flush()
+        return native_response(server.stdout)
+    out = subprocess.run([path, command, str(count)], input=request, capture_output=True, text=True, check=True, env=env)
+    return native_response(out.stdout.splitlines())
+
+
+def rate(values):
+    numeric = [value for value in values if value is not None]
+    return f'{max(numeric):7.1f} / {statistics.median(numeric):7.1f}' if numeric else 'unavailable'
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['ablate']:
+        from tools.bench_ablation import main as ablate
+        return ablate(argv[1:])
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--binary', action='append', default=[], metavar='LABEL=PATH[:ENV=VALUE][:serve]',
-                   help='native binary to measure; may repeat')
+    p.add_argument('--binary', action='append', default=[], metavar='LABEL=PATH[:ENV=VALUE][:serve]')
     default_model = ROOT / 'data/models/qwen2.5-0.5b-instruct'
     p.add_argument('--model', type=Path, default=default_model, help='checkpoint providing the native tokenizer')
-    p.add_argument('--ollama-model', help='corresponding Ollama model (required for a custom checkpoint)')
+    p.add_argument('--corpus', type=Path, default=ROOT / 'data/corpora/wiki-test.txt')
+    p.add_argument('--ollama-model', help='local Ollama tag for the intended baseline (required for a custom checkpoint)')
     p.add_argument('--ollama', nargs='*', default=['cpu', 'gpu'], choices=['cpu', 'gpu'])
-    p.add_argument('--ollama-threads', type=int, help='num_thread for Ollama on CPU (default: its own choice)')
+    p.add_argument('--ollama-threads', type=int, help='num_thread for Ollama on CPU')
     p.add_argument('--host', default='http://127.0.0.1:11434')
+    p.add_argument('--mode', choices=['teacher-forced', 'greedy'], help='greedy with Ollama; native-only defaults to teacher-forced')
     p.add_argument('--prompt', type=int, default=128)
-    p.add_argument('--decode', type=int, default=128)
+    p.add_argument('--decode', type=int, default=128, help='continuation tokens or maximum generated tokens (including the first)')
+    p.add_argument('--context', type=int, help='request context cap (Ollama default: 2048)')
     p.add_argument('--rounds', type=int, default=5)
     p.add_argument('--out', type=Path)
-    args = p.parse_args()
-    if not args.ollama_model:
-        if args.ollama and args.model.resolve() != default_model.resolve():
-            p.error('set --ollama-model to the matching checkpoint, or --ollama alone for a native-only run')
-        args.ollama_model = 'qwen2.5:0.5b-instruct-q4_K_M'
+    args = p.parse_args(argv)
+    mode = args.mode or ('greedy' if args.ollama else 'teacher-forced')
+    if args.ollama and mode != 'greedy':
+        p.error('Ollama requests require greedy mode. Pass --ollama alone for native-only teacher-forced runs.')
+    if not args.binary and not args.ollama:
+        p.error('select a native binary or an Ollama engine')
+    if min(args.prompt, args.decode, args.rounds) < 1:
+        p.error('prompt, decode and rounds must be positive')
+    if args.ollama_threads is not None and args.ollama_threads < 1:
+        p.error('Ollama thread count must be positive')
+    if args.ollama and not args.ollama_model and args.model.resolve() != default_model.resolve():
+        p.error('set --ollama-model to the matching checkpoint, or --ollama alone for a native-only run')
+    tag = args.ollama_model or 'qwen2.5:0.5b-instruct-q4_K_M'
+    total = args.prompt + args.decode
+    context = args.context if args.context is not None else 2048 if args.ollama else None
+    if context is not None and total > context:
+        p.error(f'{total} requested tokens exceed the context cap of {context}')
+    try:
+        spec = read_text_spec(args.model)
+        native = [binary_spec(s) for s in args.binary]
+    except (OSError, ValueError) as error:
+        p.error(str(error))
+    if spec.context is not None and total > spec.context:
+        p.error(f'{total} requested tokens exceed the checkpoint context of {spec.context}')
+    labels = [engine[0] for engine in native] + [f'ollama {device}' for device in args.ollama]
+    if len(set(labels)) != len(labels):
+        p.error('engine labels must be unique')
+
     from tokenizers import Tokenizer
     tokenizer = Tokenizer.from_file(str(args.model / 'tokenizer.json'))
-    text = (ROOT / 'data/corpora' / 'wiki-test.txt').read_text()
-    ids = tokenizer.encode(text[:400000], add_special_tokens=False).ids
-    span = args.prompt + args.decode
-    engines = []
-    for spec in args.binary:
-        label, rest = spec.split('=', 1)
-        path, *env = rest.split(':')
-        server = None
-        if 'serve' in env:
-            env.remove('serve')
-            server = subprocess.Popen([path, 'serve'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                      env={**os.environ, **dict(e.split('=', 1) for e in env)})
-        engines.append(('native', label, (path, dict(e.split('=', 1) for e in env), server)))
+    text = args.corpus.read_text()[:400000]
+    ids = tokenizer.encode(text, add_special_tokens=False).ids
+    span = total if mode == 'teacher-forced' else args.prompt
+    if len(ids) < span or any(not 0 <= token < spec.vocab for token in ids):
+        p.error('the corpus must supply a complete token window from the checkpoint vocabulary')
+    source_files = [args.model / name for name in ('config.json', 'tokenizer.json', 'generation_config.json')]
+    source = {'directory': str(args.model), 'metadata_sha256': hashes([f for f in source_files if f.is_file()]),
+              'corpus': str(args.corpus), 'corpus_prefix_sha256': sha_text(text)}
+
+    engine_config, servers = {}, {}
+    for label, path, env, resident in native:
+        if mode == 'greedy':
+            if any(env.get(k, '0') != '0' for k in ('MODEL_DRAFT', 'MODEL_REUSE')):
+                p.error(f'{label}: greedy comparison requires MODEL_DRAFT=0 and MODEL_REUSE=0')
+            env.update(MODEL_DRAFT='0', MODEL_REUSE='0')
+        settings = {**os.environ, **env}
+        try:
+            info = subprocess.run([path, 'info'], capture_output=True, text=True, check=True, env=settings)
+            info = json.loads(info.stdout)
+            if not isinstance(info, dict):
+                raise ValueError('native info must contain an object')
+        except (OSError, subprocess.SubprocessError, ValueError):
+            info = {}  # old native binaries can still report observed request counters
+        limit = info.get('context_limit')
+        if type(limit) is int and total > limit:
+            p.error(f'{label}: {total} requested tokens exceed the binary context of {limit}')
+        engine_config[label] = {'kind': 'native', 'path': path, 'resident': resident, 'info': info,
+                                'binary_bytes': Path(path).stat().st_size if Path(path).is_file() else None,
+                                'settings': {k: v for k, v in settings.items() if k.startswith(('MODEL_', 'QWEN_'))}}
+    artifact = ollama_artifact(args.host, tag) if args.ollama else None
     for device in args.ollama:
-        options = {'num_gpu': 0 if device == 'cpu' else 99, 'temperature': 0, 'top_k': 1, 'seed': 1,
-                   'repeat_penalty': 1.0, 'num_predict': args.decode, 'num_ctx': 2048}
+        settings = {'num_gpu': 0 if device == 'cpu' else 99, 'temperature': 0, 'top_k': 1, 'seed': 1,
+                    'repeat_penalty': 1.0, 'num_predict': args.decode, 'num_ctx': context}
         if device == 'cpu' and args.ollama_threads:
-            options['num_thread'] = args.ollama_threads
-        engines.append(('ollama', f'ollama {device}', options))
-    results = {label: {'prefill': [], 'decode': [], 'prompt_tokens': [], 'decode_tokens': []} for _, label, _ in engines}
-    loads, loaded = [], None
-    for r in range(args.rounds + 1):  # round 0 warms every engine up and is discarded
-        start = 7919 * (r + 1) * span % (len(ids) - span)
-        window = ids[start:start + span]
-        prompt_text = tokenizer.decode(window[:args.prompt])
-        order = engines[r % len(engines):] + engines[:r % len(engines)]
-        for kind, label, config in order:
-            if kind == 'native':
-                path, env, server = config
-                request = f'{span} ' + ' '.join(map(str, window))
-                if server:
-                    server.stdin.write(f'bench {args.prompt}\n{request}\n')
-                    server.stdin.flush()
-                    while not (out := server.stdout.readline()).startswith('METRICS'):
-                        assert out, 'serve process exited'
-                else:
-                    out = subprocess.run([path, 'bench', str(args.prompt)], input=request, capture_output=True,
-                                         text=True, check=True, env={**os.environ, **env}).stdout
-                m = json.loads(out.split(' ', 1)[1])
-                row = (m['prompt_tokens'], m['prompt_tokens'] * 1000 / m['prefill_ms'],
-                       m['decode_steps'], m['decode_steps'] * 1000 / m['decode_ms'])
-            else:
-                if loaded != label:  # switching device reloads the model: warm it with a short request
-                    ollama(args.host, {'model': args.ollama_model, 'prompt': 'Hello', 'raw': True, 'stream': False,
-                                       'options': {**config, 'num_predict': 4}, 'keep_alive': '10m'})
-                    loaded = label
-                m = ollama(args.host, {'model': args.ollama_model, 'prompt': prompt_text, 'raw': True,
-                                       'stream': False, 'options': config, 'keep_alive': '10m'})
-                row = (m['prompt_eval_count'], m['prompt_eval_count'] * 1e9 / m['prompt_eval_duration'],
-                       m['eval_count'], m['eval_count'] * 1e9 / m['eval_duration'])
-            if r:
-                entry = results[label]
-                for key, value in zip(('prompt_tokens', 'prefill', 'decode_tokens', 'decode'), row):
-                    entry[key].append(value)
-        if r:
-            loads.append(os.getloadavg()[0])
-        time.sleep(1)
-    print(f'{args.prompt}+{args.decode} tokens, {args.rounds} rounds, load average {min(loads):.1f}-{max(loads):.1f}')
-    print(f'{"engine":28s} {"prefill best / median":>24s} {"decode best / median":>24s}  tokens (prompt, decode)')
-    for label, entry in results.items():
-        print(f'{label:28s} {max(entry["prefill"]):10.0f} / {statistics.median(entry["prefill"]):6.0f} tok/s '
-              f'{max(entry["decode"]):10.1f} / {statistics.median(entry["decode"]):6.1f} tok/s  '
-              f'{min(entry["prompt_tokens"])}-{max(entry["prompt_tokens"])}, {min(entry["decode_tokens"])}-{max(entry["decode_tokens"])}')
-    for kind, _, config in engines:
-        if kind == 'native' and config[2]:
-            config[2].stdin.close()
-            config[2].wait()
+            settings['num_thread'] = args.ollama_threads
+        engine_config[f'ollama {device}'] = {'kind': 'ollama', 'resident': True, 'settings': settings}
+
+    trials, loaded, external_prompts = [], None, set()
+    try:
+        for label, path, env, resident in native:
+            if resident:
+                servers[label] = subprocess.Popen([path, 'serve'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                  text=True, env={**os.environ, **env})
+        for r in range(args.rounds + 1):
+            start = 7919 * (r + 1) * span % (len(ids) - span + 1)
+            window = ids[start:start + span]
+            text_prompt = tokenizer.decode(window[:args.prompt], skip_special_tokens=False) if mode == 'greedy' else None
+            order = labels[r % len(labels):] + labels[:r % len(labels)]
+            trial = {'round': r, 'warmup': r == 0, 'corpus_token_offset': start, 'input_ids_sha256': sha_text(json.dumps(window)),
+                     'prompt_text_sha256': sha_text(text_prompt) if text_prompt is not None else None,
+                     'load_average': os.getloadavg()[0], 'samples': {}, 'excluded': []}
+            if args.ollama and tokenizer.encode(text_prompt, add_special_tokens=False).ids != window[:args.prompt]:
+                trial['excluded'].append('raw prompt text does not round-trip to the source token IDs')
+                trials.append(trial)
+                continue
+            if args.ollama and trial['prompt_text_sha256'] in external_prompts:
+                trial['excluded'].append('raw prompt repeats an earlier request in this session')
+                trials.append(trial)
+                continue
+            if args.ollama:
+                external_prompts.add(trial['prompt_text_sha256'])
+            for label in order:
+                config = engine_config[label]
+                try:
+                    if config['kind'] == 'native':
+                        _, path, env, _ = next(e for e in native if e[0] == label)
+                        t = time.monotonic()
+                        tokens, metrics = native_request(path, {**os.environ, **env}, servers.get(label), window,
+                                                         args.prompt, args.decode, mode)
+                        elapsed = time.monotonic() - t
+                        sample = native_sample(tokens, metrics, mode, args.decode, spec.stop_ids, tokenizer)
+                    else:
+                        if loaded != label:
+                            ollama(args.host, {'model': tag, 'prompt': '', 'raw': True, 'stream': False,
+                                               'options': config['settings'], 'keep_alive': '10m'})
+                            loaded = label
+                        t = time.monotonic()
+                        metrics = ollama(args.host, {'model': tag, 'prompt': text_prompt, 'raw': True, 'stream': False,
+                                                    'options': config['settings'], 'keep_alive': '10m'})
+                        elapsed = time.monotonic() - t
+                        sample = external_sample(metrics)
+                    sample['client_elapsed_ms'] = elapsed * 1000
+                    sample['excluded'] = rejection_reasons(sample, config['kind'], mode, args.prompt, args.decode)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    sample = {'excluded': [str(error)]}
+                trial['samples'][label] = sample
+                trial['excluded'].extend(f'{label}: {reason}' for reason in sample['excluded'])
+            output = [sample.get('output_text_sha256') for sample in trial['samples'].values()]
+            trial['output_text_equal'] = len(set(output)) == 1 if len(output) > 1 and all(output) else None
+            trials.append(trial)
+            time.sleep(1)
+    finally:
+        for server in servers.values():
+            server.stdin.close()
+            server.wait()
+
+    artifact_after = ollama_artifact(args.host, tag) if artifact and artifact['digest'] else None
+    if artifact_after and artifact_after['digest'] != artifact['digest']:
+        for trial in trials:
+            trial['excluded'].append('Ollama tag digest changed or could not be rechecked')
+    timed = [t for t in trials if not t['warmup'] and not t['excluded']]
+    results = {}
+    print(f'{args.prompt}+{args.decode} tokens, {mode}, {len(timed)}/{args.rounds} budget-aligned timed rounds')
+    print('Decode rates use each engine’s reported interval. Quality remains unverified.')
+    for label in labels:
+        rows = [trial['samples'][label] for trial in timed]
+        results[label] = {'prefill': [s['prefill_tokens'] * 1000 / s['prefill_ms'] for s in rows],
+                          'decode': [s['decode_tokens'] * 1000 / s['decode_ms'] if s['decode_tokens'] else None for s in rows],
+                          'prompt_tokens': [s['prefill_tokens'] for s in rows], 'decode_tokens': [s['decode_tokens'] for s in rows]}
+        print(f'{label:28s} prefill {rate(results[label]["prefill"])} · decode {rate(results[label]["decode"])} tok/s (best / median)')
+    for trial in trials:
+        if trial['excluded']:
+            print(f'round {trial["round"]} excluded (' + ', '.join(trial['excluded']) + ')', file=sys.stderr)
     if args.out:
-        args.out.write_text(json.dumps({'prompt': args.prompt, 'decode': args.decode, 'rounds': args.rounds,
-                                        'load_average': loads, 'results': results}, indent=1) + '\n')
+        host = os.uname()
+        report = {'version': 2, 'mode': mode, 'prompt': args.prompt, 'decode': args.decode, 'context': context,
+                  'rounds': args.rounds, 'source': source,
+                  'host': {'system': host.sysname, 'release': host.release, 'machine': host.machine},
+                  'engines': engine_config,
+                  'ollama_artifact': artifact, 'ollama_artifact_after': artifact_after, 'results': results, 'trials': trials,
+                  'load_average': [trial['load_average'] for trial in trials],
+                  'scope': {'external_checkpoint_and_token_ids_verified': False, 'quality_matched': False,
+                            'ollama_prompt_cache_verifiable': False,
+                            'output_text_comparison': 'native decoded token stream and Ollama response text',
+                            'native_greedy_decode': 'generated tokens after the first, which is predicted in prefill',
+                            'ollama_decode': 'eval_count over eval_duration as reported by Ollama'}}
+        args.out.write_text(json.dumps(report, indent=1) + '\n')
+    return 0 if len(timed) == args.rounds else 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
