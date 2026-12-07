@@ -23,7 +23,10 @@ struct layout {
 
 static size_t padded(size_t size, size_t page) { return (size + page - 1) / page * page; }
 
-static size_t packed(unsigned b) { return 2 * pack_bytes(HIDDEN, WIDTH, b) + pack_bytes(WIDTH, HIDDEN, b); }
+static size_t packed(unsigned b)
+{
+    return 2 * pack_bytes(HIDDEN, WIDTH, expert_gate_width(b)) + pack_bytes(WIDTH, HIDDEN, expert_down_width(b));
+}
 
 static void fill_ternary(uint8_t *out)
 {
@@ -88,7 +91,9 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     FILE *schedule = fopen(header, "w");
     assert(schedule && !(policy ? setenv("MODELC_EXPERT_ORDER", policy, 1) : unsetenv("MODELC_EXPERT_ORDER")));
     const unsigned tags = write_experts(&q, schedule, sidecar);
-    assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3))));
+    const bool projected = (widths[N - 1] & EXPERT_PROJECTION_FORMAT_V1) != 0;
+    const bool plain3 = expert_gate_width(widths[N - 1]) == 3;
+    assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3)) | (plain3 ? 1u << 3 : 0)));
     assert(!fclose(schedule) && !munmap(codes, total) && !close(fd));
 
     struct layout out = {0};
@@ -98,6 +103,7 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     const char *slots = strstr(text, "#define MODEL_EXPERT_SLOT_BYTES ");
     assert(slots && sscanf(slots, "#define MODEL_EXPERT_SLOT_BYTES %zu", &out.slot) == 1);
     assert(strstr(text, "#define MODEL_EXPERT_LOW_WIDTHS 1\n"));
+    assert((strstr(text, "#define MODEL_EXPERT_PROJECTION_V1 1\n") != NULL) == projected);
     const char *line = strstr(text, "static const struct weight model_experts[");
     assert(line);
     for (unsigned l = 0; l < LAYERS; ++l) {
@@ -155,6 +161,18 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < N; ++i)
         if (widths[i] == 2) widths[i] = 4;
     base = write_layout(work, "frequency", true);
+    free(base.bytes);
+    widths[N - 1] = 3;
+    base = write_layout(work, "frequency", true);
+    widths[N - 1] = expert_projection_v1(3, 4);
+    assert(expert_gate_width(widths[N - 1]) == 3 && expert_down_width(widths[N - 1]) == 4);
+    struct layout projected = write_layout(work, "frequency", true);
+    assert(base.size == projected.size && base.slot == projected.slot);
+    for (unsigned i = 0; i + 1 < N; ++i) {
+        assert(base.offset[i] == projected.offset[i] && base.extent[i] == projected.extent[i]);
+        assert(!memcmp(base.bytes + base.offset[i], projected.bytes + projected.offset[i], base.extent[i]));
+    }
+    free(projected.bytes);
     free(base.bytes);
     assert(!rmdir(work));
     free(work);

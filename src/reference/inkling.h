@@ -36,7 +36,6 @@ void inkling_matrix_label(const struct model *model, size_t index, char label[16
 // The experts' inner width as quantized: expert_hidden rounded up to a quantization group (zero rows and columns: the
 // tiny checkpoint's 32), and the bytes of one expert at a width: gate | up | down in the pack_matrix layout.
 unsigned inkling_padded(const struct model *model);
-size_t inkling_expert_bytes(const struct model *model, unsigned bits);
 
 struct quantized_model;
 

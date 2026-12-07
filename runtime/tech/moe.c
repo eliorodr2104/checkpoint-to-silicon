@@ -214,20 +214,23 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
 {
     if (!m) return;
     const unsigned F = group.c->experts->hidden;
-    unsigned bits = 0;
+    unsigned gate_bits = 0, down_bits = 0;
     double bytes[2] = {0, 0};
     for (unsigned i = 0; i < m; ++i) {
         const unsigned j = group.run[i], b = group.where[j].bits;
-        bits = b > bits ? b : bits;
+        const unsigned gate = projected_expert(b) ? expert_gate_width(b) : b;
+        const unsigned down = projected_expert(b) ? expert_down_width(b) : b;
+        gate_bits = gate > gate_bits ? gate : gate_bits;
+        down_bits = down > down_bits ? down : down_bits;
         for (unsigned k = 0; k < F / group.block; ++k) atomic_store_explicit(group_ready[j] + k, 0, memory_order_relaxed);
-        bytes[0] += 2.0 * F * quant_row_bytes(b, MODEL_WIDTH), bytes[1] += (double)MODEL_WIDTH * quant_row_bytes(b, F);
+        bytes[0] += 2.0 * F * quant_row_bytes(gate, MODEL_WIDTH), bytes[1] += (double)MODEL_WIDTH * quant_row_bytes(down, F);
     }
-    group.unit = expert_unit(2 * quant_row_bytes(bits, MODEL_WIDTH), F, group.block, bits);
+    group.unit = expert_unit(2 * quant_row_bytes(gate_bits, MODEL_WIDTH), F, group.block, gate_bits);
     group.units = (F + group.unit - 1) / group.unit;
     struct phase *p = next_phase();
     *p = (struct phase){.task = group_gate_up, .first = {m * group.units}, .task_bytes = bytes[0]};
     run_pool(p);
-    group.unit = expert_unit(quant_row_bytes(bits, F), MODEL_WIDTH, 0, bits);
+    group.unit = expert_unit(quant_row_bytes(down_bits, F), MODEL_WIDTH, 0, down_bits);
     group.units = (MODEL_WIDTH + group.unit - 1) / group.unit;
     p = next_phase();
     *p = (struct phase){.task = group_down_task, .first = {m * group.units}, .task_bytes = bytes[1]};
@@ -448,7 +451,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
     if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
         for (unsigned i = 0; i < count; ++i)
-            if (tokens[used[i]] >= sme_tokens) {
+            if (tokens[used[i]] >= sme_tokens && !projected_expert(expert_extent(experts, layer, used[i]).bits)) {
                 sme_panel_reserve(2 * F, MODEL_WIDTH, sme_input_spans(MODEL_WIDTH));
                 sme_panel_reserve(MODEL_WIDTH, F, sme_input_spans(F));
                 break;
@@ -474,12 +477,12 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             }
         }
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens && !projected_expert(where[i].bits);
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif
 #if MODEL_GPU_HYBRID
-        // The Metal epilogue implements the CPU's USDOT form. Expert token groups using SME keep that arithmetic.
+        // Metal takes scalar affine extents. Mixed widths use NEON, and token groups using SME keep that arithmetic.
         const unsigned capacity = hybrid_prefill && (hybrid_ops & HYBRID_EXPERT) ? gpu_hybrid_expert_capacity() : 0;
         if (capacity && !expert_sme && T > 1 && tokens[e] >= 2
             && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0

@@ -2,6 +2,8 @@
 // and the bit-width allocation under a byte budget.
 #pragma once
 
+#include "../../runtime/expert_format.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

@@ -213,10 +213,10 @@ unsigned *allocate_widths(const struct sensitivity *s, double room)
     return allocate_options(s, room, table_offered() ? FORMAT_OPTIONS : QUANT_WIDTHS);  // MODELC_TABLE=1: table widths too
 }
 
-static bool any_table(const unsigned *widths, size_t count)
+static bool unmeasured_moe_format(const unsigned *widths, size_t count)
 {
     for (size_t i = 0; i < count; ++i)
-        if (widths[i] & QUANT_TABLE) return true;
+        if (widths[i] & (QUANT_TABLE | EXPERT_PROJECTION_FORMAT_V1)) return true;
     return false;
 }
 
@@ -252,7 +252,7 @@ void apply_folds(struct reference *r, const bool *folds)
 
 double predicted_kl(const struct sensitivity *s, const unsigned *widths)
 {
-    if (s->moe) return any_table(widths, s->count) ? NAN : moe_predicted(s, widths);  // MoE: no table KL measured yet
+    if (s->moe) return unmeasured_moe_format(widths, s->count) ? NAN : moe_predicted(s, widths);
     double sum = 0;
     for (size_t i = 0; i < s->count; ++i) sum += width_kl(s, i, widths[i]);
     return sum;
@@ -288,6 +288,16 @@ static bool width_value(const struct json *b, unsigned lo, unsigned hi, unsigned
     return false;
 }
 
+static unsigned expert_projection_width(const struct json *value, const char *path, size_t l, size_t e)
+{
+    unsigned gate, up, down;
+    check(value->count == 3 && width_value(json_get(value, "gate"), 2, 4, &gate)
+          && width_value(json_get(value, "up"), 2, 4, &up) && width_value(json_get(value, "down"), 2, 4, &down)
+          && gate <= 4 && down <= 4 && gate == up,
+          "%s: expert %zu.%zu requires affine 2–4 bit gate, up and down, with matching gate/up widths", path, l, e);
+    return expert_projection_v1(gate, down);
+}
+
 // A width as a widths file writes it.
 static const char *width_text(unsigned width)
 {
@@ -316,18 +326,32 @@ unsigned *read_widths(const struct model *m, const char *file)
     // MoE: "experts", per layer its experts' widths (2-4, 1 ternary, 0 pruned, "t3", "t4"); without it each expert at its
     // layer's expert collection width.
     const struct json *experts = json_get(root, "experts");
+    const struct json *projection_version = json_get(root, "expert_projection_version");
+    if (projection_version)
+        check(projection_version->type == JSON_NUMBER && projection_version->number == 1
+              && experts && m->experts && m->composition->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1,
+              "%s: projection version 1 needs a looped-text expert collection", file);
     if (experts && m->experts)
         check(experts->type == JSON_ARRAY && experts->count >= m->layers, "%s: incomplete expert width table", file);
     for (size_t l = 0; l < (m->experts ? m->layers : 0); ++l) {
         const struct op *moe;
         const size_t slot = calibrate_collection(m->composition, (unsigned)l, &moe);
         check(slot != SIZE_MAX, "%s: layer %zu has no expert collection", file, l);
+        if (projection_version)
+            check(moe->p.moe.score == SCORE_SIGMOID && !moe->p.moe.shared_hidden
+                  && moe->p.moe.experts == m->experts && moe->p.moe.hidden == m->expert_hidden
+                  && op_binding(m->composition, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor,
+                  "%s: layer %zu needs the same stacked sigmoid-routed collection for expert projection version 1", file, l);
         const struct json *row = experts ? experts->items + l : NULL;
         check(!row || (row->type == JSON_ARRAY && row->count == m->experts), "%s: incomplete expert widths for layer %zu", file, l);
         for (size_t e = 0; e < m->experts; ++e) {
             unsigned *width = widths + count + l * m->experts + e;
-            if (row) check(width_value(row->items + e, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
-            else *width = widths[slot];
+            const struct json *value = row ? row->items + e : NULL;
+            if (!value) *width = widths[slot];
+            else if (value->type == JSON_OBJECT) {
+                check(projection_version, "%s: expert %zu.%zu needs expert_projection_version 1", file, l, e);
+                *width = expert_projection_width(value, file, l, e);
+            } else check(width_value(value, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
         }
     }
     json_free(root);
@@ -445,19 +469,32 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     for (size_t i = 0; i < count; ++i) matrix_label(m, i, label), fprintf(out, "%s\"%s\": %s", i ? ", " : "", label, width_text(widths[i]));
     fputs("}", out);
     if (m->experts) {
-        unsigned experts[5] = {0}, tables = 0;
-        for (size_t i = count; i < widths_count(m); ++i) widths[i] & QUANT_TABLE ? ++tables : ++experts[widths[i]];
+        unsigned experts[5] = {0}, tables = 0, projected = 0;
+        for (size_t i = count; i < widths_count(m); ++i) {
+            if (widths[i] & EXPERT_PROJECTION_FORMAT_V1) ++projected;
+            else if (widths[i] & QUANT_TABLE) ++tables;
+            else ++experts[widths[i]];
+        }
         fputs(",\n \"expert_width_counts\": {", out);
         for (unsigned b = 0; b < 2; ++b) if (experts[b]) fprintf(out, "\"%u\": %u, ", b, experts[b]);
         if (tables) fprintf(out, "\"table\": %u, ", tables);
-        fprintf(out, "\"2\": %u, \"3\": %u, \"4\": %u},\n \"experts\": [", experts[2], experts[3], experts[4]);
+        if (projected) fprintf(out, "\"projection_v1\": %u, ", projected);
+        fprintf(out, "\"2\": %u, \"3\": %u, \"4\": %u},\n ", experts[2], experts[3], experts[4]);
+        if (projected) fputs("\"expert_projection_version\": 1,\n ", out);
+        fputs("\"experts\": [", out);
         for (size_t l = 0; l < m->layers; ++l) {
             fputs(l ? ",\n  [" : "\n  [", out);
-            for (size_t e = 0; e < m->experts; ++e) fprintf(out, "%s%s", e ? ", " : "", width_text(widths[count + l * m->experts + e]));
+            for (size_t e = 0; e < m->experts; ++e) {
+                const unsigned b = widths[count + l * m->experts + e];
+                if (e) fputs(", ", out);
+                if (b & EXPERT_PROJECTION_FORMAT_V1)
+                    fprintf(out, "{\"gate\": %u, \"up\": %u, \"down\": %u}", expert_gate_width(b), expert_gate_width(b), expert_down_width(b));
+                else fputs(width_text(b), out);
+            }
             fputc(']', out);
         }
         fputc(']', out);
-        if (s && s->moe && !any_table(widths, s->count)) moe_json(out, s, widths);
+        if (s && s->moe && !unmeasured_moe_format(widths, s->count)) moe_json(out, s, widths);
         return;
     }
     if (!s) return;
@@ -610,13 +647,19 @@ int compile_model(const struct compile_options *o)
     const double started = seconds();
     double stage = started;
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
-    if (o->keep_build)
-        check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
-              o->keep_build, strerror(errno));
     struct model m;
     model_open(&m, o->model);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
     composition_check_loop_passes(m.composition, o->loop_passes);
+    unsigned *widths = o->bits ? read_widths(&m, o->bits) : NULL;
+    bool projected_experts = false;
+    for (size_t i = matrix_count(&m); widths && i < widths_count(&m); ++i)
+        projected_experts |= (widths[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
+    if (projected_experts)
+        fputs("compile: mixed expert projections use NEON; their sensitivity is unmeasured\n", stderr);
+    if (o->keep_build)
+        check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
+              o->keep_build, strerror(errno));
     const unsigned checkpoint_passes = m.composition->loop.passes;
     // Streaming compilation: the reference stays mapped and widens one layer at a time, unless block
     // reconstruction needs every layer of the quantized model in memory.
@@ -669,11 +712,9 @@ int compile_model(const struct compile_options *o)
     if (experts) moe_setup_open(&moe, &m, o->corpora, o->focus), calibration = moe.calibration;
     else calibration = calibration_rows(&m, o->corpora, &english, &italian);
     struct sensitivity s = {0};
-    unsigned *widths;
     bool *folds = NULL;
     double factor = QUALITY_PRIOR;
     if (o->bits) {
-        widths = read_widths(&m, o->bits);
         if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])checkpoint_hash, &r, &s);
     } else if (experts) {  // no norm fold (the router reads the FFN norm's output too); the budget decides
         moe.domain_errors = o->domain_alloc;
@@ -1041,8 +1082,10 @@ int compile_model(const struct compile_options *o)
             from_quality ? "quality" : o->bits ? "bits" : o->budget ? "budget" : "reduction", payload,
             100 * (1 - payload / dense), QUANT_GROUP, o->quality, passed ? "true" : "false");
     for (int i = 0; i < count; ++i) {
-        fprintf(out, "%s{\"matrix_bytes\": %.0f, \"predicted_kl\": %.6g, \"c_nll_gap\": [", i ? ", " : "",
-                attempts[i].bytes, isnan(attempts[i].predicted) ? 0 : attempts[i].predicted);
+        fprintf(out, "%s{\"matrix_bytes\": %.0f, \"predicted_kl\": ", i ? ", " : "", attempts[i].bytes);
+        if (projected_experts) fputs("null", out);
+        else fprintf(out, "%.6g", isnan(attempts[i].predicted) ? 0 : attempts[i].predicted);
+        fputs(", \"c_nll_gap\": [", out);
         for (int lang = 0, first = 1; lang < LANGUAGES; ++lang)
             if (served >> lang & 1) fprintf(out, "%s%.6f", first ? "" : ", ", attempts[i].gap[lang]), first = 0;
         fputs("]}", out);

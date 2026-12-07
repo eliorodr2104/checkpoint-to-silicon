@@ -15,7 +15,7 @@
 size_t expert_bytes(const struct model *m, unsigned bits)
 {
     const size_t F = (m->expert_hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;  // whole groups, as quantized
-    return 2 * pack_bytes(F, m->width, bits) + pack_bytes(m->width, F, bits);
+    return 2 * pack_bytes(F, m->width, expert_gate_width(bits)) + pack_bytes(m->width, F, expert_down_width(bits));
 }
 
 size_t expert_file_bytes(const struct model *m, unsigned bits)

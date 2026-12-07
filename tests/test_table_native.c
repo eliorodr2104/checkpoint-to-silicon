@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../src/compile.h"
@@ -57,8 +58,11 @@ int main(int argc, char **argv)
     assert(rows && rows <= MAX_ROWS && length >= 2 && length <= PANEL_LENGTH);
     struct model m;
     model_open(&m, argv[1]);
-    unsigned *widths = read_widths(&m, argv[2]), tables = 0;
-    for (size_t i = 0; i < widths_count(&m); ++i) tables += (widths[i] & QUANT_TABLE) != 0;
+    unsigned *widths = read_widths(&m, argv[2]), tables = 0, projected = 0;
+    for (size_t i = 0; i < widths_count(&m); ++i) {
+        tables += (widths[i] & QUANT_TABLE) != 0;
+        projected += (widths[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
+    }
     struct reference r;
     reference_open(&r, &m);
     uint32_t *ids = checked_malloc((size_t)rows * length * sizeof(uint32_t)), *calibration_ids = NULL;
@@ -78,7 +82,9 @@ int main(int argc, char **argv)
         memcpy(ids, panels.ids[0], (size_t)rows * length * sizeof(uint32_t));
     }
     struct quantized_model q;
-    quantize_model(&r, calibration, widths, &q, NULL, m.experts && !fake ? moe_options(&moe, &m, widths) : NULL);
+    const struct expert_options fixed_experts = {.bits = widths + matrix_count(&m), .focus = -1};
+    quantize_model(&r, calibration, widths, &q, NULL, m.experts && !fake ? moe_options(&moe, &m, widths)
+                   : projected ? &fixed_experts : NULL);
     double c[MAX_ROWS], c_total = 0;  // before lower, which frees expert codes it copies
     for (unsigned row = 0; row < rows; ++row)
         c_total += c[row] = q.values.inkling ? inkling_score(q.values.inkling, ids + (size_t)row * length, length).nll
@@ -88,6 +94,21 @@ int main(int argc, char **argv)
     char *schedule = path_join(dir, "schedule.h"), *weights = path_join(dir, "weights.bin"), *binary = path_join(dir, "bin");
     char *work = path_join(dir, "ids");
     lower(&q, schedule, weights, NULL);
+    if (projected) {
+        const unsigned *formats = widths + matrix_count(&m);
+        size_t expected = 0, scalar = 0;
+        for (size_t e = 0; e < (size_t)m.layers * m.experts; ++e) {
+            const size_t bytes = expert_file_bytes(&m, formats[e]);
+            const size_t legacy = expert_file_bytes(&m, expert_down_width(formats[e]));
+            expected += (bytes + 16383) / 16384 * 16384;
+            scalar += (legacy + 16383) / 16384 * 16384;
+        }
+        char *side = path_join(dir, "weights.bin.experts");
+        struct stat st;
+        assert(!stat(side, &st) && (size_t)st.st_size == expected && expected == scalar);
+        free(side);
+        printf("test_table_native: %u projected expert(s) at the scalar plan's %zu padded bytes\n", projected, expected);
+    }
     emit_binary(schedule, weights, binary, "native");
     FILE *f = fopen(work, "w");
     for (unsigned row = 0; row < rows; ++row) {
@@ -114,6 +135,7 @@ int main(int argc, char **argv)
         for (unsigned row = 0; row < rows; ++row)
             gap_neon += neon[row] - c[row], gap_sme += sme[row] - c[row], worst = fmax(worst, fabs(neon[row] - c[row]));
         const double tokens = (double)rows * (length - 1);
+        if (projected && !b) assert(fabs(gap_neon / tokens) <= NATIVE_NLL_TOLERANCE);
         if (getenv("VERBOSE"))
             for (unsigned row = 0; row < rows; ++row)
                 printf("test_table_native: row %u NEON %+.6f SME %+.6f\n", row, (neon[row] - c[row]) / (length - 1), (sme[row] - c[row]) / (length - 1));

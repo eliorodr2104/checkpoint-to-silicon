@@ -106,6 +106,11 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 enum { EXPERT_ALIGN = 16384 };  // the page size: F_NOCACHE reads need offset, length and buffer aligned
 static size_t expert_aligned(size_t bytes) { return (bytes + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN; }
 
+static size_t expert_packed_bytes(size_t W, size_t F, unsigned format)
+{
+    return 2 * pack_bytes(F, W, expert_gate_width(format)) + pack_bytes(W, F, expert_down_width(format));
+}
+
 static const uint32_t *ranked_uses;
 static int by_uses(const void *a, const void *b)
 {
@@ -137,7 +142,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         size_t at = 0;
         for (unsigned e = 0; e < E; ++e) {
             const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e] : q->bits[k.matrix[l]];
-            source[layer + e] = at, at += 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
+            source[layer + e] = at, at += expert_packed_bytes(W, F, b);
             rank[layer + e] = e;
         }
         if (q->expert_uses) ranked_uses = q->expert_uses + layer, qsort(rank + layer, E, sizeof(*rank), by_uses);
@@ -149,7 +154,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         for (size_t r = 0; r < count; ++r) {
             const size_t entry = expert_in_round(rank, L, E, r);
             const unsigned b = width[entry];
-            const size_t bytes = b >= 2 ? expert_aligned(2 * pack_bytes(F, W, b) + pack_bytes(W, F, b)) : 0;
+            const size_t bytes = b >= 2 ? expert_aligned(expert_packed_bytes(W, F, b)) : 0;
             const uint32_t uses = q->expert_uses[entry];
             order[r] = (struct expert_priority){entry, r, bytes, uses};
             observed |= bytes && uses;
@@ -163,7 +168,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     for (size_t r = 0; r < count; ++r) {
         const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, r);
         const unsigned l = (unsigned)(entry / E), b = width[entry];
-        const size_t i = k.matrix[l], bytes = 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
+        const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, b);
         const size_t extent = b == WIDTH_TERNARY ? 2 * t1_bytes(F, W) + t1_bytes(W, F) : bytes;
         const size_t padded = expert_aligned(extent);
         const uint8_t *codes = q->packed[i] + source[entry];
@@ -209,13 +214,19 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         fputs("},\n", schedule);
     }
     fputs("};\n", schedule);
-    bool low = false;  // pruned or ternary experts: the runtime must mask the router and unpack T1 (link checks)
+    bool low = false, projected = false;  // pruned or ternary experts need router masking or T1 unpacking
     unsigned tags = 0;
     for (size_t i = 0; i < count; ++i) {
         low |= width[i] < 2;
-        if (width[i] != WIDTH_PRUNED) tags |= neon_dispatch_tag(width[i] == WIDTH_TERNARY ? 2 : width[i]);
+        projected |= (width[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
+        if (width[i] != WIDTH_PRUNED) {
+            const unsigned b = width[i] == WIDTH_TERNARY ? 2 : width[i];
+            tags |= neon_dispatch_tag(expert_gate_width(b)) | neon_dispatch_tag(expert_down_width(b));
+        }
     }
     if (low) fputs("#define MODEL_EXPERT_LOW_WIDTHS 1\n", schedule);
+    if (projected) fputs("#ifndef EXPERT_PROJECTION_FORMAT_V1\n#error This expert sidecar requires projection format v1\n"
+                         "#endif\n#define MODEL_EXPERT_PROJECTION_V1 1\n", schedule);
     // The collection the expert-tier service serves (the capability record of the MoE technology: MODEL_EXPERTS
     // present, the tiers' settings apply).
     fprintf(schedule, "#define MODEL_EXPERT_COLLECTIONS 1\n#define MODEL_EXPERT_ENTRIES %zu\n"

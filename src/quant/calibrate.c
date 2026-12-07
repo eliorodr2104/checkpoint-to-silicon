@@ -207,7 +207,7 @@ static unsigned expert_width(const struct quantized_model *q, unsigned l, unsign
 static size_t padded(size_t F) { return (F + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP; }
 static size_t one_expert_bytes(size_t W, size_t F, unsigned bits)
 {
-    return 2 * pack_bytes(padded(F), W, bits) + pack_bytes(W, padded(F), bits);
+    return 2 * pack_bytes(padded(F), W, expert_gate_width(bits)) + pack_bytes(W, padded(F), expert_down_width(bits));
 }
 
 size_t calibrate_codes_bytes(const struct model *m, const struct quantized_model *q, size_t i)
@@ -1064,14 +1064,15 @@ static void quantize_expert(void *context, unsigned worker, size_t index)
     const bool old_serial = serial_apply;
     serial_apply |= j->parallel;
     j->x->store->expert(j->x, j->layer, e->expert, gate_up, down);
-    for (unsigned which = 0; which < 2; ++which, at += pack_bytes(Fp, W, e->bits)) {
+    const unsigned gate = expert_gate_width(e->bits);
+    for (unsigned which = 0; which < 2; ++which, at += pack_bytes(Fp, W, gate)) {
         memset(work, 0, Fp * W * sizeof(float));
         memcpy(work, gate_up + which * F * W, F * W * sizeof(float));
-        quantize_prepared(work, Fp, j->input, e->bits, values, at);
+        quantize_prepared(work, Fp, j->input, gate, values, at);
     }
     memset(work, 0, Fp * W * sizeof(float));
     for (size_t r = 0; r < W; ++r) memcpy(work + r * Fp, down + r * F, F * sizeof(float));
-    quantize_prepared(work, W, j->identity, e->bits, values, at);
+    quantize_prepared(work, W, j->identity, expert_down_width(e->bits), values, at);
     serial_apply = old_serial;
 }
 

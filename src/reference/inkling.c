@@ -64,12 +64,6 @@ void inkling_matrix_label(const struct model *m, size_t i, char label[16])
 
 unsigned inkling_padded(const struct model *m) { return (m->expert_hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP; }
 
-size_t inkling_expert_bytes(const struct model *m, unsigned bits)
-{
-    const size_t W = m->width, F = inkling_padded(m);
-    return 2 * pack_bytes(F, W, bits) + pack_bytes(W, F, bits);
-}
-
 static void read_config(struct inkling *k, struct model const *m, bool *full)
 {
     char *path = path_join(m->directory, "config.json");
@@ -225,16 +219,18 @@ void inkling_expert_weights(const struct inkling *k, unsigned l, unsigned e, flo
     const unsigned *widths = k->expert_bits ? k->expert_bits + (size_t)l * E : NULL, bits = widths ? widths[e] : k->bits[i];
     check(bits != WIDTH_PRUNED, "inkling: expert %u of layer %u is pruned", e, l);
     const uint8_t *at = k->packed[i];
-    for (unsigned j = 0; j < e; ++j) at += inkling_expert_bytes(m, widths ? widths[j] : k->bits[i]);
+    for (unsigned j = 0; j < e; ++j) at += expert_bytes(m, widths ? widths[j] : k->bits[i]);
     float *values = checked_malloc(Fp * W * sizeof(float));
     struct rotation rotation = rotation_make(W);
+    const unsigned gate = expert_gate_width(bits);
+    const size_t gate_bytes = pack_bytes(Fp, W, gate);
     for (int which = 0; which < 2; ++which) {
-        unpack_matrix(at + which * pack_bytes(Fp, W, bits), Fp, W, bits, &rotation, values);
+        unpack_matrix(at + which * gate_bytes, Fp, W, gate, &rotation, values);
         memcpy(gate_up + which * F * W, values, F * W * sizeof(float));
     }
     rotation_free(&rotation);
     rotation = rotation_make(Fp);
-    unpack_matrix(at + 2 * pack_bytes(Fp, W, bits), W, Fp, bits, &rotation, values);
+    unpack_matrix(at + 2 * gate_bytes, W, Fp, expert_down_width(bits), &rotation, values);
     for (size_t r = 0; r < W; ++r) memcpy(down + r * F, values + r * Fp, F * sizeof(float));
     rotation_free(&rotation);
     free(values);

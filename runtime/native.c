@@ -26,6 +26,8 @@
 #include <sys/sysctl.h>
 #include <time.h>
 
+#include "expert_format.h"
+
 struct weight { size_t offset; unsigned bits; };
 // Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
 // TABLE_PREFIX bytes before offset, rows in panels of TABLE_PANEL. The compiler's QUANT_TABLE, TABLE_PREFIX, TABLE_PANEL.
@@ -2421,8 +2423,23 @@ static struct weight expert_extent(const struct expert_collection *c, unsigned l
 
 static unsigned expert_layout(unsigned bits) { return bits == 1 ? 2 : bits; }  // a ternary expert runs as 2-bit codes
 
+static bool projected_expert(unsigned bits)
+{
+#ifdef MODEL_EXPERT_PROJECTION_V1
+    return (bits & EXPERT_PROJECTION_FORMAT_V1) != 0;
+#else
+    (void)bits;
+    return false;
+#endif
+}
+
 static struct weight expert_matrix(const struct expert_collection *c, struct weight gate, unsigned which)  // 0 gate, 1 up, 2 down
 {
+    if (projected_expert(gate.bits)) {
+        const unsigned width = expert_gate_width(gate.bits);
+        const size_t offset = gate.offset + which * matrix_bytes(width, c->hidden, MODEL_WIDTH);
+        return (struct weight){offset, which == 2 ? expert_down_width(gate.bits) : width};
+    }
     const size_t levels = gate.bits & WEIGHT_TABLE ? TABLE_PREFIX : 0;  // each matrix's table before its rows
     return (struct weight){gate.offset + which * matrix_bytes(gate.bits, c->hidden, MODEL_WIDTH) + levels, gate.bits};
 }
@@ -2441,7 +2458,9 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 // already resident, which would otherwise mask reads and hold memory outside the budget.
 static size_t expert_size(const struct expert_collection *c, unsigned bits)
 {
-    const size_t bytes = 2 * matrix_bytes(bits, c->hidden, MODEL_WIDTH) + matrix_bytes(bits, MODEL_WIDTH, c->hidden);
+    const unsigned gate = projected_expert(bits) ? expert_gate_width(bits) : bits;
+    const unsigned down = projected_expert(bits) ? expert_down_width(bits) : bits;
+    const size_t bytes = 2 * matrix_bytes(gate, c->hidden, MODEL_WIDTH) + matrix_bytes(down, MODEL_WIDTH, c->hidden);
     return (bytes + 16383) / 16384 * 16384;  // extents are 16 KB-aligned in the file
 }
 
@@ -4698,6 +4717,9 @@ int main(int argc, char **argv)
 #else
         fputs("{\"block_program_available\":false,", stdout);
 #endif
+#ifdef MODEL_EXPERT_PROJECTION_V1
+        fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
+#endif
         fputs("\"stop_ids\":[", stdout);
         for (size_t j = 0; j < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++j)
             printf("%s%u", j ? "," : "", model_stop_ids[j]);
@@ -4832,6 +4854,9 @@ int main(int argc, char **argv)
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
+#endif
+#ifdef MODEL_EXPERT_PROJECTION_V1
+    if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON; other operations keep their backend\n", stderr);
 #endif
     if (hybrid_requested) {
 #if MODEL_GPU_HYBRID
