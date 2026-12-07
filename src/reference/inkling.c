@@ -387,13 +387,40 @@ static void inkling_slots(const struct inkling *k, const struct block *b, unsign
     }
 }
 
-struct expert_source { const struct inkling *k; unsigned layer; };
+struct retained_experts {
+    float *buffer[INKLING_RETAINED_EXPERTS];
+    unsigned id[INKLING_RETAINED_EXPERTS], slots, used;
+    bool second_batch;
+    struct inkling_batch_stats stats;
+};
+
+struct expert_source { const struct inkling *k; unsigned layer; struct retained_experts *retained; };
+
+size_t inkling_expert_widening_bytes(const struct inkling *k)
+{
+    const size_t W = k->model->width, F = k->model->expert_hidden;
+    return W > SIZE_MAX / 3 / sizeof(float) / F ? SIZE_MAX : 3 * F * W * sizeof(float);
+}
 
 static struct matrix expert(const void *context, unsigned e, int which, float *into)
 {
     const struct expert_source *x = context;
     const size_t W = x->k->model->width, F = x->k->model->expert_hidden;
     check(which == 3, "inkling: experts widen gate | up and down together");
+    struct retained_experts *r = x->retained;
+    if (r) {
+        if (r->second_batch) {
+            for (unsigned j = 0; j < r->used; ++j)
+                if (r->id[j] == e) {
+                    ++r->stats.expert_hits;
+                    return (struct matrix){r->buffer[j], 2 * F, W};
+                }
+        } else if (r->used < r->slots) {
+            into = r->buffer[r->used];
+            r->id[r->used++] = e;
+        }
+        ++r->stats.expert_widens;
+    }
     inkling_expert_weights(x->k, x->layer, e, into, into + 2 * F * W);
     return (struct matrix){into, 2 * F, W};
 }
@@ -405,7 +432,7 @@ static void copy_feature(uint16_t *feature, size_t stride, const float *hidden, 
 }
 
 static void apply_visit(const struct inkling *k, struct inkling_state *s, const struct application *a, const struct inkling_layer *y,
-                  const struct inkling_taps *taps, uint16_t *feature, size_t stride)
+                        const struct inkling_taps *taps, uint16_t *feature, size_t stride, struct retained_experts *retained)
 {
     const struct composition *c = k->model->composition;
     const unsigned l = a->layer;
@@ -417,7 +444,7 @@ static void apply_visit(const struct inkling *k, struct inkling_state *s, const 
     struct matrix *slot = calloc(c->blocks[0].bindings, sizeof(*slot));
     check(slot, "out of memory");
     inkling_slots(k, c->blocks + a->block, l, y, slot);
-    const struct expert_source source = {k, l};
+    const struct expert_source source = {k, l, retained};
     const struct interpret_taps t = {taps ? taps->tap : NULL, taps ? taps->route : NULL, taps ? taps->context : NULL, false};
     const unsigned *widths = k->packed && k->packed[inkling_matrix(l, INKLING_EXPERTS)] && k->expert_bits
                              ? k->expert_bits + (size_t)l * k->model->experts : NULL;
@@ -429,7 +456,7 @@ static void apply_visit(const struct inkling *k, struct inkling_state *s, const 
 void inkling_apply(const struct inkling *k, struct inkling_state *s, const struct application *a, const struct inkling_layer *y,
                    const struct inkling_taps *taps)
 {
-    apply_visit(k, s, a, y, taps, NULL, 0);
+    apply_visit(k, s, a, y, taps, NULL, 0, NULL);
 }
 
 float *inkling_finish(const struct inkling *k, struct inkling_state *s)
@@ -469,7 +496,7 @@ static float *forward(const struct inkling *k, const uint32_t *ids, size_t T, fl
         struct inkling_layer y;
         inkling_layer_open(k, visit->layer, &y);
         uint16_t *feature = tap < taps && a == visits[tap] ? features + tap++ * W : NULL;
-        apply_visit(k, &s, visit, &y, NULL, feature, taps * W);
+        apply_visit(k, &s, visit, &y, NULL, feature, taps * W, NULL);
         inkling_layer_close(&y);
         model_drop_pages(k->model);  // the checkpoint pages this application read stop counting against the process
         if (states) memcpy(states + a * T * W, s.carry.h, T * W * sizeof(float));
@@ -495,40 +522,50 @@ float *inkling_dspark_features(const struct inkling *k, const uint32_t *ids, siz
     return forward(k, ids, T, NULL, visits, taps, features);
 }
 
-size_t inkling_rows_batches(const struct inkling *k, const uint32_t *const ids[2], size_t rows, size_t L,
-                            float *hidden[2])
+struct inkling_batch_stats inkling_rows_batches(const struct inkling *k, const uint32_t *const ids[2], size_t rows,
+                                                size_t L, unsigned expert_slots, float *hidden[2])
 {
     const struct composition *c = k->model->composition;
     const unsigned batches = ids[1] ? 2 : 1;
+    struct retained_experts retained = {0};
+    const size_t bytes = inkling_expert_widening_bytes(k);
+    if (batches == 2 && bytes != SIZE_MAX)
+        while (retained.slots < expert_slots && retained.slots < INKLING_RETAINED_EXPERTS) {
+            float *buffer = malloc(bytes);
+            if (!buffer) break;
+            retained.buffer[retained.slots++] = buffer;
+        }
     struct inkling_state s[2];
     inkling_begin(k, s, ids[0], rows, L);
     if (batches == 2) {
         model_drop_pages(k->model);  // the first batch's embedding pages are no longer needed
         inkling_begin(k, s + 1, ids[1], rows, L);
     }
-    size_t opens = 0;
     for (unsigned a = 0; a < c->run_count; ++a) {
         const struct application *visit = c->run + a;
         struct inkling_layer y;
         inkling_layer_open(k, visit->layer, &y);
-        ++opens;
-        inkling_apply(k, s, visit, &y, NULL);
+        ++retained.stats.layer_opens;
+        retained.used = 0, retained.second_batch = false;
+        apply_visit(k, s, visit, &y, NULL, NULL, 0, &retained);
         if (batches == 2) {
             // Drop checkpoint pages after each application, as in the one-batch path. Keep only the FP32 layer.
             model_drop_pages(k->model);
-            inkling_apply(k, s + 1, visit, &y, NULL);
+            retained.second_batch = true;
+            apply_visit(k, s + 1, visit, &y, NULL, NULL, 0, &retained);
         }
         inkling_layer_close(&y);
         model_drop_pages(k->model);
     }
+    for (unsigned i = 0; i < retained.slots; ++i) free(retained.buffer[i]);
     for (unsigned i = 0; i < batches; ++i) hidden[i] = inkling_finish(k, s + i);
-    return opens;
+    return retained.stats;
 }
 
 float *inkling_rows(const struct inkling *k, const uint32_t *ids, size_t rows, size_t L)
 {
     float *hidden[2];
-    inkling_rows_batches(k, (const uint32_t *const[2]){ids, NULL}, rows, L, hidden);
+    inkling_rows_batches(k, (const uint32_t *const[2]){ids, NULL}, rows, L, 0, hidden);
     return hidden[0];
 }
 

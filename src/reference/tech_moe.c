@@ -220,13 +220,13 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
         x = quantized;
     }
     memset(out, 0, T * W * sizeof(float));
-    const struct matrix gu = {expert, 2 * F, W}, dw = {expert + 2 * F * W, W, F};
     for (uint32_t e = 0; e < E; ++e) {
         size_t n = 0;
         for (size_t i = 0; i < T * K; ++i)
             if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * W, x + i / K * W, W * sizeof(float)), ++n;
         if (!n) continue;
-        weights->expert(weights->context, e, 3, expert);
+        const struct matrix gu = weights->expert(weights->context, e, 3, expert);
+        const struct matrix dw = {gu.data + 2 * F * W, W, F};
         moe_expert_capped(p, &gu, &dw, in, n, hidden, act, down, vendor, nvfp4);
         for (size_t i = 0; i < n; ++i)
             for (size_t c = 0; c < W; ++c) out[rows[i] * W + c] += down[i * W + c] * row_weight[i];

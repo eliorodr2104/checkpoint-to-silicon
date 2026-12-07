@@ -306,14 +306,26 @@ static void check_paired_score(struct inkling *k)
 
     memory_budget = 0;
     float *serial[2], *paired[2];
-    size_t serial_opens = 0;
+    size_t serial_opens = 0, serial_widens = 0;
     for (unsigned b = 0; b < 2; ++b) {
         float *single[2];
-        serial_opens += inkling_rows_batches(k, (const uint32_t *const[2]){input[b], NULL}, BATCH, T, single);
+        const struct inkling_batch_stats stats =
+            inkling_rows_batches(k, (const uint32_t *const[2]){input[b], NULL}, BATCH, T, 0, single);
+        serial_opens += stats.layer_opens, serial_widens += stats.expert_widens;
+        assert(!stats.expert_hits);
         serial[b] = single[0];
     }
-    const size_t opens = inkling_rows_batches(k, (const uint32_t *const[2]){input[0], input[1]}, BATCH, T, paired);
-    assert(opens && serial_opens == 2 * opens);
+    const uint32_t *inputs[2] = {input[0], input[1]};
+    const struct inkling_batch_stats uncached = inkling_rows_batches(k, inputs, BATCH, T, 0, paired);
+    assert(uncached.layer_opens && serial_opens == 2 * uncached.layer_opens);
+    assert(!uncached.expert_hits && uncached.expert_widens == serial_widens);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!memcmp(serial[i], paired[i], (size_t)BATCH * T * W * sizeof(float)));
+        free(paired[i]);
+    }
+    const struct inkling_batch_stats cached = inkling_rows_batches(k, inputs, BATCH, T, INKLING_RETAINED_EXPERTS, paired);
+    assert(cached.layer_opens == uncached.layer_opens && cached.expert_hits > 0);
+    assert(cached.expert_widens + cached.expert_hits == serial_widens);
     float *a = checked_malloc((size_t)BATCH * T * V * sizeof(float)), *b = checked_malloc((size_t)BATCH * T * V * sizeof(float));
     for (unsigned i = 0; i < 2; ++i) {
         assert(!memcmp(serial[i], paired[i], (size_t)BATCH * T * W * sizeof(float)));
@@ -343,7 +355,8 @@ static void check_paired_score(struct inkling *k)
     assert(!(saved ? setenv("MODELC_REFERENCE_PAIRED", saved, 1) : unsetenv("MODELC_REFERENCE_PAIRED")));
     free(saved);
     memory_budget = previous_budget;
-    printf("test_inkling: %zu vs %zu layer opens with bitwise hidden, logits and score parity\n", opens, serial_opens);
+    printf("test_inkling: %zu vs %zu layer opens, %zu vs %zu expert widens, bitwise hidden, logits and score parity\n",
+           cached.layer_opens, serial_opens, cached.expert_widens, serial_widens);
 }
 
 static void check_reference_layout(struct model *m, const struct inkling *expected, const uint32_t *ids)

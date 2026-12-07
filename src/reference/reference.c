@@ -604,21 +604,20 @@ static size_t paired_batch_bytes(const struct inkling *k, size_t rows, size_t T)
     return matrix * matrices + fixed + ids;
 }
 
-static bool paired_batch_room(size_t additional, bool serial_sample)
+static size_t paired_batch_room(bool serial_sample)
 {
-    if (additional == SIZE_MAX) return false;
-    if (!memory_budget) return true;
+    if (!memory_budget) return SIZE_MAX;
     struct rusage usage;
-    if (!serial_sample || getrusage(RUSAGE_SELF, &usage) || usage.ru_maxrss <= 0) return false;
+    if (!serial_sample || getrusage(RUSAGE_SELF, &usage) || usage.ru_maxrss <= 0) return 0;
     task_vm_info_data_t vm;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS) return false;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS) return 0;
     size_t used = (size_t)usage.ru_maxrss; // macOS bytes, including any new high water from previous pairs
     if (vm.resident_size > used) used = vm.resident_size;
     if (vm.phys_footprint > used) used = vm.phys_footprint;
     // Leave room beyond the observed one-batch high water for route-dependent checkpoint pages and BLAS scratch.
     const size_t reserve = memory_budget / 4;
-    return used < memory_budget && reserve <= memory_budget - used && additional <= memory_budget - used - reserve;
+    return used < memory_budget - reserve ? memory_budget - reserve - used : 0;
 }
 
 static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
@@ -636,7 +635,9 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         const char *pair_flag = getenv("MODELC_REFERENCE_PAIRED");
         const bool pair_requested = pair_flag && !strcmp(pair_flag, "1");
         const size_t pair_bytes = pair_requested ? paired_batch_bytes(k, chunk, T) : 0;
+        const size_t expert_bytes = pair_requested ? inkling_expert_widening_bytes(k) : 0, page = (size_t)getpagesize();
         size_t paired = 0, opens = 0, serial_opens = 0;
+        size_t expert_widens = 0, expert_hits = 0;
         const double started = seconds();
         double last = started;
         struct matrix head = {NULL, k->unpadded, W};
@@ -664,14 +665,20 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         for (size_t first = 0; first < rows;) {
             const size_t n = rows - first < chunk ? rows - first : chunk;
             // A capped run scores its first batch alone so the admission check has a measured high water.
-            const bool pair = pair_requested && (rows - first) / chunk >= 2 && paired_batch_room(pair_bytes, first != 0);
+            const size_t room = pair_requested && (rows - first) / chunk >= 2 ? paired_batch_room(first != 0) : 0;
+            const bool pair = pair_bytes != SIZE_MAX && room >= pair_bytes && room;
+            const size_t slots = pair && expert_bytes <= SIZE_MAX - page ? (room - pair_bytes) / (expert_bytes + page) : 0;
+            const unsigned retain = slots > INKLING_RETAINED_EXPERTS ? INKLING_RETAINED_EXPERTS : (unsigned)slots;
             const unsigned batches = pair ? 2 : 1;
             if (pair && !window[1]) window[1] = checked_malloc(chunk * T * sizeof(uint32_t));
             for (unsigned b = 0; b < batches; ++b)
                 for (size_t row = 0; row < n; ++row)
                     memcpy(window[b] + row * T, ids + (first + b * n + row) * count, T * sizeof(uint32_t));
             float *hidden[2];
-            opens += inkling_rows_batches(k, (const uint32_t *const[2]){window[0], pair ? window[1] : NULL}, n, T, hidden);
+            const struct inkling_batch_stats forward =
+                inkling_rows_batches(k, (const uint32_t *const[2]){window[0], pair ? window[1] : NULL}, n, T, retain, hidden);
+            opens += forward.layer_opens;
+            expert_widens += forward.expert_widens, expert_hits += forward.expert_hits;
             serial_opens += (size_t)batches * inkling_applications(k);
             paired += pair;
             if (progress && !first)
@@ -702,8 +709,9 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
             }
         }
         if (pair_requested)
-            fprintf(stderr, "reference: paired %zu batch pairs, opened %zu layers (%zu serial), added carry bound %.1f MiB\n",
-                    paired, opens, serial_opens, (double)pair_bytes / (1 << 20));
+            fprintf(stderr, "reference: paired %zu batch pairs, opened %zu layers (%zu serial), added carry bound %.1f MiB, "
+                            "widened %zu experts, reused %zu\n",
+                    paired, opens, serial_opens, (double)pair_bytes / (1 << 20), expert_widens, expert_hits);
         if (tiled) stream_close(&weights);
         free(window[1]), free(window[0]), free(head.data);
         return;
