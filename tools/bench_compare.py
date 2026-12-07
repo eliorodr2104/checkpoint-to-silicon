@@ -9,15 +9,18 @@ rounds, as well as native and Ollama's different timing boundaries.
 Use bench_compare.py ablate --help for the native-only fixed-payload ABBA mode.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import selectors
 import statistics
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +69,33 @@ def native_response(lines):
 
 def sha_text(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+@contextmanager
+def meter_span(helper, pid=None):
+    if helper is None:
+        yield None
+        return
+    command = [str(helper), '--json', *(['--pid', str(pid)] if pid is not None else []), '--wait']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as meter:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(meter.stdout, selectors.EVENT_READ)
+                if not selector.select(10) or meter.stdout.readline().strip() != 'ready':
+                    raise ValueError('energy meter did not signal readiness')
+            receipt = {}
+            yield receipt
+            output, _ = meter.communicate(timeout=10)
+            prefix = 'ENERGY '
+            if meter.returncode or not output.startswith(prefix):
+                raise ValueError('energy meter returned no complete receipt')
+            data = json.loads(output[len(prefix):])
+            if not isinstance(data, dict) or type(data.get('pmgr_live')) is not bool:
+                raise ValueError('invalid energy receipt')
+            receipt.update(data)
+        finally:
+            if meter.poll() is None:
+                meter.kill()
 
 
 def phase_ms(metrics, key, scale=1):
@@ -170,6 +200,9 @@ def main(argv=None):
     p.add_argument('--ollama-threads', type=int, help='num_thread for Ollama on CPU')
     p.add_argument('--host', default='http://127.0.0.1:11434')
     p.add_argument('--mode', choices=['teacher-forced', 'greedy'], help='greedy with Ollama; native-only defaults to teacher-forced')
+    p.add_argument('--energy-meter', type=Path, help='local energy helper built from tools/energy.c, measured per request')
+    p.add_argument('--match-output', action='store_true',
+                   help='only summarize greedy rounds with matching visible output and no separate reasoning stream')
     p.add_argument('--prompt', type=int, default=128)
     p.add_argument('--decode', type=int, default=128, help='continuation tokens or maximum generated tokens (including the first)')
     p.add_argument('--context', type=int, help='request context cap (Ollama default: 2048)')
@@ -199,7 +232,11 @@ def main(argv=None):
         p.error(str(error))
     if spec.context is not None and total > spec.context:
         p.error(f'{total} requested tokens exceed the checkpoint context of {spec.context}')
+    if args.energy_meter and args.ollama and urlsplit(args.host).hostname not in ('localhost', '127.0.0.1', '::1'):
+        p.error('system energy comparisons require a local Ollama server')
     labels = [engine[0] for engine in native] + [f'ollama {device}' for device in args.ollama]
+    if args.match_output and (len(labels) < 2 or mode != 'greedy'):
+        p.error('--match-output requires at least two greedy engines')
     if len(set(labels)) != len(labels):
         p.error('engine labels must be unique')
 
@@ -272,23 +309,25 @@ def main(argv=None):
             for label in order:
                 config = engine_config[label]
                 try:
-                    if config['kind'] == 'native':
-                        _, path, env, _ = next(e for e in native if e[0] == label)
+                    if config['kind'] == 'ollama' and loaded != label:
+                        ollama(args.host, {'model': tag, 'prompt': '', 'raw': True, 'stream': False,
+                                           'options': config['settings'], 'keep_alive': '10m'})
+                        loaded = label
+                    pid = servers[label].pid if args.energy_meter and label in servers else None
+                    with meter_span(args.energy_meter, pid) as energy:
                         t = time.monotonic()
-                        tokens, metrics = native_request(path, {**os.environ, **env}, servers.get(label), window,
-                                                         args.prompt, args.decode, mode)
+                        if config['kind'] == 'native':
+                            _, path, env, _ = next(e for e in native if e[0] == label)
+                            tokens, metrics = native_request(path, {**os.environ, **env}, servers.get(label), window,
+                                                             args.prompt, args.decode, mode)
+                        else:
+                            metrics = ollama(args.host, {'model': tag, 'prompt': text_prompt, 'raw': True, 'stream': False,
+                                                        'options': config['settings'], 'keep_alive': '10m'})
                         elapsed = time.monotonic() - t
-                        sample = native_sample(tokens, metrics, mode, args.decode, spec.stop_ids, tokenizer)
-                    else:
-                        if loaded != label:
-                            ollama(args.host, {'model': tag, 'prompt': '', 'raw': True, 'stream': False,
-                                               'options': config['settings'], 'keep_alive': '10m'})
-                            loaded = label
-                        t = time.monotonic()
-                        metrics = ollama(args.host, {'model': tag, 'prompt': text_prompt, 'raw': True, 'stream': False,
-                                                    'options': config['settings'], 'keep_alive': '10m'})
-                        elapsed = time.monotonic() - t
-                        sample = external_sample(metrics)
+                    sample = (native_sample(tokens, metrics, mode, args.decode, spec.stop_ids, tokenizer)
+                              if config['kind'] == 'native' else external_sample(metrics))
+                    if energy is not None:
+                        sample['energy'] = energy
                     sample['client_elapsed_ms'] = elapsed * 1000
                     sample['excluded'] = rejection_reasons(sample, config['kind'], mode, args.prompt, args.decode)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -297,6 +336,11 @@ def main(argv=None):
                 trial['excluded'].extend(f'{label}: {reason}' for reason in sample['excluded'])
             output = [sample.get('output_text_sha256') for sample in trial['samples'].values()]
             trial['output_text_equal'] = len(set(output)) == 1 if len(output) > 1 and all(output) else None
+            if args.match_output:
+                if not trial['output_text_equal']:
+                    trial['excluded'].append('output texts differ or are unknown')
+                if any(s.get('reasoning_sha256') not in (None, sha_text('')) for s in trial['samples'].values()):
+                    trial['excluded'].append('separate reasoning stream has no matched native boundary')
             trials.append(trial)
             time.sleep(1)
     finally:
@@ -324,11 +368,12 @@ def main(argv=None):
     if args.out:
         host = os.uname()
         report = {'version': 2, 'mode': mode, 'prompt': args.prompt, 'decode': args.decode, 'context': context,
-                  'rounds': args.rounds, 'source': source,
+                  'rounds': args.rounds, 'source': source, 'require_matching_output_text': args.match_output,
                   'host': {'system': host.sysname, 'release': host.release, 'machine': host.machine},
                   'engines': engine_config,
                   'ollama_artifact': artifact, 'ollama_artifact_after': artifact_after, 'results': results, 'trials': trials,
                   'load_average': [trial['load_average'] for trial in trials],
+                  'energy_scope': 'local system during each request; optional pid field covers only a resident native process' if args.energy_meter else None,
                   'scope': {'external_checkpoint_and_token_ids_verified': False, 'quality_matched': False,
                             'ollama_prompt_cache_verifiable': False,
                             'output_text_comparison': 'native decoded token stream and Ollama response text',

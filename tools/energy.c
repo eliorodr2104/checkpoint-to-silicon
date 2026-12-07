@@ -8,7 +8,7 @@
  *   ane  = "ANE",  dram = "DRAM";  total = cpu + gpu + ane + dram (not DISP, AMCC, SOC_*, PCIe)
  * Per process: proc_pid_rusage(RUSAGE_INFO_V6) ri_energy_nj of the command (its own threads, not
  * grandchildren) and, with --pid, of an existing process such as Ollama's llama-server.
- * energy [--json] [--idle S] --pid PID --wait: no command; measures from the line "ready" on stdout
+ * energy [--json] [--idle S] [--pid PID] --wait: no command; measures from the line "ready" on stdout
  * until stdin closes, for a request sent meanwhile to a persistent process such as `qwen serve`.
  * Text report goes to stderr; --json prints one "ENERGY {...}" line to stdout after the command.
  * Caveat (M4, macOS 27): unprivileged readers may see the PMGR mJ channels (CPU, ANE, DRAM) frozen
@@ -118,9 +118,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--wait")) wait = 1;
         else break;
     }
-    if (wait ? !xpid || i != argc : i >= argc - 1 || strcmp(argv[i], "--")) {
+    if (wait ? i != argc : i >= argc - 1 || strcmp(argv[i], "--")) {
         fprintf(stderr, "usage: energy [--json] [--idle SECONDS] [--pid PID] -- command [args...]\n"
-                        "       energy [--json] [--idle SECONDS] --pid PID --wait\n");
+                        "       energy [--json] [--idle SECONDS] [--pid PID] --wait\n");
         return 2;
     }
     char **cmd = wait ? NULL : argv + i + 1;
@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         while (getchar() != EOF) {}
         b = sample();
-        px = proc_sub(proc(xpid), x0);
+        px = xpid ? proc_sub(proc(xpid), x0) : (Proc){0};
     } else {
         pid_t pid;
         int rc = posix_spawnp(&pid, cmd[0], NULL, NULL, cmd, environ);

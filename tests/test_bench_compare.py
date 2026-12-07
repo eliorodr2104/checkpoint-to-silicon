@@ -114,6 +114,25 @@ class BenchCompare(unittest.TestCase):
         self.assertTrue(any('output count' in reason for reason in bad['excluded']))
         self.assertTrue(any('ended by stop' in reason for reason in bad['excluded']))
 
+    def test_meter_brackets_request_and_retains_invalid_channels(self):
+        meter = self.dir / 'meter'
+        meter.write_text(f'#!{sys.executable}\nimport sys\n'
+                         'assert sys.argv[1:] == ["--json", "--wait"]\nprint("ready", flush=True)\nsys.stdin.read()\n'
+                         'print(\'ENERGY {"pmgr_live":false,"joules":{"gpu":0.1}}\')\n')
+        meter.chmod(0o700)
+        with bench.meter_span(meter) as receipt:
+            self.assertEqual(receipt, {})
+        self.assertFalse(receipt['pmgr_live'])
+        self.assertEqual(receipt['joules']['gpu'], 0.1)
+
+    def test_strict_output_excludes_mismatched_round_from_speeds(self):
+        opts = ['--ollama', 'cpu', '--ollama-model', 'mock', '--context', '16', '--match-output']
+        self.external_results = [{}, {'response': 'ABC', 'thinking': 'extra work'}]
+        code, report, _ = self.cli(opts)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['results']['native']['prefill'], [])
+        self.assertIn('separate reasoning', ' '.join(report['trials'][1]['excluded']))
+
     def test_checkpoint_window_exactly_fits_native_only(self):
         self.corpus.write_text('1234567')
         code, report, _ = self.cli(['--ollama'])
