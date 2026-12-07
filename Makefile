@@ -105,6 +105,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan 
 	python3 -B tests/test_chat_run.py
 	python3 -B tests/test_moe_matrix.py
 	python3 -B tests/test_bench_compare.py
+	python3 -B tests/test_qualify_draft.py
 	python3 -B tests/test_bench_ablation.py
 	python3 -B tests/test_replay.py
 	python3 -B tests/test_long_gate.py
