@@ -210,6 +210,14 @@ static inline __attribute__((always_inline)) void fused_table(const struct phase
 }
 
 static void chain_rows(unsigned row0);
+#ifdef MODEL_EXPERTS
+static void moe_activate(const struct moe_c *c, float *g, const float *u, unsigned n);
+#endif
+
+static inline float32x4_t fused_value(const float *part, const float *scales, const float *middles, float sum)
+{
+    return vfmaq_n_f32(vmulq_f32(vld1q_f32(part), vld1q_f32(scales)), vld1q_f32(middles), sum);
+}
 
 // Unit c: panel c of its matrix (gated: the same panel of gate and up).
 static void fused_unit(const struct phase *p, unsigned c)
@@ -241,13 +249,23 @@ static void fused_unit(const struct phase *p, unsigned c)
         }
 #undef FUSED
     }
+#ifdef MODEL_EXPERTS
+    if (p->sme_capped_gate) {
+        for (unsigned t = 0; t < in->tokens; ++t)
+            for (unsigned i = 0; i < 32; i += 4) {
+                float gate[4], up[4];
+                vst1q_f32(gate, fused_value(part[0][t] + i, scales[0] + i, middles[0] + i, in->sum[t]));
+                vst1q_f32(up, fused_value(part[1][t] + i, scales[1] + i, middles[1] + i, in->sum[t]));
+                moe_activate(p->sme_capped_gate, gate, up, 4);
+                vst1q_f32(p->y[k] + (size_t)t * rows + 32 * panel + i, vld1q_f32(gate));
+            }
+        return;
+    }
+#endif
     for (unsigned t = 0; t < in->tokens; ++t)
         for (unsigned i = 0; i < 32; i += 4) {
-            float32x4_t v = vfmaq_n_f32(vmulq_f32(vld1q_f32(part[0][t] + i), vld1q_f32(scales[0] + i)),
-                                        vld1q_f32(middles[0] + i), in->sum[t]);
-            if (p->gated)
-                v = silu_up(v, vfmaq_n_f32(vmulq_f32(vld1q_f32(part[1][t] + i), vld1q_f32(scales[1] + i)),
-                                           vld1q_f32(middles[1] + i), in->sum[t]));
+            float32x4_t v = fused_value(part[0][t] + i, scales[0] + i, middles[0] + i, in->sum[t]);
+            if (p->gated) v = silu_up(v, fused_value(part[1][t] + i, scales[1] + i, middles[1] + i, in->sum[t]));
             vst1q_f32(p->y[k] + (size_t)t * rows + 32 * panel + i, v);
         }
     if (p->block) chain_rows(32 * panel);
@@ -340,7 +358,7 @@ static void chain_rows(unsigned row0)
 // The activations (one pool phase, as for the panel path, unless gate/up's units prepared them), then one unit per
 // panel.
 static void sme_fused_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
-                           const float *x, unsigned cols, unsigned tokens, bool gated, bool narrow)
+                           const float *x, unsigned cols, unsigned tokens, bool gated, bool narrow, const struct moe_c *capped)
 {
     static struct sme_input input;
     struct sme_input *in = &input;
@@ -363,7 +381,7 @@ static void sme_fused_many(unsigned count, const struct weight *weight, float *c
     }
     at = sme_stage(SME_CONVERT, at);
     // gate/up whose y[0] is down's input (the model's hidden width, whole rotation blocks)
-    const bool chained = sme_chain && gated && rows[0] == MODEL_HIDDEN;
+    const bool chained = sme_chain && gated && !capped && rows[0] == MODEL_HIDDEN;
     if (chained) {
         if (!chain.rotated) {
             chain.rotated = aligned_alloc(128, sizeof(*chain.rotated) * ((BLOCK + 31) / 32 * 32));
@@ -384,6 +402,7 @@ static void sme_fused_many(unsigned count, const struct weight *weight, float *c
     f->cols = cols;
     f->tokens = tokens;
     f->sme = in;
+    f->sme_capped_gate = capped;
     f->gated = gated;
     f->block = chained ? chain.block : 0;  // fused_unit: also prepare down's activations
     f->sme_split = true;  // panels at the SME units' P:E ratio, learned from the large phases (run_pool)

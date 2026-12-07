@@ -77,6 +77,75 @@ static void check_projection(const struct weight *w, bool fused)
     project(w, mixed[0], INPUT_GATE_UP, true, 0);
     assert(!memcmp(mixed, narrow, sizeof(mixed)));
 }
+
+static void check_capped_expert(void)
+{
+    enum { GROUP = 4 * (2 + 8 * 4), TILE = 8 + MODEL_WIDTH / QUANT_GROUP * GROUP };
+    static unsigned char packed[2][COLS / 4][TILE];
+    static float input[TOKENS][MODEL_WIDTH], scalar[TOKENS][COLS], reference_up[TOKENS][COLS];
+    static float actual[TOKENS][COLS], actual_up[TOKENS][COLS];
+    struct weight matrices[2];
+    for (unsigned m = 0; m < 2; ++m) {
+        matrices[m] = at_address(packed[m][0], 4);
+        for (unsigned tile = 0; tile < COLS / 4; ++tile) {
+            const _Float16 units[] = {.25f, .375f, .5f, .75f};
+            memcpy(packed[m][tile], units, sizeof(units));
+            for (unsigned g = 0; g < MODEL_WIDTH / QUANT_GROUP; ++g) {
+                unsigned char *p = packed[m][tile] + 8 + g * GROUP;
+                memset(p, 1, 4), memset(p + 4, 16, 4);
+                for (unsigned i = 0; i < 128; ++i) {
+                    const unsigned code = (i * 3 + tile * 7 + g * 5 + m * 11) & 15;
+                    p[8 + i] = (uint8_t)(code | (((code + tile + m * 3) & 15) << 4));
+                }
+            }
+        }
+    }
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned c = 0; c < MODEL_WIDTH; ++c)
+            input[t][c] = t ? (t % 7 ? .25f : 16.f) * ((int)((t * 17 + c * 3) % 29) - 14) : (c & 1 ? -0.0f : 0.0f);
+
+    const struct moe_c expert = {.gate_cap = 2.5f, .up_cap = 3.25f};
+    const unsigned rows[] = {COLS, COLS};
+    float *expected[] = {scalar[0], reference_up[0]}, *result[] = {actual[0], actual_up[0]};
+    const unsigned lengths[] = {33, TOKENS};
+    bool positive = false, negative = false, saturated = false;
+    for (unsigned wide = 0; wide < 2; ++wide)
+        for (unsigned shape = 0; shape < sizeof(lengths) / sizeof(*lengths); ++shape) {
+            const unsigned T = lengths[shape];
+            sme_int16 = wide ? INPUT_GATE_UP : 0;
+            sme_fused = true;
+            quant_multiply_many(2, matrices, expected, rows, input[0], MODEL_WIDTH, T, false, INPUT_GATE_UP);
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned c = 0; c < COLS; ++c) {
+                    const float g = scalar[t][c], u = reference_up[t][c];
+                    positive |= g > 0;
+                    negative |= g < 0;
+                    saturated |= fabsf(g) > 8 * expert.gate_cap && fabsf(u) > 8 * expert.up_cap;
+                    scalar[t][c] = tanhf(g / expert.gate_cap) * expert.gate_cap * (1 / (1 + expf(-g)))
+                                 * (tanhf(u / expert.up_cap) * expert.up_cap);
+                }
+            const size_t bytes = T * sizeof(*scalar);
+            const uint64_t batches = sme_capped_batches;
+            sme_capped_epilogue = false;
+            moe_sme_gate_up(&expert, matrices, result, COLS, input[0], T);
+            assert(!memcmp(scalar, actual, bytes) && !memcmp(reference_up, actual_up, bytes));
+            assert(sme_capped_batches == batches);
+
+            sme_capped_epilogue = true;
+            memset(actual_up, 0x5a, bytes);
+            moe_sme_gate_up(&expert, matrices, result, COLS, input[0], T);
+            assert(!memcmp(scalar, actual, bytes) && sme_capped_batches == batches + 1);
+            for (size_t i = 0; i < bytes; ++i) assert(((const unsigned char *)actual_up)[i] == 0x5a);
+            assert(!chain_ready);
+
+            sme_fused = false;
+            moe_sme_gate_up(&expert, matrices, result, COLS, input[0], T);
+            assert(!memcmp(scalar, actual, bytes) && !memcmp(reference_up, actual_up, bytes));
+            assert(sme_capped_batches == batches + 1);
+        }
+    assert(positive && negative && saturated);
+    puts("test_sme_outliers: capped worker epilogue matches scalar and panel fallback in int8/int16, including partial tiles");
+}
 #endif
 
 int main(void)
@@ -94,6 +163,7 @@ int main(void)
     const struct weight w = test_matrix();
     check_projection(&w, true);
     check_projection(&w, false);
+    check_capped_expert();
     puts("test_sme_outliers: exact selected tiles on fused and panel paths, lower error on the synthetic outlier");
 #else
     puts("test_sme_outliers: SME2 kernels unavailable");

@@ -145,6 +145,22 @@ static void moe_activate(const struct moe_c *c, float *g, const float *u, unsign
     }
 }
 
+#if SME_PREFILL
+static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights, float *const *output,
+                           unsigned hidden, const float *x, unsigned tokens)
+{
+    const unsigned rows[] = {hidden, hidden};
+    if (sme_capped_epilogue && c->gate_cap && sme_fused && hidden % 32 == 0) {
+        sme_fused_many(2, weights, output, rows, x, MODEL_WIDTH, tokens, true, !(sme_int16 & INPUT_GATE_UP), c);
+        ++sme_capped_batches;
+        return;
+    }
+    quant_multiply_many(2, weights, output, rows, x, MODEL_WIDTH, tokens, !c->gate_cap, INPUT_GATE_UP);
+    for (unsigned t = 0; c->gate_cap && t < tokens; ++t)
+        moe_activate(c, output[0] + (size_t)t * hidden, output[1] + (size_t)t * hidden, hidden);
+}
+#endif
+
 // acc += weight x down: the C model's sum, expert by expert in id order.
 static void expert_add(float *acc, const float *down, float weight)
 {
@@ -512,10 +528,8 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             struct weight gate_up[2] = {expert_matrix(experts, gate, 0), expert_matrix(experts, gate, 1)};
             struct weight own = expert_matrix(experts, gate, 2);
             float *gate_up_out[2] = {hidden[0], up[0]}, *down_out = down[0];
-            unsigned rows[2] = {F, F}, width = MODEL_WIDTH;
-            // SiLU(gate) up in the SME epilogue; the softcapped activation after the products, row by row
-            quant_multiply_many(2, gate_up, gate_up_out, rows, gathered[0], MODEL_WIDTH, n, !c->gate_cap, INPUT_GATE_UP);
-            for (unsigned j = 0; c->gate_cap && j < n; ++j) moe_activate(c, hidden[0] + (size_t)j * F, up[0] + (size_t)j * F, F);
+            unsigned width = MODEL_WIDTH;
+            moe_sme_gate_up(c, gate_up, gate_up_out, F, gathered[0], n);
             quant_multiply_many(1, &own, &down_out, &width, hidden[0], F, n, false, INPUT_DOWN);
             for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
             continue;

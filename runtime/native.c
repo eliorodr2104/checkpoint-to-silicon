@@ -1303,6 +1303,7 @@ struct phase {
     int32_t *acc[3];
     const float *x;
     struct sme_input *sme;
+    const struct moe_c *sme_capped_gate;  // optional softcapped activation in the fused SME epilogue
     bool gated;  // weights gate and up: unit c computes the same rows of both, then gate = silu(gate) * up
     struct activations *next;  // gated: the units also prepare silu(gate) * up as the next input, block rows at a time
     unsigned block;
@@ -1774,6 +1775,10 @@ static void tasks(void (*task)(const struct phase *, unsigned), unsigned count)
 #endif
 static unsigned sme_wide = SME_WIDE, sme_int16 = SME_INT16;
 static bool use_sme, sme_outliers;
+#ifdef MODEL_EXPERTS
+static bool sme_capped_epilogue;
+static uint64_t sme_capped_batches;
+#endif
 static unsigned sme_tokens = TUNE_SME_TOKENS;  // MODEL_SME_TOKENS overrides it
 struct sme_input {
     unsigned cols, tokens, span, spans;
@@ -2155,7 +2160,7 @@ static void sme_multiply_many(unsigned count, const struct weight *weight, float
     }
     check(cols % QUANT_GROUP == 0 && cols <= MAX_COLS && tokens && tokens <= BLOCK, "invalid SME input");
     if (sme_fused) {
-        sme_fused_many(count, weight, y, rows, x, cols, tokens, gated, narrow);
+        sme_fused_many(count, weight, y, rows, x, cols, tokens, gated, narrow, NULL);
         return;
     }
     sme_shape(&input, cols, tokens, narrow);
@@ -4610,6 +4615,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                                            b->wait_ms - a->wait_ms}};
     printf(",\"expert_budget_bytes\":%zu,\"expert_prefix_bytes\":%zu,\"expert_slots\":%u,\"expert_slots_active\":%u,"
            "\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes, tier.count, tier.active, tier.calibration_hit);
+#if SME_PREFILL
+    if (sme_capped_epilogue) printf(",\"sme_capped_batches\":%llu", (unsigned long long)sme_capped_batches);
+    sme_capped_batches = 0;
+#endif
     for (unsigned i = 0; i < 2; ++i)
         printf(",\"%s_experts\":{\"hits\":%llu,\"slot_hits\":%llu,\"misses\":%llu,\"rounds\":%llu,\"read_bytes\":%llu,"
                "\"prefetches\":%llu,\"prefetch_hits\":%llu,\"skipped\":%llu,\"read_ms\":%.3f,\"wait_ms\":%.3f}", i ? "decode" : "prefill",
@@ -4691,6 +4700,7 @@ int main(int argc, char **argv)
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
              "MODEL_SME_OUTLIERS=1: experimental int16 promotion for outlier tiles of SME down projections running in int8.\n"
+             "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -4809,7 +4819,7 @@ int main(int argc, char **argv)
     attention_pages_open(model.format, independent_requests && !attn_trace);
 #ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
     static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY",
-                                                  "MODEL_EXPERT_FILE"};
+                                                  "MODEL_EXPERT_FILE", "MODEL_SME_CAPPED"};
     for (size_t i = 0; i < sizeof(EXPERT_SETTINGS) / sizeof(*EXPERT_SETTINGS); ++i)
         if (getenv(EXPERT_SETTINGS[i])) fprintf(stderr, "%s: this model has no experts; ignored\n", EXPERT_SETTINGS[i]);
 #endif
@@ -4854,6 +4864,9 @@ int main(int argc, char **argv)
     check(sme_wide >= QUANT_GROUP, "MODEL_SME_WIDE must fit at least one quantization group");
     sme_int16 = setting("SME_INT16", SME_INT16, 15);
     sme_outliers = setting("SME_OUTLIERS", 0, 1);
+#ifdef MODEL_EXPERTS
+    sme_capped_epilogue = setting("SME_CAPPED", 0, 1);
+#endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
