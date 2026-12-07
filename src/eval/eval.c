@@ -2,6 +2,7 @@
 #include "bench.h"
 
 #include <fcntl.h>
+#include <libkern/OSByteOrder.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -124,6 +125,28 @@ static uint32_t *panel_ids(const struct panels *p, size_t *rows)
             for (int k = 0; p->mask >> lang & 1 && k < PANEL_ROWS; ++k, ++i)
                 memcpy(ids + i * PANEL_LENGTH, row(p, panel, lang, k), PANEL_LENGTH * sizeof(uint32_t));
     return ids;
+}
+
+void search_cohort_hash(const struct panels *p, uint32_t readout, struct search_cohort *cohort)
+{
+    size_t rows;
+    uint32_t *ids = panel_ids(p, &rows);
+    // Both headers are little-endian uint32 words. Input IDs follow in panel, domain, row, token order.
+    const uint32_t shape[] = {SEARCH_COHORT_VERSION, PANELS, LANGUAGES, PANEL_ROWS, PANEL_LENGTH, p->mask, (uint32_t)rows};
+    const size_t n = rows * PANEL_LENGTH, words = sizeof(shape) / sizeof(*shape);
+    uint32_t *encoded = checked_malloc((words + n) * sizeof(*encoded));
+    for (size_t i = 0; i < words; ++i) encoded[i] = OSSwapHostToLittleInt32(shape[i]);
+    for (size_t i = 0; i < n; ++i) encoded[words + i] = OSSwapHostToLittleInt32(ids[i]);
+    sha256_bytes((const uint8_t *)encoded, (words + n) * sizeof(*encoded), cohort->ids);
+    free(encoded), free(ids);
+
+    // Hash one byte per scored token ID. Exclude padding beyond the readout, and normalize NULL to all ones.
+    const uint32_t header[] = {OSSwapHostToLittleInt32(SEARCH_COHORT_VERSION), OSSwapHostToLittleInt32(readout)};
+    uint8_t *mask = checked_malloc(sizeof(header) + (size_t)readout);
+    memcpy(mask, header, sizeof(header));
+    for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !p->keep || p->keep[i];
+    sha256_bytes(mask, sizeof(header) + (size_t)readout, cohort->readout_mask);
+    free(mask);
 }
 
 static size_t search_top_count(size_t rows) { return rows * (PANEL_LENGTH - 1) * REFERENCE_TOP; }

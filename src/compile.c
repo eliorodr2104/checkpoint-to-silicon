@@ -639,6 +639,8 @@ int compile_model(const struct compile_options *o)
     struct panels panels;
     panels_open(&panels, o->model, o->corpora, served);
     panels.keep = keep;
+    struct search_cohort cohort;
+    search_cohort_hash(&panels, m.composition->readout, &cohort);
     struct gate *gate = checked_malloc(sizeof(*gate));
     stage_time("open, hash and tokenize", &stage);
     struct gate_teacher teacher;
@@ -1037,7 +1039,8 @@ int compile_model(const struct compile_options *o)
             if (folds[2 * l + ffn]) fprintf(out, "%s\"%u.%s\"", first ? "" : ", ", l, ffn ? "ffn" : "attention"), first = 0;
     fputs("],\n ", out);
     widths_json(out, &m, attempts[chosen].widths, o->bits && !s.moe ? NULL : &s);
-    fputs(",\n ", out);
+    fprintf(out, ",\n \"search_cohort\": {\"version\": %d, \"ids_sha256\": \"%s\", \"readout_mask_sha256\": \"%s\"},\n ",
+            SEARCH_COHORT_VERSION, cohort.ids, cohort.readout_mask);
     quality_json(out, &quality);
     fprintf(out, ",\n \"native_nll_gap\": %.6f,\n \"native\": {", disagreement);
     quality_json(out, &native);

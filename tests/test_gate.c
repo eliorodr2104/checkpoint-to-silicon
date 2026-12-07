@@ -53,6 +53,49 @@ static void check_teacher(struct gate_teacher teacher, const char *source, size_
     assert(!strcmp(teacher.source, source) && teacher.rows_scored_per_language == rows);
 }
 
+static void test_search_cohort(void)
+{
+    enum { V = 4096, N = PANELS * PANEL_ROWS * PANEL_LENGTH };
+    struct panels p = {.mask = (1u << 0) | (1u << 3)};
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(p.mask >> lang & 1)) continue;
+        p.count[lang] = N + 1; // the last corpus token is outside every search row
+        p.ids[lang] = checked_malloc(p.count[lang] * sizeof(uint32_t));
+        for (size_t i = 0; i < p.count[lang]; ++i) p.ids[lang][i] = (17 * i + 19 * (i / PANEL_LENGTH) + 257 * lang) % V;
+    }
+
+    struct search_cohort full, test;
+    search_cohort_hash(&p, V, &full);
+    // Independent SHA-256 over the versioned little-endian fixture bytes.
+    assert(!strcmp(full.ids, "2f9833bcfb7a1cccc0ecaa1671d2fed1cb9acde71640f7c0ea8a645e65e67fc7"));
+    assert(!strcmp(full.readout_mask, "69df84528c0965ab834925de8dbf298946af5a2aec80ce6ed74f36d48f7c7f63"));
+    bool keep[V + 1];
+    for (unsigned id = 0; id < V; ++id) keep[id] = true;
+    keep[V] = false;
+    p.keep = keep;
+    ++p.ids[0][N];
+    search_cohort_hash(&p, V, &test);
+    assert(!strcmp(full.ids, test.ids) && !strcmp(full.readout_mask, test.readout_mask));
+    search_cohort_hash(&p, V + 1, &test);
+    assert(!strcmp(full.ids, test.ids) && strcmp(full.readout_mask, test.readout_mask));
+
+    keep[17] = false;
+    search_cohort_hash(&p, V, &test);
+    assert(!strcmp(full.ids, test.ids));
+    assert(!strcmp(test.readout_mask, "84375bfe78bb13122d4dea95e8db428779b157f2316e13d609568ffe27c3b316"));
+    keep[17] = true, keep[18] = false;
+    search_cohort_hash(&p, V, &test);
+    assert(!strcmp(full.ids, test.ids));
+    assert(!strcmp(test.readout_mask, "9e92db4c4b31bb4bccc15597f7707ee94508da7c3bb7142fcecb24f004142407"));
+
+    const uint32_t first = p.ids[0][0];
+    p.ids[0][0] = p.ids[0][1], p.ids[0][1] = first;
+    search_cohort_hash(&p, V, &test);
+    assert(strcmp(full.ids, test.ids));
+    assert(!strcmp(test.readout_mask, "9e92db4c4b31bb4bccc15597f7707ee94508da7c3bb7142fcecb24f004142407"));
+    panels_close(&p);
+}
+
 static void synthetic_gate(struct model *m, struct panels *p, float *embedding)
 {
     m->experts = 1;  // 16 rows per teacher batch, with no weight layers needed for the fixture
@@ -448,6 +491,11 @@ static void test_native_quality(const char *binary, const char *work, const char
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
+    if (argc == 2 && !strcmp(argv[1], "search-cohort")) {
+        test_search_cohort();
+        puts("test_gate: search cohort fingerprints match the ordered IDs and effective readout mask");
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "sample-teacher")) {
         test_sample_teacher(argv[2]);
         return 0;
@@ -469,6 +517,7 @@ int main(int argc, char **argv)
     assert(!unlink(calls));
     unsetenv("MODELC_REFERENCE_CACHE_FROM");
     test_search_cache(argv[0], NULL, NULL);
+    test_search_cohort();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;
 }

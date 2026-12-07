@@ -38,6 +38,12 @@ struct panels {
 };
 void panels_open(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
 void panels_close(struct panels *panels);
+
+enum { SEARCH_COHORT_VERSION = 1 };
+struct search_cohort { char ids[65], readout_mask[65]; };
+// Identify the ordered C search inputs and the effective mask over the logit rows, each with a separate digest.
+void search_cohort_hash(const struct panels *panels, uint32_t readout, struct search_cohort *cohort);
+
 // Whether tokens [first, first + length) of a language's split (count tokens long) come within margin tokens of a gate
 // row: calibration that reads a gate split must skip them.
 bool gate_near(int language, const char *split, size_t count, size_t first, size_t length, size_t margin);

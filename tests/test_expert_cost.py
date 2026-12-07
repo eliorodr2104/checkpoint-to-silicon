@@ -79,6 +79,7 @@ def quality(root, name, widths):
     config = {"languages": ["en", "it"], "architecture": "fixture", "quality": scores,
               "panels": {name: teacher for name in ("audit", "heldout", "second_test")},
               "sha256": {"checkpoint": ["1" * 64], "config.json": "2" * 64, "payload": "3" * 64},
+              "search_cohort": {"version": 1, "ids_sha256": "a" * 64, "readout_mask_sha256": "b" * 64},
               "target": {"name": "fixture", "cpu": "test", "source": "probe", "p_cores": 1, "e_cores": 0,
                          "gpu_cores": 0, "memory": 1024},
               "vocabulary": {"tokens": 32, "readout_rows": 32}, "weights_bytes": 3 * 16384 + 128, "experts": [widths],
@@ -125,6 +126,16 @@ def check_choice(root):
     bench(root / "validate-2.log", 10.)
     report = study(manifest)
     assert report["selected"] == "q4" and "held-out error" in report["selection_reason"]
+    path = root / "q2.json"
+    legacy = json.loads(path.read_text())
+    del legacy["search_cohort"]
+    put(path, legacy)
+    try:
+        study(manifest)
+    except ValueError as exc:
+        assert "has no search cohort fingerprint for plan selection" in str(exc)
+    else:
+        raise AssertionError("an uncertified report joined expert plan selection")
 
 
 if __name__ == "__main__":

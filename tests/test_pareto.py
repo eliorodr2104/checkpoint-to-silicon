@@ -24,6 +24,7 @@ def report(weights, losses, checkpoint="0"):
     return {
         "architecture": "inkling2_loop", "languages": list(losses), "weights_bytes": weights,
         "sha256": {"checkpoint": [checkpoint * 64], "config.json": "1" * 64, "payload": "2" * 64},
+        "search_cohort": {"version": 1, "ids_sha256": "a" * 64, "readout_mask_sha256": "b" * 64},
         "target": {"name": "Apple M4", "cpu": "apple-m4", "source": "probe", "memory": 16 * 1024**3,
                    "p_cores": 4, "e_cores": 6, "gpu_cores": 10},
         "vocabulary": {"tokens": 320, "readout_rows": 300},
@@ -97,6 +98,33 @@ class ParetoTest(unittest.TestCase):
         self.assertEqual([group["frontier"] for group in result["cohorts"]],
                          [[original], [checkpoint], [different_reference]])
 
+    def test_equal_counts_and_teacher_do_not_join_different_search_inputs(self):
+        baseline = self.write("baseline", report(110, {"en": 2}))
+        changed_ids = report(90, {"en": 1})
+        changed_ids["search_cohort"]["ids_sha256"] = "c" * 64
+        changed_mask = report(90, {"en": 1})
+        changed_mask["search_cohort"]["readout_mask_sha256"] = "d" * 64
+        ids, mask = self.write("different-ids", changed_ids), self.write("different-mask", changed_mask)
+        status, result = self.run_archive(baseline, ids, mask)
+        self.assertEqual(status, 0)
+        self.assertEqual([group["frontier"] for group in result["cohorts"]], [[baseline], [ids], [mask]])
+
+    def test_legacy_reports_are_visible_without_a_frontier(self):
+        certified = self.write("certified", report(110, {"en": 2}))
+        first, second = report(100, {"en": 1}), report(120, {"en": 3})
+        del first["search_cohort"], second["search_cohort"]
+        legacy = [self.write("legacy-first", first), self.write("legacy-second", second)]
+        status, result = self.run_archive(*legacy)
+        self.assertEqual(status, 1)
+        for path, group in zip(legacy, result["cohorts"]):
+            self.assertEqual(group["status"], "unverified")
+            self.assertEqual(group["candidates"][0]["report"], path)
+            self.assertIsNone(group["frontier"])
+        self.assertEqual(len(result["cohorts"]), 2)
+        status, result = self.run_archive(*legacy, certified)
+        self.assertEqual(status, 0)
+        self.assertEqual([group["frontier"] for group in result["cohorts"]], [None, None, [certified]])
+
     def test_missing_gpu_energy_invalidates_axis_for_cohort(self):
         first = report(100, {"en": 2})
         first["performance"] = {
@@ -144,9 +172,14 @@ class ParetoTest(unittest.TestCase):
         path = self.write("nonfinite", invalid)
         duplicate = self.root / "duplicate.json"
         duplicate.write_text('{"weights_bytes":10,"weights_bytes":20}', encoding="utf-8")
-        status, result = self.run_archive(path, str(duplicate))
+        invalid_digest = report(100, {"en": 2})
+        invalid_digest["search_cohort"]["ids_sha256"] = "def"
+        invalid_version = report(100, {"en": 2})
+        invalid_version["search_cohort"]["version"] = True
+        status, result = self.run_archive(path, str(duplicate), self.write("bad-digest", invalid_digest),
+                                          self.write("bad-version", invalid_version))
         self.assertEqual(status, 1)
-        self.assertEqual(len(result["excluded"]), 2)
+        self.assertEqual(len(result["excluded"]), 4)
         self.assertFalse(result["cohorts"])
 
 

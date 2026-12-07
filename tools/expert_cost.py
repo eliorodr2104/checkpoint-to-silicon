@@ -4,7 +4,8 @@
 Usage: python3 tools/expert_cost.py STUDY.json
 
 Paths are relative to the study. See tests/test_expert_cost.py for a complete
-manifest. Inputs are compile reports, schedule.h beside forward.h, train/valid
+manifest. Inputs are compile reports with matching search cohort fingerprints,
+schedule.h beside forward.h, train/valid
 c2si route --trace pairs, and stdout from native bench on the corresponding
 trace rows. Use the same host, NEON, thread count and prompt length throughout,
 fresh requests, MODEL_PREFETCH=0, MODEL_DECAY=0 and MODEL_SKIP=0. Bench must use
@@ -185,6 +186,8 @@ def study(path):
     plans, cohort, shape, core_widths = {}, None, None, None
     for p in config["plans"]:
         key, record, report = load_report(root / p["report"])
+        if key is None:
+            raise ValueError(f"{p['report']} has no search cohort fingerprint for plan selection")
         schedule = root / p["schedule"]
         layout = MixedSchedule(schedule)
         if (schedule.with_name("weights.bin").stat().st_size != layout.weight_bytes - layout.file_bytes or

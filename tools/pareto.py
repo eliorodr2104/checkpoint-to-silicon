@@ -4,8 +4,10 @@
 Example:
   python3 tools/pareto.py --study m4-same-inputs --max-ppl code=5 run-a.json run-b.json
 
-The study label attests that unrecorded conditions match, including search corpora,
-readout mask, host, toolchain, and any requested measurement workload and limits.
+The compiler fingerprints the search token IDs and effective readout mask.
+Reports without those fingerprints can be inspected but have no certified frontier.
+The study label attests that unrecorded conditions match, such as the toolchain
+and any requested measurement workload and limits.
 The CPU+GPU energy axis adds process CPU/SME energy to whole-system GPU energy.
 The output uses point estimates. Hold out the native gate when choosing candidates.
 """
@@ -92,12 +94,21 @@ def load_report(path, panel_consensus=False):
     architecture = report["architecture"]
     if not isinstance(architecture, str) or not architecture:
         raise ValueError("architecture is required")
-    key = (checkpoint, config, tokenizer, architecture, machine, vocabulary, domains, teacher)
+    identity, key = None, None
+    if "search_cohort" in report:
+        cohort = report["search_cohort"]
+        if not isinstance(cohort, dict) or type(cohort.get("version")) is not int or cohort["version"] != 1:
+            raise ValueError("unsupported search_cohort fingerprint version")
+        identity = {"version": 1, "ids_sha256": digest(cohort["ids_sha256"], "search token IDs"),
+                    "readout_mask_sha256": digest(cohort["readout_mask_sha256"], "search readout mask")}
+        key = (checkpoint, config, tokenizer, architecture, machine, vocabulary, domains, teacher,
+               identity["version"], identity["ids_sha256"], identity["readout_mask_sha256"])
     record = {
         "report": str(path),
         "payload_sha256": payload,
         "weight_bytes": number(report["weights_bytes"], "weights_bytes", 1, integer=True),
         "search_delta_ppl_pct": quality,
+        "search_cohort": identity,
     }
     if panel_consensus:
         # Within a cohort all candidates share these teachers. NLL gives the same order as perplexity.
@@ -182,10 +193,14 @@ def archive(paths, study, limits, max_weights, max_rss, metrics, measurements, p
         record["measurements"] = measured
         if missing:
             record["unavailable"] = missing
-        cohorts.setdefault(key, []).append(record)
+        cohorts.setdefault(key if key is not None else ("unverified", path.resolve()), []).append(record)
 
     groups = []
     for records in cohorts.values():
+        if records[0]["search_cohort"] is None:
+            groups.append({"status": "unverified", "reason": "report has no search cohort fingerprint",
+                           "candidates": records, "frontier": None})
+            continue
         # Standard compile reports only populate performance after the gate. An incomplete
         # axis must not turn its availability into a gate-based selection among the rest.
         complete = all("unavailable" not in row for row in records)
