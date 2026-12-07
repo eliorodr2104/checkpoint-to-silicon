@@ -16,6 +16,7 @@
 #include "../frontend/dspark.h"
 #include "../quant/quant.h"
 #include "lower.h"
+#include "norm_emit.h"
 
 enum { CONV_RESTART = 17, LEGACY_CONV_RING = 16 };  // keep a prompt boundary through a 16-step decode
 enum { RING_MARGIN = 32 };  // runtime/tech/attention.c: a window ring's rows past the window
@@ -471,10 +472,14 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     char *forward = path_sibling(schedule_path, "forward.h");
     FILE *f = fopen(forward, "w");
     check(f, "lower: cannot write %s", forward);
+    const char *emit_rms = getenv("MODELC_EMIT_RMS");
+    const bool emitted_rms = emit_rms && !strcmp(emit_rms, "1") && c->width % 16 == 0;
+    const char *norm = emitted_rms ? "emitted_norm_rows" : "norm_rows";
     fputs("// forward.h, written by modelc lower from the model's composition (src/lower/general.c): the general driver. Op\n"
           "// constants, one function per block kind (its ops as calls into runtime/tech, buffers by the composition's ids),\n"
-          "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n"
-          "// application) and block_step; no arithmetic.\n", f);
+          "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n", f);
+    fputs(emitted_rms ? "// application), block_step and experimental RMSNorm.\n" : "// application) and block_step; no arithmetic.\n", f);
+    if (emitted_rms) emit_rms_norm(f, c->width);
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
@@ -519,7 +524,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                         field, o->p.read.queries, o->out[0], o->out[1], o->out[2], o->label);
                 break;
             case TECH_NORM:
-                fprintf(f, "    norm_rows(b[%u], w->%s, %.9ef, T, b[%u]);\n", o->in[0], field, o->p.norm.eps, o->out[0]);
+                fprintf(f, "    %s(b[%u], w->%s, %.9ef, T, b[%u]);\n", norm, o->in[0], field, o->p.norm.eps, o->out[0]);
                 break;
             case TECH_MESSAGE:
                 if (message_triplet(k, i)) {
@@ -591,7 +596,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     }
     fputs("};\n\n#if MODEL_DSPARK\nstatic void dspark_anchor(unsigned id, row_t *x)\n{\n    embed(id, *x);\n", f);
     if (c->prologue_count == 2) {
-        fputs("    norm_rows(x, ", f), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
+        fprintf(f, "    %s(x, ", norm), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
         fprintf(f, ", %.9ef, 1, x);\n", c->prologue[1].p.norm.eps);
     }
     fputs("}\n#endif\n\n#define MODEL_SCORE_READOUT 1\n"
@@ -601,7 +606,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
           "    check(T && T <= BLOCK, \"invalid block\");\n    kv_grow(model, position + T);\n    state_wrote(position, T);\n"
           "    struct carry s = {0};\n    s.h = take();\n    for (unsigned t = 0; t < T; ++t) embed(ids[t], s.h[t]);\n", f);
     if (c->prologue_count == 2) {
-        fputs("    norm_rows(s.h, ", f), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
+        fprintf(f, "    %s(s.h, ", norm), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
         fprintf(f, ", %.9ef, T, s.h);\n", c->prologue[1].p.norm.eps);
     }
     fputs("    const bool capture = mtp_capture_active();\n"
@@ -621,7 +626,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         fputs("        residual_read(&s, s.h, ", f), vector_of(f, c, c->epilogue, -1, SLOT_READ_QUERIES);
         fputs(", 1, first, T - first, &x);\n", f);
     } else fputs("        memcpy(x, s.h + first, (T - first) * sizeof(row_t));\n", f);
-    fputs("        norm_rows(x, ", f), vector_of(f, c, final_norm, -1, SLOT_NORM_WEIGHT);
+    fprintf(f, "        %s(x, ", norm), vector_of(f, c, final_norm, -1, SLOT_NORM_WEIGHT);
     fprintf(f, ", %.9ef, T - first, x);\n"
                "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(MODEL_RUN, x, T);\n#endif\n"
                "        if (logits || score) {\n            upcoming = pool_after(MODEL_PLAN - 1, 1);\n"
