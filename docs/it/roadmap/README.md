@@ -17,6 +17,7 @@ Il primo esperimento parte da un solo checkpoint già collegato. Separa il prefi
 - **P0 · Attribuire i guadagni** · [MODEL-ABLATION · Confronti a pesi fissi](../../roadmap/models.md#model-ablation)
 - **P1 · Assegnare la precisione numerica** · [CMP-DOMAIN-ALLOC · Ripartire i bit per dominio](../../roadmap/compiler.md#cmp-domain-alloc) · [CMP-COST-MODEL · Misurare il costo dei formati](../../roadmap/compiler.md#cmp-cost-model) · [CMP-PARETO · Confrontare i candidati](../../roadmap/compiler.md#cmp-pareto)
 - **P1 · Ridurre le attese del decode** · [RUN-EXPERT-LOCALITY · Tracciare le transizioni del router](../../roadmap/runtime.md#run-expert-locality) · [RUN-PERSISTENT-SCHED · Provare worker persistenti](../../roadmap/runtime.md#run-persistent-sched)
+- [RUN-PREFETCH-BUDGET · Profondità di prefetch fuori dall’intervallo di memoria tarato](../../roadmap/runtime.md#run-prefetch-budget)
 - **P2 · Intervenire sul calcolo generato** · [CMP-KERNEL-IR · Specializzare i kernel costosi](../../roadmap/compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE · Verificare le fusioni riusabili](../../roadmap/compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN · Riutilizzare i buffer temporanei](../../roadmap/compiler.md#cmp-memory-plan)
 - **P2 · Scegliere lo schedule sotto pressione** · [RUN-ADAPTIVE-PLAN · Scegliere fra schedule precompilati](../../roadmap/runtime.md#run-adaptive-plan)
 

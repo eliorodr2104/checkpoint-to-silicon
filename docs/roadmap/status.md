@@ -43,9 +43,9 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (0)
+## Planned · In programma · Previsto (1)
 
-—
+- [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
 ## Blocked · Bloccato · Bloqueado (0)
 

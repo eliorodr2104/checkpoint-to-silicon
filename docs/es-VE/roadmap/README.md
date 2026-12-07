@@ -17,6 +17,7 @@ El primer experimento parte de un solo checkpoint ya enlazado. Mide por separado
 - **P0 · Atribuir las mejoras** · [MODEL-ABLATION · Comparaciones con pesos fijos](../../roadmap/models.md#model-ablation)
 - **P1 · Asignar la precisión numérica** · [CMP-DOMAIN-ALLOC · Repartir los bits por dominio](../../roadmap/compiler.md#cmp-domain-alloc) · [CMP-COST-MODEL · Medir el costo de cada formato](../../roadmap/compiler.md#cmp-cost-model) · [CMP-PARETO · Comparar candidatos](../../roadmap/compiler.md#cmp-pareto)
 - **P1 · Reducir las esperas en decode** · [RUN-EXPERT-LOCALITY · Trazar las transiciones del enrutador](../../roadmap/runtime.md#run-expert-locality) · [RUN-PERSISTENT-SCHED · Probar workers persistentes](../../roadmap/runtime.md#run-persistent-sched)
+- [RUN-PREFETCH-BUDGET · Profundidad de prefetch fuera del intervalo de memoria medido](../../roadmap/runtime.md#run-prefetch-budget)
 - **P2 · Cambiar el cálculo generado** · [CMP-KERNEL-IR · Especializar los kernels costosos](../../roadmap/compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE · Verificar fusiones reutilizables](../../roadmap/compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN · Reutilizar buffers temporales](../../roadmap/compiler.md#cmp-memory-plan)
 - **P2 · Elegir un plan bajo presión** · [RUN-ADAPTIVE-PLAN · Elegir entre planes precompilados](../../roadmap/runtime.md#run-adaptive-plan)
 
