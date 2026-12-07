@@ -68,10 +68,11 @@
 - [MODEL-OPTIONS](models.md#model-options) · P3 · Optional MoE and Qwen4 runtime features
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
 
-## Deferred · Rinviato · Aplazado (4)
+## Deferred · Rinviato · Aplazado (5)
 
 - [CTX-QUALIFY](models.md#ctx-qualify) · P3 · Long-context model qualification
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
+- [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 - [MODEL-QWEN4](models.md#model-qwen4) · P3 · Generic Qwen4-35B-A3B composition
 

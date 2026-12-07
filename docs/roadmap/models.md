@@ -116,6 +116,17 @@
 - **Evidence** Each option has its own quality and speed qualification. Inkling DSpark and next-layer prefetch have their own records. [Existing route and skip logic](../../runtime/tech/moe.c) · [DSpark validation](inkling.md#ink-mtp) · [Expert prefetch](inkling.md#ink-prefetch)
 - **Implementation and next check** The low-weight skip study streams one full vocabulary row from each distribution, checks all 257 positions and rejects missing probability mass. The timing report records skipped experts and labels teacher-forced records that lack a logit checksum. The tool’s expert-only allowance is separate from the total runtime cap. The vendor indexer, applicable draft heads and shared NVFP4 option require the corresponding composition, weights and separate quality and speed evidence under §11 P3. [MoE comparison](../../tools/moe_matrix.py)
 
+<a id="model-loop-adapter"></a>
+
+## MODEL-LOOP-ADAPTER · Compile a trained recurrent-depth adapter on a qualified base checkpoint
+
+**Priority** P3 · **Models** Qwen4 first, compatible compositions thereafter · **Area** composition and quality · **Stage** deferred · **Tiny** pending · **Real** external research only · **Depends on** [MODEL-QWEN4](#model-qwen4)
+
+- **EN** After qualifying the base, study an explicit adapter input. Bind its declared block, pass count and bridge tensors to shared weight extents and give each visit the state prescribed by the adapter. Require one-pass parity with the base and multi-pass parity with the adapter’s own reference. Compare correctness, wall time and energy per completed answer under the same decoding settings and memory budget.
+- **IT** Dopo la qualifica del modello base, studia un ingresso esplicito per l’adattatore. Associa il blocco da ripetere, il numero di visite e i tensori di collegamento ai pesi condivisi. Ogni visita deve ricevere lo stato previsto dall’adattatore. Verifica la parità con il modello base a un passaggio e con il riferimento dell’adattatore a più passaggi. Confronta risposte corrette, tempo ed energia per risposta completata a parità di decodifica e memoria.
+- **ES-VE** Una vez validado el modelo base, estudia una entrada explícita para el adaptador. Asocia el bloque que se repite, la cantidad de pasadas y los tensores de enlace con los pesos compartidos. Cada visita debe recibir el estado que especifica el adaptador. Comprueba la paridad con el modelo base en una pasada y con la referencia del adaptador en varias. Compara los aciertos, el tiempo y la energía por respuesta completa con la misma configuración de generación y memoria.
+- **Evidence** The published Qwen4 adapter adds trained tensors to a specific base. Its current v2.2 evaluation compares 40, 56 and 72 layer visits. A separate H100 evaluation of a released adapter observed 368 correct answers out of 475 in both arms and 2.06 times the elapsed time at three passes. Record the adapter revision, base digest, workload and output budget for each comparison. [Original article](https://pasqualepillitteri.it/en/news/39787/looped-qwen4-35b-a3b-recurrent-depth-adapter) · [Adapter and author’s controlled comparison](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) · [Independent paired evaluation](https://huggingface.co/datasets/akhilaaa3/qwen4-35b-looped-vs-stock-eval)
+
 <a id="model-compare"></a>
 
 ## MODEL-COMPARE · Idle-machine energy and quality comparison

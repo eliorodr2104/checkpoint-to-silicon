@@ -51,6 +51,7 @@ Mantén fijos la partición del corpus y los IDs de los tokens en cada comparaci
 - [Bases de KV y YaRN](../../roadmap/models.md#ctx-base) · [Atención selectiva](../../roadmap/models.md#ctx-select) · [Traza de localidad](../../roadmap/models.md#ctx-trace) · [Nivel en SSD](../../roadmap/models.md#ctx-spill)
 - [Lectura anticipada de KV](../../roadmap/models.md#ctx-prefetch) · [Opciones de contexto](../../roadmap/models.md#ctx-options) · [Validación de contexto largo](../../roadmap/models.md#ctx-qualify)
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Qwen4-35B-A3B genérico](../../roadmap/models.md#model-qwen4) · [Funciones opcionales para MoE y Qwen4](../../roadmap/models.md#model-options) · [Energía y comparaciones externas](../../roadmap/models.md#model-compare)
+- [MODEL-LOOP-ADAPTER · Adaptadores de profundidad recurrente después de validar Qwen4](../../roadmap/models.md#model-loop-adapter)
 
 Los estados y las pruebas se actualizan en las [fichas compartidas](../../roadmap/README.md).
 
