@@ -131,27 +131,38 @@ static void table_rows(struct weight weight, unsigned rows, const struct activat
 {
     const unsigned char *base = weight_base(weight);
     const unsigned bits = weight.bits & ~WEIGHT_TABLE;
+    check(begin % 4 == 0 && end % 4 == 0 && (bits == 3 || bits == 4), "table rows come in tiles of 4, at 3 or 4 bits");
     const size_t panel_bytes = (size_t)TABLE_PANEL * quant_row_bytes(weight.bits, in->cols);
     const int8x16_t levels = table_levels(weight);
     const float middle = table_middle(levels, bits);
-    check(begin % 4 == 0 && end % 4 == 0 && (bits == 3 || bits == 4), "table rows come in tiles of 4, at 3 or 4 bits");
     for (unsigned t0 = 0; t0 < tokens; t0 += TILE_TOKENS) {
         const unsigned T = tokens - t0 < TILE_TOKENS ? tokens - t0 : TILE_TOKENS;
         for (unsigned i = begin; i < end;) {
             const unsigned char *panel = base + (size_t)(i / TABLE_PANEL) * panel_bytes;
             float *out = y + (size_t)t0 * rows + i;
+#if NEON_QUANT_TAGS & (1u << (WEIGHT_TABLE | 4))
             if (bits == 4 && T == 1 && !in->residual && i % TABLE_PANEL == 0 && i + TABLE_PANEL <= end) {
                 table_panel4(panel, levels, middle, in, first + t0, out);
                 i += TABLE_PANEL;
                 continue;
             }
+#endif
             const unsigned q = i % TABLE_PANEL / 4;
 #define TILE(B, T) if (in->residual) table_tile(panel, q, B, levels, middle, in, first + t0, T, true, out, rows); \
                    else table_tile(panel, q, B, levels, middle, in, first + t0, T, false, out, rows); break;
-#define WIDTH(B) switch (T) { case 1: TILE(B, 1) case 2: TILE(B, 2) case 3: TILE(B, 3) case 4: TILE(B, 4) \
-                              case 5: TILE(B, 5) case 6: TILE(B, 6) case 7: TILE(B, 7) default: TILE(B, 8) }
-            if (bits == 4) { WIDTH(4) }
-            else { WIDTH(3) }
+#define WIDTH(B) case B: switch (T) { case 1: TILE(B, 1) case 2: TILE(B, 2) case 3: TILE(B, 3) case 4: TILE(B, 4) \
+                                      case 5: TILE(B, 5) case 6: TILE(B, 6) case 7: TILE(B, 7) default: TILE(B, 8) } break;
+            switch (bits) {
+#if NEON_QUANT_TAGS & (1u << (WEIGHT_TABLE | 3))
+            WIDTH(3)
+#endif
+#if NEON_QUANT_TAGS & (1u << (WEIGHT_TABLE | 4))
+            WIDTH(4)
+#endif
+#if (NEON_QUANT_TAGS & NEON_TABLE_TAGS) != NEON_TABLE_TAGS
+            default: table_tile(panel, q, bits, levels, middle, in, first + t0, T, in->residual, out, rows);
+#endif
+            }
 #undef WIDTH
 #undef TILE
             i += 4;

@@ -14,6 +14,8 @@
 #include "../common/util.h"
 #include "../quant/quant.h"
 
+_Static_assert(QUANT_TABLE == NEON_TABLE_FLAG, "lowered NEON table tag");
+
 
 // Appends at a 4-byte boundary; returns the operand's offset.
 size_t append(struct payload *p, const void *data, size_t bytes)
@@ -117,7 +119,7 @@ static size_t expert_in_round(const unsigned *rank, unsigned layers, unsigned ex
     return layer * experts + rank[layer * experts + ordinal / layers];
 }
 
-void write_experts(const struct quantized_model *q, FILE *schedule, const char *path)
+unsigned write_experts(const struct quantized_model *q, FILE *schedule, const char *path)
 {
     const struct composition *c = q->values.model->composition;
     const struct collection k = collection_of(c);
@@ -208,7 +210,11 @@ void write_experts(const struct quantized_model *q, FILE *schedule, const char *
     }
     fputs("};\n", schedule);
     bool low = false;  // pruned or ternary experts: the runtime must mask the router and unpack T1 (link checks)
-    for (size_t i = 0; i < (size_t)L * E; ++i) low |= width[i] < 2;
+    unsigned tags = 0;
+    for (size_t i = 0; i < count; ++i) {
+        low |= width[i] < 2;
+        if (width[i] != WIDTH_PRUNED) tags |= neon_dispatch_tag(width[i] == WIDTH_TERNARY ? 2 : width[i]);
+    }
     if (low) fputs("#define MODEL_EXPERT_LOW_WIDTHS 1\n", schedule);
     // The collection the expert-tier service serves (the capability record of the MoE technology: MODEL_EXPERTS
     // present, the tiers' settings apply).
@@ -216,6 +222,7 @@ void write_experts(const struct quantized_model *q, FILE *schedule, const char *
                       "static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS] = {\n"
                       "    {%u, %u, %zu, 0, model_experts[0], model_expert_uses[0]},\n};\n", (size_t)L * E, L, E, F);
     free(order), free(rank), free(offset), free(source), free(width), free(k.matrix);
+    return tags;
 }
 
 // ---- Generated driver ----
@@ -345,11 +352,12 @@ void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *
 }
 
 // schedule.h: per block kind its weight struct and table, then the prefetch plan.
-static void write_tables(FILE *out, const struct quantized_model *q, const struct offsets *at, size_t head, unsigned head_bits,
-                         size_t readout)
+static unsigned write_tables(FILE *out, const struct quantized_model *q, const struct offsets *at, size_t head, unsigned head_bits,
+                             size_t readout)
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
+    unsigned tags = neon_dispatch_tag(head_bits);
     char name[96], field[96];
     for (unsigned b = 0; b < c->block_count; ++b) {
         const struct block *k = c->blocks + b;
@@ -385,12 +393,15 @@ static void write_tables(FILE *out, const struct quantized_model *q, const struc
                           "a layer norm of the payload", op->label, l);
                     fprintf(out, "%zu", pre ? o->pre_norm : o->post_norm);
                 } else if (op->tech == TECH_ATTENTION) {
+                    tags |= neon_dispatch_tag(bits[Q_]) | neon_dispatch_tag(bits[K_])
+                         | neon_dispatch_tag(bits[V_]) | neon_dispatch_tag(bits[O_]);
                     fprintf(out, "{{%zu, %u}, {%zu, %u}, {%zu, %u}, {%zu, %u}", o->matrix[Q_], bits[Q_], o->matrix[K_], bits[K_],
                             o->matrix[V_], bits[V_], o->matrix[O_], bits[O_]);
                     const size_t vectors[] = {o->bias_q, o->bias_k, o->bias_v, o->q_norm, o->k_norm};
                     for (int v = 0; v < 5; ++v) vectors[v] == SIZE_MAX ? fputs(", SIZE_MAX", out) : fprintf(out, ", %zu", vectors[v]);
                     fputs(", {0, 0}, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX}", out);
                 } else if (op->tech == TECH_FFN) {
+                    tags |= neon_dispatch_tag(bits[GATE_]) | neon_dispatch_tag(bits[UP_]) | neon_dispatch_tag(bits[DOWN_]);
                     fprintf(out, "{{%zu, %u}, {%zu, %u}, {%zu, %u}}", o->matrix[GATE_], bits[GATE_], o->matrix[UP_], bits[UP_],
                             o->matrix[DOWN_], bits[DOWN_]);
                 } else if (op->tech == TECH_MOE) {
@@ -425,6 +436,7 @@ static void write_tables(FILE *out, const struct quantized_model *q, const struc
         }
     }
     fprintf(out, "    {1, {%zu}, %zu, {{%zu, %u}}, false},\n};\n", readout, W, head, head_bits);
+    return tags;
 }
 
 // A call's plan entry inside a loop over layers [first, ...): per * (layer - first) + base.
@@ -796,7 +808,7 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     fprintf(out, "static const struct weight embedding = {%zu, %u}, head = {%zu, %u};\n", embedding, embedding_bits, word,
             q->bits[0]);
     fprintf(out, "static const size_t output_norm = %zu;\n", norm);
-    write_tables(out, q, at, word, q->bits[0], words.padded);
+    unsigned tags = write_tables(out, q, at, word, q->bits[0], words.padded) | neon_dispatch_tag(embedding_bits);
     const char *lacks = metal_lacks(m->composition, q->bits, q->count);
     emit_gpu_rule(out, m->composition, q->bits, q->count);
     char *forward = path_sibling(schedule_path, "forward.h");
@@ -805,11 +817,12 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");
     if (m->experts) {
-        write_experts(q, out, experts_path);  // per expert its offset in the expert file and width
+        tags |= write_experts(q, out, experts_path);  // per expert its offset in the expert file and width
     } else {
         remove(experts_path);
     }
     free(experts_path);
+    emit_neon_dispatch(out, tags);
     check(fclose(out) == 0, "lower: cannot write %s", schedule_path);
     free(at);
     return p.position;

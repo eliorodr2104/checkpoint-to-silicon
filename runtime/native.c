@@ -1159,6 +1159,8 @@ static inline __attribute__((always_inline)) void quant_tile(const unsigned char
     for (unsigned t = 0; t < T; ++t) vst1q_f32(y + (size_t)t * rows, acc[t]);
 }
 
+#include "tech/neon_quant.h"
+_Static_assert(WEIGHT_TABLE == NEON_TABLE_FLAG, "runtime NEON table tag");
 #include "tech/table.c"
 
 #if MODEL_EMITTED_Q4 && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_SME2)
@@ -1196,8 +1198,32 @@ static void quant_rows_at(struct weight weight, unsigned rows, const struct acti
 #define WIDTH(B) case B: switch (T) { case 1: TILE(B, 1) case 2: TILE(B, 2) case 3: TILE(B, 3) case 4: TILE(B, 4) \
                                       case 5: TILE(B, 5) case 6: TILE(B, 6) case 7: TILE(B, 7) default: TILE(B, 8) } break;
             switch (weight.bits) {
-            WIDTH(2) WIDTH(3) WIDTH(4) WIDTH(5) WIDTH(6) WIDTH(8)
-            default: check(false, "unsupported width");
+#if NEON_QUANT_TAGS & (1u << 2)
+            WIDTH(2)
+#endif
+#if NEON_QUANT_TAGS & (1u << 3)
+            WIDTH(3)
+#endif
+#if NEON_QUANT_TAGS & (1u << 4)
+            WIDTH(4)
+#endif
+#if NEON_QUANT_TAGS & (1u << 5)
+            WIDTH(5)
+#endif
+#if NEON_QUANT_TAGS & (1u << 6)
+            WIDTH(6)
+#endif
+#if NEON_QUANT_TAGS & (1u << 8)
+            WIDTH(8)
+#endif
+            default:
+#if (NEON_QUANT_TAGS & NEON_AFFINE_TAGS) != NEON_AFFINE_TAGS
+                // An additional packed matrix can still use the same arithmetic with dynamic width and token count.
+                check(weight.bits <= 8 && (NEON_AFFINE_TAGS & (1u << weight.bits)), "unsupported width");
+                quant_tile(tile, weight.bits, in, first + t0, T, in->residual, out, rows);
+#else
+                check(false, "unsupported width");
+#endif
             }
 #undef WIDTH
 #undef TILE

@@ -2,8 +2,11 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../../runtime/tech/neon_quant.h"
 
 struct kernel_tile { size_t columns; unsigned rows; };
 
@@ -20,6 +23,18 @@ static bool kernel_emission_enabled(const char *setting)
 {
     const char *enable = getenv(setting);
     return enable && !strcmp(enable, "1");
+}
+
+static unsigned neon_dispatch_tag(unsigned bits)
+{
+    const unsigned tag = bits < 32 ? 1u << bits : 0;
+    return tag & NEON_ALL_QUANT_TAGS ? tag : 1u;  // an unknown format keeps the full dispatcher
+}
+
+static void emit_neon_dispatch(FILE *out, unsigned tags)
+{
+    if (tags && !(tags & ~NEON_ALL_QUANT_TAGS) && kernel_emission_enabled("MODELC_EMIT_NEON_WIDTHS"))
+        fprintf(out, "#define MODEL_NEON_QUANT_TAGS 0x%08xu\n", tags);
 }
 
 static struct q4_kernel_plan plan_q4(size_t width, size_t query, size_t hidden)

@@ -34,3 +34,14 @@ for cpu in apple-m2 apple-m4; do
         tests/test_emit_q4.c -o "$dir/q4"
     "$dir/q4"
 done
+
+cc -DEMIT_NEON_TEST tests/test_neon_dispatch.c -o "$dir/emit_neon"
+"$dir/emit_neon" > "$dir/neon.generated.h"
+[ "$(cat "$dir/neon.generated.h")" = '#define MODEL_NEON_QUANT_TAGS 0x00080008u' ]
+cc -mcpu=native -Itests/fixtures/runtime -fblocks -Wl,-dead_strip tests/test_neon_dispatch.c -o "$dir/neon_all"
+cc -mcpu=native -Itests/fixtures/runtime -fblocks -Wl,-dead_strip -include "$dir/neon.generated.h" \
+    tests/test_neon_dispatch.c -o "$dir/neon_planned"
+"$dir/neon_all" > "$dir/neon_all.out"
+"$dir/neon_planned" > "$dir/neon_planned.out"
+cmp "$dir/neon_all.out" "$dir/neon_planned.out"
+echo 'NEON dispatch: planned tags and affine/table fallbacks match the full dispatcher'

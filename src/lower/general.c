@@ -693,7 +693,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     emit_gpu_rule(out, c, q->bits, q->count);
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");
-    write_experts(q, out, experts_path);
+    unsigned tags = write_experts(q, out, experts_path);
+    for (size_t i = 0; i < places; ++i)
+        if (place[i].bits) tags |= neon_dispatch_tag(place[i].bits);
+    emit_neon_dispatch(out, tags);
     free(experts_path);
     check(fclose(out) == 0, "lower: cannot write %s", schedule_path);
 

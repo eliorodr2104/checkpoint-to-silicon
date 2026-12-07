@@ -87,7 +87,8 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     char *sidecar = path_join(work, "test-expert.extents"), *header = path_join(work, "test-expert.schedule");
     FILE *schedule = fopen(header, "w");
     assert(schedule && !(policy ? setenv("MODELC_EXPERT_ORDER", policy, 1) : unsetenv("MODELC_EXPERT_ORDER")));
-    write_experts(&q, schedule, sidecar);
+    const unsigned tags = write_experts(&q, schedule, sidecar);
+    assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3))));
     assert(!fclose(schedule) && !munmap(codes, total) && !close(fd));
 
     struct layout out = {0};
@@ -149,6 +150,12 @@ int main(int argc, char **argv)
     assert(!density.ranked && base.size == density.size && !memcmp(base.bytes, density.bytes, base.size));
     assert(!memcmp(base.offset, density.offset, sizeof(base.offset)));
     free(base.bytes), free(density.bytes);
+
+    // The mask still needs affine 2 when T1 is the only expert that will execute it.
+    for (unsigned i = 0; i < N; ++i)
+        if (widths[i] == 2) widths[i] = 4;
+    base = write_layout(work, "frequency", true);
+    free(base.bytes);
     assert(!rmdir(work));
     free(work);
     puts("expert order: aligned extents, exact density ties, P0/T1, streamed codes and no-count fallback");

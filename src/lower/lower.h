@@ -17,8 +17,8 @@ size_t lower(const struct quantized_model *quantized, const char *schedule, cons
 // The Metal capability rule into schedule: MODEL_GPU 1 when every op of the composition has a Metal kernel (with the
 // matrix widths of bits, the composition's matrix order), else 0 and MODEL_GPU_LACKS naming the first op without one.
 void emit_gpu_rule(FILE *schedule, const struct composition *composition, const unsigned *bits, size_t count);
-// The expert file at path and its tables in schedule (lower's and lower_general's).
-void write_experts(const struct quantized_model *quantized, FILE *schedule, const char *path);
+// The expert file at path and its tables in schedule (lower's and lower_general's). Returns the NEON format tags.
+unsigned write_experts(const struct quantized_model *quantized, FILE *schedule, const char *path);
 // A MoE op's parameters as the runtime's static const struct moe_c name (of the collection model_collections[0]).
 void emit_moe(FILE *out, const char *name, const struct moe_p *moe, bool bf16_router);
 // The general driver (general.c): lower's branch for compositions with block residuals or a loop. Payload by binding
