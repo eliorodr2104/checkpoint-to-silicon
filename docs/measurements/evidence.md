@@ -79,6 +79,19 @@ The 2,835 surviving entries have distinct starting offsets in the expert file. I
 
 These observations identify the representation and sharing in the linked artifact. They cannot assign a fraction of the code-panel perplexity change to any individual choice. [Follow layer 8](../en/thesis/inkling.md) · [How to inspect the width table](../en/compiler/weights/experts.md) · [Table writer](../../src/lower/lower.c#L108)
 
+## Retained Inkling runtime comparisons
+
+The M4 relink reused the final tuned schedule and packed weights from the 4 GiB build. It generated single-token Q4 kernels for widths 1,152, 2,304 and 3,072. Linking took 8.7 s inside a 13.73 s invocation. Peak sampled process-group RSS was 1,947 MiB. The two retained headers and the embedded core were unchanged by SHA-256. The new executable is 955,933,728 bytes, 128 bytes larger than the original. Its expert sidecar is an APFS clone of the same 9,951,903,744-byte payload.
+
+Each comparison used the same executable, core, sidecar and 32 token IDs. Each fresh process consumed 16 prompt tokens and 16 teacher-forced decode steps. The runtime used four threads, CPU decode, NEON prefill, KV format 0 and a total memory setting of 4 GiB. Drafts, skip and prefix reuse were off. Each switch was tested alone in two ABBA blocks, giving four timed requests per setting. The separate output checksums before and after timing agreed in both comparisons. Peak sampled group RSS during inference was 3,370 MiB. Energy and time to the first generated token were outside this protocol. [Paired measurement protocol](../../tools/bench_ablation.py)
+
+| Single switch | Median prefill, off → on (tok/s) | Median decode, off → on (tok/s) | Paired change in decode time by ABBA block |
+|---|---:|---:|---:|
+| Generated affine Q4 | 10.97 → 11.01 | 5.18 → 5.19 | −0.37%, −0.22% |
+| Chained message controllers | 10.82 → 10.79 | 5.10 → 4.43 | +17.88%, +19.81% |
+
+The Q4 difference was under half a percent on this input. With controller chaining on, two decode requests took 3.14 s and the other two took 4.26 and 4.39 s. The median time the main thread spent waiting for expert reads rose from 2.29 s to 2.87 s. Both settings requested about 10.05 GB from the expert file over the 16 decode steps. These counters include reads served by the operating system cache. The association warrants measuring expert residency and wait time together before promoting the chain. The earlier 14.5 tok/s result used an 8 GiB setting and free generation. [Expert I/O counters](../../runtime/native.c) · [Decode scheduling](../roadmap/runtime.md#run-persistent-sched)
+
 ## Small fixtures and targeted comparisons
 
 | Comparison | Observation | Scope |

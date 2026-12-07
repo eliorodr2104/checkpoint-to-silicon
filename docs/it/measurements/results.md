@@ -78,3 +78,7 @@ Su ANE dell’M4, un prodotto di matrici a 256 posizioni ha raggiunto 11,8 TFLOP
 ---
 
 [Indice](../README.md) · [Prima · Protocollo di misura](protocol.md) · [Dopo · Domande di ricerca](../research/README.md)
+
+## Confronto breve sul runtime a pesi fissi
+
+Il relink ha richiesto 13,73 s riutilizzando i pesi originali della build. Con 4 GiB e quattro thread CPU il prefill di 16 token da zero ha raggiunto circa 11 tok/s. Sulla continuazione fissa di 16 passi il kernel Q4 generato ha misurato 5,19 tok/s contro i 5,18 del generico. Lo scheduling concatenato dei controller ha misurato 4,43 tok/s contro 5,10 con la concatenazione disattivata. I checksum coincidevano. [Misure e condizioni](../../measurements/evidence.md#retained-inkling-runtime-comparisons)

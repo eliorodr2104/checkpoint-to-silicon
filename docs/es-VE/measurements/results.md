@@ -80,3 +80,7 @@ En el ANE del M4, un producto de matrices con 256 posiciones llegó a 11,8 TFLOP
 ---
 
 [Índice](../README.md) · [Anterior · Protocolo de medición](protocol.md) · [Siguiente · Preguntas de investigación](../research/README.md)
+
+## Comparación breve del runtime con los mismos pesos
+
+El enlace del runtime tomó 13,73 s con los pesos originales de la compilación. Con 4 GiB y cuatro hilos de CPU, el prefill de 16 tokens desde cero alcanzó unos 11 tok/s. En una continuación fija de 16 pasos, el kernel Q4 generado registró 5,19 tok/s frente a 5,18 con el kernel genérico. El encadenamiento de los controladores alcanzó 4,43 tok/s frente a 5,10 con la opción desactivada. Las sumas de verificación coincidieron. [Mediciones y condiciones](../../measurements/evidence.md#retained-inkling-runtime-comparisons)

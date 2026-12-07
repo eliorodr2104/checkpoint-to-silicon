@@ -78,3 +78,7 @@ On the M4 ANE, one matrix product at 256 input positions reached 11.8 equivalent
 ---
 
 [Handbook](../README.md) · [Previous · Measurement protocol](protocol.md) · [Next · Research questions](../research/README.md)
+
+## Short matched runtime comparison
+
+A runtime-only relink took 13.73 s with the original weights. At 4 GiB and four CPU threads, fresh 16-token prefill reached about 11 tok/s. On the fixed 16-step continuation the generated Q4 kernel measured 5.19 tok/s against 5.18 with the generic kernel. The chained controller schedule measured 4.43 against 5.10 tok/s with the chain disabled. The checksums agreed. [Measurements and conditions](../../measurements/evidence.md#retained-inkling-runtime-comparisons)
