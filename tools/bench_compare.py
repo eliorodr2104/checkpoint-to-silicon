@@ -6,6 +6,8 @@ binaries get its token IDs (`bench PROMPT`, decode over the following tokens; wi
 persistent `serve` process, loaded like Ollama's model), Ollama gets the same text
 as a raw prompt and generates --decode tokens greedily. Engines run in a fixed order inside a round; the
 order rotates between rounds. Prints best and median tok/s, and the load average seen during the rounds.
+
+Use `bench_compare.py ablate --help` for a native-only fixed-payload ABBA comparison.
 """
 import argparse
 import json
@@ -13,6 +15,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import time
 from urllib.request import Request, urlopen
 
@@ -25,6 +28,10 @@ def ollama(host, payload):
 
 
 def main():
+    if sys.argv[1:2] == ["ablate"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from bench_ablation import main as ablate
+        return ablate(sys.argv[2:])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', action='append', default=[], metavar='LABEL=PATH[:ENV=VALUE][:serve]',
                    help='native binary to measure; may repeat')

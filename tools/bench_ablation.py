@@ -1,0 +1,436 @@
+"""Compare serial native A/B runs with a fixed packed payload and token workload.
+
+A teacher-forced row contains the prompt and its continuation. A greedy row
+contains only the prompt and requires --tokens. Each timed request starts a
+fresh process. Filesystem caches are left in the host's normal state. Warm-up
+and teacher-forced logit checks are recorded outside the timing summary.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import selectors
+import signal
+import statistics
+import struct
+import subprocess
+import time
+
+
+HEADER = struct.Struct("<IiiIIIII")
+COMMAND = struct.Struct("<II")
+SEGMENT = struct.Struct("<II16sQQQQiiII")
+SECTION = struct.Struct("<16s16sQQIIIIIIII")
+MODEL_SEGMENT = b"__MODEL".ljust(16, b"\0")
+WEIGHT_SECTION = b"__weights".ljust(16, b"\0")
+VARIANT_SETTINGS = {
+    "MODEL_ATTEND_MAIN", "MODEL_CACHE_MESSAGE_SOURCES", "MODEL_DECAY", "MODEL_DECODE", "MODEL_FUSE_MESSAGE", "MODEL_GPU_TOKENS",
+    "MODEL_HYBRID_OPS", "MODEL_POOL_WFET", "MODEL_PREFER", "MODEL_PREFETCH", "MODEL_PREFETCH_KB",
+    "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
+    "MODEL_SME_FUSED", "MODEL_SME_INT16", "MODEL_SME_INT8_FROM", "MODEL_SME_LUTI", "MODEL_SME_TABLES",
+    "MODEL_SME_TOKENS", "MODEL_SME_UNITS", "MODEL_SME_WIDE", "MODEL_SPIN_US", "MODEL_SPLIT_TOKENS",
+    "MODEL_UNIT_BYTES",
+}
+
+
+def digest_range(file, size):
+    digest = hashlib.sha256()
+    while size:
+        block = file.read(min(size, 1 << 20))
+        if not block:
+            raise ValueError(f"{file.name}: truncated while hashing")
+        digest.update(block)
+        size -= len(block)
+    return digest.hexdigest()
+
+
+def file_identity(path):
+    with path.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        return {"bytes": size, "sha256": digest_range(file, size)}
+
+
+def embedded_payload(path):
+    """Hash the operands of a thin arm64 executable, independent of its instructions."""
+    operand = None
+    with path.open("rb") as file:
+        length = os.fstat(file.fileno()).st_size
+        data = file.read(HEADER.size)
+        if len(data) != HEADER.size:
+            raise ValueError(f"{path}: incomplete Mach-O header")
+        magic, cpu, _, kind, count, size, _, _ = HEADER.unpack(data)
+        if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 2):
+            raise ValueError(f"{path}: expected a thin arm64 Mach-O executable")
+        end = HEADER.size + size
+        if end > length or count > size // COMMAND.size:
+            raise ValueError(f"{path}: invalid Mach-O load commands")
+        at = HEADER.size
+        for _ in range(count):
+            file.seek(at)
+            if at + COMMAND.size > end:
+                raise ValueError(f"{path}: truncated Mach-O load command")
+            command, width = COMMAND.unpack(file.read(COMMAND.size))
+            if width < COMMAND.size or at + width > end:
+                raise ValueError(f"{path}: invalid Mach-O load command size")
+            if command == 0x19:  # LC_SEGMENT_64
+                file.seek(at)
+                if width < SEGMENT.size:
+                    raise ValueError(f"{path}: incomplete Mach-O segment")
+                _, _, segment, _, _, offset, extent, _, _, sections, _ = SEGMENT.unpack(file.read(SEGMENT.size))
+                if SEGMENT.size + sections * SECTION.size > width:
+                    raise ValueError(f"{path}: incomplete Mach-O section table")
+                if segment == MODEL_SEGMENT:
+                    for _ in range(sections):
+                        name, parent, _, size, start, *_ = SECTION.unpack(file.read(SECTION.size))
+                        if name == WEIGHT_SECTION and parent == segment:
+                            if operand or not size or start < max(end, offset) or start + size > min(length, offset + extent):
+                                raise ValueError(f"{path}: invalid or repeated __MODEL,__weights section")
+                            operand = (start, size)
+            at += width
+        if at != end or operand is None:
+            raise ValueError(f"{path}: missing __MODEL,__weights section or invalid load command table")
+        start, size = operand
+        file.seek(start)
+        return {"bytes": size, "sha256": digest_range(file, size)}
+
+
+def memory_bytes(text):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(?:([KkMmGg])(?:i?B)?)?", text)
+    if not match:
+        raise argparse.ArgumentTypeError("use a positive GiB value or a K, M or G suffix")
+    value, unit = match.groups()
+    size = float(value) * {"K": 2**10, "M": 2**20, "G": 2**30}[(unit or "G").upper()]
+    if not 1 <= size < 2**64:
+        raise argparse.ArgumentTypeError("memory limit is outside the runtime's range")
+    return int(size)
+
+
+def setting(text):
+    key, _, value = text.partition("=")
+    if not re.fullmatch(r"MODEL_[A-Z0-9_]+", key) or not value:
+        raise argparse.ArgumentTypeError("expected MODEL_NAME=VALUE")
+    return key, value
+
+
+def launch(command, request, environment, timeout):
+    """Read output as it arrives, and clean up the child even on a timeout."""
+    started = time.monotonic()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=environment, start_new_session=True, bufsize=0) as child:
+        with selectors.DefaultSelector() as streams:
+            os.set_blocking(child.stdin.fileno(), False)
+            streams.register(child.stdout, selectors.EVENT_READ)
+            streams.register(child.stdin, selectors.EVENT_WRITE)
+            pending = memoryview(request)
+            assembly = bytearray()
+            lines = []
+            try:
+                while streams.get_map():
+                    left = started + timeout - time.monotonic()
+                    if left <= 0 or not (ready := streams.select(left)):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, event in ready:
+                        pipe = key.fileobj
+                        if event == selectors.EVENT_WRITE:
+                            try:
+                                if pending:
+                                    pending = pending[os.write(pipe.fileno(), pending):]
+                            except BlockingIOError:
+                                continue
+                            except BrokenPipeError:
+                                pending = pending[len(pending):]
+                            if not pending:
+                                streams.unregister(pipe)
+                                pipe.close()
+                            continue
+                        chunk = os.read(pipe.fileno(), 65536)
+                        when = (time.monotonic() - started) * 1000
+                        if not chunk:
+                            streams.unregister(pipe)
+                            if assembly:
+                                lines.append((when, assembly.decode(errors="replace")))
+                            continue
+                        complete = (assembly + chunk).split(b"\n")
+                        assembly = complete.pop()
+                        lines.extend((when, row.decode(errors="replace")) for row in complete)
+                status = child.wait(timeout=max(0, started + timeout - time.monotonic()))
+                if status:
+                    detail = "\n".join(line for _, line in lines if not line.startswith("TOKEN "))
+                    raise ValueError(f"{command[0]} exited {status}: {detail[-2000:]}")
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+    return lines, (time.monotonic() - started) * 1000
+
+
+def host_conditions():
+    sample = {"load_average": list(os.getloadavg()), "thermal": None, "swap_used_mib": None}
+    if platform.system() == "Darwin":
+        def read(*command):
+            try:
+                return subprocess.check_output(command, stderr=subprocess.DEVNULL, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        fields = re.findall(r"(CPU_(?:Speed_Limit|Scheduler_Limit|Available_CPUs))\s*=\s*(\d+)", read("pmset", "-g", "therm"))
+        match = re.search(r"used\s*=\s*([\d.]+)([KMG])", read("sysctl", "-n", "vm.swapusage"))
+        sample["thermal"] = {key: int(value) for key, value in fields} or None
+        if match:
+            sample["swap_used_mib"] = float(match[1]) * {"K": 1 / 1024, "M": 1, "G": 1024}[match[2]]
+    return sample
+
+
+def numbers(rows, name):
+    result = rows.get(name)
+    if type(result) is not int or result < 0:
+        raise ValueError(f"invalid or missing native {name}")
+    return result
+
+
+def milliseconds(rows, name):
+    result = rows.get(name)
+    if type(result) not in (int, float) or not math.isfinite(result) or result < 0:
+        raise ValueError(f"invalid or missing native {name}")
+    return result
+
+
+def one_json(events, prefix, required=True):
+    records = [(when, line[len(prefix):]) for when, line in events if line.startswith(prefix)]
+    if not records and not required:
+        return None, None
+    if len(records) != 1:
+        raise ValueError(f"expected exactly one {prefix.strip()} line")
+    when, body = records[0]
+    record = json.loads(body)
+    if not isinstance(record, dict):
+        raise ValueError(f"{prefix.strip()} must be a JSON object")
+    return when, record
+
+
+def measure(binary, args, settings, request, cap, continuation, core_bytes, checksum=False):
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(("MODEL_", "QWEN_"))}
+    environment.update(settings)
+    teacher = args.mode == "teacher-forced"
+    if checksum:
+        environment["MODEL_BENCH_VERIFY_CHECK"] = "1"
+    command = [binary, "bench" if teacher else "generate", str(args.prompt if teacher else args.tokens)]
+    if args.energy_meter and not checksum:
+        command = [args.energy_meter, "--json", "--", *command]
+    before = host_conditions()
+    if args.max_load is not None and before["load_average"][0] > args.max_load:
+        raise ValueError("one-minute load exceeds --max-load before the request")
+    events, wall_ms = launch(command, request, environment, args.timeout)
+    after = host_conditions()
+    if args.max_load is not None and after["load_average"][0] > args.max_load:
+        raise ValueError("one-minute load exceeds --max-load after the request")
+    finished, native = one_json(events, "METRICS ")
+    if numbers(native, "prompt_tokens") != args.prompt or numbers(native, "reused_tokens") != 0:
+        raise ValueError("native runtime did not process the complete fresh prompt")
+    if numbers(native, "memory_budget_bytes") != cap:
+        raise ValueError("native runtime did not use the requested MODEL_MEMORY limit")
+    if numbers(native, "weights_bytes") != core_bytes:
+        raise ValueError("native runtime weight count changed during the comparison")
+    if settings["MODEL_PREFILL"] == "hybrid" and not numbers(native, "hybrid_metal_commands"):
+        raise ValueError("requested hybrid prefill did not submit any Metal commands")
+    if numbers(native, "accepted_drafts") or native.get("mtp_proposed"):
+        raise ValueError("native runtime drafted tokens during a no-drafts comparison")
+    steps = numbers(native, "decode_steps")
+    tokens = [(when, line.split(" ", 1)[1]) for when, line in events if line.startswith("TOKEN ")]
+    ids = [int(token) for _, token in tokens]
+    if teacher and (ids or steps != continuation):
+        raise ValueError("teacher-forced decode did not consume the supplied continuation")
+    if not teacher and (not ids or len(ids) > args.tokens or steps != len(ids) - 1):
+        raise ValueError("greedy token stream disagrees with decode_steps")
+    output = {"generated_tokens": len(ids), "token_sha256": None, "bench_checksum": None}
+    if ids:
+        output["token_sha256"] = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+    if checksum:
+        value = native.get("bench_checksum", "")
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{16}", value):
+            raise ValueError("native bench did not provide its logit checksum")
+        output["bench_checksum"] = value
+    _, energy = one_json(events, "ENERGY ", required=bool(args.energy_meter and not checksum))
+    prefill_ms = milliseconds(native, "prefill_ms")
+    decode_ms = milliseconds(native, "decode_ms")
+    return {
+        "output": output, "native": native, "energy": energy, "host_before": before, "host_after": after,
+        "request_wall_ms": finished, "process_wall_ms": wall_ms, "ttft_ms": tokens[0][0] if ids else None,
+        "prefill_tokens_per_s": args.prompt * 1000 / prefill_ms if prefill_ms else None,
+        "decode_tokens_per_s": steps * 1000 / decode_ms if steps and decode_ms else None,
+        "messages": [line for _, line in events if line and not line.startswith(("TOKEN ", "METRICS ", "ENERGY "))],
+    }
+
+
+def describe(values):
+    values = sorted(x for x in values if x is not None)
+    if not values:
+        return None
+    return {
+        "n": len(values), "min": values[0], "max": values[-1], "median": statistics.median(values),
+        "stdev": statistics.stdev(values) if len(values) > 1 else None,
+        "p95": values[math.ceil(0.95 * len(values)) - 1], "p99": values[math.ceil(0.99 * len(values)) - 1],
+    }
+
+
+def run_ablation(args):
+    cap = memory_bytes(args.memory)
+    raw_ids = list(map(int, args.input.read_bytes().split()))
+    if not raw_ids or raw_ids[0] != len(raw_ids) - 1 or any(i < 0 for i in raw_ids[1:]):
+        raise ValueError("input must be a single COUNT ID ... row with valid nonnegative IDs")
+    continuation = raw_ids[0] - args.prompt
+    teacher = args.mode == "teacher-forced"
+    if not (continuation > 0 if teacher else continuation == 0):
+        raise ValueError("teacher-forced input needs a continuation; greedy input must contain only the prompt")
+    request = (" ".join(map(str, raw_ids)) + "\n").encode()
+    common = {
+        "MODEL_MEMORY": args.memory, "MODEL_THREADS": str(args.threads), "MODEL_KV": str(args.kv),
+        "MODEL_PREFILL": "neon", "MODEL_DECODE": "cpu", "MODEL_REUSE": "0", "MODEL_DRAFT": "0",
+        "MODEL_BENCH_STEP": "1", "MODEL_SKIP": "0",
+    }
+    fixed = {"MODEL_MEMORY", "MODEL_THREADS", "MODEL_KV", "MODEL_REUSE", "MODEL_DRAFT", "MODEL_BENCH_STEP", "MODEL_SKIP",
+             "MODEL_BENCH_VERIFY_CHECK", "MODEL_EXPERT_FILE", "MODEL_MTP_DIR"}
+    for key, value in args.control:
+        if key in fixed:
+            raise ValueError(f"{key} is controlled by this protocol")
+        common[key] = value
+    candidate = dict(common)
+    if args.change:
+        key, value = args.change
+        if key not in VARIANT_SETTINGS or key not in common or common[key] == value:
+            raise ValueError("--change must vary one explicit common control for a supported runtime feature")
+        candidate[key] = value
+    binaries = {"A": args.baseline.resolve(), "B": (args.candidate or args.baseline).resolve()}
+    if args.candidate is not None and args.change:
+        raise ValueError("compare two executables or change one setting on a single executable")
+    envs = {"A": common, "B": candidate}
+    artifacts = {}
+    clean = {key: value for key, value in os.environ.items() if not key.startswith(("MODEL_", "QWEN_"))}
+    for tag, binary in binaries.items():
+        if tag == "B" and binary.samefile(binaries["A"]):
+            artifacts[tag] = dict(artifacts["A"], path=str(binary))
+            continue
+        info = json.loads(subprocess.check_output([binary, "info"], env=clean, timeout=args.timeout))
+        core = embedded_payload(binary)
+        if numbers(info, "weights_bytes") != core["bytes"]:
+            raise ValueError(f"{binary}: info does not match the embedded payload")
+        artifacts[tag] = {"path": str(binary), "binary": file_identity(binary), "core": core, "info": info}
+    a, b = artifacts["A"], artifacts["B"]
+    if a["core"] != b["core"]:
+        raise ValueError("the executables do not share an identical embedded weight payload")
+    if a["binary"] == b["binary"] and common == candidate:
+        raise ValueError("A and B are identical; select a distinct executable or use --change")
+    for field in ("weights_bytes", "expert_file_bytes", "vocab_size", "readout_rows", "layers", "context_limit"):
+        if a["info"][field] != b["info"][field]:
+            raise ValueError(f"native comparison requires matching {field}")
+    for artifact in artifacts.values():
+        if not numbers(artifact["info"], "kv_formats") & (1 << args.kv):
+            raise ValueError(f"{artifact['path']} does not support requested KV format {args.kv}")
+    shape = a["info"]
+    if max(raw_ids[1:]) >= shape["vocab_size"] or raw_ids[0] + (0 if teacher else args.tokens) > shape["context_limit"]:
+        raise ValueError("input IDs or total context exceed the binary's supported range")
+    experts = None
+    if shape["expert_file_bytes"]:
+        if args.experts is None:
+            raise ValueError("MoE comparison requires --experts FILE for the common sidecar")
+        path = args.experts.resolve()
+        experts = dict(file_identity(path), path=str(path))
+        if experts["bytes"] != shape["expert_file_bytes"]:
+            raise ValueError("the common expert file does not match the binary's declared size")
+        common["MODEL_EXPERT_FILE"] = candidate["MODEL_EXPERT_FILE"] = str(path)
+    elif args.experts:
+        raise ValueError("this dense comparison has no expert sidecar")
+
+    def trial(role, checksum=False):
+        run = measure(binaries[role], args, envs[role], request, cap, continuation, a["core"]["bytes"], checksum)
+        return {"role": role, **run}
+
+    proof = [trial(role, checksum=teacher) for role in "AB"]
+    expected = proof[0]["output"]
+    if proof[1]["output"] != expected:
+        raise ValueError("A and B failed native output parity on the fixed workload")
+    warmup = [trial(role) for role in "AB" * args.warmup]
+    samples = [dict(trial(role), block=rep + 1, position=position)
+               for rep in range(args.reps) for position, role in enumerate("ABBA", 1)]
+    if teacher:
+        proof.extend(trial(role, checksum=True) for role in "BA")
+    elif any(row["output"] != expected for row in warmup + samples):
+        raise ValueError("greedy parity changed across repeated requests")
+    if any(row["output"] != expected for row in proof):
+        raise ValueError("teacher-forced logit checksum changed across parity checks")
+    summary = {}
+    for tag in binaries:
+        rows = [r for r in samples if r["role"] == tag]
+        fields = ("request_wall_ms", "ttft_ms", "prefill_tokens_per_s", "decode_tokens_per_s")
+        summary[tag] = {key: describe(r[key] for r in rows) for key in fields}
+        for key in ("prefill_ms", "decode_ms", "peak_rss_bytes", "footprint_bytes", "memory_bytes", "kv_capacity_bytes"):
+            summary[tag][key] = describe(r["native"].get(key) for r in rows)
+        summary[tag]["decode_expert_read_bytes"] = describe(r["native"].get("decode_experts", {}).get("read_bytes") for r in rows)
+    paired = {"prefill_ms": [], "decode_ms": [], "request_wall_ms": []}
+    for start in range(0, len(samples), 4):
+        group = samples[start:start + 4]
+        for key in paired:
+            values = [row[key] if key == "request_wall_ms" else row["native"][key] for row in group]
+            paired[key].append(statistics.mean(values[1:3]) - statistics.mean(values[::3]))
+    return {
+        "schema": 1, "mode": args.mode, "process": "fresh-per-request", "order": "ABBA",
+        "host": {"platform": platform.platform(), "architecture": platform.machine()},
+        "input": {"file": str(args.input.resolve()), "sha256": hashlib.sha256(request).hexdigest(),
+                  "prompt_tokens": args.prompt, "continuation_tokens": continuation,
+                  "generation_limit": None if teacher else args.tokens},
+        "artifacts": artifacts, "sidecar": experts, "controls": envs, "memory_budget_bytes": cap,
+        "repetitions": args.reps, "warmup_per_variant": args.warmup, "max_load": args.max_load,
+        "timeout_seconds": args.timeout, "energy_meter": str(args.energy_meter) if args.energy_meter else None,
+        "parity_checks": proof, "warmup": warmup, "samples": samples, "summary": summary,
+        "paired_delta_b_minus_a": {key: {"blocks": values, "summary": describe(values)} for key, values in paired.items()},
+    }
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="bench_compare.py ablate", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, help="another native binary from the same packed operands")
+    parser.add_argument("--experts", type=Path, help="single common expert sidecar (required for MoE)")
+    parser.add_argument("--input", type=Path, required=True, help="one native COUNT ID ... row")
+    parser.add_argument("--mode", choices=("teacher-forced", "greedy"), required=True)
+    parser.add_argument("--prompt", type=int, required=True, help="prompt token count")
+    parser.add_argument("--tokens", type=int, help="generation limit in greedy mode")
+    parser.add_argument("--memory", required=True, help="MODEL_MEMORY, such as 6G or 8G")
+    parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--kv", type=int, choices=range(6), default=0)
+    parser.add_argument("--control", type=setting, action="append", default=[], metavar="MODEL_NAME=VALUE")
+    parser.add_argument("--change", type=setting, metavar="MODEL_NAME=VALUE", help="vary one explicit common control")
+    parser.add_argument("--warmup", type=int, default=1, help="untimed requests per variant")
+    parser.add_argument("--reps", type=int, default=3, help="number of ABBA blocks")
+    parser.add_argument("--max-load", type=float, help="abort if one-minute load exceeds this limit")
+    parser.add_argument("--timeout", type=float, default=600, help="per-command timeout in seconds")
+    parser.add_argument("--energy-meter", type=Path, help="prebuilt tools/energy.c helper; measures the full command")
+    parser.add_argument("--out", type=Path, help="new JSON report path (default stdout)")
+    args = parser.parse_args(argv)
+    if min(args.prompt, args.threads, args.reps) < 1 or args.warmup < 0 or not 0 < args.timeout < math.inf:
+        parser.error("prompt, threads, repetitions and timeout must be positive; warm-up must be nonnegative")
+    if (args.mode == "greedy" and (args.tokens is None or args.tokens < 1)
+            or args.mode == "teacher-forced" and args.tokens is not None):
+        parser.error("--tokens is required in greedy mode and excluded in teacher-forced mode")
+    if args.max_load is not None and not 0 <= args.max_load < math.inf:
+        parser.error("--max-load must be finite and nonnegative")
+    if args.energy_meter:
+        args.energy_meter = args.energy_meter.resolve()
+    if args.out and args.out.exists():
+        parser.error(f"{args.out}: report already exists")
+    try:
+        report = json.dumps(run_ablation(args), indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if args.out:
+            with args.out.open("x") as output:
+                output.write(report)
+        else:
+            print(report, end="")
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, argparse.ArgumentTypeError) as exc:
+        parser.error(str(exc))

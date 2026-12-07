@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Exercise ABBA with a native-protocol mock and no model checkpoint."""
+
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import bench_ablation as ablation
+
+
+NATIVE = r'''
+import json
+import os
+import sys
+
+env = os.environ
+mode = sys.argv[1]
+if mode == "info":
+    print(json.dumps(dict(weights_bytes=3, expert_file_bytes=1, vocab_size=60, readout_rows=60,
+                          layers=2, context_limit=20, kv_formats=0x3f)))
+    sys.exit(0)
+assert env.get("QWEN_MEMORY") is None and env.get("MODEL_MTP_DIR") is None
+assert env["MODEL_DRAFT"] == "0" and env["MODEL_REUSE"] == "0"
+assert env["MODEL_EXPERT_FILE"] == env["MOCK_EXPERTS"]
+assert env["MODEL_MEMORY"] == "64M" and env["MODEL_THREADS"] == "2" and env["MODEL_KV"] == "0"
+assert env["MODEL_PREFILL"] == "neon" and env["MODEL_DECODE"] == "cpu"
+ids = [int(x) for x in sys.stdin.read().split()]
+proof = env.get("MODEL_BENCH_VERIFY_CHECK") == "1"
+variant = int(env["MODEL_UNIT_BYTES"])
+with open(env["MOCK_LOG"], "a") as logfile:
+    logfile.write(json.dumps(dict(mode=mode, ids=ids, proof=proof, variant=variant)) + "\n")
+if mode == "generate":
+    assert ids == [4, 10, 11, 12, 13]
+    for token in [31 if variant == 2 and env.get("MOCK_DIVERGE") else 30, 0]:
+        print("TOKEN", token, flush=True)
+    steps = 1  # Includes the pass that emitted EOS. The first token came from prefill.
+else:
+    assert mode == "bench" and sys.argv[2] == "4"
+    assert ids == [6, 10, 11, 12, 13, 14, 15]
+    steps = 2 if not env.get("MOCK_BAD_STEPS") else 0
+metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=64 * (1 << 20), weights_bytes=3,
+               decode_steps=steps, accepted_drafts=0, prefill_ms=12 - variant,
+               decode_ms=20 - 2 * variant, peak_rss_bytes=200, memory_bytes=180, footprint_bytes=190,
+               kv_capacity_bytes=50, decode_experts=dict(read_bytes=3 * steps))
+if proof:
+    metrics["bench_checksum"] = "093fe8298467543a" if variant == 1 and env.get("MOCK_DIVERGE") else "28bee3673e77fffa"
+print("METRICS " + json.dumps(metrics))
+'''
+
+
+class BenchAblation(unittest.TestCase):
+    def setUp(self):
+        testdir = Path(__file__).resolve().parent
+        self.tmp = tempfile.TemporaryDirectory(prefix="ablation-test-", dir=testdir)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.mock = self.root / "native"
+        self.mock.write_text(f"#!{sys.executable}\n" + NATIVE)
+        self.mock.chmod(0o700)
+        self.ids = self.root / "ids"
+        self.ids.write_text("6 10 11 12 13 14 15\n")
+        self.experts = self.root / "weights.experts"
+        self.experts.write_bytes(b"e")
+        self.log = self.root / "calls.jsonl"
+        env = patch.dict(os.environ, {"MOCK_LOG": str(self.log), "MOCK_EXPERTS": str(self.experts),
+                                     "MODEL_MTP_DIR": "inherited", "QWEN_MEMORY": "inherited"}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        core = patch.object(ablation, "embedded_payload", return_value={"bytes": 3, "sha256": "same"})
+        self.core = core.start()
+        self.addCleanup(core.stop)
+
+    def args(self, **kw):
+        data = dict(baseline=self.mock, candidate=None, experts=self.experts, input=self.ids, mode="teacher-forced",
+                    prompt=4, tokens=None, memory="64M", threads=2, kv=0, control=[("MODEL_UNIT_BYTES", "1")],
+                    change=("MODEL_UNIT_BYTES", "2"), warmup=1, reps=2, max_load=None, timeout=5, energy_meter=None)
+        return argparse.Namespace(**dict(data, **kw))
+
+    def calls(self):
+        return [json.loads(row) for row in self.log.read_text().splitlines()]
+
+    def test_teacher_forced_reports_only_timed_abba_blocks(self):
+        report = ablation.run_ablation(self.args())
+        self.assertEqual([x["role"] for x in report["samples"]], list("ABBAABBA"))
+        self.assertEqual([x["proof"] for x in self.calls()], [True] * 2 + [False] * 10 + [True] * 2)
+        self.assertEqual([x["variant"] for x in self.calls() if not x["proof"]], [1, 2] + [1, 2, 2, 1] * 2)
+        self.assertEqual(report["input"]["sha256"], hashlib.sha256(self.ids.read_bytes()).hexdigest())
+        self.assertEqual(report["summary"]["A"]["decode_tokens_per_s"]["n"], 4)
+        self.assertAlmostEqual(report["summary"]["B"]["decode_tokens_per_s"]["median"], 125.0)
+        self.assertEqual(report["summary"]["B"]["decode_expert_read_bytes"]["median"], 6)
+        self.assertEqual(report["paired_delta_b_minus_a"]["decode_ms"]["blocks"], [-2, -2])
+        self.assertIsNone(report["samples"][0]["ttft_ms"])
+        self.assertIsNone(report["samples"][0]["energy"])
+        self.assertIsNone(report["samples"][0]["output"]["bench_checksum"])
+        self.assertTrue(report["parity_checks"][0]["output"]["bench_checksum"])
+
+    def test_greedy_parity_and_first_token_latency(self):
+        self.ids.write_text("4 10 11 12 13\n")
+        report = ablation.run_ablation(self.args(mode="greedy", tokens=3, reps=1))
+        first = report["samples"][0]
+        self.assertEqual(report["mode"], "greedy")
+        self.assertEqual(report["input"]["continuation_tokens"], 0)
+        self.assertEqual(first["output"]["generated_tokens"], 2)
+        self.assertIsNotNone(first["output"]["token_sha256"])
+        self.assertLessEqual(first["ttft_ms"], first["request_wall_ms"])
+        with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):
+            with self.assertRaisesRegex(ValueError, "failed native output parity"):
+                ablation.run_ablation(self.args(mode="greedy", tokens=3))
+
+    def test_reject_different_payloads_even_if_equal_size(self):
+        other = self.root / "other-native"
+        other.write_bytes(self.mock.read_bytes() + b"\n")
+        other.chmod(0o700)
+        self.core.side_effect = [{"bytes": 3, "sha256": h} for h in ("A", "B")]
+        with self.assertRaisesRegex(ValueError, "identical embedded weight payload"):
+            ablation.run_ablation(self.args(candidate=other, change=None))
+        self.assertFalse(self.log.exists())
+
+    def test_reject_bad_checksum_workload_or_control(self):
+        with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):
+            with self.assertRaisesRegex(ValueError, "failed native output parity"):
+                ablation.run_ablation(self.args())
+        with patch.dict(os.environ, {"MOCK_BAD_STEPS": "1"}):
+            with self.assertRaisesRegex(ValueError, "did not consume the supplied continuation"):
+                ablation.run_ablation(self.args())
+        with self.assertRaisesRegex(ValueError, "one explicit common control"):
+            ablation.run_ablation(self.args(change=("MODEL_MEMORY", "8G")))
+        with self.assertRaisesRegex(ValueError, "greedy input must contain only the prompt"):
+            ablation.run_ablation(self.args(mode="greedy", tokens=3))
+
+    def test_cli_writes_new_json_report(self):
+        report = self.root / "result.json"
+        command = ["--baseline", str(self.mock), "--experts", str(self.experts), "--input", str(self.ids),
+                   "--mode", "teacher-forced", "--prompt", "4", "--memory", "64M", "--threads", "2",
+                   "--control", "MODEL_UNIT_BYTES=1", "--change", "MODEL_UNIT_BYTES=2",
+                   "--warmup", "0", "--reps", "1", "--out", str(report)]
+        ablation.main(command)
+        self.assertEqual(len(json.loads(report.read_text())["samples"]), 4)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ablation.main(command)
+
+    def test_energy_receipt_is_separate_and_timeout_ends_child(self):
+        helper = self.root / "meter"
+        helper.write_text(f"#!{sys.executable}\n" + '''
+import subprocess
+import sys
+assert sys.argv[1:3] == ["--json", "--"]
+subprocess.run(sys.argv[3:], check=True)
+print('ENERGY {"process":{"joules":1.25},"pmgr_live":false}')
+''')
+        helper.chmod(0o700)
+        report = ablation.run_ablation(self.args(energy_meter=helper, warmup=0, reps=1))
+        self.assertIsNone(report["parity_checks"][0]["energy"])
+        self.assertEqual(report["samples"][0]["energy"]["process"]["joules"], 1.25)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ablation.launch([sys.executable, "-c", "import time; time.sleep(10)"], b"", os.environ, 0.1)
+
+
+class EmbeddedPayload(unittest.TestCase):
+    def test_macho_core_digest_and_truncation(self):
+        weights = b"packed weights"
+        head = struct.pack("<IiiIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 1, 72 + 80, 0, 0)
+        start = len(head) + 72 + 80
+        cmd = struct.pack("<II16sQQQQiiII", 0x19, 72 + 80, b"__MODEL", 0, len(weights), start, len(weights), 1, 1, 1, 0)
+        section = struct.pack("<16s16sQQIIIIIIII", b"__weights", b"__MODEL", 0, len(weights), start,
+                              0, 0, 0, 0, 0, 0, 0)
+        with tempfile.TemporaryDirectory(prefix="ablation-macho-", dir=Path(__file__).resolve().parent) as work:
+            path = Path(work) / "fixture"
+            path.write_bytes(head + cmd + section + weights)
+            self.assertEqual(ablation.embedded_payload(path), {"bytes": len(weights), "sha256": hashlib.sha256(weights).hexdigest()})
+            path.write_bytes(head + cmd + section + weights[:-1])
+            with self.assertRaisesRegex(ValueError, "invalid or repeated __MODEL,__weights"):
+                ablation.embedded_payload(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
