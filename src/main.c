@@ -60,7 +60,8 @@ static int usage(bool help)
           "language whose quality matters most; the other kept languages may lose twice the --quality limit.\n"
           "MODELC_MOE_CALIBRATION_BOOST=code:2 doubles the code train rows for MoE calibration and width allocation.\n"
           "It accepts en, it, code, math or reasoning with a positive integer multiplier and leaves the gate limits and panels unchanged.\n"
-          "--domain-alloc on: at the same MoE budget, use training routes by domain to minimize the worst local error proxy.\n"
+          "--domain-alloc on: minimize the worst training-domain error estimate at the same MoE budget.\n"
+          "  Uses domain-local measurements when available, or pooled errors scaled by routing exposure.\n"
           "bits --domain-alloc candidates: emit distinct pooled and domain width plans under one budget, sharing sensitivity.\n"
           "The report shows the proxy by domain. The gate continues to measure held-out perplexity. Default off.\n"
           "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
@@ -235,6 +236,7 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
     room = budget - moe_fixed_bytes(m);
     struct moe_setup moe;
     moe_setup_open(&moe, m, o->corpora, o->focus);
+    moe.domain_errors = o->domain_alloc;
     struct reference r;
     reference_map(&r, m);
     struct sensitivity s = {0};

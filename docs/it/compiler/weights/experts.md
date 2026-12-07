@@ -20,6 +20,12 @@ Separatamente, la sensibilità stima un costo per ogni esperto e larghezza. Un c
 
 Un esperto usato poco ma sensibile può mantenere più bit. Nell’allocazione automatica MoE readout ed embedding separato competono a 3 o 4 bit. Le altre proiezioni quantizzate estranee agli esperti usano 4 bit. [Costi e idoneità](../../../../src/analysis/moe.c#L69) · [Protocollo di misura](../../measurements/protocol.md)
 
+## Come si protegge un dominio mantenendo lo stesso budget?
+
+Con `--domain-alloc on`, una nuova misura della sensibilità MoE accumula separatamente l’errore quadratico di uscita di ogni larghezza candidata su inglese, italiano, codice, matematica e ragionamento. Per un esperto mantenuto, ciascun token contribuisce in proporzione al quadrato del suo peso di routing. Per la potatura si confrontano la miscela originale e quella ottenuta dopo l’ingresso dell’esperto sostitutivo. Inkling somma i contributi di tutte le visite allo stesso esperto memorizzato. Il calcolo riusa le uscite già disponibili per la sensibilità complessiva.
+
+Se un dominio ha attivato poche volte un esperto, la stima locale è incerta. L’allocatore la combina con la stima complessiva, dando a quest’ultima un peso equivalente a otto assegnazioni. Prova quindi un piano di larghezze per ciascun dominio, a parità di core ed entro il budget iniziale delle matrici. Adotta un cambiamento solo se scende il costo previsto per il dominio peggiore. Con una tabella storica priva di misure compatibili usa la frequenza di routing come approssimazione. Il piano indica quante larghezze hanno una misura. La ricerca e il controllo nativo indipendente sulla perplexity servono a verificare se il vantaggio previsto si ritrova nel modello intero. [Allocatore](../../../../src/analysis/moe.c) · [Test a parità di byte](../../../../tests/test_domain_alloc.c)
+
 ## Quando sono ammessi P0 e T1?
 
 `MODELC_MOE_LOW` vale `0` di default. `1` offre P0, `2` offre T1 e `3` offre entrambi. Ogni opzione richiede comunque una stima di sensibilità. La graduatoria parte da zero, usa i conteggi del routing di riferimento per ciascun layer e a parità di conteggio ordina per ID. L’allocatore sceglie fra i formati idonei entro il budget. [Impostazioni della compilazione](../../../../src/compile.c#L106) · [Allocazione](../../../../src/analysis/moe.c#L80)

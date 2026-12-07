@@ -1,4 +1,5 @@
-"""Check domain route cache hits and rejection of a mismatched identity on a tiny checkpoint."""
+"""Check domain route caches, or domain errors with --measured, on a tiny checkpoint."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -58,5 +59,69 @@ def check(compiler, model, corpora, tight_budget=None):
     print("domain routing cache: default stays off, valid key reuses counts, mismatched key re-profiles")
 
 
+def check_measured(compiler, model, corpora, anchor4, seed, budget):
+    settings = {k: v for k, v in os.environ.items() if not k.startswith("MODELC_MOE_")}
+    settings.update(MODELC_THREADS="2", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
+                    MODELC_MOE_REFIT="0", MODELC_MOE_ANCHOR="4" if anchor4 else "0")
+    suffix = ".anchor4" if anchor4 else ""
+    with tempfile.TemporaryDirectory(dir="build", prefix="domain-errors-check-") as directory:
+        cache = Path(directory) / "sensitivity"
+        table = cache.with_suffix(suffix)
+        sidecar = Path(f"{table}.domain-errors")
+        settings["TMPDIR"] = str(cache.parent.resolve())
+        if seed:
+            previous = Path(f"{seed}{suffix}")
+            table.write_bytes(previous.read_bytes())
+            sidecar.write_bytes(Path(f"{previous}.domain-errors").read_bytes())
+
+        def bits():
+            result = subprocess.run([compiler, "bits", model, "--corpora", corpora, "--memory", "1",
+                                     "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates"],
+                                    env=settings, text=True, capture_output=True)
+            assert result.returncode == 0, result.stderr
+            return result.stdout, result.stderr
+
+        def provenance(report):
+            return [c["plan"]["moe_sensitivity"]["domain_allocation"] for c in json.loads(report)["candidates"]]
+
+        report, log = bits()
+        assert ("reused measured domain errors" if seed else "accumulated local errors by domain") in log
+        width_stats = provenance(report)
+        assert width_stats and all(c["measured_expert_widths"] > 0 for c in width_stats)
+        for c in width_stats:
+            measured, total = c["measured_expert_widths"], c["total_expert_widths"]
+            assert all(d["training_rows"] > 0 and 0 <= d["measured_expert_widths"] <= measured for d in c["domains"].values())
+            if anchor4:
+                assert measured < total and c["proxy"] == "domain-measured-local-error-with-routing-fallback"
+            else:
+                assert c["proxy"] == ("domain-measured-local-error" if measured == total
+                                      else "domain-measured-local-error-with-routing-fallback")
+        pooled, record = table.read_bytes(), sidecar.read_bytes()
+        assert len(record) > 130 and record[64] == record[129] == 0
+        if not seed:
+            warm, log = bits()
+            assert warm == report and "reused measured domain errors" in log
+            assert table.read_bytes() == pooled and sidecar.read_bytes() == record
+        # A valid checksummed payload under the wrong identity must keep the pooled table and use routing exposure.
+        sidecar.write_bytes((b"1" if record[:1] == b"0" else b"0") + record[1:])
+        legacy, log = bits()
+        assert "sensitivity: read from" in log and "no matching domain error samples" in log
+        assert "reused measured domain errors" not in log and "accumulated local errors" not in log
+        assert table.read_bytes() == pooled
+        assert all(c["measured_expert_widths"] == 0 and c["proxy"] == "routing-frequency-scaled-local-error"
+                   and all(d["measured_expert_widths"] == 0 for d in c["domains"].values())
+                   for c in provenance(legacy))
+    print("domain errors cache: measured widths, warm identity, and routing fallback on an identity mismatch")
+
+
 if __name__ == "__main__":
-    check(*sys.argv[1:])
+    if sys.argv[1:2] == ["--measured"]:
+        parser = argparse.ArgumentParser(description=__doc__)
+        for name in ("compiler", "model", "corpora"):
+            parser.add_argument(name)
+        parser.add_argument("--budget", type=int, default=2_000_000_000, help="byte budget for the test checkpoint")
+        parser.add_argument("--anchor4", action="store_true", help="use a looped tiny fixture with interpolated widths")
+        parser.add_argument("--seed", help="reuse a sensitivity basename from the same compiler and calibration settings")
+        check_measured(**vars(parser.parse_args(sys.argv[2:])))
+    else:
+        check(*sys.argv[1:])

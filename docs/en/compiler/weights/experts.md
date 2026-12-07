@@ -20,6 +20,12 @@ Separately, sensitivity estimates a cost for each expert and width. A per-layer 
 
 For example, an infrequent but sensitive expert can retain a higher width. The head and separate embedding compete at 3 or 4 bits in the automatic MoE plan. Other quantized non-expert projections take 4 bits. [Costs and eligibility](../../../../src/analysis/moe.c#L69) · [Measurement protocol](../../measurements/protocol.md)
 
+## How can the same number of bytes protect a different domain?
+
+With `--domain-alloc on`, a fresh MoE sensitivity pass accumulates each candidate width’s squared output error separately for English, Italian, code, math and reasoning. For a surviving expert, each token contributes in proportion to the square of its routing weight. For pruning, the measurement compares the original mixture with the mixture after the replacement expert enters. Inkling adds the contributions from all visits to the same stored expert. This reuses the outputs already computed for pooled sensitivity.
+
+A domain that routed very few tokens to an expert gives a noisy estimate. The allocator blends its measured error with the pooled estimate, using eight prior assignments. It then tries a width plan for each domain, keeping the core fixed and the expert matrices within the original byte budget. It keeps a change only if the largest predicted domain cost decreases. A historical table without matching domain measurements uses routing frequency as a proxy. The plan reports which widths have measurements. Search and independent native perplexity checks still determine how well a prediction transfers to the whole model. [Allocator](../../../../src/analysis/moe.c) · [Regression at fixed bytes](../../../../tests/test_domain_alloc.c)
+
 ## When can P0 or T1 be chosen?
 
 `MODELC_MOE_LOW` defaults to `0`. `1` offers P0, `2` offers T1, and `3` offers both. Each option still needs a sensitivity estimate. The eligibility ranks start at zero, using full-reference routing counts within the layer and breaking ties by expert ID. The allocator chooses among the eligible widths under its byte budget. [Compile setup](../../../../src/compile.c#L106) · [Allocation](../../../../src/analysis/moe.c#L80)

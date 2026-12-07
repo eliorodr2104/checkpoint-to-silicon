@@ -124,7 +124,8 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
     check(!anchor || !strcmp(anchor, "0") || !strcmp(anchor, "4"), "MODELC_MOE_ANCHOR: expected 0 or 4");
     const bool anchor4 = anchor && anchor[0] == '4';
     x->targets_bytes = moe_sensitivity_cached(file, checkpoint, r, x->calibration, x->heldout, x->options.weighting,
-                                               x->options.prior, anchor4, s, x->refit || !r->inkling ? &x->targets : NULL);
+                                               x->options.prior, anchor4, x->domain_errors ? x->language : NULL, s,
+                                               x->refit || !r->inkling ? &x->targets : NULL);
     free(boosted), free(hash);
     // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
     s->moe->offered = knob("MODELC_MOE_LOW", 0);
@@ -666,6 +667,7 @@ int compile_model(const struct compile_options *o)
         widths = read_widths(&m, o->bits);
         if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])checkpoint_hash, &r, &s);
     } else if (experts) {  // no norm fold (the router reads the FFN norm's output too); the budget decides
+        moe.domain_errors = o->domain_alloc;
         moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])checkpoint_hash, &r, &s);
         if (o->domain_alloc)
             moe_domain_profile(s.moe, &r, moe.calibration, moe.language, o->sensitivity, (const char (*)[65])checkpoint_hash);

@@ -213,7 +213,8 @@ static int measure(const char *directory, const char *out_path)
     reference_score_rows(&r, held.ids, held.count, held.length, scores, top, logp);
     fprintf(stderr, "measure: reference scored, footprint %.2f GB\n", memory_footprint() / 1e9);
     const double start = seconds();
-    measure_routed_experts(&r, c, &o, errors, NULL, uses, keep, kept, residual, NULL, by_language, merges);
+    const struct expert_domains domains = {.language = language, .errors = by_language};
+    measure_routed_experts(&r, c, &o, errors, NULL, uses, keep, kept, residual, NULL, &domains, merges);
     fprintf(stderr, "measure: %.0f s, footprint after %.2f GB\n", seconds() - start, memory_footprint() / 1e9);
     reference_close(&r);
 

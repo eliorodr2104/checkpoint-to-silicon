@@ -20,6 +20,12 @@ Por separado, la sensibilidad estima un costo por experto y precisión. Un coefi
 
 Un experto poco frecuente puede conservar más bits si es sensible. En la asignación automática de MoE el cabezal y la tabla de entrada separada compiten a 3 o 4 bits. Las demás proyecciones cuantizadas ajenas a los expertos usan 4 bits. [Costos y requisitos](../../../../src/analysis/moe.c#L69) · [Protocolo de medición](../../measurements/protocol.md)
 
+## ¿Cómo se protege un dominio con el mismo presupuesto?
+
+Con `--domain-alloc on`, una nueva medición de sensibilidad MoE acumula por separado el error cuadrático de salida de cada precisión candidata para inglés, italiano, código, matemáticas y razonamiento. Si se conserva el experto, cada token contribuye en proporción al cuadrado de su peso de enrutamiento. Para evaluar la poda se compara la mezcla original con la que resulta al incorporar al experto de reemplazo. Inkling suma los aportes de todas las visitas al mismo experto almacenado. El cálculo aprovecha las salidas ya disponibles para medir la sensibilidad global.
+
+Si un dominio activó pocas veces a un experto, su estimación local es incierta. El asignador la combina con la estimación global y le da a esta última el peso de ocho asignaciones previas. Prueba después un plan de precisiones por dominio, mantiene fijos los pesos del núcleo y respeta el presupuesto inicial de las matrices. Solo conserva un cambio si baja el costo previsto para el dominio más afectado. Con una tabla anterior que carece de mediciones compatibles, usa la frecuencia de enrutamiento como aproximación. El plan indica cuántas precisiones tienen mediciones. La búsqueda y la evaluación independiente de perplejidad en el ejecutable permiten verificar si la mejora prevista se refleja en el modelo completo. [Asignador](../../../../src/analysis/moe.c) · [Prueba con el mismo número de bytes](../../../../tests/test_domain_alloc.c)
+
 ## ¿Cuándo se pueden elegir P0 y T1?
 
 `MODELC_MOE_LOW` vale `0` por defecto. `1` ofrece P0, `2` ofrece T1 y `3` ofrece ambos. Cada opción necesita una estimación de sensibilidad. Las posiciones del orden de frecuencia empiezan en cero y se basan en cuántas veces el enrutador de referencia eligió a cada experto de la capa. Si hay empate, se ordenan por ID. El asignador decide entre las precisiones disponibles según el presupuesto. [Configuración de compilación](../../../../src/compile.c#L106) · [Asignación](../../../../src/analysis/moe.c#L80)

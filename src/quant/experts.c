@@ -248,6 +248,7 @@ struct experts_job {
     size_t N, pairs;
     struct expert_work *work;  // per worker
     size_t row_length;         // measure: tokens per calibration row (by_language)
+    const uint8_t *language;
     const double *pool;
     double *down_pool, *samples;
     float *down_moments, *out;
@@ -520,7 +521,7 @@ static void pruned_errors(const struct experts_job *j, const struct expert_work 
             s += d * d;
         }
         *error += s;
-        if (language) language[j->o->language[i / j->row_length]] += s;
+        if (language) language[j->language[i / j->row_length]] += s;
     }
     free(mask), free(row), free(weight), free(again);
 }
@@ -574,7 +575,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
                         s += dk * dk;
                     }
                     error += s * w->gate[t] * w->gate[t];
-                    if (language) language[o->language[w->index[t] / j->row_length]] += s * w->gate[t] * w->gate[t];
+                    if (language) language[j->language[w->index[t] / j->row_length]] += s * w->gate[t] * w->gate[t];
                 }
             }
         }
@@ -704,9 +705,28 @@ static void measure_merges(struct experts_job *j, unsigned workers)
     j->partner = NULL, j->sketch = NULL, j->signs = NULL;
 }
 
+static void count_measured_routes(const struct model *m, struct rows c, size_t N, unsigned layer, const uint32_t *chosen,
+                                  uint32_t *uses, const struct expert_domains *domains)
+{
+    const size_t E = m->experts, K = m->experts_per_token, stride = (size_t)m->layers * E;
+    uses += (size_t)layer * E;
+    if (!domains || !domains->counts) {
+        for (size_t i = 0; i < N * K; ++i) ++uses[chosen[i]];
+        return;
+    }
+    for (size_t t = 0; t < N; ++t) {
+        const unsigned g = domains->language[t / c.length % c.count];
+        uint64_t *counts = domains->counts + g * stride + (size_t)layer * E;
+        for (size_t k = 0; k < K; ++k) {
+            const uint32_t e = chosen[t * K + k];
+            ++uses[e], ++counts[e];
+        }
+    }
+}
+
 void measure_routed_experts(const struct reference *r, struct rows c, const struct expert_options *o, double *errors,
                             float *targets, uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual,
-                            double *head, double *by_language, double *merges)
+                            double *head, const struct expert_domains *domains, double *merges)
 {
     const struct model *m = r->model;
     const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
@@ -720,7 +740,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     float *out = checked_malloc(N * W * sizeof(float));
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     const unsigned wanted = o->widths ? o->widths & all : all;
-    check(!by_language || o->language, "experts: errors by language need the rows' languages");
+    check(!domains || domains->language, "experts: errors by domain need the rows' domains");
     for (unsigned l = 0; l < m->layers; ++l) {
         const double start = seconds();
         const struct reference_layer *y = reference_layer(r, l);
@@ -733,7 +753,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         memcpy(p, logits, N * E * sizeof(float));  // the targets keep the logits; routing overwrites its copy
         reference_route(m, p, N, NULL, chosen, weight);
         free(p);
-        for (size_t i = 0; i < N * K; ++i) ++uses[(size_t)l * E + chosen[i]];
+        count_measured_routes(m, c, N, l, chosen, uses, domains);
         const unsigned measured = wanted | (keep ? keep[l] & all : 0);
         // The pruned width's fall-through experts: per token, and their outputs (pass 1).
         uint32_t *fall = NULL;
@@ -765,8 +785,8 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         struct experts_job job = {.m = m, .y = y, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
                                   .pool = pool, .down_pool = down_pool, .samples = samples, .down_moments = down_moments,
                                   .out = out, .errors = errors, .kept = codes, .layer = l, .measured = measured,
-                                  .logits = logits, .fall = fall, .fall_out = fall_out, .by_language = by_language,
-                                  .row_length = L};
+                                  .logits = logits, .fall = fall, .fall_out = fall_out, .by_language = domains ? domains->errors : NULL,
+                                  .row_length = L, .language = domains ? domains->language : NULL};
         ordered_for(E, workers, &job, measure_outputs, commit_outputs);
         if (job.pairs) moment_scale(down_pool, F, job.pairs);
         ordered_for(E, workers, &job, measure_widths, NULL);
@@ -807,12 +827,13 @@ struct applied_job {
     const struct inkling *k;
     const struct moe_p *p;
     unsigned layer, measured;
-    size_t N, T, Fp;
+    size_t N, T, Fp, row_length;
     const float *x, *weight, *score;  // score: N x E sigmoid scores
     const uint32_t *chosen, *fall;
     float *out, *fall_out;
     const struct prepared *input, *identity;
     double *errors;
+    const struct expert_domains *domains;
     uint8_t **kept;
     struct applied_work *work;
 };
@@ -894,9 +915,12 @@ static void applied_widths(void *context, unsigned worker, size_t item)
     for (size_t t = 0; t < n; ++t) memcpy(w->xe + t * W, j->x + w->index[t] * W, W * sizeof(float));
     if (n) applied_expert(j, w, w->gu, w->down, n, w->yf);
     for (unsigned b = EXPERT_MIN_BITS; b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b) {
-        double *error = j->errors + ((size_t)j->layer * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS;
-        *error = NAN;
-        if (!(j->measured >> b & 1) && (n >= QUANT_GROUP || b == WIDTH_PRUNED)) continue;
+        const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS;
+        double *language = j->domains && j->domains->errors ? j->domains->errors + at_error * CORPUS_LANGUAGES : NULL;
+        const bool measured = (j->measured >> b & 1) || (n < QUANT_GROUP && b != WIDTH_PRUNED);
+        j->errors[at_error] = NAN;
+        for (unsigned g = 0; language && g < CORPUS_LANGUAGES; ++g) language[g] = measured ? 0 : NAN;
+        if (!measured) continue;
         double sum = 0;
         if (b == WIDTH_PRUNED) {  // new set: e's partners times c = old sum / new sum, and f at its score over the new sum
             for (size_t t = 0; t < n; ++t) {
@@ -912,6 +936,7 @@ static void applied_widths(void *context, unsigned worker, size_t item)
                     d2 += d * d;
                 }
                 sum += d2;
+                if (language) language[j->domains->language[i % j->T / j->row_length]] += d2;
             }
         } else {
             uint8_t *at = j->kept[b - EXPERT_MIN_BITS] ? j->kept[b - EXPERT_MIN_BITS] + e * expert_bytes(m, b) : NULL;
@@ -933,9 +958,11 @@ static void applied_widths(void *context, unsigned worker, size_t item)
                     d2 += d * d;
                 }
                 sum += d2 * w->gate[t] * w->gate[t];
+                if (language) language[j->domains->language[w->index[t] % j->T / j->row_length]] += d2 * w->gate[t] * w->gate[t];
             }
         }
-        *error = sum / j->T;
+        j->errors[at_error] = sum / j->T;
+        for (unsigned g = 0; language && g < CORPUS_LANGUAGES; ++g) language[g] /= j->T;
     }
 }
 
@@ -975,13 +1002,15 @@ void applied_router_targets(const struct reference *r, struct rows c, float *tar
 }
 
 void measure_applied_experts(const struct reference *r, struct rows c, const unsigned *wanted, double *errors, uint32_t *uses,
-                             const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets)
+                             const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets,
+                             const struct expert_domains *domains)
 {
     const struct inkling *k = r->inkling;
     const struct model *m = r->model;
     const struct composition *comp = m->composition;
     const size_t W = m->width, E = m->experts, K = m->experts_per_token, T = c.count * c.length, L = m->layers;
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
+    check(!domains || domains->language, "experts: errors by domain need the rows' domains");
     unsigned *count = calloc(L, sizeof(unsigned)), *seen = calloc(L, sizeof(unsigned));
     float **xs = calloc(L, sizeof(float *));
     check(count && seen && xs, "out of memory");
@@ -1022,7 +1051,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
                     tech_linear(x + visit++ * T * W, T, &y.router, NULL, targets + (size_t)b * stride);
         }
         moe_route_sigmoid(score, N, E, K, y.router_bias, p->scale, NULL, chosen, weight);
-        for (size_t i = 0; i < N * K; ++i) ++uses[l * E + chosen[i]];
+        count_measured_routes(m, c, N, l, chosen, uses, domains);
         const unsigned measured = (wanted ? wanted[l] & all : all) | (keep ? keep[l] & all : 0);
         uint32_t *fall = NULL;
         float *out = NULL, *fall_out = NULL;
@@ -1064,8 +1093,8 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         const unsigned workers = memory_workers(kept_bytes, applied_bytes(most, W, F, Fp), (unsigned)E);
         struct applied_work *work = checked_malloc(workers * sizeof(*work));
         for (unsigned i = 0; i < workers; ++i) applied_open(work + i, most, W, F, Fp);
-        struct applied_job job = {k, p, l, measured, N, T, Fp, x, weight, score, chosen, fall, out, fall_out, &input, &identity,
-                                  errors, codes, work};
+        struct applied_job job = {k, p, l, measured, N, T, Fp, c.length, x, weight, score, chosen, fall, out, fall_out,
+                                  &input, &identity, errors, domains, codes, work};
         if (fall) ordered_for(E, workers, &job, applied_outputs, applied_commit);
         ordered_for(E, workers, &job, applied_widths, NULL);
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);

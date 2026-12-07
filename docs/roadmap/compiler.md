@@ -96,12 +96,12 @@
 
 ## CMP-DOMAIN-ALLOC · Allocate expert widths against the worst calibration domain
 
-**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** experimental · **Tiny** proxy checks only · **Real** qualification pending · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
+**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** experimental · **Tiny** domain calibration and fixed-budget allocation verified · **Real** qualification pending · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
 
 - **EN** Fit on training data. Compare scalar allocation, extra code calibration and domain-aware allocation at the same byte budget. Record actual bytes, widths, rare-expert coverage and the five independent prefill/decode gate deltas.
 - **IT** Confronta allocazione scalare, calibrazione extra sul codice e piano per dominio con lo stesso budget. Registra byte effettivi, bit, copertura degli esperti rari e scarti sui cinque domini riservati in prefill e decode.
 - **ES-VE** Compara la asignación escalar, la calibración adicional con código y el reparto por dominio con el mismo presupuesto. Registra bytes reales, cobertura de expertos poco frecuentes y resultados de los cinco dominios reservados en prefill y decode.
-- **Evidence** Enable the prototype with `--domain-alloc on` on `bits` or `compile`. The starting allocator prices a shared gate/up/down width per expert. The experimental policy uses training routing as a loss proxy. Per-projection widths need a separate layout and equal-byte comparison. [Sensitivity and allocation](../../src/analysis/moe.c) · [Gate](inkling.md#ink-gate)
+- **Evidence** Enable the prototype with `--domain-alloc on` on `bits` or `compile`. The starting allocator prices a shared gate/up/down width per expert. A cold sensitivity pass accumulates routed output error by training domain. Rare experts are shrunk toward the pooled estimate. A cached table can use a matching domain-error sidecar, while historical or interpolated widths fall back to routing exposure. A tiny looped calibration with a 4-bit anchor measured 256 of 320 expert/width pairs. A separate fixed-budget fixture reassigned an upgrade when only the code-domain error changed. [How the estimate is formed](../en/compiler/weights/experts.md) [Cold and warm check](../../tests/check_domain_cache.py) Per-projection widths need a separate layout and equal-byte comparison. [Sensitivity and allocation](../../src/analysis/moe.c) · [Gate](inkling.md#ink-gate)
 
 <a id="cmp-cost-model"></a>
 

@@ -66,7 +66,7 @@ struct moe_sensitivity {
     // default until a full build confirms them at the gate) and the ranks per layer (by FP uses) the expected mapped prefix holds,
     // which take no ternary (MODELC_MOE_PREFIX bytes, default 3 GiB: half of a 6 GiB expert budget).
     unsigned offered, streamed;
-    struct moe_domains *domains;   // optional routing-frequency proxy used only for expert width allocation
+    struct moe_domains *domains;   // training-domain costs used only for expert width allocation
 };
 // Measure routes on the existing calibration rows, using their corpus labels. The optional sidecar is independent of
 // the pooled sensitivity and router-target caches.
@@ -74,6 +74,8 @@ void moe_domain_profile(struct moe_sensitivity *s, const struct reference *refer
                         const uint8_t *language, const char *cache, const char (*checkpoint)[65]);
 // Exposure by domain comes from the calibration rows. Counts are domain x stored layer x expert.
 void moe_domain_uses(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts);
+// Local error contributions on the same tokens as errors, split as layer x expert x width x domain.
+void moe_domain_errors(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors);
 // Per expert (layers x experts) its rank in its layer by FP uses, 0 the most used (ties: the lower id). malloc'd.
 unsigned *moe_ranks(const struct moe_sensitivity *t);
 // Mean KL per held-out token of the mapped reference with some matrices from codes (packed: matrix_count pointers,
@@ -90,9 +92,10 @@ struct rows moe_calibration(const struct model *model, const char *corpora, cons
 // The table, measured on a mapped FP reference, or read from file (measured on the same checkpoint (NULL: not keyed), rows, options and
 // MOE_VERSION) and written there. Fills s and, when requested, maps the teacher router targets (returns its mapped
 // bytes for munmap): layers x tokens x experts for streamed models, applications x tokens x experts for looped models.
+// With language labels, record domain-local errors whenever the existing sensitivity pass is needed.
 size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *reference,
                               struct rows calibration, struct rows heldout, unsigned weighting, double prior, bool anchor4,
-                              struct sensitivity *s, float **targets);
+                              const uint8_t *language, struct sensitivity *s, float **targets);
 enum { MOE_VERSION = 3 };
 // The bytes of a unit at a width (experts: their 16 KB extents in the expert file).
 double moe_unit_bytes(const struct model *model, size_t unit, unsigned bits);

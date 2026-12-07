@@ -112,21 +112,26 @@ void quantize_routed_experts(struct quantized_model *quantized, unsigned layer, 
 // counts (uses: layers x experts, added to), the mean square of each layer's output per token (residual: layers) and
 // the head's input moment (head, width x width, or NULL). keep (or NULL): per layer a mask of widths (bit b: width b)
 // whose codes to keep in kept[layer * EXPERT_WIDTHS + b] (malloc'd; the probes of the per-layer KL factor), measured
-// whatever options->widths says; bit MERGE_ANALYSIS: the merge analysis of that layer into merges (or NULL). by_language
-// (or NULL): errors split by the calibration rows' languages (options->language), x CORPUS_LANGUAGES.
+// whatever options->widths says; bit MERGE_ANALYSIS: the merge analysis of that layer into merges (or NULL).
 // Expert merge analysis reports MERGE_FIELDS per expert: its most similar expert of the layer (cosine of
 // their outputs on MERGE_SAMPLE tokens, through a random projection), that cosine squared, the output error of serving
 // its tokens with that expert instead (as errors), and the weight residual |W_e - P W_c|^2 / |W_e|^2 after matching
 // c's hidden units to e's (greedy, by the cosine of their gate | up rows and down columns).
 enum { EXPERT_WIDTHS = 5, EXPERT_MIN_BITS = 0, MERGE_ANALYSIS = 1u << 7, MERGE_FIELDS = 4, MERGE_SAMPLE = 2048 };
+struct expert_domains {
+    const uint8_t *language;  // domain of each calibration row, repeated across applications
+    uint64_t *counts;         // domain x stored layer x expert, or NULL
+    double *errors;           // stored layer x expert x width x domain, same denominator as pooled, or NULL
+};
 // The same on the in-memory reference (a looped composition): per stored layer, after its last application, over the
 // tokens of all its applications (errors divided by one application's tokens); each expert quantized as the in-memory
 // store's quantizer does (gate and up by GPTQ against the layer's MoE input over all its applications, down to nearest).
 // wanted: the per-layer widths measured (bit b: width b; NULL measures all). The anchor sweep also measures
 // all widths when an expert saw fewer than one group of routes. Pruned: fall through to the next expert by biased score.
 void measure_applied_experts(const struct reference *reference, struct rows calibration, const unsigned *wanted, double *errors,
-                             uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets);
+                             uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets,
+                             const struct expert_domains *domains);
 void applied_router_targets(const struct reference *reference, struct rows calibration, float *targets);
 void measure_routed_experts(const struct reference *reference, struct rows calibration, const struct expert_options *options,
                             double *errors, float *targets, uint32_t *uses, const unsigned *keep, uint8_t **kept,
-                            double *residual, double *head, double *by_language, double *merges);
+                            double *residual, double *head, const struct expert_domains *domains, double *merges);

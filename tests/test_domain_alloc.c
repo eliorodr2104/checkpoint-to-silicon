@@ -9,6 +9,20 @@
 #include "../src/ir/composition.h"
 #include "../src/quant/sequential.h"
 
+static void check_proxy(const struct sensitivity *s, const unsigned *widths, const char *proxy)
+{
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    assert(out);
+    moe_json(out, s, widths);
+    assert(!fclose(out) && size);
+    char field[128];
+    snprintf(field, sizeof(field), "\"proxy\": \"%s\"", proxy);
+    assert(strstr(text, field));
+    free(text);
+}
+
 int main(void)
 {
     enum { CORE = 2, EXPERTS = 3, UNITS = CORE + EXPERTS };
@@ -44,6 +58,7 @@ int main(void)
     moe_domain_uses(&moe, rows, counts);
     unsigned *balanced = moe_allocate(&sensitivity, budget);
     assert(!memcmp(baseline, balanced, sizeof(expected_baseline)));
+    check_proxy(&sensitivity, balanced, "routing-frequency-scaled-local-error");
 
     // Move expert 1's routing events toward one domain, keeping per-domain sample size and pooled total unchanged.
     for (unsigned g = 0; g < LANGUAGES; ++g) {
@@ -69,7 +84,28 @@ int main(void)
         assert(bytes <= budget);
     }
 
+    // Keep routing and the pooled errors fixed. Only the local error of expert 1 is concentrated in code.
+    double parts[EXPERTS * EXPERT_WIDTHS * LANGUAGES];
+    for (unsigned g = 0; g < LANGUAGES; ++g) {
+        counts[g * EXPERTS] = 24 * rows[g];
+        counts[g * EXPERTS + 1] = 20 * rows[g];
+        counts[g * EXPERTS + 2] = 84 * rows[g];
+        for (size_t e = 0; e < EXPERTS * EXPERT_WIDTHS; ++e)
+            parts[e * LANGUAGES + g] = errors[e] * (double)rows[g] / 12;
+        parts[(EXPERT_WIDTHS + 2) * LANGUAGES + g] = g == 2 ? 0.72 : 0.02;
+    }
+    moe_domain_uses(&moe, rows, counts);
+    unsigned *routing_only = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(routing_only, baseline, sizeof(expected_baseline)));
+    moe_domain_errors(&moe, rows, counts, parts);
+    unsigned *measured = moe_allocate_candidates(&sensitivity, budget, plans);
+    assert(!memcmp(measured, expected_conditioned, sizeof(expected_conditioned)));
+    actual = 0;
+    for (unsigned u = 0; u < UNITS; ++u) actual += moe_unit_bytes(&model, u, measured[u]);
+    assert(actual == budget);
+    check_proxy(&sensitivity, measured, "domain-measured-local-error-with-routing-fallback");
+
     free(moe.domains);
-    free(baseline), free(balanced), free(conditioned);
-    puts("test_domain_alloc: exposure, cold experts and width transfer at identical bytes");
+    free(baseline), free(balanced), free(conditioned), free(routing_only), free(measured);
+    puts("test_domain_alloc: exposure and opposed local errors at identical routing and bytes");
 }
