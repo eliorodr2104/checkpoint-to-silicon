@@ -2,20 +2,35 @@
 #include <string.h>
 #include "lower.h"
 
-bool lower_read_into_norm(const struct block *block, unsigned first)
+static bool read_value_dead(const struct block *block, unsigned first, unsigned value)
 {
-    if (first >= block->count || block->count - first < 2) return false;
-    const struct op *read = block->ops + first, *norm = read + 1;
-    const unsigned tmp = read->out[0], dest = norm->out[0];
-    if (read->tech != TECH_READ || read->p.read.queries != 1 || norm->tech != TECH_NORM || norm->in[0] != tmp
-        || !tmp || !dest || dest == tmp || dest == read->in[0]) return false;
-    // A later consumer of the unnormalized value needs its original buffer. A new definition ends that lifetime.
-    for (unsigned i = first + 2; i < block->count; ++i) {
+    for (unsigned i = first; i < block->count; ++i) {
         const struct op *o = block->ops + i;
-        for (unsigned j = 0; j < 3; ++j) if (o->in[j] == tmp) return false;
-        if (o->out[0] == tmp) break;
+        // A later consumer needs the original value up to the next unconditional definition.
+        for (unsigned j = 0; j < 3; ++j) if (o->in[j] == value) return false;
+        if (o->out[0] == value) break;
     }
     return true;
+}
+
+static unsigned read_into_norm(const struct block *block, unsigned first, bool bound_multi_reads)
+{
+    const struct op *read = block->ops + first;
+    if (read->tech != TECH_READ) return 0;
+    const unsigned queries = read->p.read.queries;
+    if (!queries || queries > 3 || (queries > 1 && !bound_multi_reads) || block->count - first <= queries) return 0;
+    for (unsigned q = 0; q < queries; ++q) {
+        const struct op *norm = read + 1 + q;
+        const unsigned tmp = read->out[q], dest = norm->out[0];
+        if (norm->tech != TECH_NORM || norm->in[0] != tmp || !tmp || !dest || dest == read->in[0] ||
+            !read_value_dead(block, first + queries + 1, tmp))
+            return 0;
+        // Earlier writes must not affect any normalizer input or another query's destination.
+        for (unsigned j = 0; j < queries; ++j) if (dest == read->out[j]) return 0;
+        for (unsigned j = 0; j < q; ++j)
+            if (dest == read[j + 1].out[0] || tmp == read->out[j]) return 0;
+    }
+    return queries;
 }
 
 static bool message_triplet(const struct block *block, unsigned first)
@@ -34,17 +49,20 @@ static bool message_triplet(const struct block *block, unsigned first)
 }
 
 // A zero extent marks an operation consumed by the preceding call.
-struct block lower_plan_block(const struct block *source, struct op *rewritten, uint8_t *call_size)
+struct block lower_plan_block(const struct block *source, struct op *rewritten, uint8_t *call_size, bool bound_multi_reads)
 {
     struct block result = *source;
     if (rewritten && source->count) {
         memcpy(rewritten, source->ops, source->count * sizeof(*rewritten));
         result.ops = rewritten;
-        for (unsigned i = 0; i < result.count; ++i)
-            if (lower_read_into_norm(&result, i)) {
-                rewritten[i].out[0] = rewritten[i + 1].in[0] = rewritten[i + 1].out[0];
-                ++i;
+        for (unsigned i = 0; i < result.count; ++i) {
+            const unsigned queries = read_into_norm(&result, i, bound_multi_reads);
+            for (unsigned q = 0; q < queries; ++q) {
+                struct op *norm = rewritten + i + 1 + q;
+                rewritten[i].out[q] = norm->in[0] = norm->out[0];
             }
+            i += queries;
+        }
     }
     for (unsigned i = 0; i < result.count;) {
         const unsigned n = message_triplet(&result, i) ? 3 : 1;

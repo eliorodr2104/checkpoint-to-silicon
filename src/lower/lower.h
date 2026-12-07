@@ -41,6 +41,6 @@ void emit_readout(FILE *out, const struct readout_order *words, bool tied);
 void signs(FILE *out, const char *upper, const char *lower, size_t n);
 void c_name(char *out, size_t size, const char *a, const char *b);
 
-// A single-query residual read whose result can be written directly into its RMSNorm consumer's buffer.
-struct block lower_plan_block(const struct block *source, struct op *rewritten, uint8_t *call_size);
-bool lower_read_into_norm(const struct block *block, unsigned first);
+// Prepare call grouping and, with a writable copy, coalesce reads with their immediate RMSNorm consumers.
+// Multi-query coalescing requires all query weights bound on every visit to the block.
+struct block lower_plan_block(const struct block *source, struct op *rewritten, uint8_t *call_size, bool bound_multi_reads);

@@ -195,17 +195,26 @@ static bool row_operands(const struct op *o, struct row_step *step)
     return true;
 }
 
-static unsigned block_row_slots(const struct composition *c, unsigned kind, const struct block *block,
+static bool block_multi_reads_bound(const struct composition *c, unsigned kind, const struct block *block)
+{
+    // A missing query binding copies only the first output. Its sibling ids cannot be planned as definitions.
+    for (unsigned i = 0; i < block->count; ++i) {
+        const struct op *o = block->ops + i;
+        if (o->tech == TECH_READ && o->p.read.queries > 1)
+            for (unsigned a = 0; a < c->run_count; ++a)
+                if (c->run[a].block == kind && !bound(c, o, c->run[a].layer, SLOT_READ_QUERIES)) return false;
+    }
+    return true;
+}
+
+static unsigned block_row_slots(const struct block *block, bool bound_multi_reads,
                                 const uint8_t *calls, struct row_step *steps, unsigned *baseline)
 {
+    if (!bound_multi_reads) return 0;
     unsigned held = 0;
     for (unsigned i = 0; i < block->count;) {
         const struct op *o = block->ops + i;
         const unsigned count = calls[i];
-        // A missing query binding copies only the first output. Its sibling ids cannot be planned as definitions.
-        if (o->tech == TECH_READ && o->p.read.queries > 1)
-            for (unsigned a = 0; a < c->run_count; ++a)
-                if (c->run[a].block == kind && !bound(c, o, c->run[a].layer, SLOT_READ_QUERIES)) return 0;
         for (unsigned j = 0; j < count; ++j)
             if (!row_operands(o + j, steps + i)) return 0;
         held |= steps[i].writes;
@@ -731,12 +740,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         const struct block *original = c->blocks + b;
         struct op *rewritten = coalesce_norm && original->count ? checked_malloc(original->count * sizeof(*rewritten)) : NULL;
         uint8_t *calls = original->count ? checked_malloc(original->count) : NULL;
-        const struct block emitted = lower_plan_block(original, rewritten, calls);
+        const bool bound_multi_reads = (rewritten || reuse) && block_multi_reads_bound(c, b, original);
+        const struct block emitted = lower_plan_block(original, rewritten, calls, bound_multi_reads);
         const struct block *k = &emitted;
         struct row_step *steps = reuse && k->count ? calloc(k->count, sizeof(*steps)) : NULL;
         check(steps || !reuse || !k->count, "lower: out of memory planning row buffers");
         unsigned baseline = 0;
-        const unsigned slots = steps ? block_row_slots(c, b, k, calls, steps, &baseline) : 0;
+        const unsigned slots = steps ? block_row_slots(k, bound_multi_reads, calls, steps, &baseline) : 0;
         if (program) emit_block_program(f, c, k, calls);
         emit_block(f, c, k, norm, calls, NULL, 0, 0);
         planned_blocks[b] = slots != 0;
