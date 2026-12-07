@@ -1,0 +1,44 @@
+# CLI del compilador y chat
+
+[English](../../en/interfaces/cli-and-chat.md) · [Italiano](../../it/interfaces/cli-and-chat.md) · **Español VE**
+
+`build/c2si` lee el checkpoint y produce un ejecutable. El ejecutable recibe identificadores de tokens. El cliente de chat en Python traduce el texto a ese formato y convierte la salida de vuelta en texto. [CLI del compilador](../../../src/main.c) · [Entrada nativa](../../../runtime/native.c) · [Cliente de chat](../../../frontend/chat/run.py)
+
+## Compilar un checkpoint
+
+Ejecuta el ejemplo desde la raíz del repositorio cuando estén disponibles el compilador, el checkpoint y los corpus.
+
+```sh
+MODEL_DIR=data/models/qwen2.5-0.5b-instruct
+build/c2si inspect "$MODEL_DIR"
+build/c2si compile "$MODEL_DIR" -o build/qwen --target host --reduction 70 --corpora data/corpora
+build/qwen info
+```
+
+- `inspect` muestra la composición reconocida. `tokenize` convierte el texto en `COUNT ID ...`. El comando `score` del compilador evalúa esos identificadores con la referencia original en C.
+- `compile` busca un candidato que cumpla la calidad pedida para los modelos densos compatibles. Para MoE, indica `--budget` o `--reduction`, o un plan de bits con `--bits FILE`. `--quality` fija el aumento de perplejidad permitido. `--target host` mide las opciones aplicables del runtime en este Mac. Un perfil conocido o guardado aporta esos ajustes sin pasar por esa medición local.
+- `--memory GIB` asigna el presupuesto para compilar y evaluar el binario. `--cache DIR` reutiliza segmentos compatibles de la calibración. `--sensitivity FILE` conserva las mediciones de sensibilidad. Las etapas `bits`, `quantize`, `lower` y `link` se pueden ejecutar por separado. `--keep-build DIR` guarda `schedule.h`, `forward.h`, `weights.bin` y el archivo de expertos, si aplica, para repetir el enlace. `gate` evalúa un ejecutable existente. `link` usa el plan y los pesos guardados para recompilar únicamente el runtime.
+- La compilación produce el ejecutable, `OUTPUT.json` o el archivo elegido con `--report` y los archivos del tokenizador disponibles junto al binario. MoE usa `OUTPUT.experts`. Revisa el código de salida y el informe. El ejecutable puede quedar en disco si falla la validación de calidad contra el checkpoint.
+
+[Opciones del compilador](../../spec.md) · [Flujo y archivos de salida](../compiler/pipeline.md) · [Código del informe y las pruebas de calidad](../../../src/compile.c)
+
+## Enviar identificadores directamente
+
+```sh
+printf '4 11 12 13 14\n' | build/qwen generate 2
+printf 'generate 2 4 11 12 13 14\n' | build/qwen serve
+```
+
+`generate MAX_TOKENS` emite líneas `TOKEN ID` y termina con `METRICS` seguido de un objeto JSON. Los argumentos opcionales para muestrear son `TEMPERATURE TOP_K TOP_P SEED`. Una solicitud a `serve` empieza con `generate MAX_TOKENS` o `bench PREFILL_TOKENS`, seguido de `COUNT ID ...`. Lee hasta la línea de métricas antes de enviar la próxima solicitud. `bench` ejecuta la continuación suministrada y `score` evalúa las secuencias recibidas. `logits PREFIX_TOKENS` escribe los puntajes FP32 sin procesar para el vocabulario. [Código del protocolo](../../../runtime/native.c) · [Prefill y decodificación](../runtime/decode-and-prefill.md)
+
+## Chatear desde la terminal
+
+Instala las dependencias de Python de `tools/requirements.txt`. El ejemplo indica al cliente el binario compilado y los metadatos del checkpoint correspondiente.
+
+```sh
+python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
+```
+
+Indica el directorio del checkpoint con `--model`. El cliente busca allí los archivos del tokenizador sin prefijo. Los archivos que el compilador coloca junto al ejecutable llevan el nombre del binario como prefijo.
+
+El cliente usa el tokenizador y la plantilla de chat del checkpoint, muestra el texto a medida que llega y mantiene un proceso nativo para los turnos greedy. Con muestreo abre un proceso `generate` por turno. Usa `--prompt` para pedir una sola respuesta o `--max-tokens` para limitarla. Una línea vacía o Ctrl-D cierra el cliente. `/reset` limpia la conversación. Las TUI del compilador y del chat están previstas. Hoy están disponibles la CLI y el cliente de terminal en Python. [Opciones del cliente](../../../frontend/chat/run.py) · [Interfaces](../../../frontend/README.md) · [Dependencias](../../../tools/requirements.txt)

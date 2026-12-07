@@ -1,0 +1,55 @@
+# C2Si compiler interface
+
+C2Si compiles a supported local text-model checkpoint for macOS arm64. The host driver is C, with Objective-C for Metal integration. It uses the system compiler, linker and Apple frameworks. Build from the repository root with `make -j1`, then use `build/c2si --help` for the available commands. [Command parser](../src/main.c) · [Supported compositions](en/support/matrix.md)
+
+## Commands
+
+| Command | Input and output |
+|---|---|
+| `c2si inspect MODEL_DIR` | Read configuration and tensor metadata, validate bindings and report the model composition. |
+| `c2si tokenize MODEL_DIR [FILE]` | Tokenize a file or standard input with the checkpoint vocabulary. Emit a token count and IDs. |
+| `c2si score MODEL_DIR` | Read counted token sequences from standard input and score them against the floating-point checkpoint reference. |
+| `c2si hidden MODEL_DIR FILE` | Write the layer residuals, final normalized state and logits of an input sequence as float32 for independent comparison. |
+| `c2si route MODEL_DIR` | Measure MoE expert selection on local corpora. Select a split and token count, and optionally emit the routing trace. |
+| `c2si bits MODEL_DIR` | Measure or load sensitivity and select widths for a storage budget. Emit a JSON width plan. |
+| `c2si quantize MODEL_DIR BITS.json` | Fit the supplied widths against calibration data and evaluate the quantized C candidate. |
+| `c2si lower MODEL_DIR BITS.json -o DIR` | Generate the schedule and forward driver and write the core payload and any expert payload. |
+| `c2si link SCHEDULE.h WEIGHTS.bin OUTPUT` | Compile and link the native model using matching retained lowering artifacts. |
+| `c2si probe [-o PROFILE.json] [--ssd DIR\|off]` | Measure a machine profile. The optional SSD test creates a temporary 2 GiB file. |
+| `c2si compile MODEL_DIR -o OUTPUT` | Run allocation, calibration, evaluation, lowering and linking. On a host target, tune supported execution choices. Record the validation verdict and measurements. |
+| `c2si gate MODEL_DIR BINARY` | Evaluate an existing native executable on held-out prefill and decode panels against the original checkpoint. |
+
+## Inputs and outputs
+
+Supply a Hugging Face model directory with `config.json`, safetensors weights (single file or indexed shards) and tokenizer metadata. The recipe validates tensor shapes against its operations. The corpus directory contains English and Italian splits, plus code, math and reasoning for MoE evaluation. See [supported checkpoints](en/support/matrix.md) and [corpus preparation](../tools/make_corpora.py).
+
+A dense build embeds core weights in the executable. A streamed MoE also needs the adjacent `OUTPUT.experts`. Available tokenizer configuration and chat-template files are copied beside the output. The default report is `OUTPUT.json`. Core payload bytes, executable size and total distribution size measure different things. A failed gate returns exit status 2. A binary that agrees with its quantized C model can remain available for diagnosis after a quality failure. [Linker](../src/emit/link.c) · [Validation and report writer](../src/compile.c)
+
+When invoking a local executable, give an absolute path or a relative path containing a slash, such as `./model` or `build/model`. The native validation process looks up a bare executable name on `PATH`. Current report output interpolates the checkpoint path and architecture into JSON strings. A double quote, backslash or newline in either value can invalidate the report. [Process launch](../src/common/util.c) · [Report writer](../src/compile.c)
+
+## Allocation, scope and quality
+
+| Option | Effect |
+|---|---|
+| `--budget BYTES` or `--reduction PCT` | Target weight storage. The reduction baseline uses two bytes per source tensor element. This can differ substantially from a packed checkpoint's file size. |
+| `--quality PCT` | Set the allowed relative perplexity increase per served panel. The default is 5%. |
+| `--bits FILE`, `--sensitivity FILE` | Supply explicit widths or cache sensitivity measurements. Sensitivity reuse checks input identity and the table version. |
+| `--stop PCT` | Bound size-search attempts when the projected saving is small. Zero requests the complete search supported by the policy. |
+| `--reconstruct on\|off` | Enable or disable dense block-level reconstruction. This fits quantized headers and norm gains where supported. |
+| `--loop-passes 2\|3\|4` | Change the candidate's visits to an eligible shared block. The checkpoint's original schedule remains the quality reference. |
+| `--languages en,it`, `--focus LANG` | Select prose languages and readout vocabulary, or adjust the relative loss allowance on other served panels. Masking preserves token IDs and necessary special tokens. MoE retains the three domain panels. |
+| `--corpora DIR`, `--report FILE` | Supply calibration and evaluation inputs or select the report path. |
+
+`MODELC_GATE_PARITY=1` runs the full 64-row prefill panel and compares two native decode rows per panel with the corresponding prefill rows. A mismatch in reported NLL, KL or top-token agreement expands decode to the full 16 rows per panel. The default measures all 16. The reported row counts define the scope of each verdict. [Gate](../src/eval/eval.c) · [Measurement protocol](en/measurements/protocol.md)
+
+## Memory, tuning and reusable work
+
+`--memory GIB` sizes compilation working memory. Disk-backed activation scratch and a tiled readout can reduce resident working sets. Native evaluation and tuning children share the remaining allowance. A smaller inherited native budget still applies. The expert-residency setting in the delivered model is a separate runtime control. [Memory and energy](en/hardware/memory-and-energy.md)
+
+`--cache DIR` retains compatible calibrated segments. `--keep-build DIR` retains the chosen schedule, forward driver, core weights and expert payload in a fresh directory. A runtime change can then be relinked with `c2si link`. For an MoE relink, keep the lowered expert payload and the output on the same clone-capable APFS volume. The linker uses `clonefile` for the expert sidecar. The two original-checkpoint references can also be reused from an authenticated compiler producer. [Cache identity and relinking](design/compiler-pipeline.md)
+
+`--target host` measures eligible choices on the current Mac and model. Named targets (`m2`, `m3`, `m4`) and saved JSON profiles use target defaults. `--prefer speed|eco` selects the preference for automatic backend choice. CPU features, threshold measurements, kernel eligibility and the request shape determine which path a particular invocation takes. Check the binary's `info` output for the available features. [Target profiles](../src/target/target.c) · [Host tuner](../src/lower/tune.c)
+
+## Native interface
+
+Run `OUTPUT info` to inspect dimensions, expert-file size, KV formats and enabled backends. `generate`, `bench`, `score` and `serve` operate on token IDs. The text frontend uses the checkpoint's template and tokenizer. The runtime exposes independent controls for backend selection, total memory, expert residency, cache layout, drafting and diagnostics. [CLI and chat](en/interfaces/cli-and-chat.md) · [Native runtime](design/runtime.md) · [Verified measurements](measurements/evidence.md)

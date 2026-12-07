@@ -1,0 +1,44 @@
+# Compiler CLI and chat
+
+**English** · [Italiano](../../it/interfaces/cli-and-chat.md) · [Español VE](../../es-VE/interfaces/cli-and-chat.md)
+
+`build/c2si` consumes checkpoints and produces executables. The compiled executable consumes token IDs. The Python chat client translates text to and from that token interface. [Compiler CLI](../../../src/main.c) · [Native entry point](../../../runtime/native.c) · [Chat client](../../../frontend/chat/run.py)
+
+## Compile a checkpoint
+
+Run this example from the repository root once the compiler, checkpoint and corpora are available.
+
+```sh
+MODEL_DIR=data/models/qwen2.5-0.5b-instruct
+build/c2si inspect "$MODEL_DIR"
+build/c2si compile "$MODEL_DIR" -o build/qwen --target host --reduction 70 --corpora data/corpora
+build/qwen info
+```
+
+- `inspect` shows the recognized composition. `tokenize` turns text into `COUNT ID ...`. Compiler `score` evaluates those IDs with the original C reference.
+- `compile` searches a quality target on eligible dense models. For MoE, provide a size choice with `--budget` or `--reduction`, or a width plan with `--bits FILE`. `--quality` sets the allowed perplexity increase. `--target host` measures eligible runtime choices on this Mac. A named or saved profile supplies target settings without that host tuning pass.
+- `--memory GIB` budgets compilation and native evaluation. `--cache DIR` reuses compatible calibration segments. `--sensitivity FILE` stores the reusable sensitivity measurements. The explicit stages are `bits`, `quantize`, `lower` and `link`. `--keep-build DIR` saves `schedule.h`, `forward.h`, `weights.bin` and any expert payload for relinking. `gate` evaluates an existing executable. `link` uses the saved schedule and payload for a runtime-only rebuild.
+- The outputs include the executable, `OUTPUT.json` or the explicit `--report` path, and available tokenizer files alongside the binary. MoE uses `OUTPUT.experts`. Check the exit status and report. An executable can remain after a failed checkpoint quality gate.
+
+[All compiler options](../../spec.md) · [Pipeline and outputs](../compiler/pipeline.md) · [Report and gate code](../../../src/compile.c)
+
+## Send token IDs directly
+
+```sh
+printf '4 11 12 13 14\n' | build/qwen generate 2
+printf 'generate 2 4 11 12 13 14\n' | build/qwen serve
+```
+
+`generate MAX_TOKENS` emits `TOKEN ID` lines and terminates with `METRICS` and a JSON object. Its optional sampler arguments are `TEMPERATURE TOP_K TOP_P SEED`. A `serve` request starts with `generate MAX_TOKENS` or `bench PREFILL_TOKENS`, followed by `COUNT ID ...`. Read through the metrics line before sending another request. `bench` runs the supplied continuation and `score` emits evaluation lines for supplied sequences. `logits PREFIX_TOKENS` writes raw FP32 vocabulary scores. [Input and output code](../../../runtime/native.c) · [Prefill and decode](../runtime/decode-and-prefill.md)
+
+## Chat in the terminal
+
+Install the Python dependencies from `tools/requirements.txt`. This example points the client at the compiled binary and its matching checkpoint metadata.
+
+```sh
+python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
+```
+
+Pass the checkpoint directory explicitly with `--model`. The client reads unprefixed tokenizer filenames from that directory. The compiler writes companions with the output binary name as a prefix.
+
+The client uses the checkpoint's tokenizer and chat template, streams the generated text, and keeps one native process for greedy turns. Sampling uses a separate `generate` process per turn. Use `--prompt` for one reply or `--max-tokens` to limit the reply. A blank line or Ctrl-D exits. `/reset` clears the conversation. The compiler TUI and a separate chat TUI are planned. The existing interfaces are the CLI and the Python terminal client. [Client options](../../../frontend/chat/run.py) · [Interface directories](../../../frontend/README.md) · [Dependencies](../../../tools/requirements.txt)

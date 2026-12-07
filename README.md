@@ -1,0 +1,105 @@
+# Checkpoint to Silicon — C2Si
+
+[English](docs/en/README.md) · [Italiano](docs/it/README.md) · [Español VE](docs/es-VE/README.md)
+
+*C2Si, pronounced “see to see”.* **The model gives the executable its shape.**
+
+The repository name is `checkpoint-to-silicon`. The compiler command is `c2si`.
+
+`c2si` compiles a local Hugging Face language model for inference on Apple Silicon. It reads the checkpoint’s configuration and tensors, chooses how to store the weights, and generates a macOS arm64 executable with a schedule specialized for that model. A dense model carries its weights in the executable. A mixture-of-experts (MoE) model keeps the expert weights in a companion `OUTPUT.experts` file for streaming.
+
+## The thesis
+
+What does a Mac gain when the compiler knows the model before a single token arrives? In decode, producing one token can require another trip through hundreds of megabytes of weights. A precision chosen for each matrix or expert can reduce that traffic while preserving the predictions that matter. In prefill, a batch of prompt positions reuses each matrix. That changes which hardware earns its keep. On an M4 the compiler can run suitable matrix products on the CPU's SME unit or use Metal on eligible GPU paths. The generated driver carries the model's order of operations, including Inkling's trained loop. Its learned coefficients remain packed numerical data.
+
+The Qwen2.5-0.5B comparison gives both sides of the argument. CPU decode without drafts reached 185–230 tokens/s against roughly 168–172 for Ollama on GPU. At 512 prompt tokens Ollama had the fastest prefill, while SME used less energy per prompt token than Metal in our binary. A second dense model compiled within its EN/IT quality limit. Larger routed models add expert I/O and, for Inkling, repeated layer visits. The chapters trace these findings from the weight file to the instructions and the evidence still needed to generalize them. [Read the thesis](docs/en/thesis/README.md) · [Results and conditions](docs/en/measurements/results.md)
+
+## What happens to a model
+
+1. **Read its structure.** The frontend matches a supported recipe and binds the tensors to operations such as attention, normalization, expert routing and residual connections. The composition records which layers run, in which order, and which weights they share. Inkling, for example, stores 24 layers and applies them 48 times per token.
+2. **Measure a reference.** The compiler tokenizes calibration and evaluation text with the checkpoint’s tokenizer. It measures the original model and estimates which matrices and experts are most sensitive to compression.
+3. **Transform a candidate.** Dense allocation can assign 3–6 bits to each matrix. For MoE, the allocator normally chooses 2, 3 or 4 bits per routed expert. It can also consider pruning or packed ternary experts when enabled. The quantizer rotates eligible matrices, packs their coefficients into small integer codes and fits the scales against calibration data. The build writes the result separately from the original checkpoint.
+4. **Generate and tune the executable.** Lowering emits the calls, dimensions, weight offsets and execution order for this model. The numerical coefficients remain packed data. The generated driver and shared kernels compile to native instructions. The host tuner measures supported alternatives such as thread count, SME thresholds and KV cache format and links the selected defaults.
+5. **Check the actual binary.** The normal compile compares its predictions with the quantized C model and with the original reference in both prompt processing (prefill) and token generation (decode). The JSON report records the result. A binary file can exist after a failed quality check. Read the exit status and report before treating it as validated.
+
+Follow an input checkpoint through the [compiler pipeline](docs/design/compiler-pipeline.md), see exactly [which weights change](docs/design/weight-transforms.md), or inspect [what executes in the native runtime](docs/design/runtime.md).
+
+## Build and inspect
+
+Use macOS on Apple Silicon with `make` and Apple’s `xcrun clang`. The checked-in Makefile targets the M4. The compiler uses system frameworks including Accelerate and IOKit. Building GPU-enabled output also requires the Metal compiler available through `xcrun`.
+
+```sh
+make -j1
+build/c2si inspect data/models/qwen2.5-0.5b-instruct
+```
+
+Existing scripts can call the same executable through `build/modelc`. The example assumes the checkpoint is present in `data/models/`. To try inspection with a small deterministic fixture, use Python with NumPy installed:
+
+```sh
+python3 tools/make_tiny_inkling.py data/models/tiny-inkling2
+build/c2si inspect data/models/tiny-inkling2
+```
+
+## Compile and use a local checkpoint
+
+For this dense example, provide the checkpoint and the English and Italian calibration/evaluation corpora. The compiler reads `wiki-{train,valid,test}.txt` and `it-{train,dev,test}.conllu` under `data/corpora/`. MoE builds also use the `code`, `math` and `reasoning` splits. The [corpus preparation tool](tools/make_corpora.py) documents the inputs for those three sets.
+
+```sh
+build/c2si compile data/models/qwen2.5-0.5b-instruct -o build/qwen \
+  --target host --reduction 70 --corpora data/corpora
+build/qwen info
+python3 frontend/chat/run.py --binary build/qwen --model data/models/qwen2.5-0.5b-instruct --chat --metrics
+```
+
+The chat tool uses `tokenizers` and `jinja2`, listed in [tools/requirements.txt](tools/requirements.txt). The native executable also accepts token IDs directly. Use `--keep-build DIR` on the compiler to retain the selected weights and schedule for a later `c2si link`. The [CLI reference](docs/spec.md) covers the other options.
+
+## Evidence on the M4
+
+These end-to-end runs used a 70% size reduction relative to FP16. Perplexity change is relative to each checkpoint reference. Prefill used a 512-token prompt.
+
+| Model | Weight payload | Native perplexity change, EN / IT | Prefill | Decode | Compile time |
+|---|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | 296 MB | +3.26% / +3.72% | 2,691 tok/s | 259 tok/s | 24 min |
+| Qwen2.5-1.5B-Instruct | 926 MB | +1.24% / +2.85% | 555 tok/s | 98 tok/s | 83 min |
+
+### Qwen2.5-0.5B with Ollama
+
+A separate M4 campaign compared the 296 MB q70 build with Ollama's 397 MB Q4_K_M. Prefill used a resident model. Decode depends on the drafting policy and prompt mix.
+
+| Runtime and mode | Prefill, 128 tokens | Prefill, 512 tokens | Decode |
+|---|---:|---:|---:|
+| q70, SME prefill and CPU decode | 2,312 tok/s | 2,617 tok/s | 185–230 tok/s without drafts, 280 with greedy drafting on eight prompts |
+| q70, Metal | 2,026 tok/s | 2,862 tok/s | 138 tok/s |
+| Ollama Q4_K_M, GPU | 2,125 tok/s | 3,104 tok/s | ~168–172 tok/s |
+
+Ollama led the 512-token prefill in this comparison. The q70 CPU path had the higher observed decode rate even with drafts disabled. Ollama on CPU recorded about 143 tok/s in decode. System load varied. Ollama's perplexity on the project panels and a matched 1.5B comparison remain open. [Measurement tables](docs/measurements/evidence.md#resident-prefill-and-ollama) · [Comparison harness](tools/bench_compare.py)
+
+### Partial results on real MoE checkpoints
+
+| Build on M4 | Stored size | Observed throughput | Quality against the published checkpoint |
+|---|---:|---|---|
+| Qwen3-30B-A3B, mixed precision | 12.61 GB including experts | EN prefill 147–186 tok/s at 1,024 tokens. Teacher-forced decode 29.0–29.7 tok/s EN and 34.9–36.6 IT at a 6 GiB expert budget, untuned. | All five native decode panels passed. Code prefill reached **+5.23%** perplexity against a +5% limit. The other four prefill panels passed. |
+| Inkling 2 Mini, uniform 4-bit matrix plan | 13.99 GB including experts | Prefill 21.5–27.4 tok/s at 1,024 tokens. At a 6 GiB expert budget, greedy decode without drafts reached 5.96 tok/s EN and 6.69 IT under concurrent load. | Eight short EN/IT rows gave a native-to-quantized-C gap of +0.0055 nat/token. This covers a subset of the full gate. |
+| Inkling 2 Mini, mixed precision | 10.90 GB including experts, from a 19.5 GB checkpoint | 14.5 tok/s greedy decode, drafts off, 127 tokens after a 26-token prompt, `MODEL_MEMORY=8`. A comparable 1,024-token prefill measurement is open. | Quantized C search panels gave **+5.53%** perplexity on code, +2.60% EN and +4.02% IT. The native gate was deferred. |
+
+In the 12.61 GB Qwen3 build, 2,011 of the 6,144 routed experts received 2 bits, 2,323 received 3 bits and 1,810 received 4 bits. Attention, the head and the embedding used 4 bits. This is one measured allocation at one storage budget.
+
+Prompt lengths, memory settings and decode protocols differ across these builds. The [measurement log](docs/measurements/evidence.md) records the full protocols. The [roadmap](docs/en/roadmap/README.md) tracks the new Inkling build, matched comparisons and Qwen4 support.
+
+## Repository map
+
+| Path | Purpose |
+|---|---|
+| [frontend/](frontend/) | User interfaces. The text chat client lives in `chat/`. `compiler/` is reserved for the planned compiler TUI. |
+| [src/](src/) | Compiler. `frontend/` and `ir/` describe the input. `reference/`, `analysis/` and `quant/` measure and transform it. `lower/`, `target/`, `emit/` and `eval/` produce and validate the native executable. |
+| [runtime/](runtime/) | Code compiled into the model binary. `tech/` contains the shared CPU kernels. The Metal sources support eligible GPU paths. |
+| [tests/](tests/) | Unit, integration and parity tests. [fixtures/](tests/fixtures/) holds the small versioned width tables and runtime headers. |
+| [tools/](tools/) | Corpus and fixture preparation, reference comparisons, benchmark and replay tools. |
+| [bench/](bench/) | Standalone kernel microbenchmarks and experimental ANE probes. |
+| [docs/](docs/README.md) | Documentation index with a source map, implementation guides, measurement protocols, research and measured results. |
+| `build/` | Local compiler binaries, objects, tests and reusable reference/tuning caches. |
+| `data/` | Local `models/`, `corpora/`, width plans in `bits/`, and retained model artifacts in `builds/`. A fresh checkout contains the source tree. These inputs and outputs are supplied locally. |
+
+## Tests
+
+`make runtime-check` syntax-checks the native CPU and Metal host sources using versioned fixtures. It requires the Apple toolchain and works without model downloads. `make test` runs the compiler and runtime tests. `make features` checks capabilities across dense, MoE and looped tiny models. The full suites require the checkpoint paths in the [Makefile](Makefile), local corpora and the generated tiny checkpoints. Missing checkpoints fail by default. `MODELC_ALLOW_SKIP=1` explicitly permits a partial run and prints which model checks were skipped.

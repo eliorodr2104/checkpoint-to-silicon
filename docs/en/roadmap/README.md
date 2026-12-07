@@ -1,0 +1,38 @@
+# Checkpoint to Silicon (C2Si) roadmap
+
+**English** · [Italiano](../../it/roadmap/README.md) · [Español VE](../../es-VE/roadmap/README.md)
+
+[Browse by status](../../roadmap/status.md) · [Measurement results](../measurements/results.md)
+
+Start with the real Inkling 2 Mini build and its native checks. Measure decode and fresh prefill separately at the same memory and quality. Reuse artifacts when changing only the runtime. Later work covers long context, Qwen3-30B-A3B and the generic Qwen4 composition.
+
+The linked records give the priority, dependencies, acceptance criteria and supporting measurements. `Tiny` is fixture evidence. `Real` tracks the checkpoint at its intended scale. `Implemented` indicates that the code exists, while `Complete` closes the scope named in that record. `Deferred` records scheduled for later keep their own acceptance criteria. Build times and throughput estimates serve as comparison points.
+
+## Inkling 2 Mini
+
+- [4 GiB build](../../roadmap/inkling.md#ink-build) · [Native gate](../../roadmap/inkling.md#ink-gate) · [Router refit](../../roadmap/inkling.md#ink-refit)
+- [Decode kernels and synchronization](../../roadmap/inkling.md#ink-decode) · [Expert prefetch and slots](../../roadmap/inkling.md#ink-prefetch)
+- [DSpark weights](../../roadmap/inkling.md#ink-mtp-data) · [DSpark validation](../../roadmap/inkling.md#ink-mtp)
+- [Loop passes versus expert widths](../../roadmap/inkling.md#ink-loop) · [English/Italian readout](../../roadmap/inkling.md#ink-vocab)
+- [Fresh prefill, prefix reuse and hybrid Metal](../../roadmap/inkling.md#ink-prefill)
+
+## Compiler and validation
+
+- [Build cost](../../roadmap/compiler.md#cmp-cost) · [Compiler memory](../../roadmap/compiler.md#cmp-memory)
+- [Sampled versus full gate](../../roadmap/compiler.md#cmp-sample) · [Cold reference](../../roadmap/compiler.md#cmp-reference)
+- [KV, SME and draft tuning](../../roadmap/compiler.md#cmp-tune) · [Caches and retained artifacts](../../roadmap/compiler.md#cmp-cache)
+- [MoE sensitivity and loop calibration](../../roadmap/compiler.md#cmp-sens) · [Compiler kernels and tiled factorization](../../roadmap/compiler.md#cmp-audit)
+
+## Reliability and hardware
+
+- [SME ring attention](../../roadmap/runtime.md#run-ring) · [Total runtime memory](../../roadmap/runtime.md#run-memory)
+- [Fixtures and reference tests](../../roadmap/runtime.md#run-tests) · [Quiet serving](../../roadmap/runtime.md#run-log) · [Tool compatibility](../../roadmap/runtime.md#run-tools)
+- [Offline Metal pipelines](../../roadmap/runtime.md#run-metal) · [Remaining SME work](../../roadmap/runtime.md#run-sme) · [Metal kernels](../../roadmap/runtime.md#run-gpu-kernels) · [LUTI4-ready weights and ANE](../../roadmap/runtime.md#run-format)
+
+## Long context and later models
+
+- [KV and YaRN foundations](../../roadmap/models.md#ctx-base) · [Selected attention](../../roadmap/models.md#ctx-select) · [Locality trace](../../roadmap/models.md#ctx-trace) · [SSD tier](../../roadmap/models.md#ctx-spill)
+- [KV prefetch](../../roadmap/models.md#ctx-prefetch) · [Context options](../../roadmap/models.md#ctx-options) · [Long-context qualification](../../roadmap/models.md#ctx-qualify)
+- [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Generic Qwen4-35B-A3B](../../roadmap/models.md#model-qwen4) · [Optional MoE and Qwen4 features](../../roadmap/models.md#model-options) · [Energy and external comparisons](../../roadmap/models.md#model-compare)
+
+Update status and evidence in the [canonical records](../../roadmap/README.md).

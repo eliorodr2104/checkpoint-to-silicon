@@ -1,0 +1,28 @@
+# Matriz de compatibilidad
+
+[English](../../en/support/matrix.md) · [Italiano](../../it/support/matrix.md) · **Español VE**
+
+La receta identifica los tensores del checkpoint y arma las operaciones. La referencia en C las ejecuta para calibrar y evaluar. El lowering genera el plan nativo, el driver de ejecución y los operandos empaquetados. La existencia de una receta, la prueba de un kernel aislado y la validación del modelo completo tienen alcances distintos. Empieza por `build/c2si inspect MODEL_DIR`. Para un ejecutable ya compilado, `"$BIN" info` muestra sus capacidades. [Recetas](../../../src/frontend/recipes.c) · [Lowering](../../../src/lower/lower.c) · [Capacidades nativas](../../../runtime/native.c)
+
+| Modelo o tecnología | Receta y referencia en C | Lowering y pruebas nativas |
+| --- | --- | --- |
+| Qwen2 / Qwen2.5 denso | Receta Qwen2 y referencia para modelos densos. | Pruebas de enlace y Metal con tiny Qwen2. Compilaciones y validaciones nativas históricas con Qwen2.5-0.5B-Instruct y 1.5B-Instruct. |
+| Qwen3 denso | Receta Qwen3 con normalización de Q y K cuando está presente. | Pruebas de funcionalidad con tiny Qwen3. El driver Metal para modelos densos rechaza las normalizaciones de Q y K. |
+| Qwen3 MoE | Receta Qwen3 MoE y referencia con selección de expertos. | Pruebas de calidad y del runtime con tiny. El Qwen3-30B-A3B completo ejecutó lectura de expertos bajo demanda. La compilación medida pasó los cinco paneles de decodificación. El panel de código del prefill excedió el límite. |
+| Inkling 2 Mini | Receta con bucle, residuales por bloque, atención global y local, convolución y selección de expertos con sigmoide. La referencia lee los operandos NVFP4 y MXFP8 de los expertos del checkpoint. | Driver general de CPU con archivo auxiliar de expertos empaquetados. Las pruebas tiny cubren fidelidad, contexto y operaciones selectivas en Metal. La compilación uniforme del modelo real tiene una comparación corta entre nativo y C. La compilación mixta histórica tiene resultados de la búsqueda en C y su validación nativa completa quedó pendiente. |
+| Llama, Mistral, Qwen2 MoE, Mixtral | Recetas de configuración y tensores y operaciones de referencia compartidas para las formas compatibles. | El lowering común cubre las composiciones compatibles. La página de mediciones identifica las pruebas hechas con checkpoints completos. |
+| Gated DeltaNet, hyper-connections, embedding de n-gramas con hash | Operaciones de referencia probadas con entradas sintéticas. | Las pruebas aisladas cubren partes de estas tecnologías. Está previsto componer un checkpoint Qwen4 y someterlo a la validación nativa. |
+
+[Pruebas de funcionalidad](../../../tests/features.sh) · [MoE tiny](../../../tests/test_moe_native.c) · [Inkling tiny](../../../tests/test_inkling_native.c) · [Pruebas de tecnologías](../../../tests/test_tech.c) · [Checkpoints medidos](../measurements/results.md) · [Plan para Qwen4](../../roadmap/models.md#model-qwen4)
+
+## Qué puede hacer el binario
+
+| Función | Condiciones |
+| --- | --- |
+| Generación y análisis | `generate` decodifica de forma greedy o con muestreo. `serve` se mantiene cargado para solicitudes greedy o de benchmark. `score` y `logits` reciben identificadores de tokens para evaluar. |
+| Contexto y reutilización | `info` indica los formatos de KV posicional. Inkling con bucles también guarda búferes locales FP16 y estado de convolución por aplicación. El reúso del prompt depende del estado conservado, el punto de reinicio y el backend. |
+| Propuestas de tokens | La búsqueda en el prompt funciona en CPU sin un checkpoint adicional. DSpark requiere un binario Inkling compatible, el readout BF16 original, el archivo MTP y KV FP16. Las pruebas tiny cubren la verificación y la recuperación. Faltan pruebas de paridad y velocidad con los pesos reales. |
+| Backends | CPU y NEON son la ruta común. SME requiere hardware y formas compatibles. El prefill completo o repartido con Metal queda para planes densos compatibles. El modo híbrido de Metal es opcional, delega operaciones puntuales y mantiene el estado en la CPU. Las pruebas de ANE son aisladas. |
+| Integración con agentes | Un programa local puede invocar la CLI o intercambiar solicitudes y respuestas con `serve` mediante los flujos estándar. El cliente Python aplica el tokenizador y la plantilla de chat. HTTP, MCP y la ejecución de herramientas quedan fuera de esta interfaz. |
+
+[Protocolo del runtime](../interfaces/cli-and-chat.md) · [Contexto y caché](../runtime/context-and-cache.md) · [Unidades de ejecución](../hardware/execution-units.md) · [Pruebas de DSpark](../../../tests/test_inkling_native.c)

@@ -1,0 +1,65 @@
+# Apple M4 measurements
+
+These are measurements from a base Apple M4 Mac with 16 GB of unified memory. Each comparison names its checkpoint, mode and workload. Model artifacts and corpora are supplied locally. The [measurement protocol](../en/measurements/protocol.md) explains the reference loss, memory counters and distinction between generated and teacher-forced tokens.
+
+## Dense models
+
+Two end-to-end compiler runs used a 70% reduction relative to an FP16 weight baseline and 512-token prompts. The English and Italian figures are the changes in perplexity of the **native executable** against the corresponding checkpoint.
+
+| Checkpoint | Weight payload | EN / IT | Prefill | Decode | Compile |
+|---|---:|---|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | 296 MB | +3.26% / +3.72% | 2,691 tok/s | 259 tok/s | 24 min |
+| Qwen2.5-1.5B-Instruct | 926 MB | +1.24% / +2.85% | 555 tok/s | 98 tok/s | 83 min |
+
+## Resident prefill and Ollama
+
+A separate experiment used the 296 MB q70 Qwen2.5-0.5B and Ollama's 397 MB Q4_K_M. The model was resident, and the machine load varied. Throughput is in prompt tokens per second. Energy is process CPU plus GPU energy in millijoules per prompt token.
+
+| Prompt tokens | q70 SME | q70 Metal | Ollama GPU | q70 NEON | q70 energy, SME / Metal / NEON |
+|---:|---:|---:|---:|---:|---|
+| 128 | 2,312 | 2,026 | 2,125 | 1,405 | 2.6 / 3.1 / 12.2 |
+| 512 | 2,617 | 2,862 | 3,104 | 1,273 | 2.7 / 4.5 / 15.2 |
+| 1,024 | 2,510 | 2,953 | 3,204 | 1,051 | 3.0 / 4.9 / 18.2 |
+
+CPU decode on q70 reached 185–230 tok/s with drafting disabled. Greedy drafting on eight prompts reached 280 tok/s. GPU decode reached 138 tok/s on q70 and roughly 168–172 tok/s on Ollama. Ollama on CPU reached roughly 143 tok/s. The q70 native perplexity change in this particular campaign was +4.13% EN and +4.23% IT. A matched quality result for Ollama on the same panels is outstanding. [Comparison harness](../../tools/bench_compare.py)
+
+## Routed weights and trained loops
+
+| Checkpoint and payload | Workload | Result and coverage |
+|---|---|---|
+| Qwen3-30B-A3B, 12.61 GB core and experts | Untuned, 6 GiB expert budget, 1,024-token prefill | EN prefill 147–186 tok/s. Teacher-forced decode 29.0–29.7 tok/s EN and 34.9–36.6 IT. All five native decode panels passed. Code prefill reached +5.23% against a +5% limit. |
+| Inkling 2 Mini, 13.99 GB core and experts | Uniform 4-bit matrix plan, 6 GiB expert budget, concurrent load | Prefill 21.5–27.4 tok/s at 1,024 tokens. Greedy decode without drafts 5.96 tok/s EN and 6.69 IT. Eight short EN/IT rows gave a native/C gap of +0.0055 nat/token. |
+| Inkling 2 Mini, 10.90 GB core and experts | Mixed precision, 26-token prompt, 127 generated tokens, greedy, drafts off, `MODEL_MEMORY=8` | 14.5 tok/s. At 68.7 ms per token, 49.3 ms were in worker phases and 19.4 ms were serial. This checkpoint has 24 stored layers and 48 applications per token. |
+
+The Qwen3 allocation assigned 2,011 experts to 2 bits, 2,323 to 3 bits and 1,810 to 4 bits. On Inkling, the coldest quarter of experts in a layer-8 probe gave KL divergence of about 0.0027 for two bits, 0.0028 for ternary and 0.0038 for pruning. The probe tests one layer. The full model's code quality requires its own native evaluation. [Per-expert width analysis](../../src/analysis/moe.c) · [Native expert tests](../../tests/test_moe_native.c)
+
+The profiled Inkling mixed-precision decode read approximately 2.56 GB of weights per token across 405 pool phases. The resulting throughput was 37 GB/s over the whole token and 52 GB/s within the timed worker phases. Both the serial time and the bytes read matter when estimating the benefit of a faster kernel. [Runtime profiler](../../runtime/native.c)
+
+## What did not transfer to the runtime
+
+On Qwen2.5-0.5B, replacing adjacent layers with shared pairs increased perplexity by 81% in English and 217% in Italian even after two million distillation tokens. At equal bytes, the tested factorization and sharing candidates also lost to per-matrix quantization. These experiments concern a dense checkpoint trained with independent layers. Inkling's learned loop has different semantics. [Weight transformations](../design/weight-transforms.md)
+
+A Core ML test on the M4 measured one matrix product at 256 input positions. Per-channel int8 weights reached 11.8 TFLOP/s equivalent on the ANE. The tested 64-value group formats fell back to the CPU. The measurement covers this operator and layout. [Core ML experiments](../../bench/ane/)
+
+## Compilation with constrained memory
+
+The real Inkling 2 Mini run used `--memory 4`, four compiler workers, one BLAS thread, a 10.9 billion byte weight budget and 12,800 calibration tokens. The teacher used the decoded published checkpoint, including the NVFP4 and MXFP8 expert weights. The 320-row teacher reference took 1 h 32 min 20 s. The separate 90-row reference took 34 min 28 s. The stored sensitivity table was reusable.
+
+The resident-memory guard stopped two attempts around 4,000 MiB RSS. The first preserved 20 of 24 layers. The second preserved all 24. With page release and a tiled readout, the following attempt restored the 24 layers in 162.74 s, then scored 90 candidate-C rows in 26 min 44 s. Peak RSS through scoring was 1.80 GiB. Lowering took 31.91 s and initial linking 10.3 s. The retained core weight payload was 947,775,744 bytes and the expert payload was 9,951,903,744 bytes, totalling 10,899,679,488 bytes against the weight budget. The linked core executable occupied 955,933,600 bytes. With its expert sidecar, distribution size before host tuning was 10,907,837,344 bytes. These stage times cover specific work and cache conditions.
+
+| Candidate-C perplexity relative to the published source | EN | IT | Code | Math | Reasoning |
+|---|---:|---:|---:|---:|---:|
+| 90 search rows | +2.605% | +4.023% | +5.531% | +1.442% | −0.304% |
+
+The default quality limit is +5% per served panel. Code exceeds it in this search. The [native quality record](../roadmap/inkling.md#ink-gate) identifies what remains to be demonstrated on the linked executable. [Reference cache checks](../../tests/test_gate.c) · [Calibration](../../src/quant/calibrate.c)
+
+## Small fixtures and targeted comparisons
+
+| Comparison | Observation | Scope |
+|---|---|---|
+| Cold tiny Inkling host compile | 108.05 s including a 16.92 s fresh gate reference and 36.6 s of tuning. With the gate reference cached, the integrated run took 89.97 s. Core and expert payloads matched by SHA-256. | 3 MB weight target, two workers. All five panels passed with 64 prefill rows and 16 decode rows per panel. |
+| GPU offload on a tiny looped composition | At 512 tokens with five operations enabled, medians were 35.24 ms on CPU and 150.83 ms hybrid. At 1,037 tokens they were 70.45 ms and 297.41 ms. | One-byte expert budget. Compared per-row scores at KV formats 0, 4 and 5. Device dispatch and synchronization are part of the end-to-end time. |
+| Sliding-window attention | Rows of 509–512 tokens repeated identically 20 times at one and four requested threads. A separate 252–255-position tile test agreed with the FP32 oracle within 2e−5. | The repeatability checks exercise the ring boundary and tile scratch on the tiny model. |
+| Vocabulary filtering | The real Inkling tokenizer retained 122,224 IDs using `--languages en,it`, including all 60 special IDs. | A tokenizer measurement. Whole-model size, speed and per-panel loss for that subset require a matching build. |
+
+The repository includes the [hybrid parity check](../../tests/check_hybrid.py), [ring regression](../../tests/test_sme_ring.c), [tiny Inkling generator](../../tools/make_tiny_inkling.py) and [checkpoint comparison tool](../../tools/check_inkling.py).

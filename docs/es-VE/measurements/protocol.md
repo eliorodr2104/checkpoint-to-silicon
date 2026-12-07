@@ -1,0 +1,14 @@
+# Cómo medir un modelo compilado
+
+[English](../../en/measurements/protocol.md) · [Italiano](../../it/measurements/protocol.md) · **Español VE**
+
+| Pregunta | Qué registrar |
+|---|---|
+| ¿Cuánto cambian las predicciones? | Identifica el checkpoint y la precisión de origen. Compara la log-verosimilitud negativa media por token sobre los mismos tokens reservados. El cambio relativo de perplejidad es `100 × (exp(NLL_candidato − NLL_referencia) − 1)`. El límite habitual es +5 % en cada panel evaluado. Presenta el prefill y el decode por separado. |
+| ¿Qué demuestra la prueba? | Una prueba de sensibilidad estima un cambio local. Los paneles de búsqueda en C evalúan al candidato usado para elegir los formatos. La comparación entre C y el ejecutable verifica la implementación. La evaluación nativa con textos reservados compara el ejecutable entregado con el origen. Indica los paneles, la longitud y el número de secuencias, las modalidades y cualquier verificación abreviada. |
+| ¿Qué tan rápida es la inferencia? | Cuenta los tokens de entrada procesados desde cero, los reutilizados y los generados. Mide el tiempo por fase. Registra la unidad de ejecución, las propuestas aceptadas, el muestreo, los hilos, la carga y el estado de las cachés. Distingue la continuación impuesta de la generación libre. |
+| ¿Qué ocupa menos espacio? | Mide el checkpoint, los pesos principales, el ejecutable, el archivo de expertos y el total que se distribuye. MB/GB usan base decimal y MiB/GiB base binaria. Registra por separado la memoria residente (RSS), la huella física del proceso, la caché de expertos, la KV y el espacio temporal en disco. |
+| ¿Mejoró el tiempo de compilación? | Mantén iguales el checkpoint, los hashes de entrada, el criterio de calidad, el destino, las herramientas y el presupuesto de memoria. Registra pruebas en frío y en caliente, tiempos por fase, aciertos de caché, capas recuperadas e intentos fallidos. Una reanudación mide el trabajo que quedaba pendiente. |
+| ¿Cuánta energía se consumió? | Especifica los contadores y el intervalo. Divide la energía entre los tokens de entrada recién procesados o los tokens generados. Separa la energía de CPU atribuida al proceso, la de GPU y las lecturas del sistema. La carga de fondo, la longitud y las propuestas especulativas pueden cambiar la comparación. |
+
+La compilación de Inkling con memoria limitada muestra por qué un dato de memoria necesita su métrica y su etapa. El monitor registró por separado la RSS y la huella física. La evaluación del candidato en C recuperó el estado de calibración y puntuó las filas de búsqueda. La fidelidad nativa y la calidad frente al checkpoint requieren sus propios resultados y recuentos de muestras. [Evidencia detallada](../../measurements/evidence.md) · [Implementación de la evaluación](../../../src/eval/eval.c) · [Resultados medidos](results.md)

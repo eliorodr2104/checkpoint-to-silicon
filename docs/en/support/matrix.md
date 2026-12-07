@@ -1,0 +1,28 @@
+# Support matrix
+
+**English** · [Italiano](../../it/support/matrix.md) · [Español VE](../../es-VE/support/matrix.md)
+
+The recipe identifies checkpoint tensors and constructs the operations. The C reference executes them for calibration and evaluation. Lowering emits the native schedule, forward driver and packed operands. A named recipe, an isolated kernel check and a full model result establish different things. Start with `build/c2si inspect MODEL_DIR`. For an executable, use `"$BIN" info` to see its actual capabilities. [Recipe table](../../../src/frontend/recipes.c) · [Lowering](../../../src/lower/lower.c) · [Native capabilities](../../../runtime/native.c)
+
+| Model or technology | Recipe and C reference | Lowering and native evidence |
+| --- | --- | --- |
+| Qwen2 / Qwen2.5 dense | Qwen2 recipe and dense reference. | Tiny Qwen2 link and Metal checks. Historical end-to-end compiles and native gates for Qwen2.5-0.5B-Instruct and 1.5B-Instruct. |
+| Qwen3 dense | Qwen3 recipe with Q/K normalization when present. | Tiny Qwen3 feature checks. The dense Metal driver rejects Q/K norms. |
+| Qwen3 MoE | Qwen3 MoE recipe and routed reference. | Tiny quality and runtime checks. Full Qwen3-30B-A3B ran with streamed experts. All five decode panels passed on the recorded build. Code prefill exceeded the gate. |
+| Inkling 2 Mini | Looped recipe with block residuals, global and local attention, convolution and sigmoid expert routing. The reference reads the checkpoint's NVFP4 and MXFP8 expert operands. | General CPU driver with packed expert sidecar. Tiny native fidelity, context and conditional Metal checks. Real uniform and mixed builds have partial evidence. The uniform build has a short native/C check. The historical mixed build has C search results and the native gate was deferred. |
+| Llama, Mistral, Qwen2 MoE, Mixtral | Config and tensor recipes and shared reference operations for the supported shapes. | Shared lowering is available for eligible compositions. The measurements page supplies full-checkpoint evidence for the specific runs it lists. |
+| Gated DeltaNet, hyper-connections, hashed n-gram embedding | Reference primitives exercised with synthetic inputs. | Standalone kernel checks cover pieces of these technologies. A composed Qwen4 checkpoint and its native gate are planned. |
+
+[Feature checks](../../../tests/features.sh) · [Tiny MoE](../../../tests/test_moe_native.c) · [Tiny Inkling](../../../tests/test_inkling_native.c) · [Technology checks](../../../tests/test_tech.c) · [Measured checkpoints](../measurements/results.md) · [Qwen4 roadmap](../../roadmap/models.md#model-qwen4)
+
+## What a linked binary can do
+
+| Capability | Conditions |
+| --- | --- |
+| Generation and inspection | `generate` supports greedy and sampled decoding. `serve` is a long-lived greedy or benchmark process. `score` and `logits` accept token IDs for evaluation. |
+| Context and reuse | `info` advertises the positional KV formats. Looped Inkling also maintains per-application FP16 local rings and convolution state. Prompt reuse depends on retained state, restart position and backend. |
+| Drafting | CPU prompt lookup works without a draft checkpoint. DSpark needs an eligible Inkling binary, the original BF16 readout and sidecar, and FP16 KV. Tiny tests cover verification and fallback. Real-weight parity and speed are open. |
+| Backends | CPU/NEON is the common path. SME requires compatible hardware and shapes. Full or split Metal prefill is restricted to eligible dense schedules. Opt-in hybrid Metal runs selected operations in eligible schedules with CPU-owned state. ANE probes are standalone. |
+| Agent integration | A local caller can launch the CLI or exchange requests and responses with `serve` over standard streams. The Python client supplies tokenization and chat templates. HTTP, MCP and tool execution are outside this interface. |
+
+[Runtime protocol](../interfaces/cli-and-chat.md) · [Context and cache](../runtime/context-and-cache.md) · [Execution units](../hardware/execution-units.md) · [DSpark evidence](../../../tests/test_inkling_native.c)

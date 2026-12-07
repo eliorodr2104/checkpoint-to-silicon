@@ -1,0 +1,19 @@
+# Ensamblador y C
+
+[English](../../en/hardware/assembly-and-c.md) · [Italiano](../../it/hardware/assembly-and-c.md) · **Español VE**
+
+El lowering genera las tablas y el driver del forward en C. Las tablas describen desplazamientos, dimensiones y formatos de los pesos. El enlazador incorpora los pesos como operandos de solo lectura. Las instrucciones de máquina salen del driver y de los kernels compartidos. El ancho en bits determina cómo se empacan los datos y qué kernel se selecciona. [Driver generado](../../../src/lower/lower.c), [lowering general](../../../src/lower/general.c), [enlazador](../../../src/emit/link.c)
+
+## Dónde importan las instrucciones
+
+- **Intrínsecos de NEON para el ciclo interno.** `quant_tile` usa la instrucción `USDOT` mediante `vusdotq_laneq_s32`, con códigos sin signo y bytes de activación con signo. El formato de tabla usa `TBL` para buscar niveles con signo y luego `SDOT`. El código C aplica escalas y desplazamientos, y acumula el resultado. Los intrínsecos expresan las instrucciones y le dejan al compilador los registros y las llamadas a funciones. [Productos en formato compacto](../../../runtime/native.c#L1084), [productos con tabla](../../../runtime/tech/table.c)
+- **Intrínsecos SME y anotaciones de modo streaming.** Los kernels fusionados ejecutan `SMOPA` con operandos int8 o int16. En la ruta de tabla de 4 bits compatible, `LUTI4` expande los códigos dentro del ciclo. La lógica en C elige entre paneles y kernels fusionados según la forma, la configuración y la memoria. [Kernels SME fusionados](../../../runtime/tech/sme_fused.c), [selección de prefill](../../../runtime/native.c)
+- **Ensamblador en línea para operaciones puntuales.** `prfm` anticipa la lectura de pesos de la siguiente fase y `yield` se usa durante las esperas cortas. El experimento opcional `MODEL_POOL_WFET=1` usa una espera con tiempo limitado. Las operaciones atómicas de C publican el trabajo y su finalización. [Grupo de hilos](../../../runtime/native.c), [mediciones de bajo nivel](../../measurements/evidence.md)
+
+El caso de BF16 muestra por qué también importa la precisión de los operandos. Con un peso de 1 y una entrada FP32 de `1 + 2^-8`, redondear la activación a BF16 da 1 porque el valor cae justo en el medio. El producto en FP32 con el peso ampliado conserva la entrada. El kernel exacto mantiene la activación FP32 y usa FMA o productos exteriores FP32. La tasa de `bench/smebench.c` corresponde al kernel aislado. El modelo completo también paga por el empaquetado, la sincronización, la atención y el movimiento de datos. [Kernels BF16](../../../runtime/tech/bf16.c), [prueba de SME](../../../bench/smebench.c)
+
+## Qué coordinan las funciones en C
+
+- `quant_prepare` prepara un bloque de activaciones antes de las proyecciones empaquetadas. `quant_multiply_many` puede compartir las activaciones rotadas en int8 y sus escalas por grupo entre proyecciones con la misma entrada. La rutina común conserva el mismo redondeo y los datos para las correcciones. [Preparación](../../../runtime/native.c#L1046), [grupo de proyecciones](../../../runtime/native.c#L2150)
+- `run_pool` lanza una fase de cálculo. Reparte rangos entre el hilo principal y los demás hilos de trabajo, publica la tarea con operaciones atómicas de C y espera a que termine. En las fases de matrices compatibles usa el trabajo completado para ajustar el reparto siguiente, de modo que un grupo de hilos pueda atender núcleos con distintas velocidades. [Inicio de la fase](../../../runtime/native.c#L1611)
+- El driver de MoE generado llama a `moe_block` para seleccionar expertos, agrupar sus tokens e iniciar lecturas dentro del límite de ranuras. El grupo puede usar los mismos pesos para varios tokens. El código C también espera las lecturas pendientes y termina el trabajo agrupado antes de que el próximo lote pueda reutilizar las ranuras. [Llamada generada](../../../src/lower/general.c#L547), [fase MoE](../../../runtime/tech/moe.c#L308)

@@ -1,0 +1,102 @@
+# Runtime reliability and hardware follow-ups
+
+[Roadmap](README.md) · [Status](status.md)
+
+<a id="run-ring"></a>
+
+## RUN-RING · Deterministic sliding-window SME attention
+
+**Priority** P2 · **Models** sliding-window models · **Area** correctness · **Stage** implemented · **Tiny** verified · **Real** performance pending under [INK-PREFILL](inkling.md#ink-prefill) · **Depends on** none
+
+- **EN** Keep ring tiles inside scratch bounds at the wrap and reproduce the same prefill scores on repeated runs. Compare real prefill speed separately.
+- **IT** Mantieni i tile della ring entro lo scratch al riavvolgimento e riproduci gli stessi score di prefill. Misura a parte la velocità sul reale.
+- **ES-VE** Mantén los bloques del anillo dentro de su memoria de trabajo cuando se reinicia y reproduce los mismos puntajes de prefill. Mide aparte la velocidad real.
+- **Evidence** Sentinel/oracle validation covers 252–255 positions in a second block. Scores at 509–512 positions repeated 20 times at one and four requested threads. [Ring regression](../../tests/test_sme_ring.c) · [SME kernel](../../runtime/tech/sme_attention.c)
+
+<a id="run-memory"></a>
+
+## RUN-MEMORY · Total runtime memory and pressure
+
+**Priority** P2 · **Models** dense, MoE, Inkling · **Area** memory · **Stage** implemented · **Tiny** verified · **Real** 6/8 GiB runs pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+
+- **EN** Include fixed state, core, KV, workspaces and experts in `MODEL_MEMORY`, and compare peak RSS with the budget plus 2%. Check page-ins, pressure handling and output stability in the real 6/8 GiB sessions.
+- **IT** Includi stato fisso, pesi principali, KV, scratch ed esperti in `MODEL_MEMORY`. Confronta il picco RSS con il budget più il 2%. Verifica page-in, reazione alla pressione e stabilità dell’output nelle sessioni reali a 6 e 8 GiB.
+- **ES-VE** Incluye estado fijo, pesos principales, KV, buffers y expertos en `MODEL_MEMORY`. Compara el pico de RSS con el presupuesto más 2%. Revisa las cargas de páginas, la respuesta a presión y la salida en las sesiones reales de 6 y 8 GiB.
+- **Evidence** Dense and looped tiny passed at 64 MiB and MoE tiny at 96 MiB. An older real run under an expert/KV budget of 8 GiB reached 9.46 GB RSS. [Total memory accounting](../../runtime/native.c) · [Budget-and-score tests](../../tests/features.sh) · [Cache overview](../en/runtime/context-and-cache.md)
+
+<a id="run-tests"></a>
+
+## RUN-TESTS · Fixture failures and reference values
+
+**Priority** P2 · **Models** supported text models · **Area** tests · **Stage** complete · **Tiny** verified · **Real** separate qualification · **Depends on** none
+
+- **EN** Fail missing-checkpoint tests with the missing path by default, support explicit `MODELC_ALLOW_SKIP=1`, compile runtime sources without a checkpoint, and retain known score references for `make test` and the feature matrix.
+- **IT** Fai fallire i test di default indicando il checkpoint mancante, prevedi `MODELC_ALLOW_SKIP=1` esplicito, controlla il runtime senza checkpoint e conserva i risultati di riferimento dei test.
+- **ES-VE** Haz que las pruebas fallen por defecto indicando el checkpoint faltante, permite `MODELC_ALLOW_SKIP=1` de forma explícita, revisa el runtime sin checkpoint y conserva los puntajes de referencia.
+- **Evidence** The fixture wrapper fails missing checkpoints by default. `make runtime-check` is independent of model weights. Tiny NLL reference values include 5.292025863 (dense), 12.222137504 (MoE), and 6.238963440 (Inkling). [Fixture wrapper](../../tests/with_model.py) · [Make targets](../../Makefile) · [Inkling reference check](../../tests/test_inkling.c)
+
+<a id="run-log"></a>
+
+## RUN-LOG · Quiet serve startup
+
+**Priority** P2 · **Models** looped models · **Area** diagnostics · **Stage** complete · **Tiny** verified · **Real** covered by the same message path · **Depends on** none
+
+- **EN** Keep standard serve quiet and emit one prompt-reuse notice per process only with `MODEL_VERBOSE`.
+- **IT** Mantieni `serve` silenzioso di default ed emetti una sola riga sul riuso del prefisso per processo con `MODEL_VERBOSE`.
+- **ES-VE** Mantén `serve` silencioso por defecto y muestra un solo aviso de reutilización del prefijo por proceso con `MODEL_VERBOSE`.
+- **Evidence** The feature script exercises quiet mode and counts the single verbose prompt-reuse notice. [Feature tests](../../tests/features.sh)
+
+<a id="run-tools"></a>
+
+## RUN-TOOLS · Clear Inkling behavior in tooling
+
+**Priority** P2 · **Models** Inkling 2 Mini · **Area** CLI and tools · **Stage** active · **Tiny** chat config fallback implemented · **Real** tool audit pending · **Depends on** none
+
+- **EN** Check `check_*.py`, `bench_compare.py` and `replay.py` with Inkling. Each relevant path must support its configuration or exit with a clear reason. Cover nested vocabulary, context and stop IDs.
+- **IT** Verifica `check_*.py`, `bench_compare.py` e `replay.py` con Inkling. Ogni percorso deve gestirne la configurazione o spiegare chiaramente il rifiuto. Includi vocabolario, contesto e stop ID annidati.
+- **ES-VE** Revisa `check_*.py`, `bench_compare.py` y `replay.py` con Inkling. Cada ruta pertinente debe aceptar su configuración o explicar claramente por qué se detiene. Incluye vocabulario, contexto e ID de parada anidados.
+- **Evidence** Chat reads `config.json` / `text_config` if the dense reader rejects the type. [Chat entry point](../../frontend/chat/run.py) · [Checkpoint helper](../../tools/model_spec.py) · [Interfaces](../en/interfaces/cli-and-chat.md)
+
+<a id="run-metal"></a>
+
+## RUN-METAL · Offline builds past MTLCompilerService XPC 141
+
+**Priority** P1 · **Models** dense and hybrid Inkling · **Area** Metal pipeline creation · **Stage** complete · **Tiny** M4 verified · **Real** targeted timings tracked under [INK-PREFILL](inkling.md#ink-prefill) · **Depends on** none
+
+- **EN** Ship working offline AIR/native pipelines on M4 when online pipeline creation fails. Exercise dense GPU/split and all supported Inkling hybrid operations, recording fallback.
+- **IT** Usa pipeline AIR/native offline su M4 quando fallisce la compilazione online. Prova GPU/split dense e le operazioni ibride Inkling supportate, registrando il fallback.
+- **ES-VE** Usa pipelines AIR/nativos sin conexión en M4 cuando falle la creación en línea. Prueba GPU/split en el modelo denso y las operaciones híbridas soportadas en Inkling, incluyendo el fallback.
+- **Evidence** `MODELC_METAL_ARCH=applegpu_g16g` passed dense GPU/split on tiny Qwen2 and five tiny Inkling partial offloads on M4 after online `MTLCompilerService` pipeline creation returned XPC 141. [Archive creation](../../runtime/metal_archive.sh) · [Pipeline loader](../../runtime/metal_pipeline.h) · [Metal parity test](../../tests/test_metal_ops.m)
+
+<a id="run-sme"></a>
+
+## RUN-SME · SME operand precision and long-context attention
+
+**Priority** P3 · **Models** dense and MoE · **Area** SME · **Stage** planned · **Tiny** worker distribution and pool scheduling implemented and exact path covered · **Real** outlier and attention follow-ups pending · **Depends on** [CMP-TUNE](compiler.md#cmp-tune), [CTX-BASE](models.md#ctx-base)
+
+- **EN** Gate token-dependent int16 on all panels. Compare the remaining KIVI/SMOPA and FP32 FMOPA cases with the current long-context path. Keep exact-output tests for SME worker shares and work moved from the main thread to the pool.
+- **IT** Valida la scelta dell’int16 per token su tutti i pannelli. Confronta i casi ancora aperti per KIVI/SMOPA e FMOPA FP32 con il percorso per il contesto lungo. Mantieni i test di output esatto per la distribuzione ai worker SME e il lavoro spostato dal thread principale al pool.
+- **ES-VE** Valida la selección de int16 por token en todos los paneles. Compara los casos pendientes de KIVI/SMOPA y FMOPA en FP32 con la ruta actual de contexto largo. Conserva las pruebas de salida exacta para el reparto entre hilos SME y el trabajo que pasó del hilo principal al pool.
+- **Evidence** SMOPA int8 scores cover decode with int8 keys and some prefill paths from 8,192 positions. Expert int16 tuning has a tiny result in [CMP-TUNE](compiler.md#cmp-tune). The NEON verification epilogue remains a separate low-gain candidate. [SME attention implementation](../../runtime/tech/sme_attention.c) · [Execution units](../en/hardware/execution-units.md)
+
+<a id="run-gpu-kernels"></a>
+
+## RUN-GPU-KERNELS · Metal epilogue, tiles and attention
+
+**Priority** P3 · **Models** Inkling and shared Metal paths · **Area** Metal · **Stage** planned · **Tiny** component baseline available · **Real** pending · **Depends on** [INK-PREFILL](inkling.md#ink-prefill)
+
+- **EN** When a qualifying GPU driver is available, compare the fused SiLU·up/int8 epilogue, tile shapes and simdgroup attention against the same CPU and GPU baselines. Require parity and report total wall time including transfers.
+- **IT** Quando è disponibile un driver GPU qualificato, confronta l’epilogo fuso SiLU·up/int8, le forme dei tile e l’attenzione simdgroup con le stesse baseline CPU e GPU. Richiedi parità e riporta il tempo totale inclusi i trasferimenti.
+- **ES-VE** Cuando haya un driver GPU validado, compara el epílogo fusionado SiLU·up/int8, las formas de los bloques y la atención simdgroup con las mismas referencias CPU y GPU. Exige paridad y registra el tiempo total, incluyendo transferencias.
+- **Evidence** The 1,037-token hybrid tiny test took 297.41 ms end to end for 15.00 ms of GPU work. Its matched CPU result was 70.45 ms. [Timing scope](inkling.md#ink-prefill) · [Hybrid test](../../tests/check_hybrid.py) · [Prefill kernels](../../runtime/prefill.metal)
+
+<a id="run-format"></a>
+
+## RUN-FORMAT · LUTI4-ready weights and ANE feasibility
+
+**Priority** P3 · **Models** dense, then qualifying MoE · **Area** format and accelerator · **Stage** conditional · **Tiny** existing affine limitation measured · **Real** pending · **Depends on** [RUN-SME](#run-sme)
+
+- **EN** Qualify the lookup-table weight format and panel cache needed by LUTI4 inside SMOPA. Compare packed size, quality and steady-state speed. Evaluate ANE feasibility after the new format is qualified.
+- **IT** Qualifica il formato pesi a tabella e la cache dei pannelli richiesti da LUTI4 dentro SMOPA. Confronta dimensione, qualità e velocità a regime. Valuta la fattibilità su ANE dopo la qualifica del formato.
+- **ES-VE** Valida el formato de pesos con tabla y la caché de paneles que necesita LUTI4 dentro de SMOPA. Compara tamaño, calidad y velocidad sostenida. Evalúa la viabilidad en ANE después de validar el formato.
+- **Evidence** Current affine groups need their own scale and offset, which a LUTI4 table lookup alone cannot reproduce. The existing table and affine paths have separate regression coverage. [Packed format definitions](../../src/quant/quant.h) · [Native table test](../../tests/test_table_native.c) · [Execution units](../en/hardware/execution-units.md)

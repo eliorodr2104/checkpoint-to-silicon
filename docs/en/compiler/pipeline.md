@@ -1,0 +1,13 @@
+# From checkpoint to executable
+
+**English** · [Italiano](../../it/compiler/pipeline.md) · [Español VE](../../es-VE/compiler/pipeline.md)
+
+1. **Read and compose.** The compiler maps safetensors read-only, reads configuration and matches a recipe. It binds named tensors to typed operations and constructs their order, including repeated visits and residual connections. Shapes and the supported composition determine which lowering is possible.
+2. **Measure the starting point.** The checkpoint tokenizer prepares the corpora. The floating-point reference scores held-out text with the original weights (decoded source values for packed checkpoints). Separate search rows guide choices. Calibration records the inputs that reach the matrices.
+3. **Choose and fit a representation.** Sensitivity estimates how much changing each width affects output. The allocator spends a byte budget on sensitive matrices or experts. Sequential calibration fits the candidate and feeds its errors into subsequent stages. A quantized C execution scores the result before native lowering. [How weights change](weights/mixed-precision.md)
+4. **Emit the model.** Lowering writes a schedule and a forward driver with dimensions, offsets and operation order. The system toolchain compiles that driver and the shared runtime. Core weights become read-only data in the executable. Routed experts go into an adjacent file that can be streamed. An Inkling application can call the same stored matrix repeatedly.
+5. **Tune and validate.** A host build measures eligible alternatives, such as a pool size or KV format, and links the selected defaults. Named targets use profile defaults. The compiler compares native results with the candidate C execution and the original reference in prefill and decode. Read the exit status and JSON report to establish which quality checks passed. [Evidence levels](../measurements/protocol.md)
+
+`--budget` is a weight-storage target in bytes. `--reduction` uses an FP16-equivalent baseline. `--memory` sizes compilation working memory in GiB. Keep a compatible `--cache` and sensitivity table to reuse calibrated work after interruption. Retain the lower outputs with `--keep-build` to relink a runtime change without fitting weights again. A change to the quantizer, inputs or schedule can require new work. [Options and artifacts](../../spec.md)
+
+Implementation · [Recipe tables](../../../src/frontend/recipes.c) · [Tensor binding and composition](../../../src/frontend/compose.c) · [Reference panels](../../../src/eval/eval.c) · [Quantization](../../../src/quant/calibrate.c) · [Lowering](../../../src/lower/lower.c) · [Host tuning](../../../src/lower/tune.c) · [Link and report](../../../src/compile.c)

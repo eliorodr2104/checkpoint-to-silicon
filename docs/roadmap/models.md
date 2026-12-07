@@ -1,0 +1,124 @@
+# Long context and later models
+
+[Roadmap](README.md) · [Status](status.md)
+
+<a id="ctx-base"></a>
+
+## CTX-BASE · KV formats, dynamic allocation, YaRN and attention compute
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** context · **Stage** implemented · **Tiny** verified · **Real** dense partial, 1.5B/30B follow-ups under [CTX-QUALIFY](#ctx-qualify) · **Depends on** none
+
+- **EN** Preserve exact behavior on supported dense paths below the YaRN switch, check growth and rewind without reallocation, and compare compact KV and SME against FP16 on the documented panels.
+- **IT** Preserva il comportamento esatto dei percorsi dense supportati sotto la soglia YaRN, controlla crescita e rewind senza riallocazione e confronta KV compatta e SME con FP16 sui pannelli documentati.
+- **ES-VE** Conserva el comportamiento exacto de las rutas densas compatibles por debajo del cambio de YaRN, revisa el crecimiento y el retroceso sin realojar memoria y compara KV compacto y SME con FP16 en los paneles documentados.
+- **Evidence** Compact KV, dynamic page growth, long panels, YaRN and SME int8 attention are implemented. Dense 0.5B compact KV changed NLL by +0.00044 ± 0.00037 nat at 4k. YaRN preserved outputs below 32,768 and recovered needles at 48k and 64k on that model. A dense 32k prefill attention measurement went from 156 to 119 s with int8 scores, with +0.0018 nat at 4k. [Context tools](../../tools/long_panels.py) · [Cache formats](../en/runtime/context-and-cache.md) · [Runtime total budget](runtime.md#run-memory)
+
+<a id="ctx-select"></a>
+
+## CTX-SELECT · Page summaries and selected attention
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** page selection · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-BASE](#ctx-base)
+
+- **EN** Build page summaries and score/select pages in RAM. Require exact output below the selection threshold or with unlimited K. Tune K, recent window and dense layers on the long panels, then time 30B at 32k.
+- **IT** Costruisci riepiloghi per pagina e seleziona l’attenzione in RAM. Richiedi output esatto sotto la soglia o con K illimitato. Regola K, finestra recente e layer densi sui pannelli lunghi, poi misura il 30B a 32k.
+- **ES-VE** Construye resúmenes por página y selecciona la atención en RAM. Exige una salida exacta por debajo del umbral o con K ilimitado. Ajusta K, ventana reciente y capas densas con paneles largos y mide el 30B a 32k.
+- **Evidence** Planned int8 min/max summaries close with each page. Choose layers to keep dense by measured attention mass captured by the top-K pages. The current kernel and panel generator are the validation baseline. [Attention kernel](../../runtime/tech/attention.c) · [Long panels](../../tools/long_panels.py)
+
+<a id="ctx-trace"></a>
+
+## CTX-TRACE · Locality before SSD
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** SSD locality · **Stage** implemented · **Tiny** SSD probe available, locality trace pending · **Real** trace pending · **Depends on** [CTX-SELECT](#ctx-select)
+
+- **EN** Log selected page IDs and replay 64–1,024 MB warm caches. Proceed with a cold KV tier only if misses are at most 5% at 512 MB or less, or revise selection first.
+- **IT** Registra gli ID delle pagine selezionate e simula cache da 64 a 1.024 MB. Prosegui con il tier freddo solo se i miss sono al massimo il 5% con 512 MB o meno. Altrimenti rivedi la selezione.
+- **ES-VE** Registra los ID de las páginas seleccionadas y reproduce cachés de 64 a 1.024 MB. Avanza al nivel frío solo si los fallos son de hasta 5% con 512 MB o menos. Si no, ajusta la selección primero.
+- **Evidence** The SSD probe covers 8, 16 and 64 KiB reads across queue depths 1–64 and a prefill read-back pattern. Selected-KV locality data remains pending. [SSD probe](../../src/target/target.c#L340) · [Existing expert-tier simulator](../../tools/simulate_tiers.py)
+
+<a id="ctx-spill"></a>
+
+## CTX-SPILL · Conditional KV cold tier
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** SSD-backed KV · **Stage** conditional · **Tiny** pending · **Real** pending · **Depends on** [CTX-TRACE](#ctx-trace)
+
+- **EN** Qualify SSD read-back of selected KV pages after the locality decision. Require exact greedy and score parity with a one-byte, 64 MB and full cache. Measure I/O, latency and writes, and account for the expert/KV split under one budget.
+- **IT** Qualifica il rientro da SSD delle pagine KV dopo la decisione sulla località. Richiedi parità esatta dei token e degli score con cache da un byte, 64 MB e completa. Misura I/O, latenza e scritture, col budget condiviso fra esperti e KV.
+- **ES-VE** Valida la lectura desde SSD de las páginas KV una vez decidida la política de localidad. Exige la misma salida greedy y los mismos puntajes con cachés de un byte, 64 MB y completa. Mide E/S, latencia y escrituras con el presupuesto compartido entre expertos y KV.
+- **Evidence** The candidate uses an unlinked spill file, a shared reader, coalesced misses and read/write counters. The existing SSD target probe and expert read path provide comparison points. [SSD read patterns](../../src/target/target.c) · [Expert read path](../../runtime/native.c)
+
+<a id="ctx-prefetch"></a>
+
+## CTX-PREFETCH · KV prefetch one layer ahead
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** KV prefetch · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-TRACE](#ctx-trace), [CTX-SPILL](#ctx-spill) for SSD reads
+
+- **EN** Compare previous-token and optional query hints on the trace. Report recall and matched ABBA decode at 32k with identical output.
+- **IT** Confronta sulla traccia i suggerimenti dal token precedente e, se utile, dalla query. Riporta richiamo e misure ABBA di decode a 32k con output identico.
+- **ES-VE** Compara en la traza las pistas del token anterior y, si vale la pena, de la consulta. Registra cuántas predicciones aciertan y mide decode ABBA a 32k con la misma salida.
+- **Evidence** Planned KV prefetch uses the shared read service. The existing expert prefetch is a separate measurement. [Storage service example](../../runtime/tech/ngram.c) · [Expert prefetch](inkling.md#ink-prefetch)
+
+<a id="ctx-options"></a>
+
+## CTX-OPTIONS · Gated context options
+
+**Priority** P3 · **Models** long-context dense and MoE · **Area** gated KV policies · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-SELECT](#ctx-select), [CTX-QUALIFY](#ctx-qualify)
+
+- **EN** Evaluate warm int4, hierarchical summaries, old-page quantization, calibrated streaming heads, eviction and merging. Choose each retained-token budget from the long-context quality gate and report per-option gains.
+- **IT** Valuta int4 nel tier caldo, riepiloghi gerarchici, quantizzazione delle pagine vecchie, head streaming calibrate, espulsione e fusione. Scegli la quota di token trattenuti dal gate lungo e riporta il guadagno per opzione.
+- **ES-VE** Evalúa int4 en el nivel cálido, resúmenes jerárquicos, cuantización de páginas viejas, cabezas de streaming calibradas, descarte y fusión. Escoge cuántos tokens conservar según el gate de contexto largo y reporta lo ganado por cada opción.
+- **Evidence** The proposed long-context gate compares paired target NLL (≤0.01 nat/token) and exact match (within one row) against the dense all-resident baseline on every panel and length. Require bit-identical output below the selection threshold and for changes to residency alone. [Long panel generator](../../tools/long_panels.py) · [Measured quality protocol](../en/measurements/protocol.md)
+
+<a id="ctx-qualify"></a>
+
+## CTX-QUALIFY · Long-context model qualification
+
+**Priority** P3 · **Models** dense 0.5B/1.5B and Qwen3-30B-A3B · **Area** context verification · **Stage** deferred · **Tiny** dense baselines partial · **Real** 1.5B and 30B panels pending · **Depends on** [CTX-BASE](#ctx-base), [MODEL-QWEN3](#model-qwen3) for 30B
+
+- **EN** Complete 1.5B and 30B long-panel baselines and YaRN needle tasks at 48k and 100k on 30B. Qualify its total-memory accounting and long-context SME with 8k, 32k and accumulated 128k sessions, stable swap and matching outputs.
+- **IT** Completa le baseline lunghe di 1.5B e 30B e i test di recupero YaRN a 48k e 100k sul 30B. Qualifica memoria totale e SME sul contesto lungo con sessioni a 8k, 32k e 128k cumulati, swap stabile e output concordi.
+- **ES-VE** Completa las referencias largas para 1.5B y 30B y las pruebas de recuperación con YaRN a 48k y 100k en el 30B. Valida la memoria total y SME en contexto largo con sesiones a 8k, 32k y 128k acumulados, swap estable y salidas iguales.
+- **Evidence** The dense 0.5B evidence is in [CTX-BASE](#ctx-base). The panel generator exercises retrieval and task quality separately. [Long panels](../../tools/long_panels.py) · [Context harness](../../tools/context.c)
+
+<a id="model-qwen3"></a>
+
+## MODEL-QWEN3 · Qwen3-30B-A3B size, memory and quality
+
+**Priority** P3 · **Models** Qwen3-30B-A3B · **Area** checkpoint and quality · **Stage** deferred · **Tiny** routed quantization and tuning verified · **Real** new acceptance pending · **Depends on** [INK-GATE](inkling.md#ink-gate), [CTX-SELECT](#ctx-select), download approval
+
+- **EN** Restore the roughly 61 GB checkpoint with approval. Qualify a whole build of at most 10 GB on disk and 6 GB total process RAM under the agreed metric. Run all five panels and verify 30B expert precision tuning. Test per-expert widths and P0/T1 while protecting code quality.
+- **IT** Ripristina previa approvazione il checkpoint di circa 61 GB. Qualifica una build completa da massimo 10 GB su disco e 6 GB di RAM totale con la metrica concordata. Esegui i cinque pannelli e verifica il tuning di precisione degli esperti sul 30B. Prova bit per esperto e P0/T1 proteggendo il codice.
+- **ES-VE** Recupera el checkpoint de unos 61 GB con aprobación. Valida una compilación completa de hasta 10 GB en disco y 6 GB de RAM total con la métrica acordada. Corre los cinco paneles y verifica el ajuste de precisión de expertos en 30B. Prueba distintos bits por experto y P0/T1 cuidando la calidad del código.
+- **Evidence** An earlier 12.6 GB build missed the code prefill gate (+5.23%). [Measured MoE results](../measurements/evidence.md#routed-weights-and-trained-loops) · [Expert packing](../en/compiler/weights/experts.md) · [MoE native test](../../tests/test_moe_native.c)
+
+<a id="model-qwen4"></a>
+
+## MODEL-QWEN4 · Generic Qwen4-35B-A3B composition
+
+**Priority** P3 · **Models** Qwen4-35B-A3B · **Area** composition and model bring-up · **Stage** deferred · **Tiny** technology tests verified · **Real** model and tokenizer pending · **Depends on** [MODEL-QWEN3](#model-qwen3), disk availability, download approval
+
+- **EN** After the Qwen3-30B-A3B qualification and approval for the roughly 114 GB download, compose Gated DeltaNet, hyper-connections and the shared SSD n-gram service using generic technologies. Verify vendor tokenizer IDs and reference/native agreement. Keep context at 2,048 pending the indexer.
+- **IT** Dopo la qualifica di Qwen3-30B-A3B e l’approvazione per il download di circa 114 GB, componi Gated DeltaNet, iperconnessioni e il servizio SSD per gli n-grammi usando tecnologie generiche. Verifica ID del tokenizer e accordo reference/nativo. Mantieni il limite di 2.048 posizioni fino all’indexer.
+- **ES-VE** Después de validar Qwen3-30B-A3B y aprobar la descarga de unos 114 GB, compón Gated DeltaNet, hiperconexiones y el servicio SSD de n-gramas con tecnologías genéricas. Verifica los ID del tokenizador y el acuerdo entre referencia y ejecución nativa. Mantén 2.048 posiciones hasta tener el indexador.
+- **Evidence** Generic implementations and fixture tests cover all three operations. [Composable technologies](../../src/ir/composition.h) · [Runtime parity test](../../tests/test_tech.c) · [Checkpoint coverage](../en/support/matrix.md)
+
+<a id="model-options"></a>
+
+## MODEL-OPTIONS · Optional MoE and Qwen4 runtime features
+
+**Priority** P3 · **Models** Qwen4 and applicable MoE · **Area** runtime and quality · **Stage** planned · **Tiny** some inputs available · **Real** qualification pending · **Depends on** [MODEL-QWEN4](#model-qwen4), [INK-MTP](inkling.md#ink-mtp), [CTX-SELECT](#ctx-select)
+
+- **EN** Qualify the Qwen4 indexer, applicable vendor draft heads, opt-in low-weight miss skipping, and shared NVFP4 kernels independently. Reuse shared technologies and report speed and KL per option before changing defaults.
+- **IT** Qualifica separatamente indexer Qwen4, draft head disponibili, skip opzionale dei miss a peso basso e kernel NVFP4 condivisi. Riusa le tecnologie comuni e riporta velocità e KL per opzione prima di cambiare i default.
+- **ES-VE** Valida por separado el indexador Qwen4, los cabezales de propuestas disponibles, el descarte opcional de fallos con peso bajo y los kernels NVFP4 compartidos. Reutiliza tecnologías comunes y registra velocidad y KL por opción antes de cambiar los valores por defecto.
+- **Evidence** Each option has its own quality and speed qualification. Inkling DSpark and next-layer prefetch have their own records. [Existing route and skip logic](../../runtime/tech/moe.c) · [DSpark validation](inkling.md#ink-mtp) · [Expert prefetch](inkling.md#ink-prefetch)
+
+<a id="model-compare"></a>
+
+## MODEL-COMPARE · Idle-machine energy and quality comparison
+
+**Priority** P3 · **Models** qualified dense and MoE models · **Area** benchmark · **Stage** deferred · **Tiny** supporting benchmarks available · **Real** final matched comparison pending · **Depends on** applicable optimization work, approval for comparison checkpoint
+
+- **EN** After optimization, measure NEON and GPU decode energy and compare the qualified models with Ollama/llama.cpp using the matched Q4_K_M baseline. Match prompts, context, memory, output and quality. Report prefill, decode, RAM, CPU/GPU, system energy and model files separately.
+- **IT** Dopo l’ottimizzazione, misura l’energia di decode NEON e GPU e confronta i modelli qualificati con Ollama/llama.cpp usando una baseline Q4_K_M comparabile. Allinea prompt, contesto, memoria, output e qualità. Riporta separatamente prefill, decode, RAM, CPU/GPU, energia di sistema e file.
+- **ES-VE** Tras optimizar, mide la energía de decode en NEON y GPU y compara los modelos validados con Ollama/llama.cpp usando una referencia Q4_K_M comparable. Iguala prompt, contexto, memoria, salida y calidad. Reporta por separado prefill, decode, RAM, CPU/GPU, energía total y archivos.
+- **Evidence** Earlier comparisons use different models and protocols. The final GGUF is about 18.6 GB and requires separate download approval. [Comparison protocol](../en/measurements/protocol.md) · [Prior comparisons](../en/measurements/results.md#comparison-with-ollama-on-qwen25-05b) · [Benchmark tool](../../tools/bench_compare.py) · [Energy instrument](../../tools/energy.c)
