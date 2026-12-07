@@ -369,7 +369,7 @@ static double choice_bytes(const struct sensitivity *s, const double *bytes, con
     return total;
 }
 
-static void allocate_domains(const struct sensitivity *s, const double *cost, double *bytes, unsigned *choice)
+static void allocate_domains(const struct sensitivity *s, const double *cost, double *bytes, unsigned *choice, unsigned *plans)
 {
     struct moe_domains *d = s->moe->domains;
     const size_t C = matrix_count(s->moe->model), options = s->count * EXPERT_WIDTHS;
@@ -377,6 +377,7 @@ static void allocate_domains(const struct sensitivity *s, const double *cost, do
     d->baseline_bytes = choice_bytes(s, bytes, choice, 0);
     double *target = checked_malloc(options * sizeof(*target));
     unsigned *candidate = checked_malloc(s->count * sizeof(*candidate));
+    if (plans) memcpy(plans, choice, s->count * sizeof(*plans));
     // Keep the baseline's core and matrix byte cap fixed while trying one route-weighted choice per domain.
     for (size_t u = 0; u < C; ++u)
         for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
@@ -386,6 +387,7 @@ static void allocate_domains(const struct sensitivity *s, const double *cost, do
             for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
                 target[u * EXPERT_WIDTHS + o] = domain_cost(s, cost, u, o, g);
         allocate(target, bytes, s->count, EXPERT_WIDTHS, d->baseline_bytes, candidate);
+        if (plans) memcpy(plans + (1 + g) * s->count, candidate, s->count * sizeof(*plans));
         double scores[LANGUAGES];
         const double candidate_worst = domain_scores(s, cost, candidate, 0, scores);
         if (candidate_worst < worst) {
@@ -396,16 +398,23 @@ static void allocate_domains(const struct sensitivity *s, const double *cost, do
     free(candidate), free(target);
 }
 
-unsigned *moe_allocate(const struct sensitivity *s, double room)
+unsigned *moe_allocate_candidates(const struct sensitivity *s, double room, unsigned *plans)
 {
+    check(!plans || s->moe->domains, "candidate plans require domain routes");
     double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
     unit_options(s, cost, bytes);
     unsigned *widths = checked_malloc(s->count * sizeof(unsigned));
     allocate(cost, bytes, s->count, EXPERT_WIDTHS, room, widths);
-    if (s->moe->domains) allocate_domains(s, cost, bytes, widths);
+    if (s->moe->domains) allocate_domains(s, cost, bytes, widths, plans);
+    if (plans) for (size_t u = 0; u < (1 + LANGUAGES) * s->count; ++u) plans[u] += EXPERT_MIN_BITS;
     for (size_t u = 0; u < s->count; ++u) widths[u] += EXPERT_MIN_BITS;
     free(cost), free(bytes);
     return widths;
+}
+
+unsigned *moe_allocate(const struct sensitivity *s, double room)
+{
+    return moe_allocate_candidates(s, room, NULL);
 }
 
 double moe_min_bytes(const struct sensitivity *s)

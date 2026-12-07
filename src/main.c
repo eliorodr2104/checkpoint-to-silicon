@@ -35,7 +35,7 @@ static int usage(bool help)
           "       c2si hidden MODEL_DIR FILE < IDS\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE]\n"
           "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
-          "                  [--domain-alloc on|off] [--memory GIB]\n"
+          "                  [--domain-alloc on|off|candidates] [--memory GIB]\n"
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--loop-passes N]\n"
@@ -61,6 +61,7 @@ static int usage(bool help)
           "MODELC_MOE_CALIBRATION_BOOST=code:2 doubles the code train rows for MoE calibration and width allocation.\n"
           "It accepts en, it, code, math or reasoning with a positive integer multiplier and leaves the gate limits and panels unchanged.\n"
           "--domain-alloc on: at the same MoE budget, use training routes by domain to minimize the worst local error proxy.\n"
+          "bits --domain-alloc candidates: emit distinct pooled and domain width plans under one budget, sharing sensitivity.\n"
           "The report shows the proxy by domain. The gate continues to measure held-out perplexity. Default off.\n"
           "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
           "--memory: the RAM the compile may hold (GiB of footprint; compile, quantize, lower). More RAM buys time: experts,\n"
@@ -191,9 +192,41 @@ static void route(const char *directory, const char *corpora, const char *split,
     model_close(&m);
 }
 
+static void write_moe_plan(const struct compile_options *o, const struct model *m, double budget,
+                           const unsigned *widths, const struct sensitivity *s)
+{
+    printf("{\"model\": \"%s\", \"budget_bytes\": %.1f, \"group\": %d, \"rotation\": true,\n ", o->model, budget, QUANT_GROUP);
+    if (o->loop_passes)
+        printf("\"loop_passes\": {\"checkpoint\": %u, \"compiled\": %u},\n ", m->composition->loop.passes, o->loop_passes);
+    widths_json(stdout, m, widths, s);
+    puts("}");
+}
+
+static void write_moe_candidates(const struct compile_options *o, const struct model *m, double budget,
+                                 const struct sensitivity *s, const unsigned *plans, const unsigned *selected)
+{
+    const size_t bytes = s->count * sizeof(*plans);
+    bool seen[1 + LANGUAGES] = {false};
+    fputs("{\"selection\":\"training_proxy\",\"candidates\":[", stdout);
+    for (unsigned i = 0; i <= LANGUAGES; ++i) {
+        if (seen[i]) continue;
+        const unsigned *widths = plans + i * s->count;
+        printf("%s{\"selected\":%s,\"proposed_for\":[", i ? "," : "", !memcmp(widths, selected, bytes) ? "true" : "false");
+        for (unsigned j = i; j <= LANGUAGES; ++j) {
+            if (memcmp(widths, plans + j * s->count, bytes)) continue;
+            printf("%s\"%s\"", j == i ? "" : ",", j ? language_names[j - 1] : "baseline");
+            seen[j] = true;
+        }
+        fputs("],\"plan\":", stdout);
+        write_moe_plan(o, m, budget, widths, s);
+        fputc('}', stdout);
+    }
+    puts("]}");
+}
+
 // MoE: the table of compile (keyed by the checkpoint's hashes, so compile's --sensitivity file is read back) and the
 // widths under --budget (payload + expert file) or --reduction; the "experts" and "moe_sensitivity" members.
-static void moe_bits(const struct compile_options *o, struct model *m)
+static void moe_bits(const struct compile_options *o, struct model *m, bool candidates)
 {
     check(o->budget || o->reduction, "bits: a MoE model takes --budget or --reduction");
     char (*hash)[65] = checked_malloc(m->file_count * sizeof(*hash));
@@ -208,26 +241,25 @@ static void moe_bits(const struct compile_options *o, struct model *m)
     moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])hash, &r, &s);
     if (o->domain_alloc)
         moe_domain_profile(s.moe, &r, moe.calibration, moe.language, o->sensitivity, (const char (*)[65])hash);
-    unsigned *widths = allocate_widths(&s, room);
-    printf("{\"model\": \"%s\", \"budget_bytes\": %.1f, \"group\": %d, \"rotation\": true,\n ", o->model, budget, QUANT_GROUP);
-    if (o->loop_passes)
-        printf("\"loop_passes\": {\"checkpoint\": %u, \"compiled\": %u},\n ", m->composition->loop.passes, o->loop_passes);
-    widths_json(stdout, m, widths, &s);
-    puts("}");
+    unsigned *plans = candidates ? checked_malloc((LANGUAGES + 1) * s.count * sizeof(*plans)) : NULL;
+    unsigned *widths = moe_allocate_candidates(&s, room, plans);
+    if (plans) write_moe_candidates(o, m, budget, &s, plans, widths);
+    else write_moe_plan(o, m, budget, widths, &s);
+    free(plans);
     free(widths), free(hash), free((uint32_t *)moe.calibration.ids);
     sensitivity_free(&s);
     moe_setup_close(&moe);
     reference_close(&r);
 }
 
-static void bits(const struct compile_options *o)
+static void bits(const struct compile_options *o, bool candidates)
 {
     struct model m;
     model_open(&m, o->model);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
-        moe_bits(o, &m);
+        moe_bits(o, &m, candidates);
         model_close(&m);
         return;
     }
@@ -425,6 +457,7 @@ int main(int argc, char **argv)
         return 0;
     }
     const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");
+    bool candidates = false;
     const bool gate_command = !strcmp(argv[1], "gate");
     const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
     if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
@@ -459,8 +492,10 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--loop-passes") && !gate_command) o.loop_passes = parse_loop_passes(argv[i + 1]);
             else if (!strcmp(argv[i], "--domain-alloc")) {
                 check(!quantize_command && !gate_command, "--domain-alloc: applies to compile and bits");
-                check(!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off"), "--domain-alloc: on or off");
-                o.domain_alloc = !strcmp(argv[i + 1], "on");
+                candidates = bits_command && !strcmp(argv[i + 1], "candidates");
+                check(candidates || !strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off"),
+                      "--domain-alloc: on or off (bits also accepts candidates)");
+                o.domain_alloc = candidates || !strcmp(argv[i + 1], "on");
             }
             else if (!strcmp(argv[i], "--memory")) {
                 const double gib = atof(argv[i + 1]);
@@ -483,7 +518,7 @@ int main(int argc, char **argv)
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
         if (gate_command) return gate_binary(&o, o.bits);
-        if (bits_command) bits(&o);
+        if (bits_command) bits(&o, candidates);
         else if (lower_stage) {
             check(o.output, "lower: -o DIRECTORY is required");
             lower_command(&o);

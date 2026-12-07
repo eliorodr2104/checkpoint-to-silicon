@@ -101,6 +101,8 @@ double moe_predicted(const struct sensitivity *s, const unsigned *widths);
 void moe_range(const struct sensitivity *s, double *lo, double *hi);
 // Widths (all units) with the least predicted KL whose units fit room bytes.
 unsigned *moe_allocate(const struct sensitivity *s, double room);
+// Optional caller storage for (1 + LANGUAGES) width vectors: pooled baseline, then each domain. Returns the chosen widths.
+unsigned *moe_allocate_candidates(const struct sensitivity *s, double room, unsigned *plans);
 double moe_min_bytes(const struct sensitivity *s);  // the smallest bytes the offered options reach (fixed bytes not counted)
 // ",\n \"moe_sensitivity\": {...}": the predicted KL of widths, per layer its factor, the head's and the embedding's KL, the probes.
 void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths);

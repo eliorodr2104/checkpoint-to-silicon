@@ -52,12 +52,22 @@ int main(void)
         domain[2] = 104 * rows[g] - domain[1];
     }
     moe_domain_uses(&moe, rows, counts);
-    unsigned *conditioned = moe_allocate(&sensitivity, budget);
+    unsigned plans[(LANGUAGES + 1) * UNITS];
+    unsigned *conditioned = moe_allocate_candidates(&sensitivity, budget, plans);
+    assert(!memcmp(plans, baseline, sizeof(expected_baseline)));
     const unsigned expected_conditioned[UNITS] = {3, 3, 2, 3, 2};
     assert(!memcmp(conditioned, expected_conditioned, sizeof(expected_conditioned)));
     double actual = 0;
     for (unsigned u = 0; u < UNITS; ++u) actual += moe_unit_bytes(&model, u, conditioned[u]);
     assert(actual == budget);
+    assert(!memcmp(plans + 3 * UNITS, expected_conditioned, sizeof(expected_conditioned)));
+    for (size_t g = 0; g <= LANGUAGES; ++g) {
+        const unsigned *plan = plans + g * UNITS;
+        double bytes = 0;
+        assert(!memcmp(plan, baseline, CORE * sizeof(*plan)));
+        for (size_t u = 0; u < UNITS; ++u) bytes += moe_unit_bytes(&model, u, plan[u]);
+        assert(bytes <= budget);
+    }
 
     free(moe.domains);
     free(baseline), free(balanced), free(conditioned);

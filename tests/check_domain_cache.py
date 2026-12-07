@@ -38,6 +38,16 @@ def check(compiler, model, corpora, tight_budget=None):
 
         warm, log = bits("--domain-alloc", "on")
         assert warm == enabled and "reused domain routes" in log
+        plans, log = bits("--domain-alloc", "candidates")
+        assert "reused domain routes" in log
+        candidates = plans["candidates"]
+        assert 1 <= len(candidates) <= 6 and plans["selection"] == "training_proxy"
+        assert sorted(domain for c in candidates for domain in c["proposed_for"]) == sorted(
+            ["baseline", "en", "it", "code", "math", "reasoning"])
+        selected, = (c["plan"] for c in candidates if c["selected"])
+        assert selected == enabled
+        assert all(c["plan"]["bits"] == selected["bits"] for c in candidates)
+        assert len({str(c["plan"]["experts"]) for c in candidates}) == len(candidates)
         # The key is separate from the counts checksum. A matching payload alone cannot qualify as a hit.
         routes.write_bytes((b"1" if original[:1] == b"0" else b"0") + original[1:])
         repaired, log = bits("--domain-alloc", "on")
