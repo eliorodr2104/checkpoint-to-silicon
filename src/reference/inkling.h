@@ -103,6 +103,10 @@ float *inkling_dspark_features(const struct inkling *inkling, const uint32_t *id
 // Softcapped logits of count rows of final hidden states: count x unpadded.
 // The final normed hidden states of rows sequences of L tokens each (rows x L x width, malloc'd), layer-major.
 float *inkling_rows(const struct inkling *inkling, const uint32_t *ids, size_t rows, size_t L);
+// Forward one or two independent batches with the same shape. A second non-null set of IDs shares each visit's
+// widened layer, keeping each batch's own carry and GEMMs. Returns the number of layers opened.
+size_t inkling_rows_batches(const struct inkling *inkling, const uint32_t *const ids[2], size_t rows, size_t L,
+                            float *hidden[2]);
 // The unembedding's unpadded rows in FP32 (unpadded x width into w), from its codes once quantized.
 void inkling_head(const struct inkling *inkling, float *w);
 enum { INKLING_HEAD_BLOCK = 4096 };

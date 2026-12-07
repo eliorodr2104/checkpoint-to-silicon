@@ -495,20 +495,41 @@ float *inkling_dspark_features(const struct inkling *k, const uint32_t *ids, siz
     return forward(k, ids, T, NULL, visits, taps, features);
 }
 
-float *inkling_rows(const struct inkling *k, const uint32_t *ids, size_t rows, size_t L)
+size_t inkling_rows_batches(const struct inkling *k, const uint32_t *const ids[2], size_t rows, size_t L,
+                            float *hidden[2])
 {
     const struct composition *c = k->model->composition;
-    struct inkling_state s;
-    inkling_begin(k, &s, ids, rows, L);
+    const unsigned batches = ids[1] ? 2 : 1;
+    struct inkling_state s[2];
+    inkling_begin(k, s, ids[0], rows, L);
+    if (batches == 2) {
+        model_drop_pages(k->model);  // the first batch's embedding pages are no longer needed
+        inkling_begin(k, s + 1, ids[1], rows, L);
+    }
+    size_t opens = 0;
     for (unsigned a = 0; a < c->run_count; ++a) {
         const struct application *visit = c->run + a;
         struct inkling_layer y;
         inkling_layer_open(k, visit->layer, &y);
-        inkling_apply(k, &s, visit, &y, NULL);
+        ++opens;
+        inkling_apply(k, s, visit, &y, NULL);
+        if (batches == 2) {
+            // Drop checkpoint pages after each application, as in the one-batch path. Keep only the FP32 layer.
+            model_drop_pages(k->model);
+            inkling_apply(k, s + 1, visit, &y, NULL);
+        }
         inkling_layer_close(&y);
         model_drop_pages(k->model);
     }
-    return inkling_finish(k, &s);
+    for (unsigned i = 0; i < batches; ++i) hidden[i] = inkling_finish(k, s + i);
+    return opens;
+}
+
+float *inkling_rows(const struct inkling *k, const uint32_t *ids, size_t rows, size_t L)
+{
+    float *hidden[2];
+    inkling_rows_batches(k, (const uint32_t *const[2]){ids, NULL}, rows, L, hidden);
+    return hidden[0];
 }
 
 size_t inkling_head_tile_rows(size_t remaining)

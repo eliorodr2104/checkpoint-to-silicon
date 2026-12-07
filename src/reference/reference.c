@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "../common/util.h"
@@ -587,6 +588,39 @@ static bool map_full_readout(size_t bytes, size_t vocab)
            reserve <= memory_budget - vm.resident_size - bytes;
 }
 
+static size_t paired_batch_bytes(const struct inkling *k, size_t rows, size_t T)
+{
+    const size_t W = k->model->width, page = (size_t)getpagesize();
+    // At a visit boundary the inactive batch retains h, pre_h, completed residual blocks, and one pass's messages.
+    // After forwarding, its hidden output is one matrix. Count mapped carry pages as resident for this admission.
+    const size_t completed = (k->model->layers - 1) / k->block + 1;
+    const size_t previous = (k->loop_end - k->loop_start) / k->block;
+    const size_t matrices = 2 + completed + previous;
+    if (T > (SIZE_MAX - page) / rows / W / sizeof(float)) return SIZE_MAX;
+    const size_t matrix = rows * T * W * sizeof(float) + page;
+    const size_t fixed = ((size_t)k->model->layers + 2) * sizeof(float *) + 2 * page;
+    const size_t ids = rows * T * sizeof(uint32_t);
+    if (ids > SIZE_MAX - fixed || matrix > (SIZE_MAX - fixed - ids) / matrices) return SIZE_MAX;
+    return matrix * matrices + fixed + ids;
+}
+
+static bool paired_batch_room(size_t additional, bool serial_sample)
+{
+    if (additional == SIZE_MAX) return false;
+    if (!memory_budget) return true;
+    struct rusage usage;
+    if (!serial_sample || getrusage(RUSAGE_SELF, &usage) || usage.ru_maxrss <= 0) return false;
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS) return false;
+    size_t used = (size_t)usage.ru_maxrss; // macOS bytes, including any new high water from previous pairs
+    if (vm.resident_size > used) used = vm.resident_size;
+    if (vm.phys_footprint > used) used = vm.phys_footprint;
+    // Leave room beyond the observed one-batch high water for route-dependent checkpoint pages and BLAS scratch.
+    const size_t reserve = memory_budget / 4;
+    return used < memory_budget && reserve <= memory_budget - used && additional <= memory_budget - used - reserve;
+}
+
 static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                       uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep)
 {
@@ -599,6 +633,10 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         const size_t head_bytes = (size_t)k->unpadded * W * sizeof(float);
         const bool tiled = memory_budget && k->unpadded > INKLING_HEAD_BLOCK;
         const bool progress = head_bytes >= (128u << 20) && rows > chunk;
+        const char *pair_flag = getenv("MODELC_REFERENCE_PAIRED");
+        const bool pair_requested = pair_flag && !strcmp(pair_flag, "1");
+        const size_t pair_bytes = pair_requested ? paired_batch_bytes(k, chunk, T) : 0;
+        size_t paired = 0, opens = 0, serial_opens = 0;
         const double started = seconds();
         double last = started;
         struct matrix head = {NULL, k->unpadded, W};
@@ -622,37 +660,52 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
             head.data = checked_malloc(head_bytes);
             inkling_head(k, head.data);
         }
-        uint32_t *window = checked_malloc(chunk * T * sizeof(uint32_t));
-        for (size_t first = 0; first < rows; first += chunk) {
+        uint32_t *window[2] = {checked_malloc(chunk * T * sizeof(uint32_t)), NULL};
+        for (size_t first = 0; first < rows;) {
             const size_t n = rows - first < chunk ? rows - first : chunk;
-            for (size_t row = 0; row < n; ++row) memcpy(window + row * T, ids + (first + row) * count, T * sizeof(uint32_t));
-            float *hidden = inkling_rows(k, window, n, T);
+            // A capped run scores its first batch alone so the admission check has a measured high water.
+            const bool pair = pair_requested && (rows - first) / chunk >= 2 && paired_batch_room(pair_bytes, first != 0);
+            const unsigned batches = pair ? 2 : 1;
+            if (pair && !window[1]) window[1] = checked_malloc(chunk * T * sizeof(uint32_t));
+            for (unsigned b = 0; b < batches; ++b)
+                for (size_t row = 0; row < n; ++row)
+                    memcpy(window[b] + row * T, ids + (first + b * n + row) * count, T * sizeof(uint32_t));
+            float *hidden[2];
+            opens += inkling_rows_batches(k, (const uint32_t *const[2]){window[0], pair ? window[1] : NULL}, n, T, hidden);
+            serial_opens += (size_t)batches * inkling_applications(k);
+            paired += pair;
             if (progress && !first)
-                fprintf(stderr, "reference: forward %zu/%zu rows (%.1f s)\n", n, rows, seconds() - started);
-            // A whole read-only mapping saves faults between token slabs when it fits. The tighter path maps one tile.
-            if (tiled && map_full_readout(head_bytes, head.rows)) {
-                head.data = mmap(NULL, head_bytes, PROT_READ, MAP_SHARED, weights.fd, 0);
-                check(head.data != MAP_FAILED, "reference: could not map widened readout");
-            }
-            for (size_t row = first; row < first + n; ++row) {
-                const size_t at = row * T * REFERENCE_TOP;
-                scores[row] = score_hidden(&head, weights.fd, hidden + (row - first) * T * W, ids + row * count, count, top ? top + at : NULL,
-                                           logp ? logp + at : NULL, ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL,
-                                           k->logit_cap, keep);
-            }
-            if (tiled && head.data) {
-                check(!munmap(head.data, head_bytes), "reference: could not unmap widened readout");
-                head.data = NULL;
-            }
-            free(hidden);
-            const double now = seconds();
-            if (progress && (!first || first + n == rows || now - last >= 30)) {
-                fprintf(stderr, "reference: scored %zu/%zu rows (%.1f s)\n", first + n, rows, now - started);
-                last = now;
+                fprintf(stderr, "reference: forward %zu/%zu rows (%.1f s)\n", n * batches, rows, seconds() - started);
+            for (unsigned b = 0; b < batches; ++b) {
+                // A whole read-only mapping saves faults between token slabs when it fits. Otherwise map one tile.
+                if (tiled && map_full_readout(head_bytes, head.rows)) {
+                    head.data = mmap(NULL, head_bytes, PROT_READ, MAP_SHARED, weights.fd, 0);
+                    check(head.data != MAP_FAILED, "reference: could not map widened readout");
+                }
+                for (size_t row = first; row < first + n; ++row) {
+                    const size_t at = row * T * REFERENCE_TOP;
+                    scores[row] = score_hidden(&head, weights.fd, hidden[b] + (row - first) * T * W, ids + row * count, count,
+                                               top ? top + at : NULL, logp ? logp + at : NULL, ref_top ? ref_top + at : NULL,
+                                               ref_logp ? ref_logp + at : NULL, k->logit_cap, keep);
+                }
+                if (tiled && head.data) {
+                    check(!munmap(head.data, head_bytes), "reference: could not unmap widened readout");
+                    head.data = NULL;
+                }
+                free(hidden[b]);
+                const double now = seconds();
+                if (progress && (!first || first + n == rows || now - last >= 30)) {
+                    fprintf(stderr, "reference: scored %zu/%zu rows (%.1f s)\n", first + n, rows, now - started);
+                    last = now;
+                }
+                first += n;
             }
         }
+        if (pair_requested)
+            fprintf(stderr, "reference: paired %zu batch pairs, opened %zu layers (%zu serial), added carry bound %.1f MiB\n",
+                    paired, opens, serial_opens, (double)pair_bytes / (1 << 20));
         if (tiled) stream_close(&weights);
-        free(window), free(head.data);
+        free(window[1]), free(window[0]), free(head.data);
         return;
     }
     const size_t W = r->model->width, T = count - 1;

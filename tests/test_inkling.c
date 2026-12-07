@@ -3,6 +3,7 @@
 // layer application against it, to 2e-6).
 // Usage: test_inkling TINY_DIR                     the NLL check
 //        test_inkling TINY_DIR --packed-score      compare bounded scoring with and without releasing packed pages
+//        test_inkling TINY_DIR --paired-score      check shared layer opens and bitwise score parity
 //        test_inkling DIR --hidden OUT < "N ID..."  each layer application's output, the final normed states and the
 //                                                   logits, FP32, for check_inkling.py
 //        test_inkling DIR --expert LAYER E OUT     expert E of LAYER widened: gate_up (gate rows first), then down
@@ -289,6 +290,62 @@ static void check_packed_score(const struct model *model)
     puts("test_inkling: packed release preserves NLL, hits, KL and top-16 log probabilities across two batches and tiled readout");
 }
 
+static void check_paired_score(struct inkling *k)
+{
+    enum { BATCH = 8, T = 13, ROWS = 3 * BATCH + 1, TOP = ROWS * T * REFERENCE_TOP };
+    const size_t W = k->model->width, V = k->unpadded, previous_budget = memory_budget;
+    struct reference reference = {.model = k->model, .mapped = true, .inkling = k};
+    assert(reference_score_batch(&reference, T) == BATCH);
+    uint32_t ids[ROWS][T + 1], input[2][BATCH * T], seed = 391;
+    for (unsigned r = 0; r < ROWS; ++r)
+        for (unsigned t = 0; t <= T; ++t) {
+            seed = seed * 1664525u + 1013904223u;
+            ids[r][t] = (seed >> 8) % V;
+            if (r < 2 * BATCH && t < T) input[r / BATCH][r % BATCH * T + t] = ids[r][t];
+        }
+
+    memory_budget = 0;
+    float *serial[2], *paired[2];
+    size_t serial_opens = 0;
+    for (unsigned b = 0; b < 2; ++b) {
+        float *single[2];
+        serial_opens += inkling_rows_batches(k, (const uint32_t *const[2]){input[b], NULL}, BATCH, T, single);
+        serial[b] = single[0];
+    }
+    const size_t opens = inkling_rows_batches(k, (const uint32_t *const[2]){input[0], input[1]}, BATCH, T, paired);
+    assert(opens && serial_opens == 2 * opens);
+    float *a = checked_malloc((size_t)BATCH * T * V * sizeof(float)), *b = checked_malloc((size_t)BATCH * T * V * sizeof(float));
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!memcmp(serial[i], paired[i], (size_t)BATCH * T * W * sizeof(float)));
+        inkling_logits(k, serial[i], BATCH * T, a);
+        inkling_logits(k, paired[i], BATCH * T, b);
+        assert(!memcmp(a, b, (size_t)BATCH * T * V * sizeof(float)));
+        free(serial[i]), free(paired[i]);
+    }
+    free(a), free(b);
+
+    const char *entry = getenv("MODELC_REFERENCE_PAIRED");
+    char *saved = entry ? strdup(entry) : NULL;
+    assert(!entry || saved);
+    uint32_t top[2][TOP];
+    float logp[2][TOP];
+    struct score scores[2][ROWS];
+    assert(!setenv("MODELC_REFERENCE_PAIRED", "0", 1));
+    reference_score_rows(&reference, ids[0], ROWS, T + 1, scores[0], top[0], logp[0]);
+    assert(!setenv("MODELC_REFERENCE_PAIRED", "1", 1));
+    const size_t budgets[] = {0, 512u << 20, 1};
+    for (size_t i = 0; i < sizeof(budgets) / sizeof(*budgets); ++i) {
+        memory_budget = budgets[i];
+        reference_score_rows(&reference, ids[0], ROWS, T + 1, scores[1], top[1], logp[1]);
+        assert(!memcmp(scores[0], scores[1], sizeof(scores[0])));
+        assert(!memcmp(top[0], top[1], sizeof(top[0])) && !memcmp(logp[0], logp[1], sizeof(logp[0])));
+    }
+    assert(!(saved ? setenv("MODELC_REFERENCE_PAIRED", saved, 1) : unsetenv("MODELC_REFERENCE_PAIRED")));
+    free(saved);
+    memory_budget = previous_budget;
+    printf("test_inkling: %zu vs %zu layer opens with bitwise hidden, logits and score parity\n", opens, serial_opens);
+}
+
 static void check_reference_layout(struct model *m, const struct inkling *expected, const uint32_t *ids)
 {
     const size_t tokens = 3;
@@ -367,12 +424,13 @@ int main(int argc, char **argv)
     }
     const bool dspark = (argc == 3 || argc == 4) && !strcmp(argv[2], "--dspark");
     const bool packed_score = argc == 3 && !strcmp(argv[2], "--packed-score");
+    const bool paired_score = argc == 3 && !strcmp(argv[2], "--paired-score");
     const bool bad_layout = argc == 3 && !strcmp(argv[2], "--bad-reference-layout");
     const bool bad_graph = argc == 3 && !strcmp(argv[2], "--bad-reference-graph");
-    if (!dspark && !packed_score && !bad_layout && !bad_graph && argc != 2
+    if (!dspark && !packed_score && !paired_score && !bad_layout && !bad_graph && argc != 2
         && !(argc == 4 && !strcmp(argv[2], "--hidden")) && !(argc == 6 && !strcmp(argv[2], "--expert"))
         && !(argc == 4 && !strcmp(argv[2], "--vendor"))) {
-        fputs("usage: test_inkling DIR [--hidden OUT | --expert LAYER E OUT | --vendor ROWS | --packed-score]\n"
+        fputs("usage: test_inkling DIR [--hidden OUT | --expert LAYER E OUT | --vendor ROWS | --packed-score | --paired-score]\n"
               "       test_inkling DIR --dspark [MTP_FILE] < TOKEN_IDS\n"
               "       test_inkling --dspark-checkpoint DIR [MTP_FILE]\n", stderr);
         return 2;
@@ -410,7 +468,9 @@ int main(int argc, char **argv)
     }
     struct inkling k;
     inkling_open(&k, &m);
-    if (dspark) {
+    if (paired_score) {
+        check_paired_score(&k);
+    } else if (dspark) {
         struct dspark_checkpoint draft;
         dspark_checkpoint_open(&draft, argv[1], argc == 4 ? argv[3] : NULL);
         size_t count;
@@ -475,6 +535,7 @@ int main(int argc, char **argv)
         check_reference_rejection(argv[0], argv[1], "--bad-reference-graph", "incompatible fixed-loop text composition");
         assert(!check_readout_logits(false));
         check_score_readout(&k);
+        check_paired_score(&k);
         check_packed_score(&m);
         dspark_target_features(&k, ids);
         printf("test_inkling: ok (%.9f)\n", s.nll / s.tokens);
