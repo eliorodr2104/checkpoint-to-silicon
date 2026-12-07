@@ -30,19 +30,18 @@
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 
-## Planned · In programma · Previsto (5)
+## Planned · In programma · Previsto (4)
 
 - [CTX-OPTIONS](models.md#ctx-options) · P3 · Gated context options
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
 - [MODEL-OPTIONS](models.md#model-options) · P3 · Optional MoE and Qwen4 runtime features
 - [RUN-GPU-KERNELS](runtime.md#run-gpu-kernels) · P2 · Metal epilogue, tiles and attention
-- [RUN-SME](runtime.md#run-sme) · P2 · SME operand precision and long-context attention
 
 ## Blocked · Bloccato · Bloqueado (0)
 
 —
 
-## Experiments · Esperimenti · Experimentos (13)
+## Experiments · Esperimenti · Experimentos (14)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc) · P1 · Allocate expert widths against the worst calibration domain
@@ -57,6 +56,7 @@
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-PERSISTENT-SCHED](runtime.md#run-persistent-sched) · P1 · Reduce synchronization in one measured decode region
+- [RUN-SME](runtime.md#run-sme) · P2 · SME operand precision and long-context attention
 
 ## Conditional · Condizionale · Condicional (2)
 

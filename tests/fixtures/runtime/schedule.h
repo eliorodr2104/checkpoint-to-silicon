@@ -1,6 +1,12 @@
 // Compile the shared runtime without a checkpoint. This fixture has no executable forward pass.
 #define MODEL_WIDTH 128
+#ifdef TEST_SME_OUTLIERS
+#define MODEL_HIDDEN 192
+#define MODEL_ROTATION_BLOCK_HIDDEN 64
+#else
 #define MODEL_HIDDEN 256
+#define MODEL_ROTATION_BLOCK_HIDDEN 128
+#endif
 #define MODEL_HEADS 4
 #define MODEL_KV_HEADS 2
 #define MODEL_HEAD_WIDTH 32
@@ -20,7 +26,6 @@
 #define MODEL_DYNAMIC_MAX 8
 #define MODEL_RESTART_MARGIN 13
 #define MODEL_ROTATION_BLOCK_WIDTH 128
-#define MODEL_ROTATION_BLOCK_HIDDEN 128
 #define MODEL_PLAN 1
 #define MODEL_EXPERTS 2
 #define MODEL_EXPERTS_PER_TOKEN 1
@@ -29,7 +34,12 @@
 #define MODEL_EXPERT_COLLECTIONS 1
 #define MODEL_EXPERT_ENTRIES 4
 #define MODEL_EXPERT_LOW_WIDTHS 1
+#ifdef TEST_SME_OUTLIERS
+static const signed char rotation_width[MODEL_WIDTH] = {[0 ... MODEL_WIDTH - 1] = 1};
+static const signed char rotation_hidden[MODEL_HIDDEN] = {[0 ... MODEL_HIDDEN - 1] = 1};
+#else
 static const signed char rotation_width[MODEL_WIDTH], rotation_hidden[MODEL_HIDDEN];
+#endif
 static const float model_frequency[MODEL_HEAD_WIDTH / 2];
 static const unsigned model_stop_ids[] = {0};
 static const struct weight embedding, head;

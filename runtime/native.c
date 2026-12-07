@@ -1735,7 +1735,7 @@ static void tasks(void (*task)(const struct phase *, unsigned), unsigned count)
 #define SME_INT16 15
 #endif
 static unsigned sme_wide = SME_WIDE, sme_int16 = SME_INT16;
-static bool use_sme;
+static bool use_sme, sme_outliers;
 static unsigned sme_tokens = TUNE_SME_TOKENS;  // MODEL_SME_TOKENS overrides it
 struct sme_input {
     unsigned cols, tokens, span, spans;
@@ -2194,6 +2194,59 @@ static struct ahead pool_after(unsigned at, unsigned tokens)
 // The unit maxima of the last readout, for best_token; logits is NULL when there are none.
 static struct argmax { const float *logits; unsigned tokens, chunks; const struct best *best; } argmax;
 
+#if SME_PREFILL
+static bool sme_outlier_span(const float *span, unsigned length)
+{
+    float32x4_t peak = vdupq_n_f32(0), power = vdupq_n_f32(0);
+    for (unsigned j = 0; j < length; j += 4) {
+        const float32x4_t v = vld1q_f32(span + j);
+        peak = vmaxq_f32(peak, vabsq_f32(v));
+        power = vfmaq_f32(power, v, v);
+    }
+    const double top = vmaxvq_f32(peak), sum = vaddvq_f32(power);
+    // Experimental threshold on the rotated span: peak / RMS > 8. Keep the existing path on nonfinite inputs.
+    return sum > 0 && isfinite(sum) && top * top * length > 64 * sum;
+}
+
+static bool sme_outlier_tile(const float *x, unsigned stride, unsigned cols, unsigned span, unsigned tokens, bool rotated)
+{
+    float scratch[MAX_COLS];
+    for (unsigned t = 0; t < tokens; ++t) {
+        const float *v = x + (size_t)t * stride;
+        if (!rotated) {
+            memcpy(scratch, v, cols * sizeof(float));
+            rotate_input(scratch, cols);
+            v = scratch;
+        }
+        for (unsigned j = 0; j < cols; j += span)
+            if (sme_outlier_span(v + j, span)) return true;
+    }
+    return false;
+}
+
+// SMOPA consumes one operand width per 32-token tile. Widen a tile with an outlier and coalesce adjacent tiles
+// of the same width so a clean block still takes one projection. The packed weights and existing kernels are shared.
+static void sme_down_outliers(const struct weight *weight, float *y, unsigned rows, const float *x, unsigned cols, unsigned tokens)
+{
+    check(cols && cols % QUANT_GROUP == 0 && cols <= MAX_COLS && tokens <= BLOCK, "invalid SME input");
+    const unsigned span = cols / sme_input_spans(cols), tiles = (tokens + 31) / 32;
+    bool wide[(BLOCK + 31) / 32];
+    const bool ready = sme_fused && x == chain_ready && chain.in.cols == cols && chain.in.tokens == tokens && chain.in.narrow;
+    const unsigned stride = ready ? MAX_COLS : cols;
+    const float *source = ready ? chain.rotated[0] : x;
+    for (unsigned tile = 0; tile < tiles; ++tile) {
+        const unsigned first = tile * 32, count = tokens - first < 32 ? tokens - first : 32;
+        wide[tile] = sme_outlier_tile(source + (size_t)first * stride, stride, cols, span, count, ready);
+    }
+    for (unsigned tile = 0, end; tile < tiles; tile = end) {
+        for (end = tile + 1; end < tiles && wide[end] == wide[tile]; ++end) {}
+        const unsigned first = tile * 32, last = end == tiles ? tokens : end * 32;
+        float *out = y + (size_t)first * rows;
+        sme_multiply_many(1, weight, &out, &rows, x + (size_t)first * cols, cols, last - first, false, !wide[tile]);
+    }
+}
+#endif
+
 static void quant_multiply_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                                 const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
@@ -2201,7 +2254,11 @@ static void quant_multiply_many(unsigned count, const struct weight *weight, flo
     bool panels = count <= 3;  // the SME path holds three matrices of 32-row panels
     for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
     if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && panels) {
-        sme_multiply_many(count, weight, y, rows, x, cols, tokens, gated, !(sme_int16 & kind));
+        const bool narrow = !(sme_int16 & kind);
+        if (sme_outliers && narrow && kind == INPUT_DOWN && count == 1 && !gated && tokens > 1
+            && ((weight[0].bits >= 2 && weight[0].bits <= 6) || weight[0].bits == 8))
+            sme_down_outliers(weight, y[0], rows[0], x, cols, tokens);
+        else sme_multiply_many(count, weight, y, rows, x, cols, tokens, gated, narrow);
         return;
     }
 #endif
@@ -4457,6 +4514,7 @@ int main(int argc, char **argv)
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
+             "MODEL_SME_OUTLIERS=1: experimental int16 promotion for outlier tiles of SME down projections running in int8.\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -4600,6 +4658,7 @@ int main(int argc, char **argv)
     sme_wide = setting("SME_WIDE", SME_WIDE, MAX_2(SME_WIDE, 4096));
     check(sme_wide >= QUANT_GROUP, "MODEL_SME_WIDE must fit at least one quantization group");
     sme_int16 = setting("SME_INT16", SME_INT16, 15);
+    sme_outliers = setting("SME_OUTLIERS", 0, 1);
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);

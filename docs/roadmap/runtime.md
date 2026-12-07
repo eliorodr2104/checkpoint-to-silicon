@@ -72,12 +72,12 @@
 
 ## RUN-SME · SME operand precision and long-context attention
 
-**Priority** P2 · **Models** dense and MoE · **Area** SME · **Stage** planned · **Tiny** worker distribution and pool scheduling implemented and exact path covered · **Real** outlier and attention follow-ups pending · **Depends on** [CMP-TUNE](compiler.md#cmp-tune), [CTX-BASE](models.md#ctx-base)
+**Priority** P2 · **Models** dense and MoE · **Area** SME · **Stage** experimental · **Tiny** synthetic SME2 outlier, accumulation and scheduling checks · **Real** outlier and attention follow-ups pending · **Depends on** [CMP-TUNE](compiler.md#cmp-tune), [CTX-BASE](models.md#ctx-base)
 
 - **EN** Gate token-dependent int16 on all panels. Compare the remaining KIVI/SMOPA and FP32 FMOPA cases with the current long-context path. Keep exact-output tests for SME worker shares and work moved from the main thread to the pool.
 - **IT** Valida la scelta dell’int16 per token su tutti i pannelli. Confronta i casi ancora aperti per KIVI/SMOPA e FMOPA FP32 con il percorso per il contesto lungo. Mantieni i test di output esatto per la distribuzione ai worker SME e il lavoro spostato dal thread principale al pool.
 - **ES-VE** Valida la selección de int16 por token en todos los paneles. Compara los casos pendientes de KIVI/SMOPA y FMOPA en FP32 con la ruta actual de contexto largo. Conserva las pruebas de salida exacta para el reparto entre hilos SME y el trabajo que pasó del hilo principal al pool.
-- **Evidence** SMOPA int8 scores cover decode with int8 keys and some prefill paths from 8,192 positions. Expert int16 tuning has a tiny result in [CMP-TUNE](compiler.md#cmp-tune). The NEON verification epilogue remains a separate low-gain candidate. [SME attention implementation](../../runtime/tech/sme_attention.c) · [Execution units](../en/hardware/execution-units.md)
+- **Evidence** With `MODEL_SME_OUTLIERS=1`, eligible int8 down projections promote a 32-token tile to int16 when its rotated peak exceeds eight times its RMS in a quantization span. On a synthetic 67-token affine Q4 projection, the selected tiles matched the existing narrow or wide kernels bit for bit and reduced error by more than fivefold on the constructed outlier. The real cost of scanning and rerunning short tile groups, and the five-domain quality effect, remain open. The int16 operand limit now checks that the integer dot fits in int32. Four of 256 tested spans needed one fewer level. [Outlier regression](../../tests/test_sme_outliers.c) · [Accumulator regression](../../tests/test_sme_ring.c) SMOPA int8 scores cover decode with int8 keys and some prefill paths from 8,192 positions. Expert int16 tuning has a tiny result in [CMP-TUNE](compiler.md#cmp-tune). The NEON verification epilogue remains a separate low-gain candidate. [SME attention implementation](../../runtime/tech/sme_attention.c) · [Execution units](../en/hardware/execution-units.md)
 
 <a id="run-gpu-kernels"></a>
 

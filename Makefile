@@ -70,7 +70,7 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_adaptive_prefill build/test_message_schedule: build/test_%: tests/test_%.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule: build/test_%: tests/test_%.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
 build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
@@ -81,12 +81,13 @@ build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildca
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config
+test-planning: build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
 	build/test_row_plan
 	build/test_domain_alloc
 	build/test_lower_plan
 	build/test_expert_widen
 	build/test_text_config
+	MODEL_THREADS=1 build/test_sme_outliers
 	python3 -B tests/test_pareto.py
 	python3 -B tests/test_routing_locality.py
 	python3 -B tests/test_expert_cost.py
