@@ -1,0 +1,129 @@
+// The MoE runtime on the tiny random qwen3_moe checkpoint: lowered at the widths of BITS, linked, and scored on the
+// search panels. The binary's NLL must stay within 0.001 nat of its C model (measured 6e-5; compile's agreement bound
+// is 0.025, too loose on a random model: expert tables shifted by one moved a 63-token row by 0.028, dropping the
+// renormalization by 0.0003), and its decode path (one token at a time) must give its NEON prefill's NLL bit for bit
+// (same per-token sums, expert by expert in id order). With the experts in the sidecar, budgets that force reads
+// (1 byte: every use a miss but slot hits; half the file) give the resident scores and greedy tokens. With LAYERS the model is cut to its first LAYERS layers (a real
+// checkpoint, mapped as the streaming compile reads it; all of them: the full model), checked at compile's bound, and
+// the binary is kept. A MODEL_BUDGET in the environment stands for "resident" (a full 30B's experts exceed RAM).
+// BITS with "experts" (per-expert widths, pruned and ternary ones included) uses the supplied widths for each expert.
+// Usage: test_moe_native MODEL_DIR BITS.json [LAYERS]
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "../src/compile.h"
+#include "../src/emit/link.h"
+#include "../src/eval/eval.h"
+#include "../src/lower/lower.h"
+
+static char *score(const char *binary, const char *input, const char *prefill, const char *step)
+{
+    setenv("MODEL_PREFILL", prefill, 1);
+    if (step) setenv("MODEL_SCORE_STEP", step, 1);
+    else unsetenv("MODEL_SCORE_STEP");
+    char *output;
+    run_program((const char *const[]){binary, "score", NULL}, input, &output);
+    char *line = strstr(output, "SCORE ");
+    assert(line);
+    return line;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3 && argc != 4) { fputs("usage: test_moe_native MODEL_DIR BITS.json [LAYERS]\n", stderr); return 2; }
+    struct model m;
+    model_open(&m, argv[1]);
+    assert(m.experts);
+    const bool cut = argc == 4;
+    if (cut) {
+        assert(atoi(argv[3]) > 0 && (unsigned)atoi(argv[3]) <= m.layers);
+        m.layers = (unsigned)atoi(argv[3]);
+    }
+    unsigned *widths = read_widths(&m, argv[2]);
+    struct rows calibration = calibration_rows(&m, "data/corpora", NULL, NULL);
+    struct reference r;
+    if (cut) reference_map(&r, &m);  // a real checkpoint streams, including the full Qwen3-30B-A3B
+    else reference_open(&r, &m);
+    struct quantized_model q;
+    char *text = read_text(argv[2], NULL);
+    const struct expert_options per_expert = {.bits = widths + matrix_count(&m), .weighting = 1, .prior = MOE_PRIOR, .focus = -1};
+    quantize_model(&r, calibration, widths, &q, NULL, strstr(text, "\"experts\"") ? &per_expert : NULL);
+    free(text);
+    struct panels panels;
+    panels_open(&panels, argv[1], "data/corpora", (1u << LANGUAGES_PROSE) - 1);
+    struct quality quality = {0}, native;
+    quality_score(&quality, &panels, NULL, &q.values);  // the C model's side, before lower frees mapped expert codes
+    char dir[] = "build/moe.XXXXXX";
+    assert(mkdtemp(dir));
+    char *schedule = path_join(dir, "schedule.h"), *weights = path_join(dir, "weights.bin"), *binary = path_join(dir, "bin");
+    char *work = path_join(dir, "ids");
+    lower(&q, schedule, weights, NULL);
+    emit_binary(schedule, weights, binary, "native");
+
+    for (int panel = 0; panel < PANELS; ++panel)
+        for (int lang = 0; lang < LANGUAGES_PROSE; ++lang) quality.tokens[panel][lang] = PANEL_ROWS * (PANEL_LENGTH - 1);
+    native_quality(&native, &quality, &panels, binary, work);
+    double worst = 0;
+    for (int lang = 0; lang < LANGUAGES_PROSE; ++lang) {
+        double tokens = 0, gap = 0, nll = 0;
+        for (int panel = 0; panel < PANELS; ++panel) {
+            gap += native.nll[panel][lang][1] - quality.nll[panel][lang][1], tokens += quality.tokens[panel][lang];
+            nll += quality.nll[panel][lang][1];
+        }
+        printf("test_moe_native: %s C model %.6f nat/token, native %+.6f\n", language_names[lang], nll / tokens, gap / tokens);
+        worst = fmax(worst, fabs(gap / tokens));
+    }
+    assert(worst <= (cut ? 0.025 : 0.001));
+
+    FILE *f = fopen(work, "w");
+    fprintf(f, "%d", PANEL_LENGTH);
+    for (int i = 0; i < PANEL_LENGTH; ++i) fprintf(f, " %u", panels.ids[0][i]);
+    fclose(f);
+    char *prefill = strdup(score(binary, work, "neon", NULL)), *decode = score(binary, work, "neon", "1");
+    printf("test_moe_native: NEON prefill %.*s, decode %.*s\n", (int)strcspn(prefill, "\n"), prefill,
+           (int)strcspn(decode, "\n"), decode);
+    assert(!strcmp(prefill, decode));
+
+    // Expert tiers: at a budget of one byte (no prefix, one token's experts in slots: nearly every use a read) and
+    // at half the expert file, prefill, decode and greedy tokens equal the resident run's bit for bit.
+    char *experts = path_join(dir, "bin.experts"), half[32], *tokens[3], *outer = getenv("MODEL_BUDGET");
+    if (outer) outer = strdup(outer);
+    struct stat file;
+    assert(stat(experts, &file) == 0);
+    snprintf(half, sizeof(half), "%lld", (long long)file.st_size / 2);
+    const char *budgets[3] = {outer, "1", half};  // resident, or the caller's budget (15.5 GB > RAM)
+    char *sme = strdup(score(binary, work, "cpu", NULL));
+    for (int b = 0; b < 3; ++b) {
+        if (budgets[b]) setenv("MODEL_BUDGET", budgets[b], 1);
+        else unsetenv("MODEL_BUDGET");
+        if (b) {
+            assert(!strcmp(score(binary, work, "neon", NULL), prefill) && !strcmp(score(binary, work, "neon", "1"), prefill));
+            assert(!strcmp(score(binary, work, "cpu", NULL), sme));
+        }
+        char *output;
+        unsetenv("MODEL_SCORE_STEP");
+        run_program((const char *const[]){binary, "generate", "16", NULL}, work, &output);
+        char *metrics = strstr(output, "METRICS");
+        assert(metrics);
+        if (b) printf("test_moe_native: budget %s: %s", budgets[b], metrics);
+        *metrics = 0;
+        tokens[b] = output;
+        assert(!b || !strcmp(tokens[b], tokens[0]));
+    }
+    unsetenv("MODEL_BUDGET");
+    printf("test_moe_native: budgets of 1 byte and %s bytes: scores and greedy tokens equal the resident run's\n", half);
+
+    char *lowered = path_join(dir, "weights.bin.experts"), *forward = path_join(dir, "forward.h");
+    if (cut) printf("test_moe_native: binary kept in %s\n", dir);
+    else remove(schedule), remove(weights), remove(lowered), remove(binary), remove(work), remove(experts), remove(forward), rmdir(dir);
+    panels_close(&panels);
+    quantized_model_free(&q);
+    model_close(&m);
+    printf("test_moe_native: ok (gap %.6f nat)\n", worst);
+    return 0;
+}

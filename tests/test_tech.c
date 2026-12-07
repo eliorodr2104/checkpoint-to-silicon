@@ -1,0 +1,532 @@
+// Technologies without a checkpoint: Gated DeltaNet, gated hyper-connections, hashed n-gram embedding.
+//   1. the FP32 references against tools/check_tech.py's pure-Python transcription of the vendor formulas (file argv[1]);
+//   2. the run-time kernels (runtime/tech) against the references at the real shapes, random inputs: decode step,
+//      FP16-state step, chunked prefill (also against the step), the row service on a temporary file;
+//   3. `test_tech FILE bench`: short microbenchmarks (bytes moved and GB/s against the 120 GB/s bound);
+//   4. runtime/tech/expf.h against libm's expf, bit for bit: every 7th float with |x| < 128 and the edges (`test_tech
+//      FILE expf`: all 2.25 G of them).
+#define ACCELERATE_NEW_LAPACK
+#include <assert.h>
+#include <stdatomic.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <Accelerate/Accelerate.h>
+
+#include "../src/common/util.h"
+#include "../src/reference/tech_deltanet.h"
+#include "../src/reference/tech_dspark.h"
+#include "../src/reference/tech_hyper.h"
+#include "../src/reference/tech_ngram.h"
+#define NGRAM_MAX_ORDER_REFERENCE NGRAM_MAX_ORDER
+#undef NGRAM_MAX_ORDER
+#undef NGRAM_MAX_HEADS
+#include "../runtime/tech/deltanet.c"
+#include "../runtime/tech/hyper.c"
+#include "../runtime/tech/ngram.c"
+#include "../runtime/tech/expf.h"
+
+static bool failed;
+
+// ---------------------------------------------------------------- records of tools/check_tech.py
+static unsigned char *records;
+static size_t records_size;
+
+static const void *record(const char *name, char kind, unsigned *count)
+{
+    for (size_t at = 0; at + 24 <= records_size;) {
+        unsigned n;
+        memcpy(&n, records + at + 20, 4);
+        const size_t bytes = (size_t)n * (records[at + 16] == 'f' ? 4 : 8);
+        if (!strncmp((const char *)records + at, name, 16)) {
+            assert(records[at + 16] == kind);
+            if (count) *count = n;
+            return records + at + 24;
+        }
+        at += 24 + bytes;
+    }
+    fprintf(stderr, "test_tech: record %s missing\n", name);
+    exit(1);
+}
+static const float *F(const char *name) { return record(name, 'f', NULL); }
+
+// Largest |a - b| relative to the largest |b|.
+static double gap(const float *a, const float *b, size_t n)
+{
+    double worst = 0, scale = 1e-30;
+    for (size_t i = 0; i < n; ++i) worst = fmax(worst, fabs((double)a[i] - b[i])), scale = fmax(scale, fabs((double)b[i]));
+    return worst / scale;
+}
+
+static void expect(const char *what, double value, double limit)
+{
+    const bool ok = value <= limit;
+    printf("test_tech: %-44s %.2e %s (limit %.0e)\n", what, value, ok ? "ok" : "FAILED", limit);
+    if (!ok) failed = true;
+}
+
+static void reference_against_python(void)
+{
+    // Gated DeltaNet: 20 tokens, then 17 more with the state and the convolution ring carried
+    const struct deltanet_shape s = {24, 2, 4, 8, 8, 4, 1e-6f, true};
+    const struct deltanet_weights w = {F("dn.qkv"), F("dn.z"), F("dn.b"), F("dn.a"), F("dn.conv"), F("dn.a_log"),
+                                       F("dn.dt_bias"), F("dn.norm"), F("dn.out")};
+    const unsigned T = 37, C = deltanet_channels(&s);
+    float y[37 * 24], state[4 * 8 * 8] = {0}, *ring = calloc((s.taps - 1) * C, sizeof(float));
+    reference_deltanet(&s, &w, F("dn.x"), 20, state, ring, y);
+    reference_deltanet(&s, &w, F("dn.x") + 20 * 24, T - 20, state, ring, y + 20 * 24);
+    expect("deltanet reference vs python, output", gap(y, F("dn.y"), T * 24), 1e-5);
+    expect("deltanet reference vs python, state", gap(state, F("dn.state"), 4 * 8 * 8), 1e-5);
+    free(ring);
+
+    // hyper-connections: read, write, final merge
+    const struct hyper_shape h = {4, 16, 8, 1e-6f};
+    const struct hyper_weights hw = {F("hc.norm"), F("hc.down"), F("hc.up"), F("hc.inject")}, merge = {F("hc.norm"), F("hc.down"), F("hc.up"), NULL};
+    float H[3 * 64], x[3 * 16], weights[3 * 4], merged[3 * 16];
+    memcpy(H, F("hc.H"), sizeof(H));
+    reference_hyper_read(&h, &hw, H, 3, x, weights);
+    reference_hyper_write(&h, H, F("hc.y"), weights, 3);
+    reference_hyper_read(&h, &merge, H, 3, merged, NULL);
+    expect("hyper reference vs python, read", gap(x, F("hc.x"), 48), 1e-5);
+    expect("hyper reference vs python, weights", gap(weights, F("hc.w"), 12), 1e-5);
+    expect("hyper reference vs python, write", gap(H, F("hc.Hout"), 192), 1e-5);
+    expect("hyper reference vs python, merge", gap(merged, F("hc.merged"), 48), 1e-5);
+
+    // n-gram hash with the real constants: exact
+    struct ngram_hash hash;
+    ngram_hash_setup(&hash, 3, 8, 248044, 248320, 10000000, 512, 1234, 0);
+    unsigned count;
+    const uint64_t *ids = record("ng.ids", 'q', &count), *rows = record("ng.rows", 'q', NULL), *meta = record("ng.meta", 'q', NULL);
+    unsigned wrong = hash.rows != meta[0];
+    for (unsigned i = 0; i < 3; ++i) wrong += hash.multiplier[i] != meta[1 + i];
+    uint32_t context[NGRAM_MAX_ORDER_REFERENCE], runtime_context[NGRAM_MAX_ORDER_REFERENCE];
+    ngram_context_start(&hash, context);
+    memcpy(runtime_context, context, sizeof(context));
+    struct ngram_hash_p fast = {hash.order, hash.heads_per, hash.eos, {0}, {0}, {0}};
+    memcpy(fast.multiplier, hash.multiplier, sizeof(fast.multiplier));
+    memcpy(fast.size, hash.size, sizeof(fast.size)), memcpy(fast.offset, hash.offset, sizeof(fast.offset));
+    for (unsigned t = 0; t < count; ++t) {
+        uint64_t mine[16], theirs[16];
+        const uint32_t id = (uint32_t)ids[t];
+        ngram_rows(&hash, context, id, mine);
+        ngram_hash_rows(&fast, runtime_context, &id, 1, theirs);
+        for (unsigned i = 0; i < 16; ++i) wrong += (mine[i] != rows[t * 16 + i]) + (theirs[i] != rows[t * 16 + i]);
+    }
+    printf("test_tech: n-gram hash vs python, %u tokens with eos, table rows %llu: %u wrong %s\n", count,
+           (unsigned long long)hash.rows, wrong, wrong ? "FAILED" : "ok");
+    failed |= wrong != 0;
+
+    // n-gram injection: 7 tokens, then 6 with the ring carried
+    const struct ngram_shape ps = {4, 16, 32, 4, 3, 1e-6f};
+    const struct ngram_weights pw = {F("ple.key"), F("ple.value"), F("ple.key_norm"), F("ple.query_norm"), F("ple.conv_norm"), F("ple.conv")};
+    float PH[13 * 64], pring[9 * 64] = {0};
+    memcpy(PH, F("ple.H"), sizeof(PH));
+    reference_ngram(&ps, &pw, PH, F("ple.e"), 7, pring);
+    reference_ngram(&ps, &pw, PH + 7 * 64, F("ple.e") + 7 * 32, 6, pring);
+    expect("n-gram injection reference vs python", gap(PH, F("ple.out"), 13 * 64), 1e-5);
+}
+
+// ---------------------------------------------------------------- run-time kernels against the references
+static float uniform(void) { return (float)((double)rand() / RAND_MAX * 2 - 1); }
+static float *randoms(size_t n, float scale)
+{
+    float *v = malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) v[i] = uniform() * scale;
+    return v;
+}
+
+// Inputs of the scan as the projections would give them: qkv raw [T][C], a, b [T][vh].
+struct scan_inputs { float *qkv, *g, *beta; };
+static struct scan_inputs scan_inputs(const struct deltanet_shape *s, const struct deltanet_weights *w, unsigned T)
+{
+    const unsigned C = deltanet_channels(s);
+    struct scan_inputs in = {randoms((size_t)T * C, 1), malloc((size_t)T * s->v_heads * 4), malloc((size_t)T * s->v_heads * 4)};
+    float *a = randoms((size_t)T * s->v_heads, 3), *b = randoms((size_t)T * s->v_heads, 3);
+    reference_deltanet_inputs(s, w, in.qkv, a, b, T, in.g, in.beta);
+    free(a), free(b);
+    return in;
+}
+
+static void kernels_against_reference(void)
+{
+    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true};
+    const struct deltanet_p p = {16, 32, 128, 128, 4, 7, 1e-6f, true};
+    const unsigned C = deltanet_channels(&s), V = 32 * 128, T = 150;
+    const size_t SN = (size_t)32 * 128 * 128;
+    float *a_log = malloc(32 * 4), *dt_bias = randoms(32, 1), *norm = randoms(128, 1);
+    for (unsigned h = 0; h < 32; ++h) a_log[h] = logf(0.01f + 16.0f * (h + 0.5f) / 32);  // the vendor's init range
+    const struct deltanet_weights w = {NULL, NULL, NULL, NULL, NULL, a_log, dt_bias, norm, NULL};
+
+    // convolution (ring of 7 slots, three calls) and the inputs
+    float *conv_w = randoms((size_t)C * 4, 0.5f), *conv_t = malloc((size_t)C * 4 * 4), *mixed = randoms((size_t)T * C, 1);
+    for (unsigned c = 0; c < C; ++c)
+        for (unsigned j = 0; j < 4; ++j) conv_t[j * C + c] = conv_w[c * 4 + j];
+    float *expected = malloc((size_t)T * C * 4), *got = malloc((size_t)T * C * 4), *ring = calloc(3 * C, 4), *fast_ring = calloc(7 * C, 4);
+    reference_deltanet_conv(&s, conv_w, mixed, T, ring, expected);
+    deltanet_conv(&p, conv_t, fast_ring, 0, mixed, 1, got);
+    deltanet_conv(&p, conv_t, fast_ring, 1, mixed + C, 70, got + C);
+    deltanet_conv(&p, conv_t, fast_ring, 71, mixed + 71 * C, T - 71, got + 71 * C);
+    expect("deltanet conv + SiLU kernel vs reference", gap(got, expected, (size_t)T * C), 1e-6);
+    float *a = randoms((size_t)T * 32, 3), *b = randoms((size_t)T * 32, 3);
+    float *g0 = malloc(T * 32 * 4), *b0 = malloc(T * 32 * 4), *g1 = malloc(T * 32 * 4), *b1 = malloc(T * 32 * 4);
+    memcpy(got, expected, (size_t)T * C * 4);
+    reference_deltanet_inputs(&s, &w, expected, a, b, T, g0, b0);
+    deltanet_inputs(&p, a_log, dt_bias, got, a, b, T, g1, b1);
+    expect("deltanet inputs kernel vs reference", fmax(gap(got, expected, (size_t)T * C), fmax(gap(g1, g0, T * 32), gap(b1, b0, T * 32))), 1e-6);
+
+    // the scan: reference over T tokens from a state of 40 tokens; step token by token; chunked
+    struct scan_inputs in = scan_inputs(&s, &w, T + 40);
+    float *S0 = calloc(SN, 4);
+    float *scratch_out = malloc((size_t)40 * V * 4);
+    reference_deltanet_scan(&s, in.qkv, in.g, in.beta, 40, S0, scratch_out);
+    const float *qkv = in.qkv + (size_t)40 * C, *g = in.g + 40 * 32, *beta = in.beta + 40 * 32;
+    float *S_ref = malloc(SN * 4), *S_step = malloc(SN * 4), *S_chunk = malloc(SN * 4), *S_sme = malloc(SN * 4);
+    __fp16 *S_half = malloc(SN * 2);
+    memcpy(S_ref, S0, SN * 4);
+    deltanet_tile(&p, S0, S_step), memcpy(S_chunk, S_step, SN * 4), memcpy(S_sme, S_step, SN * 4);
+    for (size_t i = 0; i < SN; ++i) S_half[i] = (__fp16)S_step[i];
+    float *o_ref = malloc((size_t)T * V * 4), *o_step = malloc((size_t)T * V * 4), *o_chunk = malloc((size_t)T * V * 4);
+    float *o_half = malloc((size_t)T * V * 4), *scratch = malloc(deltanet_scratch(&p) * 4);
+    reference_deltanet_scan(&s, qkv, g, beta, T, S_ref, o_ref);
+    for (unsigned t = 0; t < T; ++t) {
+        deltanet_step(&p, S_step, qkv + (size_t)t * C, g + t * 32, beta + t * 32, o_step + (size_t)t * V, 0, 32);
+        deltanet_step_half(&p, S_half, qkv + (size_t)t * C, g + t * 32, beta + t * 32, o_half + (size_t)t * V, 0, 32);
+    }
+    deltanet_chunk(&p, S_chunk, qkv, g, beta, T, o_chunk, 0, 32, scratch);
+    deltanet_untile(&p, S_step, S0), memcpy(S_step, S0, SN * 4);
+    deltanet_untile(&p, S_chunk, S0), memcpy(S_chunk, S0, SN * 4);
+    expect("deltanet decode step vs reference, output", gap(o_step, o_ref, (size_t)T * V), 1e-5);
+    expect("deltanet decode step vs reference, state", gap(S_step, S_ref, SN), 1e-5);
+    expect("deltanet chunked prefill vs reference, output", gap(o_chunk, o_ref, (size_t)T * V), 1e-4);
+    expect("deltanet chunked prefill vs reference, state", gap(S_chunk, S_ref, SN), 1e-4);
+    expect("deltanet chunked prefill vs decode steps, output", gap(o_chunk, o_step, (size_t)T * V), 1e-4);
+    expect("deltanet FP16-state step vs reference, output", gap(o_half, o_ref, (size_t)T * V), 1e-2);
+#if DELTANET_SME
+    float *o_sme = malloc((size_t)T * V * 4);
+    deltanet_chunk_sme(&p, S_sme, qkv, g, beta, T, o_sme, 0, 32, scratch);
+    deltanet_untile(&p, S_sme, S0), memcpy(S_sme, S0, SN * 4);
+    expect("deltanet chunked prefill on SME vs reference, output", gap(o_sme, o_ref, (size_t)T * V), 1e-4);
+    expect("deltanet chunked prefill on SME vs reference, state", gap(S_sme, S_ref, SN), 1e-4);
+    free(o_sme);
+#endif
+
+    // gated norm
+    float *z = randoms((size_t)T * V, 2), *y_ref = malloc((size_t)T * V * 4), *y = malloc((size_t)T * V * 4);
+    for (size_t r = 0; r < (size_t)T * 32; ++r) {
+        double sum = 0;
+        for (unsigned j = 0; j < 128; ++j) sum += (double)o_ref[r * 128 + j] * o_ref[r * 128 + j];
+        const double inverse = 1 / sqrt(sum / 128 + 1e-6);
+        for (unsigned j = 0; j < 128; ++j)
+            y_ref[r * 128 + j] = (float)(o_ref[r * 128 + j] * inverse * norm[j] / (1 + exp(-z[r * 128 + j])));
+    }
+    deltanet_gated_norm(&p, norm, o_ref, z, T, y);
+    expect("deltanet gated norm kernel vs double", gap(y, y_ref, (size_t)T * V), 1e-5);
+
+    // FP16 state over a long sequence: 2,048 tokens, 4 value heads
+    {
+        const struct deltanet_shape s4 = {256, 2, 4, 128, 128, 4, 1e-6f, true};
+        const struct deltanet_p p4 = {2, 4, 128, 128, 4, 3, 1e-6f, true};
+        const unsigned L = 2048, C4 = deltanet_channels(&s4), V4 = 4 * 128;
+        struct scan_inputs l = scan_inputs(&s4, &w, L);
+        float *S = calloc(4 * 128 * 128, 4), *o = malloc((size_t)L * V4 * 4), *oh = malloc((size_t)L * V4 * 4);
+        __fp16 *Sh = calloc(4 * 128 * 128, 2);
+        reference_deltanet_scan(&s4, l.qkv, l.g, l.beta, L, S, o);
+        for (unsigned t = 0; t < L; ++t) deltanet_step_half(&p4, Sh, l.qkv + (size_t)t * C4, l.g + t * 4, l.beta + t * 4, oh + (size_t)t * V4, 0, 4);
+        double last = 0;
+        for (unsigned t = L - 256; t < L; ++t) last = fmax(last, gap(oh + (size_t)t * V4, o + (size_t)t * V4, V4));
+        printf("test_tech: deltanet FP16 state, 2,048 tokens: worst output error relative to the token's largest %.2e "
+               "(last 256 tokens %.2e)\n", gap(oh, o, (size_t)L * V4), last);
+        free(S), free(o), free(oh), free(Sh), free(l.qkv), free(l.g), free(l.beta);
+    }
+
+    // hyper-connections at the real shape: kernels + BLAS products against the reference
+    {
+        const unsigned n = 4, W = 2048, R = 256, N = n * W, HT = 3;
+        float *hnorm = randoms(N, 1), *down = randoms((size_t)R * N, 0.02f), *up = randoms((size_t)N * R, 0.1f), *inj = randoms(4 * N, 0.02f);
+        for (unsigned i = 0; i < N; ++i) hnorm[i] += 1;
+        const struct hyper_shape hs = {n, W, R, 1e-6f};
+        const struct hyper_p hp = {n, W, R, 1e-6f};
+        const struct hyper_weights hw = {hnorm, down, up, inj};
+        float *H = randoms((size_t)HT * N, 1), *H2 = malloc((size_t)HT * N * 4), *x_ref = malloc((size_t)HT * W * 4), *x = malloc((size_t)HT * W * 4);
+        float w_ref[12], inject[12], *Hn = malloc((size_t)HT * N * 4), *d = malloc((size_t)HT * R * 4), *m = malloc((size_t)HT * N * 4);
+        float *yv = randoms((size_t)HT * W, 1);
+        memcpy(H2, H, (size_t)HT * N * 4);
+        reference_hyper_read(&hs, &hw, H, HT, x_ref, w_ref);
+        reference_hyper_write(&hs, H, yv, w_ref, HT);
+        hyper_norm(&hp, hnorm, H2, HT, Hn);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, HT, R, N, 1, Hn, N, down, N, 0, d, R);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, HT, n, N, 1, Hn, N, inj, N, 0, inject, n);
+        hyper_mid(&hp, d, HT);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, HT, N, R, 1, d, R, up, R, 0, m, N);
+        hyper_read(&hp, Hn, m, HT, x, inject);
+        hyper_write(&hp, H2, yv, inject, HT);
+        expect("hyper kernels vs reference, read", gap(x, x_ref, (size_t)HT * W), 1e-5);
+        expect("hyper kernels vs reference, write", gap(H2, H, (size_t)HT * N), 1e-5);
+        free(hnorm), free(down), free(up), free(inj), free(H), free(H2), free(x_ref), free(x), free(Hn), free(d), free(m), free(yv);
+    }
+
+    // n-gram injection: kernel (ring of 12 slots, two calls) against the reference
+    {
+        const unsigned n = 4, W = 256, E = 256, N = n * W, PT = 13;
+        float *key = randoms((size_t)N * E, 0.1f), *value = randoms((size_t)W * E, 0.1f), *kn = randoms(N, 1), *qn = randoms(N, 1);
+        float *cn = randoms(N, 1), *cw = randoms((size_t)N * 4, 0.5f), *cwt = malloc((size_t)N * 4 * 4), *e = randoms((size_t)PT * E, 1);
+        for (unsigned c = 0; c < N; ++c)
+            for (unsigned j = 0; j < 4; ++j) cwt[j * N + c] = cw[c * 4 + j];
+        const struct ngram_shape ns = {n, W, E, 4, 3, 1e-6f};
+        const struct ngram_p np_ = {n, W, 4, 3, 12, 1e-6f};
+        const struct ngram_weights nw = {key, value, kn, qn, cn, cw};
+        float *H = randoms((size_t)PT * N, 1), *H2 = malloc((size_t)PT * N * 4), *k = malloc((size_t)PT * N * 4), *v = malloc((size_t)PT * W * 4);
+        float *r = calloc((size_t)12 * N, 4), *scratch2 = malloc((size_t)2 * N * 4);
+        memcpy(H2, H, (size_t)PT * N * 4);
+        reference_ngram(&ns, &nw, H, e, PT, NULL);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, PT, N, E, 1, e, E, key, E, 0, k, N);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, PT, W, E, 1, e, E, value, E, 0, v, W);
+        ngram_mix(&np_, kn, qn, cn, cwt, r, 0, k, v, 5, H2, scratch2);
+        ngram_mix(&np_, kn, qn, cn, cwt, r, 5, k + 5 * N, v + 5 * W, PT - 5, H2 + 5 * N, scratch2);
+        expect("n-gram injection kernel vs reference", gap(H2, H, (size_t)PT * N), 1e-5);
+        free(key), free(value), free(kn), free(qn), free(cn), free(cw), free(cwt), free(e), free(H), free(H2), free(k), free(v), free(r), free(scratch2);
+    }
+    free(a_log), free(dt_bias), free(norm), free(conv_w), free(conv_t), free(mixed), free(expected), free(got), free(ring), free(fast_ring);
+    free(a), free(b), free(g0), free(b0), free(g1), free(b1), free(in.qkv), free(in.g), free(in.beta), free(S0), free(scratch_out);
+    free(S_ref), free(S_step), free(S_chunk), free(S_sme), free(S_half), free(o_ref), free(o_step), free(o_chunk), free(o_half), free(scratch);
+    free(z), free(y_ref), free(y);
+}
+
+// The row service on a temporary table: 65,536 rows of 256 bytes after a 4 KB header; row r holds r in each 8 bytes.
+static void row_service(void)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/test_tech_rows.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    const uint64_t rows = 65536;
+    uint64_t *data = calloc(rows * 32 + 512, 8);
+    for (uint64_t r = 0; r < rows; ++r)
+        for (unsigned i = 0; i < 32; ++i) data[512 + r * 32 + i] = r * 1000 + i;
+    assert(write(fd, data, (rows * 32 + 512) * 8) == (ssize_t)((rows * 32 + 512) * 8));
+    close(fd);
+    struct ngram_table t;
+    bool ok = ngram_open(&t, path, 4096, rows, 256, 4096);
+    const unsigned n = 5000;  // > NGRAM_ROUND: two rounds; duplicates and the last row included
+    uint64_t *want = malloc(n * 8), *out = malloc((size_t)n * 256), *out2 = malloc((size_t)n * 256);
+    for (unsigned i = 0; i < n; ++i) want[i] = i && i % 7 == 0 ? want[i / 2] : (uint64_t)rand() % rows;
+    want[n - 1] = rows - 1;
+    ok = ok && ngram_fetch(&t, want, n, out);
+    ngram_fetch_async(&t, want, n, out2);
+    ok = ok && ngram_wait(&t);
+    unsigned wrong = 0;
+    for (unsigned i = 0; ok && i < n; ++i)
+        for (unsigned j = 0; j < 32; ++j) wrong += (out[i * 32 + j] != want[i] * 1000 + j) + (out2[i * 32 + j] != want[i] * 1000 + j);
+    uint64_t past = rows;
+    const bool refused = !ngram_fetch(&t, &past, 1, out);
+    printf("test_tech: n-gram row service, %u rows in %llu block reads: %s\n", 2 * n, (unsigned long long)t.stats.reads,
+           ok && !wrong && refused ? "ok" : "FAILED");
+    failed |= !(ok && !wrong && refused);
+    ngram_close(&t);
+    unlink(path);
+    free(data), free(want), free(out), free(out2);
+}
+
+// ---------------------------------------------------------------- microbenchmarks
+static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
+
+static void bench(void)
+{
+    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true};
+    const struct deltanet_p p = {16, 32, 128, 128, 4, 3, 1e-6f, true};
+    const unsigned C = deltanet_channels(&s), V = 32 * 128, layers = 30;
+    const size_t SN = (size_t)32 * 128 * 128;
+    float *a_log = calloc(32, 4), *dt_bias = calloc(32, 4);
+    const struct deltanet_weights w = {NULL, NULL, NULL, NULL, NULL, a_log, dt_bias, NULL, NULL};
+    struct scan_inputs in = scan_inputs(&s, &w, 512);
+    float *S = calloc(SN * layers, 4), *o = malloc((size_t)512 * V * 4);
+    __fp16 *Sh = calloc(SN * layers, 2);
+    // decode: 30 layers' states (60 MB FP32, 30 MB FP16: beyond the caches), one token per layer per round
+    for (int threads = 1; threads <= 8; threads *= 2)
+        for (int half = 0; half < 2; ++half) {
+            const unsigned rounds = 20;
+            double best = 1e9;
+            for (unsigned rep = 0; rep < 3; ++rep) {
+                const double start = now();
+                for (unsigned r = 0; r < rounds; ++r)  // one dispatch per round: the pool's own sync is not measured
+                    dispatch_apply((size_t)threads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+                        const unsigned h0 = (unsigned)(32 * k / threads), h1 = (unsigned)(32 * (k + 1) / threads);
+                        for (unsigned l = 0; l < layers; ++l)
+                            if (half) deltanet_step_half(&p, Sh + SN * l, in.qkv, in.g, in.beta, o, h0, h1);
+                            else deltanet_step(&p, S + SN * l, in.qkv, in.g, in.beta, o, h0, h1);
+                    });
+                best = fmin(best, (now() - start) / (rounds * layers));
+            }
+            const double bytes = 2.0 * SN * (half ? 2 : 4);
+            printf("bench: deltanet decode step, %s state, %d thread%s: %.1f us per layer, %.1f MB moved, %.1f GB/s "
+                   "(%.0f%% of 120)\n", half ? "FP16" : "FP32", threads, threads > 1 ? "s" : "", best * 1e6, bytes / 1e6,
+                   bytes / best / 1e9, bytes / best / 1.2e9);
+        }
+    // prefill: 512 tokens, one layer, chunked, 1 and 8 threads
+    for (int threads = 1; threads <= 8; threads *= 8) {
+        float *scratch = malloc(deltanet_scratch(&p) * 4 * 8);
+        double best = 1e9;
+        for (unsigned rep = 0; rep < 3; ++rep) {
+            memset(S, 0, SN * 4);
+            const double start = now();
+            dispatch_apply((size_t)threads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+                deltanet_chunk(&p, S, in.qkv, in.g, in.beta, 512, o, (unsigned)(32 * k / threads), (unsigned)(32 * (k + 1) / threads),
+                               scratch + deltanet_scratch(&p) * k);
+            });
+            best = fmin(best, now() - start);
+        }
+        // multiply-adds per chunk of 64 and head: kk^T, qk^T (2 x 64 64 128), solve (64^2/2 x 256), W S, Q S, K^T Vn
+        // (3 x 64 128 128), P Vn (64 64 128)
+        const double macs = 32.0 * 8 * (2.0 * 64 * 64 * 128 + 64.0 * 64 / 2 * 256 + 3.0 * 64 * 128 * 128 + 64.0 * 64 * 128);
+        printf("bench: deltanet chunked prefill, 512 tokens, %d thread%s: %.2f ms per layer (%.1f us per token), %.0f "
+               "GFLOP/s\n", threads, threads > 1 ? "s" : "", best * 1e3, best * 1e6 / 512, 2 * macs / best / 1e9);
+        free(scratch);
+    }
+#if DELTANET_SME
+    {
+        float *scratch = malloc(deltanet_scratch(&p) * 4);
+        double best = 1e9;
+        for (unsigned rep = 0; rep < 3; ++rep) {
+            memset(S, 0, SN * 4);
+            const double start = now();
+            deltanet_chunk_sme(&p, S, in.qkv, in.g, in.beta, 512, o, 0, 32, scratch);
+            best = fmin(best, now() - start);
+        }
+        // as above, with (I + A)^-1 applied as a product (64 64 256) instead of substitution (64^2/2 256)
+        const double macs = 32.0 * 8 * (2.0 * 64 * 64 * 128 + 64.0 * 64 * 256 + 3.0 * 64 * 128 * 128 + 64.0 * 64 * 128);
+        printf("bench: deltanet chunked prefill on SME, 512 tokens, 1 thread: %.2f ms per layer (%.1f us per token), %.0f "
+               "GFLOP/s\n", best * 1e3, best * 1e6 / 512, 2 * macs / best / 1e9);
+        free(scratch);
+        // SME on 16 heads from one thread while 7 NEON threads take the other 16
+        float *scratches = malloc(deltanet_scratch(&p) * 4 * 8);
+        best = 1e9;
+        for (unsigned rep = 0; rep < 3; ++rep) {
+            memset(S, 0, SN * 4);
+            const double start = now();
+            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+                float *mine = scratches + deltanet_scratch(&p) * k;
+                if (k == 0) deltanet_chunk_sme(&p, S, in.qkv, in.g, in.beta, 512, o, 0, 16, mine);
+                else deltanet_chunk(&p, S, in.qkv, in.g, in.beta, 512, o, 16 + (unsigned)(16 * (k - 1) / 7), 16 + (unsigned)(16 * k / 7), mine);
+            });
+            best = fmin(best, now() - start);
+        }
+        printf("bench: deltanet chunked prefill, SME 16 heads + 7 NEON threads 16 heads: %.2f ms per layer (%.1f us per "
+               "token)\n", best * 1e3, best * 1e6 / 512);
+        free(scratches);
+    }
+#endif
+    (void)C;
+    free(a_log), free(dt_bias), free(in.qkv), free(in.g), free(in.beta), free(S), free(o), free(Sh);
+}
+
+// ---------------------------------------------------------------- runtime/tech/expf.h against libm
+// The floats of both signs with |x| < 128 (bits below 0x43000000) at the given stride, then the edges around 128.
+static void expf_against_libm(uint32_t stride)
+{
+    const uint32_t top = 0x43000000, chunks = 256;
+    __block _Atomic unsigned long bad = 0, seen = 0;
+    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+        const uint32_t lo = (uint32_t)(top / chunks * c), hi = c + 1 == chunks ? top : (uint32_t)(top / chunks * (c + 1));
+        unsigned long mine = 0, count = 0;
+        for (uint32_t sign = 0; sign < 2; ++sign)
+            for (uint32_t b = lo; b < hi; b += 4 * stride) {
+                uint32_t in[4], out[4];
+                for (uint32_t j = 0; j < 4; ++j) in[j] = (b + j * stride < hi ? b + j * stride : hi - 1) | sign << 31;
+                vst1q_u32(out, vreinterpretq_u32_f32(expf_libm(vreinterpretq_f32_u32(vld1q_u32(in)))));
+                for (uint32_t j = 0; j < 4; ++j) {
+                    float x, want;
+                    memcpy(&x, in + j, 4);
+                    want = expf(x);
+                    mine += memcmp(&want, out + j, 4) != 0;
+                }
+                count += 4;
+            }
+        atomic_fetch_add(&bad, mine);
+        atomic_fetch_add(&seen, count);
+    });
+    const float edges[] = {127.99999f, 128, -128, 200, -200, 88.72f, -103.98f, -87.4f, INFINITY, -INFINITY, NAN, 0, -0.0f};
+    float row[13];
+    memcpy(row, edges, sizeof(row));
+    expf_rows(row, 13, 0);
+    for (unsigned i = 0; i < 13; ++i) {
+        const float want = expf(edges[i]);
+        if (memcmp(&want, row + i, 4) && !(isnan(want) && isnan(row[i]))) ++bad;
+    }
+    printf("expf replica: %lu mismatches against libm over %lu floats (|x| < 128, stride %u) and the edges\n",
+           (unsigned long)bad, (unsigned long)seen, stride);
+    if (bad) failed = true;
+}
+
+static void dspark_reference(void)
+{
+    enum { RANK = 2, WIDTH = 2, TAPS = 4, VOCAB = 3, COLS = 2 * (RANK + WIDTH) };
+    const uint16_t features[] = {0x4000, 0xbf80, 0xbf00, 0x3fa0, 0x3f90, 0x3e80, 0xc000, 0x4020};
+    const uint16_t fuse[] = {0x3f00, 0xbf80, 0x3fa0, 0x3e00}, norm[] = {0x3fa0, 0xbf40};
+    uint16_t mixed[WIDTH];
+    dspark_mix(features, fuse, norm, TAPS, WIDTH, 1e-6f, mixed);
+    assert(mixed[0] == 0x3fc8 && mixed[1] == 0xbefe);
+    uint16_t projection[3 * RANK * COLS], offset[3 * RANK];
+    for (int i = 0; i < 3 * RANK; ++i) {
+        offset[i] = bfloat16_bits((i - 2) / 8.0f);
+        for (int j = 0; j < COLS; ++j) projection[i * COLS + j] = bfloat16_bits(((i * 3 + j * 5) % 11 - 5) / 8.0f);
+    }
+    const uint16_t hidden[][WIDTH] = {{0x3fa0, 0xbf80}, {0xbec0, 0x3f00}};
+    const uint16_t embeddings[][RANK] = {{0xbf40, 0x3fc0}, {0x3f90, 0xbf20}};
+    const uint16_t folded[] = {0x3f40, 0xbfa0, 0x3e80, 0x3fc0, 0xbfc0, 0x3e80};
+    const uint16_t bias[] = {0x3e80, 0xbe00, 0x3f40}, base[] = {0x3fa0, 0x3e00, 0xbfe0};
+    const uint16_t expected_states[][RANK] = {{0xbdbf, 0x3ed2}, {0xbe86, 0x3f1a}};
+    const uint16_t expected_latents[][RANK] = {{0x3f7d, 0xbed3}, {0x3e7f, 0xbeed}};
+    const uint16_t expected_logits[][VOCAB] = {{0x3fe1, 0xbebc, 0xbfdc}, {0x3fd0, 0xbf1d, 0xbfa1}};
+    uint16_t state[RANK] = {0};
+    for (size_t step = 0; step < 2; ++step) {
+        float context[3 * RANK];
+        uint16_t next[RANK], latent[RANK], logits[VOCAB];
+        dspark_markov_context(projection, offset, hidden[step], mixed, RANK, WIDTH, context);
+        dspark_markov_step(projection, context, state, embeddings[step], RANK, WIDTH, next, latent);
+        dspark_markov_logits(base, folded, bias, latent, VOCAB, RANK, 2, logits);
+        assert(!memcmp(next, expected_states[step], sizeof(next)));
+        assert(!memcmp(latent, expected_latents[step], sizeof(latent)));
+        assert(!memcmp(logits, expected_logits[step], sizeof(logits)));
+        memcpy(state, next, sizeof(state));
+    }
+    puts("test_tech: DSpark feature mix and two Markov steps match the BF16 fixture");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--dspark")) {
+        dspark_reference();
+        return 0;
+    }
+    if (argc < 2) {
+        fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark  (RECORDS: tools/check_tech.py's output)\n");
+        return 2;
+    }
+    FILE *f = fopen(argv[1], "rb");
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    records_size = (size_t)ftell(f);
+    rewind(f);
+    records = malloc(records_size);
+    assert(fread(records, 1, records_size, f) == records_size);
+    fclose(f);
+    srand(1);
+    if (argc > 2 && !strcmp(argv[2], "expf")) {
+        expf_against_libm(1);
+        return failed;
+    }
+    if (argc > 2 && !strcmp(argv[2], "bench")) {
+        bench();
+        return 0;
+    }
+    reference_against_python();
+    dspark_reference();
+    kernels_against_reference();
+    row_service();
+    expf_against_libm(7);
+    printf("test_tech: %s\n", failed ? "FAILED" : "ok");
+    return failed;
+}

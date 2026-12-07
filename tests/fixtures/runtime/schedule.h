@@ -1,0 +1,38 @@
+// Compile the shared runtime without a checkpoint. This fixture has no executable forward pass.
+#define MODEL_WIDTH 128
+#define MODEL_HIDDEN 256
+#define MODEL_HEADS 4
+#define MODEL_KV_HEADS 2
+#define MODEL_HEAD_WIDTH 32
+#define MODEL_Q 128
+#define MODEL_KV 64
+#define MODEL_LAYERS 2
+#define MODEL_VOCAB 256
+#define MODEL_CONTEXT 2048
+#define MODEL_NORM_EPS 1e-6f
+#define MODEL_ATTENTION_SCALE 0.176776695f
+#define OPERAND_BYTES 0
+#define MODEL_KV_LAYERS 2
+#define MODEL_RING_STATES 1
+#define MODEL_RING_SLOTS 272
+#define MODEL_CONV_FLOATS 1024
+#define MODEL_RELATIVE_MAX 16
+#define MODEL_DYNAMIC_MAX 8
+#define MODEL_RESTART_MARGIN 13
+#define MODEL_ROTATION_BLOCK_WIDTH 128
+#define MODEL_ROTATION_BLOCK_HIDDEN 128
+#define MODEL_PLAN 1
+#define MODEL_EXPERTS 2
+#define MODEL_EXPERTS_PER_TOKEN 1
+#define MODEL_EXPERT_FILE_BYTES 32768
+#define MODEL_EXPERT_SLOT_BYTES 16384
+#define MODEL_EXPERT_COLLECTIONS 1
+#define MODEL_EXPERT_ENTRIES 4
+#define MODEL_EXPERT_LOW_WIDTHS 1
+static const signed char rotation_width[MODEL_WIDTH], rotation_hidden[MODEL_HIDDEN];
+static const float model_frequency[MODEL_HEAD_WIDTH / 2];
+static const unsigned model_stop_ids[] = {0};
+static const struct weight embedding, head;
+static const size_t output_norm = SIZE_MAX;
+static const struct ahead model_plan[MODEL_PLAN];
+static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS];
