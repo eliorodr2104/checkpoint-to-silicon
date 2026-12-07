@@ -495,105 +495,179 @@ void native_quality(struct quality *native, const struct quality *quality, const
     remove(work);
 }
 
-static size_t gate_reference_mode(struct gate *g, const struct panels *p, const struct reference *reference,
-                                  const char (*checkpoint)[65], const char *directory, bool sample)
+static bool gate_record_read(int directory, const char *name, void *data, size_t bytes)
 {
-    // The languages of the mask in order, packed at the front of the arrays (each language's rows contiguous), then
-    // moved to their own slots from the last.
+    const int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    char stored[65], digest[65];
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
+    const bool read = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)(bytes + sizeof(stored)) &&
+                      fread(data, bytes, 1, f) == 1 && fread(stored, sizeof(stored), 1, f) == 1 && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!read) return false;
+    sha256_bytes(data, bytes, digest);
+    return !memcmp(stored, digest, sizeof(digest));
+}
+
+static void gate_record_write(int directory, const char *name, const void *data, size_t bytes)
+{
+    char temp[128], digest[65];
+    uint64_t suffix;
+    arc4random_buf(&suffix, sizeof(suffix));
+    const int length = snprintf(temp, sizeof(temp), "%s.%016llx", name, (unsigned long long)suffix);
+    check(length > 0 && (size_t)length < sizeof(temp), "gate: cache filename too long");
+    const int fd = openat(directory, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    if (f) {
+        sha256_bytes(data, bytes, digest);
+        const bool written = fwrite(data, bytes, 1, f) == 1 && fwrite(digest, sizeof(digest), 1, f) == 1 &&
+                             fflush(f) == 0 && fsync(fd) == 0;
+        if (!fclose(f) && written) renameat(directory, temp, directory, name);
+    } else close(fd);
+    unlinkat(directory, temp, 0);
+}
+
+// A compact record contains one complete forward batch per served language, with scores, top IDs and log probabilities
+// grouped by array so reference_score_rows can fill them directly. Its checksum covers the key and geometry too.
+enum { GATE_PARTIAL_VERSION = 1, GATE_TOP = (PANEL_LENGTH - 1) * REFERENCE_TOP };
+struct gate_partial {
+    uint32_t version, mask, batch;
+    char key[65];
+    struct score scores[];
+};
+
+static void gate_ids(uint32_t *ids, const struct panels *p, const int *order, int n, size_t first, size_t rows)
+{
+    for (int i = 0; i < n; ++i)
+        memcpy(ids + (size_t)i * rows * PANEL_LENGTH, p->gate[order[i]] + first * PANEL_LENGTH,
+               rows * PANEL_LENGTH * sizeof(*ids));
+}
+
+static void gate_partial_into(struct gate *g, const struct gate_partial *part, const int *order, int n, size_t rows)
+{
+    const size_t count = (size_t)n * part->batch;
+    const uint32_t *top = (const uint32_t *)(part->scores + count);
+    const float *logp = (const float *)(top + count * GATE_TOP);
+    for (int i = 0; i < n; ++i) {
+        const int lang = order[i];
+        const size_t at = (size_t)i * part->batch;
+        for (size_t k = 0; k < rows; ++k) {
+            g->nll[lang][k][GATE_REFERENCE] = part->scores[at + k].nll;
+            g->tokens[lang][k] = part->scores[at + k].tokens;
+        }
+        memcpy(g->top[lang], top + at * GATE_TOP, rows * sizeof(g->top[lang][0]));
+        memcpy(g->logp[lang], logp + at * GATE_TOP, rows * sizeof(g->logp[lang][0]));
+    }
+}
+
+static struct gate_teacher gate_reference_mode(struct gate *g, const struct panels *p, const struct reference *reference,
+                                               const char (*checkpoint)[65], const char *directory, bool sample)
+{
     int order[LANGUAGES], n = 0;
     for (int lang = 0; lang < LANGUAGES; ++lang)
         if (p->mask >> lang & 1) order[n++] = lang;
-    uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
-    for (int i = 0; i < n; ++i)
-        memcpy(ids + (size_t)i * GATE_ROWS * PANEL_LENGTH, p->gate[order[i]], GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
-    const size_t cache_bytes = offsetof(struct gate, decode_rows);
-    char key[65], digest[65], stored[65], *cache = NULL;
+    const size_t batch = reference_score_batch(reference, PANEL_LENGTH - 1);
+    const bool partial_ok = batch && batch < GATE_ROWS && GATE_ROWS % batch == 0;
+    check(!sample || partial_ok, "eval: the gate sample must begin on a teacher batch boundary");
+    uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(*ids));
+    const size_t full_bytes = offsetof(struct gate, decode_rows);
+    char key[65] = {0}, full[96], partial[96];
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
-    if (directory && reference_key(reference, p, checkpoint, ids, (size_t)n * GATE_ROWS, producer, key)) {
-        if (!producer && !sample) mkdir(directory, 0755);
-        char name[sizeof("gate-.bin") + 64];
-        snprintf(name, sizeof(name), "gate-%s.bin", key);
-        cache = path_join(directory, name);
-        const int fd = open(cache, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-        FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
-        if (f) {
-            struct stat st;
-            bool hit = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)(cache_bytes + sizeof(stored)) &&
-                       fread(g, cache_bytes, 1, f) == 1 && fread(stored, sizeof(stored), 1, f) == 1 && g->mask == p->mask;
-            fclose(f);
-            if (hit) {
-                sha256_bytes((const uint8_t *)g, cache_bytes, digest);
-                hit = !memcmp(stored, digest, sizeof(digest));
-            }
-            if (hit) {
-                g->decode_rows = 0;
-                if (producer) fprintf(stderr, "compile: reused gate reference from producer %.64s\n", producer);
-                else fprintf(stderr, "compile: reused gate reference\n");
-                free(ids), free(cache);
-                return 0;
-            }
-        } else if (fd >= 0) close(fd);
+    int cache = -1;
+    if (directory) {
+        gate_ids(ids, p, order, n, 0, GATE_ROWS);
+        if (reference_key(reference, p, checkpoint, ids, (size_t)n * GATE_ROWS, producer, key)) {
+            if (!producer) mkdir(directory, 0755);
+            cache = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        }
     }
-    check(!producer || !cache, "reference cache: pinned gate record missing or invalid: %s", cache);
-    check(!producer, "reference cache: cannot identify the original gate rows");
+    check(!producer || key[0], "reference cache: cannot identify the original gate rows");
+    snprintf(full, sizeof(full), "gate-%s.bin", key);
+    snprintf(partial, sizeof(partial), "gate-partial-%s.bin", key);
+    if (cache >= 0 && gate_record_read(cache, full, g, full_bytes) && g->mask == p->mask) {
+        g->decode_rows = 0;
+        if (producer) fprintf(stderr, "compile: reused gate reference from producer %.64s\n", producer);
+        else fprintf(stderr, "compile: reused gate reference\n");
+        close(cache), free(ids);
+        return (struct gate_teacher){"full_cache", 0};
+    }
+    check(!producer || sample, "reference cache: pinned gate record missing or invalid: %s/%s (full gate required)", directory, full);
+
     memset(g, 0, sizeof(*g));
     g->mask = p->mask;
-    if (sample) {
-        // Keep the full gate's first forward batch for each language. Select its first
-        // row after the forward so the teacher sees exactly the same GEMM shapes.
-        const size_t batch = reference_score_batch(reference, PANEL_LENGTH - 1);
-        check(batch && GATE_ROWS % batch == 0, "eval: the gate sample must begin on a teacher batch boundary");
-        const size_t rows = (size_t)n * batch, stride = (PANEL_LENGTH - 1) * REFERENCE_TOP;
-        for (int i = 1; i < n; ++i)
-            memmove(ids + (size_t)i * batch * PANEL_LENGTH, ids + (size_t)i * GATE_ROWS * PANEL_LENGTH,
-                    batch * PANEL_LENGTH * sizeof(*ids));
-        struct score *a = checked_malloc(rows * sizeof(*a));
-        uint32_t *top = checked_malloc(rows * stride * sizeof(*top));
-        float *logp = checked_malloc(rows * stride * sizeof(*logp));
-        reference_score_rows(reference, ids, rows, PANEL_LENGTH, a, top, logp);
-        for (int i = 0; i < n; ++i) {
-            const int lang = order[i];
-            const size_t at = (size_t)i * batch;
-            g->nll[lang][0][GATE_REFERENCE] = a[at].nll;
-            g->tokens[lang][0] = a[at].tokens;
-            memcpy(g->top[lang][0], top + at * stride, sizeof(g->top[lang][0]));
-            memcpy(g->logp[lang][0], logp + at * stride, sizeof(g->logp[lang][0]));
-        }
-        free(logp), free(top), free(a), free(ids), free(cache);
-        return batch;
+    const size_t part_rows = partial_ok ? (size_t)n * batch : 0;
+    const size_t top_count = part_rows * GATE_TOP;
+    const size_t part_bytes = offsetof(struct gate_partial, scores) + part_rows * sizeof(struct score) +
+                              top_count * (sizeof(uint32_t) + sizeof(float));
+    struct gate_partial *part = partial_ok && (sample || cache >= 0) ? checked_malloc(part_bytes) : NULL;
+    const bool hit = part && cache >= 0 && gate_record_read(cache, partial, part, part_bytes) &&
+                     part->version == GATE_PARTIAL_VERSION && part->mask == p->mask && part->batch == batch &&
+                     !memcmp(part->key, key, sizeof(key));
+    check(!producer || hit, "reference cache: pinned gate record missing or invalid: %s/%s or %s", directory, full, partial);
+    if (hit) {
+        fprintf(stderr, "compile: reused gate reference batch (%zu/%u rows per language)", batch, GATE_ROWS);
+        if (producer) fprintf(stderr, " from producer %.64s", producer);
+        fputc('\n', stderr);
     }
-    struct score *a = checked_malloc((size_t)n * GATE_ROWS * sizeof(*a));
-    reference_score_rows(reference, ids, (size_t)n * GATE_ROWS, PANEL_LENGTH, a, g->top[0][0][0], g->logp[0][0][0]);  // contiguous
+    if (sample) {
+        if (!hit) {
+            memset(part, 0, part_bytes);
+            part->version = GATE_PARTIAL_VERSION, part->mask = p->mask, part->batch = (uint32_t)batch;
+            memcpy(part->key, key, sizeof(part->key));
+            uint32_t *top = (uint32_t *)(part->scores + part_rows);
+            float *logp = (float *)(top + top_count);
+            gate_ids(ids, p, order, n, 0, batch);
+            reference_score_rows(reference, ids, part_rows, PANEL_LENGTH, part->scores, top, logp);
+            if (cache >= 0) gate_record_write(cache, partial, part, part_bytes);
+        }
+        gate_partial_into(g, part, order, n, 1);
+        free(part), free(ids);
+        if (cache >= 0) close(cache);
+        return hit ? (struct gate_teacher){"partial_cache", 0} : (struct gate_teacher){"scored", batch};
+    }
+
+    if (!hit) free(part), part = NULL;
+    const size_t first = hit ? batch : 0, rows = GATE_ROWS - first;
+    gate_ids(ids, p, order, n, first, rows);
+    struct score *a = checked_malloc((size_t)n * rows * sizeof(*a));
+    uint32_t *top = g->top[0][0][0];
+    float *logp = g->logp[0][0][0];
+    reference_score_rows(reference, ids, (size_t)n * rows, PANEL_LENGTH, a, top, logp);
+    // The returned rows are packed together. Move them backwards to make room for the original language gaps and
+    // the cached prefix of each language, then fill those prefixes from the authenticated record.
     for (int i = n - 1; i >= 0; --i) {
         const int lang = order[i];
-        if (lang != i) memmove(g->top[lang], g->top[i], sizeof(g->top[0])), memmove(g->logp[lang], g->logp[i], sizeof(g->logp[0]));
-        for (size_t k = 0; k < GATE_ROWS; ++k) g->nll[lang][k][0] = a[i * GATE_ROWS + k].nll, g->tokens[lang][k] = a[i * GATE_ROWS + k].tokens;
+        const size_t at = (size_t)i * rows;
+        memmove(g->top[lang][first], top + at * GATE_TOP, rows * sizeof(g->top[lang][0]));
+        memmove(g->logp[lang][first], logp + at * GATE_TOP, rows * sizeof(g->logp[lang][0]));
+        for (size_t k = 0; k < rows; ++k) {
+            g->nll[lang][first + k][GATE_REFERENCE] = a[at + k].nll;
+            g->tokens[lang][first + k] = a[at + k].tokens;
+        }
     }
-    free(ids), free(a);
-    if (cache) {
-        char *temp = checked_malloc(strlen(cache) + sizeof(".XXXXXX"));
-        sprintf(temp, "%s.XXXXXX", cache);
-        const int fd = mkstemp(temp);
-        FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
-        if (f) {
-            sha256_bytes((const uint8_t *)g, cache_bytes, digest);
-            const bool written = fwrite(g, cache_bytes, 1, f) == 1 && fwrite(digest, sizeof(digest), 1, f) == 1;
-            if (!fclose(f) && written) rename(temp, cache);
-        } else if (fd >= 0) close(fd);
-        if (fd >= 0) unlink(temp);
-        free(temp), free(cache);
+    if (hit) gate_partial_into(g, part, order, n, batch);
+    // Packed-output staging can leave duplicates in unserved languages. A complete record has only the mask's data.
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang)
+        if (!(p->mask >> lang & 1)) memset(g->top[lang], 0, sizeof(g->top[lang])), memset(g->logp[lang], 0, sizeof(g->logp[lang]));
+    free(part), free(ids), free(a);
+    if (cache >= 0) {
+        gate_record_write(cache, full, g, full_bytes);
+        close(cache);
     }
-    return GATE_ROWS;
+    return (struct gate_teacher){hit ? "partial_cache" : "scored", rows};
 }
 
-void gate_reference(struct gate *g, const struct panels *p, const struct reference *reference,
-                    const char (*checkpoint)[65], const char *directory)
+struct gate_teacher gate_reference(struct gate *g, const struct panels *p, const struct reference *reference,
+                                   const char (*checkpoint)[65], const char *directory)
 {
-    gate_reference_mode(g, p, reference, checkpoint, directory, false);
+    return gate_reference_mode(g, p, reference, checkpoint, directory, false);
 }
 
-size_t gate_sample_reference(struct gate *g, const struct panels *p, const struct reference *reference,
-                             const char (*checkpoint)[65], const char *directory)
+struct gate_teacher gate_sample_reference(struct gate *g, const struct panels *p, const struct reference *reference,
+                                          const char (*checkpoint)[65], const char *directory)
 {
     return gate_reference_mode(g, p, reference, checkpoint, directory, true);
 }

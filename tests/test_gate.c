@@ -48,6 +48,48 @@ static void check_cache_refusal(const char *binary, const char *directory, const
     assert(!unsetenv("MODELC_REFERENCE_CACHE_FROM"));
 }
 
+static void check_teacher(struct gate_teacher teacher, const char *source, size_t rows)
+{
+    assert(!strcmp(teacher.source, source) && teacher.rows_scored_per_language == rows);
+}
+
+static void synthetic_gate(struct model *m, struct panels *p, float *embedding)
+{
+    m->experts = 1;  // 16 rows per teacher batch, with no weight layers needed for the fixture
+    embedding[1] = 1;
+    p->mask = (1u << 0) | (1u << 3);
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(p->mask >> lang & 1)) continue;
+        p->gate[lang] = checked_malloc((size_t)GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (size_t row = 0; row < GATE_ROWS; ++row)
+            for (size_t t = 0; t < PANEL_LENGTH; ++t)
+                p->gate[lang][row * PANEL_LENGTH + t] = (unsigned)(t < row + 22 * lang);
+    }
+}
+
+static char *gate_path(DIR *dir, const char *directory, bool partial)
+{
+    rewinddir(dir);
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        const bool prefix = !strncmp(entry->d_name, "gate-partial-", 13);
+        if (!strncmp(entry->d_name, "gate-", 5) && prefix == partial)
+            return path_join(directory, entry->d_name);
+    }
+    return NULL;
+}
+
+static void damage_checksum(const char *path)
+{
+    FILE *f = fopen(path, "r+b");
+    assert(f && !fseek(f, -1, SEEK_END) && fputc('!', f) != EOF && !fclose(f));
+}
+
+static void checksum_still_damaged(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    assert(f && !fseek(f, -1, SEEK_END) && fgetc(f) == '!' && !fclose(f));
+}
+
 static void test_search_cache(const char *binary, char *directory, const char *probe)
 {
     char temporary[] = "build/search.XXXXXX";
@@ -68,11 +110,12 @@ static void test_search_cache(const char *binary, char *directory, const char *p
     assert(p.ids[0]);
     struct quality baseline = {0}, warm = {0}, recovered = {0};
     if (probe) {
-        if (!strcmp(probe, "gate")) {
+        if (!strcmp(probe, "gate") || !strcmp(probe, "sample")) {
             struct gate *g = calloc(1, sizeof(*g));
-            p.gate[0] = calloc((size_t)GATE_ROWS * PANEL_LENGTH, sizeof(uint32_t));
-            assert(g && p.gate[0]);
-            gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
+            assert(g);
+            synthetic_gate(&m, &p, embedding);
+            if (!strcmp(probe, "sample")) gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
+            else gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
             free(g);
         } else quality_reference_cached(&baseline, &p, &r, (const char (*)[65])checkpoint, directory);
         panels_close(&p);
@@ -124,48 +167,53 @@ static void test_search_cache(const char *binary, char *directory, const char *p
             break;
         }
     assert(recovered.tokens[0][0] == baseline.tokens[0][0]);
-    struct gate *g = calloc(1, sizeof(*g));
-    p.gate[0] = calloc((size_t)GATE_ROWS * PANEL_LENGTH, sizeof(uint32_t));
-    assert(g && p.gate[0]);
-    assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 1);
-    const double sample_nll = g->nll[0][0][GATE_REFERENCE];
-    char sample_top[65], sample_logp[65], full_top[65], full_logp[65];
-    sha256_bytes((const uint8_t *)g->top[0][0], sizeof(g->top[0][0]), sample_top);
-    sha256_bytes((const uint8_t *)g->logp[0][0], sizeof(g->logp[0][0]), sample_logp);
+    struct gate *g = checked_malloc(sizeof(*g)), *expected = checked_malloc(sizeof(*expected));
+    synthetic_gate(&m, &p, embedding);
+    const char (*identity)[65] = (const char (*)[65])checkpoint;
+    const size_t batch = reference_score_batch(&r, PANEL_LENGTH - 1);
+    assert(batch == 16);
+    check_teacher(gate_reference(expected, &p, &r, NULL, NULL), "scored", GATE_ROWS);
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "scored", batch);
+    char *partial = gate_path(dir, directory, true);
+    assert(partial && !gate_path(dir, directory, false));
     assert(g->tokens[0][0] == PANEL_LENGTH - 1 && g->tokens[0][1] == 0);
-    rewinddir(dir);
-    for (struct dirent *entry; (entry = readdir(dir));)
-        assert(strncmp(entry->d_name, "gate-", 5));
-    gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
-    const double original_nll = g->nll[0][0][0];
-    sha256_bytes((const uint8_t *)g->top[0][0], sizeof(g->top[0][0]), full_top);
-    sha256_bytes((const uint8_t *)g->logp[0][0], sizeof(g->logp[0][0]), full_logp);
-    assert(sample_nll == original_nll && !strcmp(sample_top, full_top) && !strcmp(sample_logp, full_logp));
-    head[1] = 0;
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "partial_cache", 0);
+    const double teacher_nll = expected->nll[0][0][GATE_REFERENCE];
+    head[1] = 0;  // a recomputation would change the score
     assert(!setenv("MODELC_REFERENCE_CACHE_FROM", pinned, 1));
-    assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 0);
-    assert(g->nll[0][0][0] == original_nll);
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "partial_cache", 0);
+    assert(g->nll[0][0][GATE_REFERENCE] == teacher_nll);
     assert(!unsetenv("MODELC_REFERENCE_CACHE_FROM"));
-    rewinddir(dir);
-    for (struct dirent *entry; (entry = readdir(dir));)
-        if (!strncmp(entry->d_name, "gate-", 5)) {
-            char *path = path_join(directory, entry->d_name);
-            f = fopen(path, "r+b");
-            assert(f && !fseek(f, -1, SEEK_END) && fputc('!', f) != EOF && !fclose(f));
-            check_cache_refusal(binary, directory, pinned, "gate", "pinned gate record missing or invalid");
-            assert(gate_sample_reference(g, &p, &r, (const char (*)[65])checkpoint, directory) == 1);
-            assert(g->nll[0][0][GATE_REFERENCE] < original_nll);
-            f = fopen(path, "rb");
-            assert(f && !fseek(f, -1, SEEK_END) && fgetc(f) == '!' && !fclose(f));
-            gate_reference(g, &p, &r, (const char (*)[65])checkpoint, directory);
-            assert(g->nll[0][0][0] < original_nll);
-            assert(!unlink(path));
-            check_cache_refusal(binary, directory, pinned, "gate", "pinned gate record missing or invalid");
-            assert(access(path, F_OK) != 0);
-            free(path);
-            break;
-        }
-    free(g);
+    head[1] = 4;
+    check_cache_refusal(binary, directory, pinned, "gate", "full gate required");
+    damage_checksum(partial);
+    check_cache_refusal(binary, directory, pinned, "sample", "pinned gate record missing or invalid");
+    checksum_still_damaged(partial);
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "scored", batch);
+
+    char *aside = path_join(directory, "otherwise-valid");
+    assert(!rename(partial, aside) && !symlink("otherwise-valid", partial));
+    check_cache_refusal(binary, directory, pinned, "sample", "pinned gate record missing or invalid");
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "scored", batch);
+    assert(!unlink(aside));
+    free(aside);
+
+    check_teacher(gate_reference(g, &p, &r, identity, directory), "partial_cache", GATE_ROWS - batch);
+    assert(!memcmp(expected, g, offsetof(struct gate, decode_rows)));
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "full_cache", 0);
+    char *full = gate_path(dir, directory, false);
+    assert(full);
+    damage_checksum(full);
+    check_cache_refusal(binary, directory, pinned, "gate", "pinned gate record missing or invalid");
+    assert(!setenv("MODELC_REFERENCE_CACHE_FROM", pinned, 1));
+    check_teacher(gate_sample_reference(g, &p, &r, identity, directory), "partial_cache", 0);
+    assert(!unsetenv("MODELC_REFERENCE_CACHE_FROM"));
+    checksum_still_damaged(full);
+    check_teacher(gate_reference(g, &p, &r, identity, directory), "partial_cache", GATE_ROWS - batch);
+    assert(!memcmp(expected, g, offsetof(struct gate, decode_rows)));
+
+    assert(!unlink(full) && !unlink(partial));
+    free(full), free(partial), free(expected), free(g);
     closedir(dir);
     assert(!unlink(config) && !rmdir(directory));
     free(config), free(pinned);
@@ -346,9 +394,14 @@ static void test_sample_teacher(const char *directory)
         for (size_t i = 0; i < (size_t)GATE_ROWS * PANEL_LENGTH; ++i)
             p.gate[lang][i] = (uint32_t)(31 * i + lang * (i % 7 + 11)) % model.composition->readout;
     }
+    char cache[] = "build/teacher-gate.XXXXXX";
+    assert(mkdtemp(cache));
+    char (*hash)[65] = checked_malloc(model.file_count * sizeof(*hash));
+    for (size_t i = 0; i < model.file_count; ++i) sha256_mapped(model.files[i], hash[i]);
+    const char (*identity)[65] = (const char (*)[65])hash;
     struct gate *full = checked_malloc(sizeof(*full)), *sample = checked_malloc(sizeof(*sample));
-    gate_reference(full, &p, &reference, NULL, NULL);
-    assert(gate_sample_reference(sample, &p, &reference, NULL, NULL) == 8);
+    check_teacher(gate_reference(full, &p, &reference, NULL, NULL), "scored", GATE_ROWS);
+    check_teacher(gate_sample_reference(sample, &p, &reference, identity, cache), "scored", 8);
     for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
         if (!(MASK >> lang & 1)) continue;
         assert(full->nll[lang][0][GATE_REFERENCE] == sample->nll[lang][0][GATE_REFERENCE]);
@@ -356,10 +409,18 @@ static void test_sample_teacher(const char *directory)
         assert(!memcmp(full->top[lang][0], sample->top[lang][0], sizeof(sample->top[lang][0])));
         assert(!memcmp(full->logp[lang][0], sample->logp[lang][0], sizeof(sample->logp[lang][0])));
     }
-    free(sample), free(full);
+    check_teacher(gate_sample_reference(sample, &p, &reference, identity, cache), "partial_cache", 0);
+    check_teacher(gate_reference(sample, &p, &reference, identity, cache), "partial_cache", GATE_ROWS - 8);
+    assert(!memcmp(full, sample, offsetof(struct gate, decode_rows)));
+    check_teacher(gate_sample_reference(sample, &p, &reference, identity, cache), "full_cache", 0);
+    DIR *dir = opendir(cache);
+    assert(dir);
+    char *complete = gate_path(dir, cache, false), *partial = gate_path(dir, cache, true);
+    assert(complete && partial && !unlink(complete) && !unlink(partial) && !closedir(dir) && !rmdir(cache));
+    free(complete), free(partial), free(sample), free(full), free(hash);
     panels_close(&p);
     reference_close(&reference), model_close(&model);
-    puts("test_gate: the tiny Inkling sample teacher matches the full teacher byte for byte");
+    puts("test_gate: the tiny Inkling resumable teacher matches the uncached full teacher byte for byte");
 }
 
 static void test_native_quality(const char *binary, const char *work, const char *calls)

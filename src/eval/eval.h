@@ -81,12 +81,12 @@ struct gate {
     size_t decode_rows;  // runtime measurement count, outside the reference cache
 };
 // The reference side is reusable for the same checkpoint, composition, reference code and held-out rows.
-void gate_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
-                    const char (*checkpoint)[65], const char *directory);
-// First gate row per language. Reuses the full cache if available and only scores
-// the corresponding teacher batches on a miss. Returns 0 on a hit, else rows scored per language.
-size_t gate_sample_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
-                             const char (*checkpoint)[65], const char *directory);
+struct gate_teacher { const char *source; size_t rows_scored_per_language; };
+struct gate_teacher gate_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
+                                   const char (*checkpoint)[65], const char *directory);
+// First gate row per language. On a miss, score and save the complete first batch of each language.
+struct gate_teacher gate_sample_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
+                                          const char (*checkpoint)[65], const char *directory);
 // side: GATE_PREFILL or GATE_DECODE. grouped requires a runtime with MODELC_SCORE_GROUP_ROWS.
 void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped);
 void gate_sample_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side);

@@ -539,6 +539,12 @@ void compile_loop_variant(struct model *m, struct reference *r, const struct com
     fprintf(stderr, "loop: calibrating %u passes against the checkpoint's %u-pass baseline\n", o->loop_passes, original);
 }
 
+static void gate_teacher_json(FILE *out, struct gate_teacher teacher)
+{
+    fprintf(out, "\"gate_teacher\": {\"teacher_source\": \"%s\", \"teacher_rows_scored_per_language\": %zu}",
+            teacher.source, teacher.rows_scored_per_language);
+}
+
 int gate_binary(const struct compile_options *o, const char *binary)
 {
     struct model m;
@@ -552,7 +558,7 @@ int gate_binary(const struct compile_options *o, const char *binary)
     panels_open(&panels, o->model, o->corpora, served);
     struct gate *gate = checked_malloc(sizeof(*gate));
     char *scratch = path_join(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", "modelc-gate-XXXXXX");
-    gate_reference(gate, &panels, &r, (const char (*)[65])hash, RUNTIME_DIR "/../build/cache");
+    const struct gate_teacher teacher = gate_reference(gate, &panels, &r, (const char (*)[65])hash, RUNTIME_DIR "/../build/cache");
     const int fd = mkstemp(scratch);
     check(fd >= 0, "gate: cannot make a scratch file");
     close(fd);
@@ -572,6 +578,8 @@ int gate_binary(const struct compile_options *o, const char *binary)
     }
     fputc('{', stdout);
     gate_json(stdout, gate, QUALITY_Z);
+    fputs(", ", stdout);
+    gate_teacher_json(stdout, teacher);
     fputs("}\n", stdout);
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
     remove(scratch), free(scratch), free(gate), free(hash);
@@ -633,15 +641,14 @@ int compile_model(const struct compile_options *o)
     panels.keep = keep;
     struct gate *gate = checked_malloc(sizeof(*gate));
     stage_time("open, hash and tokenize", &stage);
-    size_t sample_teacher_rows = 0;
+    struct gate_teacher teacher;
     if (o->sample_verification) {
-        sample_teacher_rows = gate_sample_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash,
-                                                    RUNTIME_DIR "/../build/cache");
-        if (sample_teacher_rows)
-            fprintf(stderr, "compile: scored %zu teacher rows per language for the first gate row\n", sample_teacher_rows);
+        teacher = gate_sample_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
+        if (teacher.rows_scored_per_language)
+            fprintf(stderr, "compile: scored %zu teacher rows per language for the first gate row\n", teacher.rows_scored_per_language);
         stage_time("sample reference", &stage);
     } else {
-        gate_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
+        teacher = gate_reference(gate, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
         stage_time("gate reference", &stage);
     }
 
@@ -1039,9 +1046,13 @@ int compile_model(const struct compile_options *o)
         fprintf(out, "\"verification\": {\"mode\": \"sample\", \"full_gate\": \"deferred\", \"native_c_agrees\": %s, "
                      "\"sample_within_limits\": %s, \"teacher_source\": \"%s\", \"teacher_rows_scored_per_language\": %zu},\n ",
                 agrees ? "true" : "false", sample_within_limits ? "true" : "false",
-                sample_teacher_rows ? "scored" : "full_cache", sample_teacher_rows);
+                teacher.source, teacher.rows_scored_per_language);
         gate_sample_json(out, gate, sample_limits);
-    } else gate_json(out, gate, QUALITY_Z);
+    } else {
+        gate_json(out, gate, QUALITY_Z);
+        fputs(",\n ", out);
+        gate_teacher_json(out, teacher);
+    }
     fputs(",\n \"target\": ", out);
     target_json(out, &target);
     fputs(",\n \"tuning\": ", out);
