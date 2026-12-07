@@ -1,0 +1,88 @@
+"""Read the supported decoder layout and tokenizer from a local model directory."""
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    family: str
+    width: int
+    hidden: int
+    heads: int
+    kv_heads: int
+    head_width: int
+    layers: int
+    vocab: int
+    context: int
+    norm_eps: float
+    rope_theta: float
+    tied: bool
+    stop_ids: tuple
+
+    @property
+    def kv_width(self):
+        return self.kv_heads * self.head_width
+
+
+def read_spec(folder):
+    config = json.loads((folder / 'config.json').read_text())
+    family = config['model_type']
+    if (family not in ('qwen2', 'llama') or config.get('rope_scaling') or config.get('use_sliding_window')
+            or config.get('rope_interleaved') or config.get('mlp_bias') or config.get('hidden_act') != 'silu'):
+        raise ValueError(f'unsupported decoder operators in {family}')
+    width, hidden = config['hidden_size'], config['intermediate_size']
+    heads, kv = config['num_attention_heads'], config['num_key_value_heads']
+    head_width = config.get('head_dim', width // heads)
+    layers, vocab = config['num_hidden_layers'], config['vocab_size']
+    context = config['max_position_embeddings']
+    if (min(width, hidden, heads, kv, head_width, layers, vocab) <= 0 or width != heads * head_width
+            or heads % kv or head_width % 4 or width % 16 or hidden % 16 or (kv * head_width) % 16
+            or context < 512 or context > 1_048_576):
+        raise ValueError('unsupported attention or matrix dimensions')
+    eps, theta = float(config['rms_norm_eps']), float(config.get('rope_theta', 10000))
+    if not (math.isfinite(eps) and eps > 0 and math.isfinite(theta) and theta > 0):
+        raise ValueError('invalid RMSNorm or RoPE values')
+    generation = folder / 'generation_config.json'
+    eos = json.loads(generation.read_text()).get('eos_token_id') if generation.is_file() else None
+    if eos is None:
+        eos = config.get('eos_token_id')
+    ids = eos if isinstance(eos, list) else [eos]
+    if not ids or any(type(i) is not int or not 0 <= i < vocab for i in ids):
+        raise ValueError('invalid EOS token IDs')
+    return ModelSpec(family, width, hidden, heads, kv, head_width, layers, vocab, context, eps, theta,
+                     bool(config.get('tie_word_embeddings')), tuple(dict.fromkeys(ids)))
+
+
+def weight_files(path):
+    if path.is_file() and path.suffix == '.safetensors':
+        return [path]
+    single = path / 'model.safetensors'
+    if single.is_file():
+        return [single]
+    index = json.loads((path / 'model.safetensors.index.json').read_text())['weight_map']
+    names = sorted(set(index.values()))
+    if not names or any(Path(name).name != name or Path(name).suffix != '.safetensors' for name in names):
+        raise ValueError('invalid safetensors shard names')
+    return [path / name for name in names]
+
+
+def hashes(paths):
+    result = {}
+    for path in paths:
+        with path.open('rb') as stream:
+            result[path.name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return result
+
+
+def read_corpus(folder, split, tokenizer, vocab):
+    it_split = 'dev' if split == 'valid' else split
+    english = (folder / f'wiki-{split}.txt').read_text()
+    italian = '\n'.join(line.removeprefix('# text = ') for line in
+                       (folder / f'it-{it_split}.conllu').read_text().splitlines() if line.startswith('# text = '))
+    encoded = [row.ids for row in tokenizer.encode_batch((english, italian), add_special_tokens=False)]
+    if not all(ids and max(ids) < vocab for ids in encoded):
+        raise ValueError('tokenizer vocabulary does not match checkpoint')
+    return encoded
