@@ -5,6 +5,10 @@
 static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_address_flags_t);
 
 #define TEST_EXPERT_IO
+#define TUNE_EXPERT_BUDGET (2 * MODEL_EXPERT_SLOT_BYTES)
+#define TUNE_EXPERT_BUDGET_LIMIT (3 * MODEL_EXPERT_SLOT_BYTES)
+#define TUNE_EXPERT_SLOTS 2
+#define TUNE_EXPERT_PREFETCH 1
 #define os_sync_wait_on_address fixture_wait_on_address
 #define main runtime_main
 #include "../runtime/native.c"
@@ -185,6 +189,15 @@ static void check_adaptive_timeline(void)
         assert(expert_prefetch_choose(&policy, false, false) == EXPERT_PREFETCH_REDUCED);
     assert(expert_prefetch_choose(&policy, false, false) == EXPERT_PREFETCH_FULL);
     assert(expert_prefetch_cap(EXPERT_PREFETCH_REDUCED, 6) == 3 && expert_prefetch_cap(EXPERT_PREFETCH_REDUCED, 1) == 1);
+    assert(expert_prefetch_basis(&expert_tuning, 2 * EXTENT, 2, true) == EXPERT_PREFETCH_EXPLICIT);
+    assert(expert_prefetch_basis(&expert_tuning, 3 * EXTENT - 1, 2, false) == EXPERT_PREFETCH_TUNED);
+    assert(expert_prefetch_basis(&expert_tuning, 3 * EXTENT, 2, false) == EXPERT_PREFETCH_UNMEASURED);
+    assert(expert_prefetch_basis(&expert_tuning, 2 * EXTENT - 1, 2, false) == EXPERT_PREFETCH_UNMEASURED);
+    assert(expert_prefetch_basis(&expert_tuning, 2 * EXTENT, 1, false) == EXPERT_PREFETCH_UNMEASURED);
+
+    policy.useful = 8, policy.pressure_hold = 2;
+    expert_prefetch_rebase(&policy, EXPERT_PREFETCH_UNMEASURED);
+    assert(policy.mode == EXPERT_PREFETCH_REDUCED && !policy.useful && policy.pressure_hold == 2);
 }
 
 static void check_adaptive_moe(void)
@@ -199,6 +212,7 @@ static void check_adaptive_moe(void)
     assert(!adaptive_experts.metrics.mode[EXPERT_PREFETCH_FULL] && !adaptive_experts.metrics.useful
            && !adaptive_experts.metrics.waste);
     adaptive_experts.enabled = true;
+    adaptive_experts.explicit_depth = true;
     reset_slots(2, 0);
     kv_rewind(NULL, 0);
     moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, actual, hidden, up, 0);
@@ -234,6 +248,35 @@ static void check_adaptive_moe(void)
     assert(!memcmp(expected[0], actual[0], sizeof(row_t)));
 }
 
+static void check_budget_prefetch(void)
+{
+    static row_t input[1], measured[1], unmeasured[1];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1;
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    adaptive_experts.enabled = true;
+    reset_slots(2, 0);
+    kv_rewind(NULL, 0);
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, measured, hidden, up, 0);
+    assert(adaptive_experts.metrics.tuned == 1 && !adaptive_experts.metrics.unmeasured && adaptive_experts.depth == 1);
+    assert(tier.slot_of[1] >= 0);
+    expert_wait(tier.ready + tier.slot_of[1]);
+
+    reset_slots(2, EXTENT);
+    kv_rewind(NULL, 0);
+    memory.bounded = true;
+    memory.total = 4 * EXTENT;
+    memory.scratch = EXTENT;  // already reserved forecast workspace in this fixture
+    memory.kv = EXTENT;        // one fewer slot fits after KV growth
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, unmeasured, hidden, up, 0);
+    assert(tier.active == 1 && adaptive_experts.effective_bytes == 2 * EXTENT);
+    assert(adaptive_experts.metrics.unmeasured == 1 && adaptive_experts.metrics.mode[EXPERT_PREFETCH_REDUCED] == 1);
+    assert(!memcmp(measured, unmeasured, sizeof(measured)) && tier.slot_of[1] >= 0);
+    expert_wait(tier.ready + tier.slot_of[1]);
+    memory.bounded = false;
+    memory.total = memory.scratch = memory.kv = 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
@@ -254,6 +297,7 @@ int main(int argc, char **argv)
     check_pressure_and_rewind();
     check_adaptive_timeline();
     check_adaptive_moe();
+    check_budget_prefetch();
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
     puts("Expert reads: exact streamed output, one victim wait, pressure, rewind and adaptive prefetch");
 }

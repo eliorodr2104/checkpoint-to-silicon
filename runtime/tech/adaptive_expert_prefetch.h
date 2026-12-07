@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 enum expert_prefetch_mode {
     EXPERT_PREFETCH_FULL, EXPERT_PREFETCH_REDUCED, EXPERT_PREFETCH_OFF, EXPERT_PREFETCH_MODES
@@ -13,6 +14,31 @@ struct expert_prefetch_policy {
     enum expert_prefetch_mode mode;
     unsigned useful, waste, pressure_hold, probe_after;
 };
+
+struct expert_prefetch_tuning {
+    size_t min_bytes, end_bytes;
+    unsigned slots, depth;
+};
+
+enum expert_prefetch_basis { EXPERT_PREFETCH_EXPLICIT, EXPERT_PREFETCH_TUNED, EXPERT_PREFETCH_UNMEASURED };
+
+static bool expert_prefetch_tuned_budget(const struct expert_prefetch_tuning *t, size_t bytes)
+{
+    return bytes >= t->min_bytes && bytes < t->end_bytes;
+}
+
+static enum expert_prefetch_basis expert_prefetch_basis(const struct expert_prefetch_tuning *t, size_t bytes, unsigned slots,
+                                                         bool explicit_depth)
+{
+    if (explicit_depth) return EXPERT_PREFETCH_EXPLICIT;
+    return slots == t->slots && expert_prefetch_tuned_budget(t, bytes) ? EXPERT_PREFETCH_TUNED : EXPERT_PREFETCH_UNMEASURED;
+}
+
+static void expert_prefetch_rebase(struct expert_prefetch_policy *policy, enum expert_prefetch_basis basis)
+{
+    policy->mode = basis == EXPERT_PREFETCH_UNMEASURED ? EXPERT_PREFETCH_REDUCED : EXPERT_PREFETCH_FULL;
+    policy->useful = policy->waste = policy->probe_after = 0;
+}
 
 static void expert_prefetch_observe(struct expert_prefetch_policy *policy, bool useful)
 {

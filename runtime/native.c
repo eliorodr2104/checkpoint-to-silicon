@@ -2557,23 +2557,53 @@ static struct expert_stats {
 } expert_stats;
 
 static struct {
-    bool enabled;
+    bool enabled, explicit_depth;
     struct expert_prefetch_policy policy;
+    enum expert_prefetch_basis basis;
+    size_t effective_bytes;
+    unsigned depth;
     struct {
-        uint64_t mode[EXPERT_PREFETCH_MODES], pressure, useful, waste;
+        uint64_t mode[EXPERT_PREFETCH_MODES], pressure, useful, waste, tuned, unmeasured;
     } metrics;
 } adaptive_experts;
 
-static unsigned expert_prefetch_limit(void)
+static const struct expert_prefetch_tuning expert_tuning = {
+#ifdef TUNE_EXPERT_BUDGET
+    TUNE_EXPERT_BUDGET, TUNE_EXPERT_BUDGET_LIMIT, TUNE_EXPERT_SLOTS, TUNE_EXPERT_PREFETCH
+#else
+    0
+#endif
+};
+
+static size_t expert_effective_bytes(void)
+{
+    return tier.prefix_bytes + (size_t)tier.active * MODEL_EXPERT_SLOT_BYTES;
+}
+
+static unsigned expert_prefetch_limit(unsigned spare_slots)
 {
     if (!adaptive_experts.enabled) return tier.prefetch;
+    const size_t bytes = expert_effective_bytes();
+    const enum expert_prefetch_basis basis = expert_prefetch_basis(&expert_tuning, bytes, tier.active, adaptive_experts.explicit_depth);
+    if (basis != adaptive_experts.basis) {
+        expert_prefetch_rebase(&adaptive_experts.policy, basis);
+        adaptive_experts.basis = basis;
+    }
+    unsigned depth = tier.prefetch;
+    if (basis == EXPERT_PREFETCH_TUNED) depth = expert_tuning.depth, ++adaptive_experts.metrics.tuned;
+    if (basis == EXPERT_PREFETCH_UNMEASURED) {
+        depth = spare_slots < MOE_K ? spare_slots : MOE_K;
+        ++adaptive_experts.metrics.unmeasured;
+    }
     const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
     const bool warning = (level & DISPATCH_MEMORYPRESSURE_WARN) != 0;
     const bool critical = (level & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
     if (warning || critical || adaptive_experts.policy.pressure_hold) ++adaptive_experts.metrics.pressure;
     const enum expert_prefetch_mode mode = expert_prefetch_choose(&adaptive_experts.policy, warning, critical);
     ++adaptive_experts.metrics.mode[mode];
-    return expert_prefetch_cap(mode, tier.prefetch);
+    adaptive_experts.effective_bytes = bytes;
+    adaptive_experts.depth = expert_prefetch_cap(mode, depth);
+    return adaptive_experts.depth;
 }
 
 static void expert_prefetch_outcome(unsigned slot, bool useful)
@@ -2659,12 +2689,11 @@ static void open_experts(const struct compiled_model *model)
     tier.budget = budget;
     tier.skip = SETTING("SKIP") ? strtof(SETTING("SKIP"), NULL) : 0;
     unsigned prefetch = MOE_K, slots_default = 0;
-#ifdef TUNE_EXPERT_BUDGET
     // The sweep used this cap with all experts eligible. An approximate skip policy depends on residency.
-    if (!tier.skip && budget >= TUNE_EXPERT_BUDGET && budget < TUNE_EXPERT_BUDGET_LIMIT && budget < MODEL_EXPERT_FILE_BYTES)
-        prefetch = TUNE_EXPERT_PREFETCH, slots_default = TUNE_EXPERT_SLOTS;
-#endif
+    if (!tier.skip && expert_prefetch_tuned_budget(&expert_tuning, budget) && budget < MODEL_EXPERT_FILE_BYTES)
+        prefetch = expert_tuning.depth, slots_default = expert_tuning.slots;
     tier.prefetch = setting("PREFETCH", prefetch, MOE_K);
+    adaptive_experts.explicit_depth = SETTING("PREFETCH") != NULL;
     tier.decay = SETTING("DECAY") ? strtod(SETTING("DECAY"), NULL) : 0.95, tier.gain = 1;
     check(tier.decay >= 0 && tier.decay <= 1, "MODEL_DECAY: 0 (LRU) or a fraction up to 1");
 #ifdef MODEL_EXPERT_LOW_WIDTHS
@@ -2867,7 +2896,7 @@ static void expert_fit(void)
 // (NULL: in the prefix): the longest head of the list whose experts outside the prefix fit the slots at once, with its
 // misses' reads started. The unheld slots are the only ones a speculative read could use. Wait with expert_wait before
 // using an expert.
-struct expert_batch { unsigned count; bool has_unheld_slot; };
+struct expert_batch { unsigned count, spare_slots; };
 static void reserve_expert_forecasts(void);
 
 static struct expert_batch issue_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
@@ -2928,7 +2957,7 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
         const uint64_t blocked = atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) - waited;
         atomic_fetch_add_explicit(&detail_ticks[DETAIL_EXPERT_ISSUE], mach_absolute_time() - mark - blocked, memory_order_relaxed);
     }
-    return (struct expert_batch){taken, held < tier.active};
+    return (struct expert_batch){taken, tier.active - held};
 }
 
 static unsigned load_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
@@ -4657,11 +4686,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     if (adaptive_experts.enabled) {
         const typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
         printf(",\"adaptive_expert_prefetch\":{\"normal\":%llu,\"reduced\":%llu,\"off\":%llu,"
-               "\"pressure_or_recovery\":%llu,\"ready_used\":%llu,\"unused_evictions\":%llu}",
+               "\"pressure_or_recovery\":%llu,\"ready_used\":%llu,\"unused_evictions\":%llu,"
+               "\"tuned\":%llu,\"unmeasured\":%llu,\"explicit_depth\":%s,\"last_depth\":%u,\"last_effective_bytes\":%zu}",
                (unsigned long long)m->mode[EXPERT_PREFETCH_FULL], (unsigned long long)m->mode[EXPERT_PREFETCH_REDUCED],
                (unsigned long long)m->mode[EXPERT_PREFETCH_OFF], (unsigned long long)m->pressure,
-               (unsigned long long)m->useful, (unsigned long long)m->waste);
+               (unsigned long long)m->useful, (unsigned long long)m->waste, (unsigned long long)m->tuned,
+               (unsigned long long)m->unmeasured, adaptive_experts.explicit_depth ? "true" : "false",
+               adaptive_experts.depth, adaptive_experts.effective_bytes);
         memset(&adaptive_experts.metrics, 0, sizeof(adaptive_experts.metrics));
+        adaptive_experts.depth = 0;
+        adaptive_experts.effective_bytes = 0;
     }
     memset(&expert_stats, 0, sizeof(expert_stats));
 #endif
@@ -4712,7 +4746,8 @@ int main(int argc, char **argv)
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
-             "For exact MoE decode, adapt expert read-ahead within MODEL_PREFETCH according to pressure and completed reads.\n"
+             "For exact MoE decode, adapt expert read-ahead to the available expert bytes, pressure and completed reads.\n"
+             "An explicit MODEL_PREFETCH sets the adaptive depth ceiling.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_GENERATED_Q4=0 uses the generic Q4 kernel. Default 1 uses generated kernels where available.\n"
              "MODEL_ATTN_TOP_PAGES=N: experimental FP16 dense selection on MODEL_ATTN_PAGE_LAYER (1-based, default last).\n"
@@ -4858,7 +4893,7 @@ int main(int argc, char **argv)
     open_experts(&model);
     if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
         if (tier.skip != 0) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
-        else adaptive_experts.enabled = tier.count && tier.prefetch;
+        else adaptive_experts.enabled = tier.count && (!adaptive_experts.explicit_depth || tier.prefetch);
     }
     open_expert_forecasts();
 #endif
