@@ -15,6 +15,7 @@ static struct {
     struct dspark_context_kv *past;
     bool *keep;
     bool reported_missing, trial;
+    double context_ms;
     size_t weight_bytes, fold_bytes, meta_bytes, kv_bytes, feature_bytes, keep_bytes;
     size_t kv_width;
     unsigned capacity, committed, next_tap, pending;
@@ -86,6 +87,7 @@ static void mtp_request_begin(const char *directory, unsigned format, unsigned c
 {
     check(format == KV_FP16, "MODEL_MTP_DIR: DSpark target verification requires MODEL_KV=0");
     mtp_open(directory);
+    mtp.context_ms = 0;
     const struct dspark_checkpoint *d = &mtp.draft;
     check(capacity && !mtp.capacity, "DSpark: invalid or already active draft request");
     if (capacity > d->context) capacity = d->context;
@@ -134,6 +136,7 @@ static void mtp_capture_visit(unsigned visit, const row_t *rows, unsigned T)
 
 static void mtp_commit(unsigned position, unsigned count)
 {
+    const double started = milliseconds();
     const struct dspark_checkpoint *d = &mtp.draft;
     const size_t stride = (size_t)d->taps * MODEL_WIDTH, K = mtp.kv_width;
     check(position == mtp.committed && position < mtp.capacity && count && count <= mtp.pending && count <= mtp.capacity - position,
@@ -158,6 +161,7 @@ static void mtp_commit(unsigned position, unsigned count)
     memcpy(mtp.last, mtp.features + (size_t)(count - 1) * stride, stride * sizeof(*mtp.last));
     mtp.committed += count;
     mtp.pending = 0;
+    mtp.context_ms += milliseconds() - started;
 }
 
 static void mtp_capture_finish(unsigned position, unsigned T)

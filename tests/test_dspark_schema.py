@@ -130,6 +130,8 @@ def check_native(builder, root, config, header, payload):
         for tokens, metrics in repeated:
             assert tokens == baseline and metrics["reused_tokens"] == 0, (tokens, baseline, metrics)
             assert 0 < metrics["accepted_drafts"] < metrics["mtp_proposed"], metrics
+            assert 0 < metrics["mtp_verify_ms"] <= metrics["decode_ms"], metrics
+            assert 0 < metrics["mtp_context_ms"] <= metrics["prefill_ms"] + metrics["decode_ms"], metrics
         for short in (1, 2):
             [(tokens, metrics)], _ = native_requests(native, ["generate", str(short)], request, fixed, "3")
             assert tokens == baseline[:short] and metrics.get("mtp_proposed", 0) == short - 1, (tokens, metrics)

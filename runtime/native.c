@@ -4415,7 +4415,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     unsigned steps = 0, drafted = 0;
 #if MODEL_DSPARK
     unsigned mtp_proposed = 0;
-    double mtp_proposal_ms = 0;
+    double mtp_proposal_ms = 0, mtp_verify_ms = 0;
     if (using_mtp) mtp_request_begin(mtp_dir, model->format, count + limit);
     const size_t mtp_weight_bytes = using_mtp ? mtp.weight_bytes : 0;
 #endif
@@ -4530,7 +4530,11 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
             if (using_mtp) mtp.trial = true;
 #endif
             block_step(model, ids + at, k + 1, at, rows, true);  // rejected positions are rewritten later
-            learn_pass(k + 1, milliseconds() - pass_start);
+            const double verify_ms = milliseconds() - pass_start;
+            learn_pass(k + 1, verify_ms);
+#if MODEL_DSPARK
+            if (using_mtp) mtp_verify_ms += verify_ms;
+#endif
             unsigned j = 0;
             for (; j < k && !done; ++j) {
                 next = check_draft(rows + (size_t)j * MODEL_READOUT, sampler, draft[j]);
@@ -4598,8 +4602,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     }
 #endif
 #if MODEL_DSPARK
-    if (using_mtp) printf(",\"mtp_proposed\":%u,\"mtp_proposal_ms\":%.6f,\"mtp_weight_bytes\":%zu",
-                          mtp_proposed, mtp_proposal_ms, mtp_weight_bytes);
+    if (using_mtp) printf(",\"mtp_proposed\":%u,\"mtp_proposal_ms\":%.6f,\"mtp_verify_ms\":%.6f,"
+                          "\"mtp_context_ms\":%.6f,\"mtp_weight_bytes\":%zu",
+                          mtp_proposed, mtp_proposal_ms, mtp_verify_ms, mtp.context_ms, mtp_weight_bytes);
 #endif
 #if MODEL_GPU_HYBRID
     const struct gpu_hybrid_metrics metal = gpu_hybrid_take_metrics();
