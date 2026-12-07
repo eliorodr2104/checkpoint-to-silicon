@@ -8,9 +8,12 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from expert_cost import fit, predict, request, study
+from expert_cost import features, fit, measure, predict, request, study
 from routing_locality import Trace
-from simulate_tiers import MixedSchedule, replay_mixed
+from simulate_tiers import EXPERT_PAGE, MixedSchedule, PrunedRouteError, replay_mixed, width_spec
+
+
+MIXED_34 = 256 | (4 << 5) | 3
 
 
 def check_fit():
@@ -32,24 +35,42 @@ def check_fit():
     else:
         raise AssertionError("collinear read costs should be rejected")
 
+    measured = [{"compute": {b: 2}, "io": (0, 0, 0), "wall": wall, "read": 0}
+                for b, wall in ((2, 4), (4, 8), (MIXED_34, 7))]
+    mixed_wall, mixed_read = predict(fit(measured), {"compute": {4: 1, MIXED_34: 1}, "io": (0, 0, 0)})
+    assert math.isclose(mixed_wall, 7.5) and mixed_read == 0
+
 
 def put(path, content):
     path.write_text(json.dumps(content))
 
 
-def layout(root, name, widths, repeats=1):
+def layout(root, name, widths, repeats=1, top_k=2, footer=None):
     directory = root / name
     directory.mkdir()
-    dims = {"LAYERS": 1, "EXPERTS": 3, "EXPERTS_PER_TOKEN": 2, "WIDTH": 64, "HIDDEN": 64,
-            "EXPERT_SLOT_BYTES": 16384, "EXPERT_FILE_BYTES": 3 * 16384, "EXPERT_COLLECTIONS": 1}
+    pairs, extent_end = [], 0
+    for b in widths:
+        pairs.append(f"{{{extent_end if b else 0}, {b}}}")
+        if b:
+            extent_end += EXPERT_PAGE
+    file_bytes = extent_end + (EXPERT_PAGE if footer == "trailing" else 0)
+    dims = {"LAYERS": 1, "EXPERTS": 3, "EXPERTS_PER_TOKEN": top_k, "WIDTH": 64, "HIDDEN": 64,
+            "EXPERT_SLOT_BYTES": EXPERT_PAGE * (2 if 1 in widths else 1), "EXPERT_FILE_BYTES": file_bytes,
+            "EXPERT_COLLECTIONS": 1}
+    if any(b < 2 for b in widths):
+        dims["EXPERT_LOW_WIDTHS"] = 1
+    if any(b & 256 for b in widths):
+        dims["EXPERT_PROJECTION_V1"] = 1
+    if footer is not None:
+        dims["EXPERT_LAYOUT_OFFSET"] = extent_end if footer == "trailing" else footer
     schedule = directory / "schedule.h"
     schedule.write_text("".join(f"#define MODEL_{k} {v}\n" for k, v in dims.items()) +
                         "#define OPERAND_BYTES 128\n"
                         "static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {{" +
-                        ", ".join(f"{{{i * 16384}, {b}}}" for i, b in enumerate(widths)) + "}};\n")
+                        ", ".join(pairs) + "}};\n")
     (directory / "forward.h").write_text("static const struct run_entry model_run[MODEL_RUN] = {\n" +
                                          "    {0, 0, 0, 0, 0, 0, 0, NULL, 0},\n" * repeats + "};\n")
-    for name, length in (("weights.bin", 128), ("weights.bin.experts", 3 * 16384)):
+    for name, length in (("weights.bin", 128), ("weights.bin.experts", file_bytes)):
         with (directory / name).open("wb") as file:
             file.truncate(length)
     return schedule
@@ -73,6 +94,44 @@ def check_replay(root):
     assert sum(result["uses"].values()) == 12
 
 
+def check_pruned_projected(root):
+    path = layout(root, "pruned-projected", [0, 3, MIXED_34], top_k=1, footer="trailing")
+    schedule = MixedSchedule(path)
+    assert schedule.table == [(0, 0, 0), (0, 3, EXPERT_PAGE), (EXPERT_PAGE, MIXED_34, EXPERT_PAGE)]
+    assert schedule.file_bytes == 3 * EXPERT_PAGE and schedule.data_bytes == 2 * EXPERT_PAGE
+    assert schedule.placement(5 * EXPERT_PAGE) == (2, 3 * EXPERT_PAGE)
+    route_report = dict(route("train"), experts_per_token=1)
+    data = bytes([1, 2, 2, 1, 1, 0, 2, 1])
+    trace = Trace(route_report, data)
+    sample = {"language": "en", "row": 0}
+    result = features(trace, schedule, sample, 1, 1, 0)
+    assert result["compute"] == {3: 1 / 3, MIXED_34: 2 / 3}
+    assert result["formats"][MIXED_34]["read_bytes_per_token"] == EXPERT_PAGE / 3
+    try:
+        replay_mixed(trace, schedule, "it", 0, 1, 1, 0)
+    except PrunedRouteError as exc:
+        assert "it row 0 routes to P0 expert 0.0" in str(exc)
+    else:
+        raise AssertionError("a trace selecting P0 passed")
+    padded = MixedSchedule(layout(root, "padding-record", [0, 3, MIXED_34], top_k=1, footer=7000))
+    assert padded.data_bytes == padded.file_bytes == 2 * EXPERT_PAGE
+    assert padded.table == schedule.table
+    try:
+        MixedSchedule(layout(root, "record-overexpert", [0, 3, MIXED_34], top_k=1, footer=128))
+    except ValueError as exc:
+        assert "outside extent padding" in str(exc)
+    else:
+        raise AssertionError("an identity record over live expert codes passed")
+
+    record = {"prompt_tokens": 1, "decode_steps": 3, "reused_tokens": 0, "accepted_drafts": 0, "decode_ms": 3,
+              "expert_budget_bytes": 5 * EXPERT_PAGE, "expert_prefix_bytes": 3 * EXPERT_PAGE,
+              "memory_budget_bytes": 1 << 20, "weights_bytes": 128, "expert_slots": 2, "expert_slots_active": 2,
+              "decode_experts": {"read_bytes": 0, "rounds": 0, "prefetches": 0, "skipped": 0,
+                                 "read_ms": 0, "hits": 3, "slot_hits": 0, "misses": 0}}
+    measured = measure("METRICS " + json.dumps(record), trace, schedule, {"benchmark": "fixture", "plan": "example", **sample}, 1, True)
+    assert measured["io"] == [0, 0, 0] and measured["compute"] == result["compute"]
+
+
 def quality(root, name, widths):
     teacher = {lang: {"nll_reference": 3, "nll": 3 + math.log1p(.02), "tokens": 6 * 511} for lang in ("en", "it")}
     scores = {lang: {"nll_reference": 3, "nll": 3 + math.log1p(.02), "delta_perplexity_pct": 2, "tokens": 18 * 511}
@@ -84,8 +143,12 @@ def quality(root, name, widths):
               "search_cohort": {"version": 1, "ids_sha256": "a" * 64, "readout_mask_sha256": "b" * 64},
               "target": {"name": "fixture", "cpu": "test", "source": "probe", "p_cores": 1, "e_cores": 0,
                          "gpu_cores": 0, "memory": 1024},
-              "vocabulary": {"tokens": 32, "readout_rows": 32}, "weights_bytes": 3 * 16384 + 128, "experts": [widths],
+              "vocabulary": {"tokens": 32, "readout_rows": 32},
+              "weights_bytes": (root / name / "weights.bin.experts").stat().st_size + 128,
+              "experts": [[width_spec(b) for b in widths]],
               "bits": {"head": 4}, "passed_quality_gate": name != "q2"}
+    if any(b & 256 for b in widths):
+        config["expert_projection_version"] = 1
     put(root / f"{name}.json", config)
 
 
@@ -104,6 +167,10 @@ def check_choice(root):
     plans = []
     for b in (2, 3, 4):
         name, widths = f"q{b}", [b] * 3
+        layout(root, name, widths)
+        quality(root, name, widths)
+        plans.append({"id": name, "schedule": f"{name}/schedule.h", "report": f"{name}.json"})
+    for name, widths in (("pruned", [0, 4, 4]), ("projected", [MIXED_34, 4, 4])):
         layout(root, name, widths)
         quality(root, name, widths)
         plans.append({"id": name, "schedule": f"{name}/schedule.h", "report": f"{name}.json"})
@@ -132,6 +199,8 @@ def check_choice(root):
     report = study(manifest)
     assert report["selected"] == "q2" and report["errors"]["validation_max_relative"] < 1e-10
     assert "missing calibration" in report["candidates"][1]["excluded"]
+    assert "routes to P0 expert" in report["candidates"][3]["excluded"]
+    assert "missing calibration for compute format" in report["candidates"][4]["excluded"]
     qualified = study(manifest, include_frontier=True)
     shortlist = qualified["search_frontier"]
     assert shortlist["status"] == "qualified" and shortlist["independent_full_gate_required"]
@@ -140,6 +209,18 @@ def check_choice(root):
     assert shortlist["trace_input_rows"] == "declared-by-study"
 
     original_config = json.loads(manifest.read_text())
+    with_pruned_log = json.loads(manifest.read_text())
+    record = json.loads((root / "validate-4.log").read_text()[8:])
+    record.update(expert_prefix_bytes=EXPERT_PAGE, expert_slots=2, expert_slots_active=2)
+    (root / "pruned-row.log").write_text("METRICS " + json.dumps(record) + "\n")
+    with_pruned_log["validate"].append({"plan": "pruned", "language": "en", "row": 0, "benchmark": "pruned-row.log"})
+    put(manifest, with_pruned_log)
+    with_rejection = study(manifest, include_frontier=True)
+    assert with_rejection["selected"] == qualified["selected"]
+    rejected, = with_rejection["rejected_benchmark_rows"]
+    assert rejected["benchmark"] == "pruned-row.log" and "P0 expert" in rejected["reason"]
+    put(manifest, original_config)
+
     with_rows = json.loads(manifest.read_text())
     for i, split in enumerate(("train", "valid")):
         rows = f"4 {i} 2 3 4\n4 {i} 7 8 9\n".encode()
@@ -243,5 +324,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".expert-cost-") as temp:
         root = Path(temp)
         check_replay(root)
+        check_pruned_projected(root)
         check_choice(root)
     print("expert cost: mixed replay, separate held-out fit and constrained format selection")

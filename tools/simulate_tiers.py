@@ -39,15 +39,41 @@ def read_schedule(path):
     return layers, experts, slot, offsets
 
 
+EXPERT_PAGE = 16384
+EXPERT_PROJECTION_V1 = 256
+
+
+def width_spec(bits):
+    if not bits & EXPERT_PROJECTION_V1:
+        return bits
+    gate, down = bits & 31, (bits >> 5) & 7
+    if gate not in (2, 3, 4) or down not in (2, 3, 4) or gate == down or bits != EXPERT_PROJECTION_V1 | (down << 5) | gate:
+        raise ValueError(f"invalid projection v1 expert descriptor {bits}")
+    return {"gate": gate, "up": gate, "down": down}
+
+
+def stored_expert_bytes(spec, width, hidden):
+    if spec == 1:  # T1 packs each four-row tile's units and 56 bytes per quantization group
+        return 2 * (hidden // 4) * (8 + width // 64 * 56) + (width // 4) * (8 + hidden // 64 * 56)
+    gate, down = (spec["gate"], spec["down"]) if isinstance(spec, dict) else (spec, spec)
+    return 2 * hidden * (2 + width // 64 * (2 + 8 * gate)) + width * (2 + hidden // 64 * (2 + 8 * down))
+
+
+class PrunedRouteError(ValueError):
+    """The supplied route chooses an expert that is absent from this payload."""
+
+
 class MixedSchedule:
     """The extent table and execution order of a retained single-collection MoE build."""
 
     def __init__(self, path: Path):
         text = path.read_text()
 
-        def define(name):
-            found = re.search(rf"(?m)^#define {name} (\d+)$", text)
+        def define(name, default=None):
+            found = re.search(rf"(?m)^#define {name} (\d+)(?:[uUlL]+)?$", text)
             if not found:
+                if default is not None:
+                    return default
                 raise ValueError(f"{path}: missing {name}")
             return int(found[1])
 
@@ -58,18 +84,42 @@ class MixedSchedule:
         self.slot, self.file_bytes = define("MODEL_EXPERT_SLOT_BYTES"), define("MODEL_EXPERT_FILE_BYTES")
         self.weight_bytes = self.file_bytes + define("OPERAND_BYTES")
         self.shape = (define("MODEL_WIDTH"), define("MODEL_HIDDEN"))
+        self.projection = define("MODEL_EXPERT_PROJECTION_V1", 0)
         pairs = [(int(offset), int(bits)) for offset, bits in re.findall(r"\{(\d+),\s*(\d+)\}", table)]
-        if define("MODEL_EXPERT_COLLECTIONS") != 1 or len(pairs) != layers * self.experts or not self.slot:
+        if (define("MODEL_EXPERT_COLLECTIONS") != 1 or len(pairs) != layers * self.experts
+                or not 0 < self.top_k <= self.experts or not layers or not self.slot
+                or any(not axis or axis % 64 for axis in self.shape) or self.projection not in (0, 1)):
             raise ValueError(f"{path}: unsupported expert table")
-        if any(bits not in (1, 2, 3, 4) for _, bits in pairs):
-            raise ValueError(f"{path}: replay requires unpruned T1 or affine 2–4 bit experts")
-        ordered = sorted(offset for offset, _ in pairs) + [self.file_bytes]
+        specs = [width_spec(bits) for _, bits in pairs]
+        if any(spec not in (0, 1, 2, 3, 4) and (not isinstance(spec, dict) or not self.projection) for spec in specs):
+            raise ValueError(f"{path}: replay requires P0, T1, affine 2–4 bit or projection v1 experts")
+        self.low = bool(define("MODEL_EXPERT_LOW_WIDTHS", 0))
+        if self.low != any(bits < 2 for _, bits in pairs):
+            raise ValueError(f"{path}: P0/T1 expert table disagrees with MODEL_EXPERT_LOW_WIDTHS")
+        identity = define("MODEL_EXPERT_LAYOUT_OFFSET", -1)
+        if identity >= 0 and (not self.projection or identity + 40 > self.file_bytes):
+            raise ValueError(f"{path}: invalid expert layout record")
+        trailing_record = identity >= 0 and identity == self.file_bytes - EXPERT_PAGE
+        self.data_bytes = self.file_bytes - EXPERT_PAGE if trailing_record else self.file_bytes
+        stored = {offset: stored_expert_bytes(spec, *self.shape) for (offset, bits), spec in zip(pairs, specs) if bits}
+        ordered = sorted(offset for offset, bits in pairs if bits) + [self.data_bytes]
         extents = {lo: hi - lo for lo, hi in zip(ordered, ordered[1:])}
-        if ordered[0] != 0 or any(lo % 16_384 or not 0 < extent <= self.slot for lo, extent in extents.items()):
+        if (len(extents) != len(ordered) - 1 or not extents or ordered[0] != 0
+                or any(lo % EXPERT_PAGE or not 0 < extent <= self.slot
+                       or extent != (stored[lo] + EXPERT_PAGE - 1) // EXPERT_PAGE * EXPERT_PAGE
+                       for lo, extent in extents.items())
+                or any(offset % EXPERT_PAGE or offset > self.data_bytes for offset, bits in pairs if not bits)):
             raise ValueError(f"{path}: invalid expert extents")
-        self.table = [(offset, bits, extents[offset]) for offset, bits in pairs]
-        self.widths = [[bits for _, bits in pairs[i:i + self.experts]] for i in range(0, len(pairs), self.experts)]
-        self.ternary = any(bits == 1 for _, bits in pairs)
+        if identity >= 0 and self.data_bytes == self.file_bytes and not any(
+                offset + stored[offset] <= identity and identity + 40 <= offset + extent
+                for offset, extent in extents.items()):
+            raise ValueError(f"{path}: expert layout record is outside extent padding")
+        self.table = [(offset, bits, extents[offset] if bits else 0) for offset, bits in pairs]
+        self.widths = [specs[i:i + self.experts] for i in range(0, len(specs), self.experts)]
+        if any(sum(bits != 0 for bits in layer) < self.top_k for layer in self.widths):
+            raise ValueError(f"{path}: a layer has fewer active experts than top-k")
+        self.tuned_slots = (define("TUNE_EXPERT_BUDGET", 0), define("TUNE_EXPERT_BUDGET_LIMIT", 0),
+                            define("TUNE_EXPERT_SLOTS", 0))
         forward = path.with_name("forward.h").read_text()
         if "model_run[MODEL_RUN]" in forward:
             run = forward.split("model_run[MODEL_RUN]", 1)[1].split("};", 1)[0]
@@ -80,12 +130,14 @@ class MixedSchedule:
             self.visits = list(range(layers))
 
     def placement(self, budget):
-        if not self.ternary and self.file_bytes <= budget:
+        if not self.low and self.file_bytes <= budget:
             return 0, self.file_bytes
         if budget < self.top_k * self.slot:
             raise ValueError("expert budget cannot hold one token's slots")
-        slots = min(len(self.table), max(self.top_k, budget // (2 * self.slot)))
-        prefix = (budget - slots * self.slot) // 16_384 * 16_384
+        lo, hi, tuned = self.tuned_slots
+        chosen = tuned if tuned and lo <= budget < min(hi, self.file_bytes) else budget // (2 * self.slot)
+        slots = min(len(self.table), max(self.top_k, chosen), budget // self.slot)
+        prefix = (budget - slots * self.slot) // EXPERT_PAGE * EXPERT_PAGE
         return slots, min(self.file_bytes, prefix)
 
 
@@ -96,8 +148,9 @@ def replay_mixed(trace, layout, language, row, prompt, slots, prefix):
         raise ValueError("route trace and schedule have different expert applications")
     if not 0 <= row < len(trace.groups[language]) or not 0 < prompt < trace.T:
         raise ValueError("bench row or prompt outside the trace")
-    if slots < 0 or slots > len(layout.table) or prefix < 0 or (not slots and layout.ternary):
+    if slots < 0 or slots > len(layout.table) or not 0 <= prefix <= layout.file_bytes or (not slots and layout.low):
         raise ValueError("unsupported slot or prefix configuration")
+    request = f"{language} row {row}"
     row = trace.groups[language][row]
     stamp = 0
     owners, used = [None] * slots, [0] * slots
@@ -114,6 +167,8 @@ def replay_mixed(trace, layout, language, row, prompt, slots, prefix):
             for expert in choices:
                 key = layer * layout.experts + expert
                 offset, bits, extent = layout.table[key]
+                if not bits:
+                    raise PrunedRouteError(f"{request} routes to P0 expert {layer}.{expert}; an active routing trace is required")
                 if bits >= 2 and offset + extent <= prefix:
                     length += 1
                     continue

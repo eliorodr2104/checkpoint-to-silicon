@@ -8,10 +8,12 @@ Paths are relative to the study. See tests/test_expert_cost.py for a complete
 manifest. Inputs are compile reports with matching search cohort fingerprints,
 schedule.h beside forward.h, train/valid c2si route --trace pairs, and stdout from native bench on the corresponding
 trace rows. Use the same host, NEON, thread count and prompt length throughout,
-fresh requests, MODEL_PREFETCH=0, MODEL_DECAY=0 and MODEL_SKIP=0. Bench must use
+fresh requests, one-token decode, default slot placement within MODEL_MEMORY,
+and MODEL_PREFETCH=0, MODEL_DECAY=0 and MODEL_SKIP=0. Bench must use
 the exact token IDs from that trace row. The fit allows FP teacher routes to
 approximate routes in the quantized binary. Held-out counter errors quantify
-this approximation. It does not model prefetch, pressure or P0.
+this approximation. Rows that choose a pruned expert require an active routing
+trace. Mixed gate/up and down widths need their own calibrated compute class.
 With --frontier, selection.max_peak_rss_bytes optionally bounds observed RSS
 on all held-out trace rows at the requested expert budget.
 """
@@ -25,7 +27,7 @@ import statistics
 from bench_ablation import file_identity
 from pareto import digest, frontier, json_object, load_report, number
 from routing_locality import Trace
-from simulate_tiers import MixedSchedule, replay_mixed
+from simulate_tiers import MixedSchedule, PrunedRouteError, replay_mixed, width_spec
 
 
 IO = ("read_mb", "read_rounds", "ternary_misses")
@@ -96,8 +98,11 @@ def fit(rows):
             rates = regression(compute, [y - exposed * r for y, r in zip(wall, read)]) + [exposed]
     else:
         rates = regression(compute, wall) + [0.]
+    anchor_format = width_spec(anchor)
     return {"read_ms_per_unit": fit_io(rows), "resident_ms_per_token_at_anchor": rates[0],
-            "anchor_width": anchor, "ms_per_routed_expert_delta": {anchor: 0., **dict(zip(widths, rates[1:-1]))},
+            "anchor_width": anchor_format if isinstance(anchor_format, int) else None,
+            "anchor_format": anchor_format, "compute_formats": {bits: width_spec(bits) for bits in seen},
+            "ms_per_routed_expert_delta": {anchor: 0., **dict(zip(widths, rates[1:-1]))},
             "read_wall_fraction": rates[-1],
             "max_io_per_token": {name: max(row["io"][i] for row in rows) for i, name in enumerate(IO)}}
 
@@ -107,10 +112,11 @@ def predict(model, row):
     compute_rates = model["ms_per_routed_expert_delta"]
     if any(value and key not in read_rates for key, value in zip(IO, row["io"])):
         raise ValueError("missing calibration for an I/O or T1 event")
-    if any(value and bits not in compute_rates for bits, value in row["compute"].items()):
-        raise ValueError("missing calibration for a compute format")
+    for bits, value in row["compute"].items():
+        if value and bits not in compute_rates:
+            raise ValueError(f"missing calibration for compute format {width_spec(bits)}")
     read = dot(row["io"], [read_rates.get(key, 0.) for key in IO])
-    resident = model["resident_ms_per_token_at_anchor"] + sum(compute_rates[b] * n for b, n in row["compute"].items())
+    resident = model["resident_ms_per_token_at_anchor"] + sum(compute_rates[b] * n for b, n in row["compute"].items() if n)
     wall = resident + read * model["read_wall_fraction"]
     if not math.isfinite(wall) or resident <= 0 or wall <= 0:
         raise ValueError("invalid cost outside the calibration range")
@@ -143,7 +149,9 @@ def measure(data, trace, layout, sample, prompt, qualify=False):
     stats = m["decode_experts"]
     expert_budget = number(m["expert_budget_bytes"], "native expert budget", 1, integer=True)
     slots, prefix = layout.placement(expert_budget)
-    if m["expert_prefix_bytes"] != prefix or (slots and (m["expert_slots_active"], m["expert_slots"]) != (slots, slots)):
+    possible_slots = (slots,) if slots else (0, layout.top_k)  # fully resident runs may reserve dormant slots
+    if (m["expert_prefix_bytes"] != prefix or m["expert_slots_active"] != slots
+            or m["expert_slots"] not in possible_slots):
         raise ValueError("benchmark slot placement differs from the supported LRU configuration")
     if stats["prefetches"] or stats["skipped"]:
         raise ValueError("benchmark used prefetch or MODEL_SKIP")
@@ -251,7 +259,8 @@ def study(path, *, include_frontier=False):
             raise ValueError("plans have different checkpoints, quality cohorts, expert shapes or core widths")
         cohort, shape = key, layout.shape
         core_widths = report["bits"]
-        if p["id"] in plans or record["weight_bytes"] != layout.weight_bytes or report["experts"] != layout.widths:
+        if (p["id"] in plans or record["weight_bytes"] != layout.weight_bytes or report["experts"] != layout.widths
+                or report.get("expert_projection_version", 0) != layout.projection):
             raise ValueError("duplicate plan or schedule does not match the compile report")
         if include_frontier:
             canonical = report_path.resolve()
@@ -276,9 +285,19 @@ def study(path, *, include_frontier=False):
     if include_frontier and tuple(map(len, used)) != (len(fit_samples), len(validation)):
         raise ValueError("a qualified fit or validation may use each benchmark file only once")
 
+    rejected = []
+
     def rows(split, points):
-        return [measure((root / p["benchmark"]).read_text(), traces[split], plans[p["plan"]][0], p, prompt, include_frontier)
-                for p in points]
+        samples = []
+        for p in points:
+            try:
+                samples.append(measure((root / p["benchmark"]).read_text(), traces[split], plans[p["plan"]][0],
+                                       p, prompt, include_frontier))
+            except PrunedRouteError as error:
+                rejected.append({"split": split, "plan": p["plan"], "benchmark": p["benchmark"], "reason": str(error)})
+        if not samples:
+            raise ValueError(f"no compatible benchmark rows remain for {split}: {rejected[-1]['reason']}")
+        return samples
 
     fit_rows, validation_rows = rows("train", fit_samples), rows("valid", validation)
     model = fit(fit_rows)
@@ -338,9 +357,10 @@ def study(path, *, include_frontier=False):
             item.update(predicted_ms_per_token=mean(p[0] for p in predicted), predicted_read_ms_per_token=mean(p[1] for p in predicted),
                         prefix_bytes=prefix, slots=slots)
             item["formats"] = {
-                bits: {key: sum(row["formats"].get(bits, {}).get(key, 0.) for row in samples) / len(samples)
-                       for key in ("uses_per_token", "prefix_hits_per_token", "slot_hits_per_token", "misses_per_token",
-                                   "read_bytes_per_token")}
+                bits: {"widths": width_spec(bits), **{
+                    key: sum(row["formats"].get(bits, {}).get(key, 0.) for row in samples) / len(samples)
+                    for key in ("uses_per_token", "prefix_hits_per_token", "slot_hits_per_token", "misses_per_token",
+                                "read_bytes_per_token")}}
                 for bits in sorted({b for row in samples for b in row["formats"]})
             }
         except ValueError as exc:
@@ -363,7 +383,7 @@ def study(path, *, include_frontier=False):
             chosen, reason = best, "lowest predicted cost within weight and quality caps"
     result = {"workload": workload, "shape": {"width": shape[0], "hidden": shape[1]}, "expert_budget_bytes": budget,
               "fit": model, "errors": {"fit": fit_error, "validation": valid_error, "validation_max_relative": worst_relative},
-              "candidates": candidates}
+              "candidates": candidates, "rejected_benchmark_rows": rejected}
     if include_frontier:
         blocker, width_reports = None, []
         if base is None:
