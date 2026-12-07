@@ -4,6 +4,7 @@
 #include "link.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 
 #include "../common/json.h"
 #include "../common/util.h"
+#include "../lower/quant_emit.h"
 
 // The linker reads runtime sources from RUNTIME_DIR, set by the Makefile. Keep that source tree available
 // when invoking the compiler.
@@ -26,6 +28,66 @@ static void write_file(const char *path, const char *text, size_t size)
 {
     FILE *file = fopen(path, "wb");
     check(file && fwrite(text, 1, size, file) == size && fclose(file) == 0, "cannot write %s", path);
+}
+
+static bool schedule_dimension(const char *text, const char *name, size_t *dimension)
+{
+    char define[64];
+    const size_t length = (size_t)snprintf(define, sizeof(define), "#define %s ", name);
+    bool found = false;
+    for (const char *line = text; line;) {
+        if (!strncmp(line, define, length)) {
+            const char *value = line + length;
+            if (found || *value < '0' || *value > '9') return false;
+            char *end;
+            errno = 0;
+            const unsigned long n = strtoul(value, &end, 10);
+            while (*end == ' ' || *end == '\t' || *end == '\r') ++end;
+            if (errno || !n || n > UINT_MAX || (*end && *end != '\n')) return false;
+            *dimension = (size_t)n;
+            found = true;
+        }
+        line = strchr(line, '\n');
+        if (line) ++line;
+    }
+    return found;
+}
+
+static void copy_forward(const char *schedule_copy, const char *schedule, const char *path, const char *driver, size_t size)
+{
+    const char *enable = getenv("MODELC_EMIT_Q4");
+    struct q4_kernel_plan q4 = {0};
+    if (enable && !strcmp(enable, "1")) {
+        const bool marker = strstr(schedule, "MODEL_EMITTED_Q4") != NULL;
+        const bool prefix = driver && strstr(driver, "C2SI_Q4_KERNELS_ONLY");
+        size_t width, query, hidden;
+        if (marker != prefix) fputs("link: kept existing driver with unmatched emitted Q4 markers\n", stderr);
+        else if (!marker) {
+            if (!driver || !strstr(driver, "static void block_step(")
+                || !schedule_dimension(schedule, "MODEL_WIDTH", &width)
+                || !schedule_dimension(schedule, "MODEL_Q", &query)
+                || !schedule_dimension(schedule, "MODEL_HIDDEN", &hidden)) {
+                fputs("link: retained Q4 emission skipped for unrecognized schedule or driver\n", stderr);
+            } else {
+                q4 = plan_q4(width, query, hidden);
+                if (!q4.count) fputs("link: retained Q4 emission has no eligible column widths\n", stderr);
+            }
+        }
+    }
+    if (!driver) return;
+    if (!q4.count) {
+        write_file(path, driver, size);
+        return;
+    }
+    FILE *generated = fopen(path, "wb");
+    check(generated, "cannot write %s", path);
+    emit_q4_forward(generated, &q4);
+    check(fwrite(driver, 1, size, generated) == size && fputs("\n#endif\n", generated) >= 0 && fclose(generated) == 0,
+          "cannot write %s", path);
+    FILE *settings = fopen(schedule_copy, "ab");
+    check(settings && fputs("\n#define MODEL_EMITTED_Q4 1\n", settings) >= 0 && fclose(settings) == 0,
+          "cannot write %s", schedule_copy);
+    fprintf(stderr, "link: emitted retained Q4 kernels for %u column widths\n", q4.count);
 }
 
 // The runtime's flags, shared by the object of metal.m and the link of native.c.
@@ -98,16 +160,13 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     check(mkdir(include, 0700) == 0, "mkdir %s: %s", include, strerror(errno));
     schedule_copy = path_join(include, "schedule.h");
     char *forward_copy = path_join(include, "forward.h");
-    size_t size;
+    size_t size, forward_size = 0;
     char *text = read_text(schedule, &size);
     const bool dspark = strstr(text, "#define MODEL_DSPARK 1\n") != NULL;
+    char *driver = file_exists(forward) ? read_text(forward, &forward_size) : NULL;
     write_file(schedule_copy, text, size);
-    free(text);
-    if (file_exists(forward)) {
-        text = read_text(forward, &size);
-        write_file(forward_copy, text, size);
-        free(text);
-    }
+    copy_forward(schedule_copy, text, forward_copy, driver, forward_size);
+    free(driver), free(text);
 
     const double start = seconds();
     const char *clang[] = {

@@ -1163,6 +1163,7 @@ static inline __attribute__((always_inline)) void quant_tile(const unsigned char
 #else
 #define USE_EMITTED_Q4 0
 #endif
+static bool generated_q4 = USE_EMITTED_Q4;
 
 // y[t * rows + i] for rows [begin, end) and the tokens [first, first + tokens) of in (t counted from first), in
 // slices of up to 8 tokens; width and T are constants per case. A token's sums do not depend on its slice.
@@ -1176,7 +1177,7 @@ static void quant_rows_at(struct weight weight, unsigned rows, const struct acti
     const unsigned char *base = weight_base(weight);
     check(begin % 4 == 0 && end % 4 == 0, "quantized rows come in tiles of 4");
 #if USE_EMITTED_Q4
-    if (weight.bits == 4 && tokens == 1 && !in->residual && emitted_q4_rows(base, in, first, y, begin, end)) return;
+    if (weight.bits == 4 && tokens == 1 && !in->residual && generated_q4 && emitted_q4_rows(base, in, first, y, begin, end)) return;
 #endif
     const size_t stride = quant_row_bytes(weight.bits, in->cols);  // a tile of 4 rows takes 4 strides
     for (unsigned t0 = 0; t0 < tokens; t0 += TILE_TOKENS)  // a slice's activations stay in L1
@@ -4444,6 +4445,7 @@ int main(int argc, char **argv)
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
+             "MODEL_GENERATED_Q4=0 uses the generic Q4 kernel. Default 1 uses generated kernels where available.\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
@@ -4464,6 +4466,9 @@ int main(int argc, char **argv)
         return argc == 1;
     }
     check((uintptr_t)weight_end - (uintptr_t)weight_start == OPERAND_BYTES, "invalid embedded operand size");
+    const char *q4 = SETTING("GENERATED_Q4");
+    check(!q4 || !strcmp(q4, "0") || !strcmp(q4, "1"), "MODEL_GENERATED_Q4: expected 0 or 1");
+    generated_q4 = USE_EMITTED_Q4 && (!q4 || q4[0] == '1');
     int i8mm = 0;
     size_t i8mm_size = sizeof(i8mm);
     check(!sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &i8mm_size, NULL, 0) && i8mm,
@@ -4476,7 +4481,8 @@ int main(int argc, char **argv)
                "\"gpu_hybrid_expert\":%s,\"gpu_hybrid_attention\":%s,\"prefer\":\"%s\",\"sme_tokens_eco\":%u,"
                "\"gpu_tokens_eco\":%u,\"gpu_tokens_eco_serve\":%u,\"kv\":%u,\"verify\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
                "\"verify_long\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"verify_at\":%u,\"gpu_lacks\":\"%s\",\"kv_formats\":%u,"
-               "\"expert_file_bytes\":%zu,\"expert_collections\":%u,\"dspark\":%s,\"yarn_original\":%u}\n",
+               "\"expert_file_bytes\":%zu,\"expert_collections\":%u,\"generated_q4_available\":%s,\"generated_q4\":%s,"
+               "\"dspark\":%s,\"yarn_original\":%u}\n",
                (size_t)OPERAND_BYTES, (unsigned)MODEL_VOCAB, (unsigned)MODEL_READOUT, MODEL_LAYERS, MODEL_CONTEXT,
                SME_PREFILL ? "true" : "false", (unsigned)TUNE_SME_TOKENS, (unsigned)TUNE_SME_UNITS,
                (unsigned)TUNE_THREADS, (unsigned)TUNE_GPU_TOKENS, (unsigned)TUNE_GPU_TOKENS_SERVE,
@@ -4494,7 +4500,7 @@ int main(int argc, char **argv)
 #else
                (size_t)0, 0u,
 #endif
-               MODEL_DSPARK ? "true" : "false",
+               USE_EMITTED_Q4 ? "true" : "false", generated_q4 ? "true" : "false", MODEL_DSPARK ? "true" : "false",
 #ifdef MODEL_YARN_ORIGINAL
                (unsigned)MODEL_YARN_ORIGINAL);
 #else
