@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from expert_cost import fit, predict, study
+from expert_cost import fit, predict, request, study
 from routing_locality import Trace
 from simulate_tiers import MixedSchedule, replay_mixed
 
@@ -137,8 +137,33 @@ def check_choice(root):
     assert shortlist["status"] == "qualified" and shortlist["independent_full_gate_required"]
     assert shortlist["width_reports"] == [str(root / "q2.json")]
     assert shortlist["observed_memory_budget_bytes"] == 1048576
+    assert shortlist["trace_input_rows"] == "declared-by-study"
 
     original_config = json.loads(manifest.read_text())
+    with_rows = json.loads(manifest.read_text())
+    for i, split in enumerate(("train", "valid")):
+        rows = f"4 {i} 2 3 4\n4 {i} 7 8 9\n".encode()
+        (root / f"{split}.rows").write_bytes(rows)
+        route_path = root / f"{split}.json"
+        route_report = json.loads(route_path.read_text())
+        route_report["trace_inputs"] = {
+            "encoding": "native-rows-v1", "rows_sha256": hashlib.sha256(rows).hexdigest(),
+            "choices_sha256": hashlib.sha256((root / f"{split}.bin").read_bytes()).hexdigest(),
+        }
+        put(route_path, route_report)
+        with_rows["traces"][split]["rows"] = f"{split}.rows"
+    put(manifest, with_rows)
+    assert request(manifest, "valid", "it", 0) == "4 1 7 8 9"
+    assert study(manifest, include_frontier=True)["search_frontier"]["trace_input_rows"] == "sha256-checked"
+    (root / "valid.rows").write_bytes((root / "train.rows").read_bytes())
+    try:
+        request(manifest, "valid", "en", 0)
+    except ValueError as exc:
+        assert "do not match the route report" in str(exc)
+    else:
+        raise AssertionError("different request rows of the same size passed the route binding")
+    put(manifest, original_config)
+
     constrained = json.loads(manifest.read_text())
     constrained["selection"]["max_peak_rss_bytes"] = 800_000
     put(manifest, constrained)
@@ -178,6 +203,24 @@ def check_choice(root):
     else:
         raise AssertionError("a different payload of the same size qualified")
     payload.write_bytes(bytes(128))
+
+    report_path = root / "q2.json"
+    report = json.loads(report_path.read_text())
+    experts = root / "q2" / "weights.bin.experts"
+    report["sha256"]["experts"] = hashlib.sha256(experts.read_bytes()).hexdigest()
+    put(report_path, report)
+    identity = study(manifest, include_frontier=True)["candidates"][0]["expert_payload_identity"]
+    assert identity == "sha256-checked"
+    with experts.open("r+b") as changed_payload:
+        changed_payload.write(b"1")
+    try:
+        study(manifest, include_frontier=True)
+    except ValueError as exc:
+        assert "expert payload" in str(exc)
+    else:
+        raise AssertionError("different expert payload of the same size qualified")
+    with experts.open("r+b") as changed_payload:
+        changed_payload.write(b"\0")
 
     bench(root / "validate-2.log", 10.)
     report = study(manifest)

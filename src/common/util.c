@@ -473,6 +473,14 @@ void file_hash_free(struct file_hash *previous)
     if (previous) close(previous->fd), free(previous);
 }
 
+bool sha256_file_cached(const char *path, char hex[65], const struct file_hash *previous)
+{
+    struct stat version;
+    if (!previous || stat(path, &version) || !same_file_version(&previous->version, &version)) return false;
+    memcpy(hex, previous->hex, sizeof(previous->hex));
+    return true;
+}
+
 bool sha256_file_reuse(const char *path, char hex[65], struct file_hash **previous)
 {
     // The old descriptor pins its inode. This open selects the file even if the name changes afterwards.

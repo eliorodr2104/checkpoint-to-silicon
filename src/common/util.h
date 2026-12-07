@@ -52,6 +52,7 @@ void sha256_file(const char *path, char hex[65]);
 // Reuse a digest within one operation. Initialize *previous to NULL; each call opens the current pathname.
 struct file_hash;
 bool sha256_file_reuse(const char *path, char hex[65], struct file_hash **previous);
+bool sha256_file_cached(const char *path, char hex[65], const struct file_hash *previous);
 void file_hash_free(struct file_hash *previous);
 // A mapped file's hash, its pages dropped as they are read (a checkpoint does not stay resident).
 void sha256_mapped(struct mapped file, char hex[65]);

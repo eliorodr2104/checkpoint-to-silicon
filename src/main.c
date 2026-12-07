@@ -33,7 +33,7 @@ static int usage(bool help)
           "       c2si tokenize MODEL_DIR [FILE]\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
-          "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE]\n"
+          "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE [--trace-ids ROWS]]\n"
           "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
           "                  [--domain-alloc on|off|candidates] [--memory GIB]\n"
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
@@ -88,6 +88,7 @@ static int usage(bool help)
           "route: MoE routing profile, JSON on stdout: per language and layer, how often each expert is chosen over the\n"
           "first N tokens (default 4096) of a corpus split (default train), and the share of routing events of the best\n"
           "1, 2, 4, ... experts. --trace: every token's choices as bytes (rows x layers x 512 x experts per token).\n"
+          "route --trace-ids: write the exact routed sequences to a new file, one native COUNT ID ... row per line.\n"
           "bits: the sensitivity table and the widths (compile's first stages); JSON on stdout.\n"
           "quantize: sequential GPTQ with the widths of a `bits` result and perplexity on the test panels; JSON on stdout.\n"
           "probe: measure this Mac (CPU features, SME and NEON peaks, memory bandwidth, GPU cores): its target profile,\n"
@@ -182,13 +183,14 @@ static void hidden(const char *directory, const char *file)
     model_close(&m);
 }
 
-static void route(const char *directory, const char *corpora, const char *split, size_t tokens, const char *trace)
+static void route(const char *directory, const char *corpora, const char *split, size_t tokens, const char *trace,
+                   const char *trace_ids)
 {
     struct model m;
     model_open(&m, directory);
     struct reference r;
     reference_map(&r, &m);
-    reference_routing(stdout, &r, corpora, split, tokens, trace);
+    reference_routing(stdout, &r, corpora, split, tokens, trace, trace_ids);
     reference_close(&r);
     model_close(&m);
 }
@@ -440,7 +442,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "route")) {
-        const char *corpora = "data/corpora", *split = "train", *trace = NULL;
+        const char *corpora = "data/corpora", *split = "train", *trace = NULL, *trace_ids = NULL;
         double tokens = 4096;
         for (int i = 3; i < argc; i += 2) {
             check(i + 1 < argc, "route: %s needs a value", argv[i]);
@@ -448,10 +450,13 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--tokens")) tokens = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--split")) split = argv[i + 1];
             else if (!strcmp(argv[i], "--trace")) trace = argv[i + 1];
+            else if (!strcmp(argv[i], "--trace-ids")) trace_ids = argv[i + 1];
             else return usage(false);
         }
         check(tokens >= 1, "route: --tokens must be positive");
-        route(argv[2], corpora, split, (size_t)tokens, trace);
+        check(!trace_ids || (trace && strcmp(trace_ids, trace) && !file_exists(trace_ids)),
+              "route: --trace-ids requires --trace and a separate, new output path");
+        route(argv[2], corpora, split, (size_t)tokens, trace, trace_ids);
         return 0;
     }
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "tokenize")) {

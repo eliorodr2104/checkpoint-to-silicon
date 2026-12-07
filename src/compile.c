@@ -801,7 +801,7 @@ int compile_model(const struct compile_options *o)
     struct tuning tuning;
     struct quality native;
     size_t payload;
-    struct file_hash *payload_hash = NULL;
+    struct file_hash *payload_hash = NULL, *experts_hash = NULL;
     double disagreement;
     bool passed, agrees, fallback = false, sample_within_limits = true;
     double sample_limits[LANGUAGES] = {0};
@@ -872,7 +872,10 @@ int compile_model(const struct compile_options *o)
         if (first) {
             if (host) {
                 runtime_link(&runtime, schedule, weights, o->output);
-                const struct tune_inputs inputs = {schedule, weights, cache_tune ? runtime_id : NULL, &payload_hash};
+                const struct tune_inputs inputs = {
+                    .schedule = schedule, .weights = weights, .runtime_id = cache_tune ? runtime_id : NULL,
+                    .payload_hash = &payload_hash, .experts_hash = &experts_hash
+                };
                 tune(o->output, &target, &panels, &inputs, &tuning, &tune_cache);
                 fprintf(stderr, "compile: tuned SME from %u tokens (eco %u), %u SME unit(s), %u threads (0: all), GPU from %u (%u "
                                 "in serve), eco from %u (%u; 0: never)\n", tuning.sme_tokens, tuning.sme_tokens_eco,
@@ -1086,6 +1089,13 @@ int compile_model(const struct compile_options *o)
         file_hash_free(payload_hash);
     } else sha256_file(weights, hash);
     fprintf(out, ", \"payload\": \"%s\"", hash);
+    if (experts_hash) {
+        const size_t path_end = strlen(weights);
+        if (sha256_file_cached(strcat(weights, ".experts"), hash, experts_hash))
+            fprintf(out, ", \"experts\": \"%s\"", hash);
+        weights[path_end] = '\0';
+        file_hash_free(experts_hash);
+    }
     if (agrees) sha256_file(o->output, hash), fprintf(out, ", \"binary\": \"%s\"", hash);
     fputs("}}\n", out);
     check(fclose(out) == 0, "cannot write %s", o->report ? o->report : report_path);

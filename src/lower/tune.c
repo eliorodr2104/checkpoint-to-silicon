@@ -218,7 +218,12 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
     } else hash_file(&digest, r->weights);
     if (experts) {
         char *side = checked_malloc(strlen(r->weights) + sizeof(".experts"));
-        hash_file(&digest, strcat(strcpy(side, r->weights), ".experts"));
+        strcat(strcpy(side, r->weights), ".experts");
+        if (r->experts_hash) {
+            char hash[65];
+            sha256_file_reuse(side, hash, r->experts_hash);
+            CC_SHA256_Update(&digest, hash, 64);
+        } else hash_file(&digest, side);
         free(side);
     }
     const unsigned languages = tune_languages(p);

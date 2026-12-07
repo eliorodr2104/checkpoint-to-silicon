@@ -202,11 +202,14 @@ static void check_payload_digest(const char *directory)
     struct file_hash *previous = NULL;
     put(payload, "payload one");
     sha256_file(payload, expected);
+    assert(!sha256_file_cached(payload, actual, previous));
     assert(!sha256_file_reuse(payload, original, &previous) && !strcmp(original, expected));
+    assert(sha256_file_cached(payload, actual, previous) && !strcmp(actual, original));
     assert(sha256_file_reuse(payload, actual, &previous) && !strcmp(actual, original));
 
     put(replacement, "payload two");
     assert(rename(replacement, payload) == 0);
+    assert(!sha256_file_cached(payload, actual, previous));
     sha256_file(payload, expected);
     assert(!sha256_file_reuse(payload, actual, &previous) && !strcmp(actual, expected) && strcmp(actual, original));
 
@@ -215,6 +218,7 @@ static void check_payload_digest(const char *directory)
     assert(fd >= 0 && fstat(fd, &status) == 0);
     const struct timespec timestamp[] = {status.st_atimespec, status.st_mtimespec};
     assert(pwrite(fd, "new", 3, 8) == 3 && futimens(fd, timestamp) == 0 && close(fd) == 0);
+    assert(!sha256_file_cached(payload, actual, previous));
     sha256_file(payload, expected);
     assert(!sha256_file_reuse(payload, actual, &previous) && !strcmp(actual, expected));
     assert(sha256_file_reuse(payload, actual, &previous) && !strcmp(actual, expected));
@@ -252,7 +256,7 @@ static void check_protocol(const char *directory)
 
     char runtime_id[65], key[65], other[65];
     assert(runtime_id_at(source, runtime_id));
-    struct file_hash *payload_hash = NULL;
+    struct file_hash *payload_hash = NULL, *experts_hash = NULL;
     struct tune_inputs inputs = {.schedule = schedule, .weights = weights, .runtime_id = runtime_id};
     const struct target target = {.name = "test", .cpu = "apple-m4", .sme2 = true, .p_cores = 4, .e_cores = 6};
     uint32_t ids[QUALITY_TOKENS] = {0};
@@ -266,7 +270,11 @@ static void check_protocol(const char *directory)
     base.threads = 2;
     assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, key));
     inputs.payload_hash = &payload_hash;
+    inputs.experts_hash = &experts_hash;
     assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && !strcmp(key, other));
+    char expert_expected[65];
+    sha256_file(experts, expert_expected);
+    assert(sha256_file_cached(experts, other, experts_hash) && !strcmp(expert_expected, other));
     assert(!read_sweep_cache(cache, key, formats, NULL, &base, NULL));
     base.native_memory = 1u << 28;
     char paired[65];
@@ -438,7 +446,7 @@ static void check_protocol(const char *directory)
     if (original_cap) assert(setenv("MODELC_THREADS", original_cap, 1) == 0);
     else assert(unsetenv("MODELC_THREADS") == 0);
     free(original_cap);
-    file_hash_free(payload_hash);
+    file_hash_free(payload_hash), file_hash_free(experts_hash);
 
     assert(unlink(cache) == 0 && unlink(native) == 0 && rmdir(source) == 0);
     assert(unlink(schedule) == 0 && unlink(weights) == 0 && unlink(experts) == 0);

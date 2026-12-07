@@ -53,7 +53,7 @@ struct tuning {
 // Inputs that identify the model and its measured runtime choices.
 struct tune_inputs {
     const char *schedule, *weights, *runtime_id;
-    struct file_hash **payload_hash;
+    struct file_hash **payload_hash, **experts_hash;
 };
 
 struct tune_cache {

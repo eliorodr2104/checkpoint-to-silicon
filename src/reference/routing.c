@@ -29,11 +29,37 @@ static void hit_rates(const uint64_t *counts, size_t E, double *hit, size_t n)
     free(sorted);
 }
 
+static void routing_inputs(const char *choices, const char *path, uint32_t *const ids[2], const size_t rows[2], size_t length,
+                           char choices_hash[65], char rows_hash[65])
+{
+    FILE *f = fopen(path, "wx");
+    check(f, "route: cannot create %s", path);
+    for (size_t g = 0; g < 2; ++g)
+        for (size_t row = 0; row < rows[g]; ++row) {
+            fprintf(f, "%zu", length);
+            for (size_t t = 0; t < length; ++t) fprintf(f, " %u", ids[g][row * length + t]);
+            fputc('\n', f);
+        }
+    const bool ok = !ferror(f);
+    check(fclose(f) == 0 && ok, "route: cannot write %s", path);
+    sha256_file(choices, choices_hash);
+    sha256_file(path, rows_hash);
+}
+
+static void end_profile(FILE *out, const char *ids, const char *choices_hash, const char *rows_hash)
+{
+    fputc('}', out);
+    if (ids)
+        fprintf(out, ", \"trace_inputs\": {\"encoding\": \"native-rows-v1\", \"choices_sha256\": \"%s\", "
+                     "\"rows_sha256\": \"%s\"}", choices_hash, rows_hash);
+    fputs("}\n", out);
+}
+
 void reference_routing(FILE *out, const struct reference *r, const char *corpora, const char *split, size_t tokens,
-                       const char *trace_path)
+                       const char *trace_path, const char *trace_ids)
 {
     if (r->inkling) {
-        inkling_routing(out, r->inkling, corpora, split, tokens, trace_path);
+        inkling_routing(out, r->inkling, corpora, split, tokens, trace_path, trace_ids);
         return;
     }
     const struct model *m = r->model;
@@ -76,6 +102,8 @@ void reference_routing(FILE *out, const struct reference *r, const char *corpora
         free(trace);
     }
     stream_close(&stream);
+    char choices_hash[65], rows_hash[65];
+    if (trace_ids) routing_inputs(trace_path, trace_ids, ids, rows, L, choices_hash, rows_hash);
     double *hit = checked_malloc(n * sizeof(double)), *mean = checked_malloc(n * sizeof(double));
     for (int g = 0; g < 2; ++g) {
         const uint64_t *c = counts + (size_t)g * m->layers * E;
@@ -96,7 +124,7 @@ void reference_routing(FILE *out, const struct reference *r, const char *corpora
         fputs("]}", out);
         free(ids[g]);
     }
-    fputs("}}\n", out);
+    end_profile(out, trace_ids, choices_hash, rows_hash);
     free(counts), free(group), free(x), free(hit), free(mean);
 }
 
@@ -132,7 +160,7 @@ static void routing_json(FILE *out, const char *kind, unsigned index, int pass, 
 }
 
 void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, const char *split, size_t tokens,
-                    const char *trace_path)
+                    const char *trace_path, const char *trace_ids)
 {
     const struct model *m = k->model;
     const struct application *run = m->composition->run;
@@ -186,6 +214,8 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
     if (trace) check(fclose(trace) == 0, "route: failed to close trace");
     free(c.row);
     inkling_state_free(k, &s);
+    char choices_hash[65], rows_hash[65];
+    if (trace_ids) routing_inputs(trace_path, trace_ids, ids, rows, L, choices_hash, rows_hash);
     double *hit = checked_malloc(n * sizeof(double)), *mean = checked_malloc(n * sizeof(double));
     uint64_t *stored = checked_malloc(m->layers * E * sizeof(*stored));
     for (int g = 0; g < 2; ++g) {
@@ -208,6 +238,6 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
         fputs("]}", out);
         free(ids[g]);
     }
-    fputs("}}\n", out);
+    end_profile(out, trace_ids, choices_hash, rows_hash);
     free(counts), free(step), free(group), free(batch), free(hit), free(mean), free(stored);
 }

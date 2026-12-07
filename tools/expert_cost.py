@@ -16,6 +16,7 @@ With --frontier, selection.max_peak_rss_bytes optionally bounds observed RSS
 on all held-out trace rows at the requested expert budget.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -175,6 +176,42 @@ def residuals(model, rows):
     return output
 
 
+def load_trace(root, description, split):
+    choices = (root / description["choices"]).read_bytes()
+    report = json.loads((root / description["route"]).read_text(), object_pairs_hook=json_object)
+    trace = Trace(report, choices)
+    if trace.split != split:
+        raise ValueError(f"{split} trace has the wrong split")
+    if "rows" not in description:
+        return trace, choices, None
+    data = (root / description["rows"]).read_bytes()
+    binding = report["trace_inputs"]
+    if (binding["encoding"] != "native-rows-v1" or binding["choices_sha256"] != hashlib.sha256(choices).hexdigest()
+            or binding["rows_sha256"] != hashlib.sha256(data).hexdigest()):
+        raise ValueError(f"{split} trace inputs do not match the route report")
+    rows = data.splitlines(keepends=True)
+    if len(rows) != trace.rows:
+        raise ValueError(f"{split} trace inputs have the wrong row count")
+    for row in rows:
+        ids = row.split()
+        if (len(ids) != trace.T + 1 or ids[0] != str(trace.T).encode() or row != b" ".join(ids) + b"\n"
+                or any(not token.isdigit() or (len(token) > 1 and token[0] == ord("0"))
+                       or int(token) >= 1 << 32 for token in ids[1:])):
+            raise ValueError(f"{split} trace inputs need native COUNT ID ... rows")
+    return trace, choices, rows
+
+
+def request(path, split, language, row):
+    config = json.loads(path.read_text(), object_pairs_hook=json_object)
+    trace, _, rows = load_trace(path.parent, config["traces"][split], split)
+    if rows is None:
+        raise ValueError(f"{split} needs rows from route --trace-ids")
+    indices = trace.groups[language]
+    if not 0 <= row < len(indices):
+        raise ValueError(f"{split} {language} trace row out of range")
+    return rows[indices[row]].decode("ascii").rstrip("\n")
+
+
 def study(path, *, include_frontier=False):
     config = json.loads(path.read_text(), object_pairs_hook=json_object)
     root = path.parent
@@ -183,17 +220,20 @@ def study(path, *, include_frontier=False):
         raise ValueError("expected NEON with prefetch, LFU decay and skip disabled")
     prompt = number(workload["prompt_tokens"], "prompt_tokens", 1, integer=True)
     number(workload["threads"], "threads", 1, integer=True)
-    traces, trace_data = {}, {}
+    traces, trace_data, trace_rows = {}, {}, {}
     for split in ("train", "valid"):
-        description = config["traces"][split]
-        trace_data[split] = (root / description["choices"]).read_bytes()
-        traces[split] = Trace(json.loads((root / description["route"]).read_text()), trace_data[split])
-        if traces[split].split != split:
-            raise ValueError(f"{split} trace has the wrong split")
+        traces[split], trace_data[split], trace_rows[split] = load_trace(root, config["traces"][split], split)
     train, valid = traces["train"], traces["valid"]
-    if trace_data["train"] == trace_data["valid"] or (train.model, train.layers, train.K, train.E, train.T) != (
+    if (train.model, train.layers, train.K, train.E, train.T) != (
             valid.model, valid.layers, valid.K, valid.E, valid.T):
-        raise ValueError("fit and validation need distinct, comparable trace bytes")
+        raise ValueError("fit and validation need comparable routing traces")
+    if any(trace_rows.values()):
+        if not all(trace_rows.values()):
+            raise ValueError("supply native input rows for both trace splits")
+        if set(trace_rows["train"]) & set(trace_rows["valid"]):
+            raise ValueError("fit and validation repeat a native input row")
+    elif trace_data["train"] == trace_data["valid"]:
+        raise ValueError("fit and validation need distinct trace bytes or checked native rows")
 
     plans, cohort, shape, core_widths, report_paths = {}, None, None, None, set()
     for p in config["plans"]:
@@ -203,8 +243,9 @@ def study(path, *, include_frontier=False):
             raise ValueError(f"{p['report']} has no search cohort fingerprint for plan selection")
         schedule = root / p["schedule"]
         layout = MixedSchedule(schedule)
+        expert_file = schedule.with_name("weights.bin.experts")
         if (schedule.with_name("weights.bin").stat().st_size != layout.weight_bytes - layout.file_bytes or
-                schedule.with_name("weights.bin.experts").stat().st_size != layout.file_bytes):
+                expert_file.stat().st_size != layout.file_bytes):
             raise ValueError("retained payload sizes disagree with the schedule")
         if cohort is not None and (key != cohort or layout.shape != shape or report["bits"] != core_widths):
             raise ValueError("plans have different checkpoints, quality cohorts, expert shapes or core widths")
@@ -223,6 +264,12 @@ def study(path, *, include_frontier=False):
             record["reported_binary_sha256"] = digest(report["sha256"].get("binary"), "compiled binary")
             if file_identity(schedule.with_name("weights.bin"))["sha256"] != record["payload_sha256"]:
                 raise ValueError("retained core does not match the report's payload digest")
+            expert_hash = report["sha256"].get("experts")
+            if expert_hash is not None:
+                record["expert_payload_sha256"] = digest(expert_hash, "expert payload")
+                if file_identity(expert_file)["sha256"] != record["expert_payload_sha256"]:
+                    raise ValueError("retained expert payload does not match the report's digest")
+            record["expert_payload_identity"] = "sha256-checked" if expert_hash is not None else "length-only"
         plans[p["id"]] = layout, record, p["schedule"]
 
     fit_samples, validation = config["fit"], config["validate"]
@@ -342,7 +389,9 @@ def study(path, *, include_frontier=False):
             "baseline": baseline, "max_heldout_absolute_error_ms_per_token": bound,
             "observed_memory_budget_bytes": next(iter(memories)), "cost": "predicted decode time",
             "max_observed_peak_rss_bytes": rss_cap, "trace_domains": sorted(valid.groups),
+            "trace_input_rows": "sha256-checked" if all(trace_rows.values()) else "declared-by-study",
             "conditions": ["retained core digests, expert file lengths and native byte counters checked",
+                           "expert payload digests verified when present in the compile reports",
                            "benchmark token IDs, host, backend and runtime controls attested by study"],
             "independent_full_gate_required": True,
         }
@@ -353,10 +402,17 @@ def study(path, *, include_frontier=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("study", type=Path)
-    parser.add_argument("--frontier", action="store_true", help="screen on search panels with a held-out decode cost guard band")
+    command = parser.add_mutually_exclusive_group()
+    command.add_argument("--frontier", action="store_true", help="screen on search panels with a held-out decode cost guard band")
+    command.add_argument("--request", nargs=3, metavar=("SPLIT", "LANGUAGE", "ROW"),
+                         help="print one exact native input from the study's route --trace-ids file")
     args = parser.parse_args()
     try:
-        print(json.dumps(study(args.study, include_frontier=args.frontier), indent=2, allow_nan=False))
+        if args.request:
+            split, language, row = args.request
+            print(request(args.study, split, language, int(row)))
+        else:
+            print(json.dumps(study(args.study, include_frontier=args.frontier), indent=2, allow_nan=False))
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.exit(1, f"expert_cost: {error}\n")
 
