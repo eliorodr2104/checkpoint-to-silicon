@@ -1161,10 +1161,12 @@ int compile_model(const struct compile_options *o)
         file_hash_free(payload_hash);
     } else sha256_file(weights, hash);
     fprintf(out, ", \"payload\": \"%s\"", hash);
-    if (experts_hash) {
+    if (m.experts) {
         const size_t path_end = strlen(weights);
-        if (sha256_file_cached(strcat(weights, ".experts"), hash, experts_hash))
-            fprintf(out, ", \"experts\": \"%s\"", hash);
+        strcat(weights, ".experts");
+        if (!sha256_file_cached(weights, hash, experts_hash))
+            sha256_file_reuse(weights, hash, &experts_hash);
+        fprintf(out, ", \"experts\": \"%s\"", hash);
         weights[path_end] = '\0';
         file_hash_free(experts_hash);
     }
