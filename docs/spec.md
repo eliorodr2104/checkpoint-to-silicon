@@ -34,6 +34,8 @@ When invoking a local executable, give an absolute path or a relative path conta
 | `--budget BYTES` or `--reduction PCT` | Target weight storage. The reduction baseline uses two bytes per source tensor element. This can differ substantially from a packed checkpoint's file size. |
 | `--quality PCT` | Set the allowed relative perplexity increase per served panel. The default is 5%. |
 | `--bits FILE`, `--sensitivity FILE` | Supply explicit widths or cache sensitivity measurements. Sensitivity reuse checks input identity and the table version. |
+| `--verification full\|sample` | Full runs the independent native gate. Sample scores one held-out row per served domain in prefill and decode. Its JSON keeps the full gate deferred and reports native/C agreement separately. |
+| `--domain-alloc on\|off` | Use domain-aware expert allocation during compile or bits. On the bits command, `candidates` emits distinct plans proposed at the same byte cap. |
 | `--stop PCT` | Bound size-search attempts when the projected saving is small. Zero requests the complete search supported by the policy. |
 | `--reconstruct on\|off` | Enable or disable dense block-level reconstruction. This fits quantized headers and norm gains where supported. |
 | `--loop-passes 2\|3\|4` | Change the candidate's visits to an eligible shared block. The checkpoint's original schedule remains the quality reference. |
