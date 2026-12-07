@@ -1,0 +1,272 @@
+// FP32 attention supports two reference paths: causal GQA
+// with RoPE, biases and q/k norms (one row: T = L), and the clipped form (scaled L2 clips, k/v short convolutions,
+// sinks from the hidden state, relative bias, output gate, sliding window, log scaling; rows of L).
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "interpret.h"
+#include "../../runtime/tech/expf.h"
+
+#define A(s) (w + (SLOT_##s - SLOT_Q))
+
+// The rotary tables: cos and sin of position x frequency for every (position, pair), the same expressions per element
+// as computing them in place, times YaRN's attention factor (1 for plain RoPE). Kept between calls, one pair per
+// thread (plain, and YaRN for rows past its original context) and freed with it (as tech_scratch's buffers), and
+// rebuilt when the frequencies change or a longer row comes. The parallel loops read them through their job (their
+// workers are other threads). Their values depend only on (p, scale, position), so every thread's copy holds the
+// same bits.
+struct rotary { float *cos, *sin; double *frequency, gain; size_t pairs, positions; };
+static pthread_key_t rotary_key;
+static pthread_once_t rotary_once = PTHREAD_ONCE_INIT;
+
+static void rotary_free(void *tables)
+{
+    struct rotary *r = tables;
+    for (unsigned i = 0; i < 2; ++i) free(r[i].cos), free(r[i].sin), free(r[i].frequency);
+    free(r);
+}
+
+static void rotary_key_make(void) { check(pthread_key_create(&rotary_key, rotary_free) == 0, "no thread key"); }
+
+// scale 1: plain (rope_frequency); > 1: YaRN at that scale.
+static const struct rotary *rotary_table(const struct attention_p *p, size_t positions, double scale)
+{
+    pthread_once(&rotary_once, rotary_key_make);
+    struct rotary *r = pthread_getspecific(rotary_key);
+    if (!r) check((r = calloc(2, sizeof(*r))) && pthread_setspecific(rotary_key, r) == 0, "out of memory");
+    r += scale > 1;
+    const size_t pairs = p->head_dim / 2;
+    const double gain = yarn_attention(scale);
+    bool same = pairs == r->pairs && positions <= r->positions && gain == r->gain;
+    for (size_t i = 0; same && i < pairs; ++i)
+        same = r->frequency[i] == (scale > 1 ? yarn_frequency(p, scale, (unsigned)i) : rope_frequency(p, (unsigned)i));
+    if (same) return r;
+    if (positions < r->positions && pairs == r->pairs) positions = r->positions;
+    free(r->cos), free(r->sin), free(r->frequency);
+    r->pairs = pairs, r->positions = positions, r->gain = gain;
+    r->cos = checked_malloc(positions * pairs * sizeof(float)), r->sin = checked_malloc(positions * pairs * sizeof(float));
+    r->frequency = checked_malloc(pairs * sizeof(double));
+    for (size_t i = 0; i < pairs; ++i)
+        r->frequency[i] = scale > 1 ? yarn_frequency(p, scale, (unsigned)i) : rope_frequency(p, (unsigned)i);
+    for (size_t t = 0; t < positions; ++t)
+        for (size_t i = 0; i < pairs; ++i) {
+            double angle = t * r->frequency[i];
+            r->cos[t * pairs + i] = (float)(cos(angle) * gain), r->sin[t * pairs + i] = (float)(sin(angle) * gain);
+        }
+    return r;
+}
+
+// Rotary embedding, "rotate half" form: dimension i pairs with i + dim/2.
+static void rope(const struct rotary *r, float *head, size_t dim, size_t position)
+{
+    const float *cosines = r->cos + position * (dim / 2), *sines = r->sin + position * (dim / 2);
+    for (size_t i = 0; i < dim / 2; ++i) {
+        float c = cosines[i], s = sines[i], a = head[i], b = head[i + dim / 2];
+        head[i] = a * c - b * s;
+        head[i + dim / 2] = b * c + a * s;
+    }
+}
+
+// The loops that run in parallel: each iteration (token or query row) has sums of its own only.
+struct rope_job { const struct attention_p *p; const struct rotary *rotary; const float *q_norm, *k_norm; float *q, *k; };
+
+static void rope_rows(const void *context, size_t begin, size_t end)
+{
+    const struct rope_job *j = context;
+    const struct attention_p *p = j->p;
+    const size_t D = p->head_dim, Q = (size_t)p->heads * D, KV = (size_t)p->kv_heads * D;
+    for (size_t t = begin; t < end; ++t) {
+        for (size_t a = 0; a < p->heads; ++a) {
+            float *head = j->q + t * Q + a * D;
+            if (j->q_norm) tech_rms_row(head, j->q_norm, D, p->eps, head);
+            rope(j->rotary, head, D, t);
+        }
+        for (size_t a = 0; a < p->kv_heads; ++a) {
+            float *head = j->k + t * KV + a * D;
+            if (j->k_norm) tech_rms_row(head, j->k_norm, D, p->eps, head);
+            rope(j->rotary, head, D, t);
+        }
+    }
+}
+
+struct softmax_job { float *scores; size_t T; };
+
+static void softmax_rows(const void *context, size_t begin, size_t end)
+{
+    const struct softmax_job *j = context;
+    const size_t T = j->T;
+    for (size_t t = begin; t < end; ++t) {
+        float *row = j->scores + t * T, peak = -INFINITY;
+        for (size_t s = 0; s <= t; ++s) peak = fmaxf(peak, row[s]);
+        double total = 0;
+        expf_rows(row, t + 1, peak);  // libm's expf, four at a time
+        for (size_t s = 0; s <= t; ++s) total += row[s];
+        for (size_t s = 0; s <= t; ++s) row[s] = (float)(row[s] / total);
+        for (size_t s = t + 1; s < T; ++s) row[s] = 0;
+    }
+}
+
+// Causal GQA with RoPE on one row of T tokens (positions 0..T-1): q, k, v (+ biases), q/k norms, softmax in double, o.
+// Dynamic YaRN, as the runtime runs a row: past yarn_original positions, rows from yarn_original on read every key
+// and their query rotated at the row's scale (the runtime re-rotates the stored keys at the crossing); earlier rows
+// keep plain RoPE, and so do the hidden states they produce.
+static void attention_rope(const struct attention_p *p, const struct matrix *w, const float *x, size_t T, float *out,
+                           const struct interpret_taps *taps)
+{
+    const size_t D = p->head_dim, Q = (size_t)p->heads * D, KV = (size_t)p->kv_heads * D;
+    const size_t group = p->heads / p->kv_heads;
+    const double yarn = yarn_scale(p, T);
+    check(!p->yarn_original || yarn, "reference: a row of %zu tokens is past YaRN's longest context", T);
+    const size_t plain_rows = yarn > 1 ? (size_t)p->yarn_original : T;
+    float *q = tech_scratch(SCRATCH_Q, T * Q), *k = tech_scratch(SCRATCH_K, T * KV), *v = tech_scratch(SCRATCH_V, T * KV);
+    float *mixed = tech_scratch(SCRATCH_MIXED, T * Q), *scores = tech_scratch(SCRATCH_SCORES, T * T);
+    float *qy = NULL, *ky = NULL;
+    const struct rotary *rotary = rotary_table(p, T, 1);
+    const float scale = (float)(1 / sqrt((double)D));
+    double blas = 0, t0 = seconds();
+    tech_linear(x, T, A(Q), A(Q_BIAS)->data, q);
+    tech_linear(x, T, A(K), A(K_BIAS)->data, k);
+    tech_linear(x, T, A(V), A(V_BIAS)->data, v);
+    blas += seconds() - t0;
+    if (plain_rows < T) {  // the YaRN copies, before the plain rotation
+        qy = checked_malloc(T * Q * sizeof(float)), ky = checked_malloc(T * KV * sizeof(float));
+        memcpy(qy, q, T * Q * sizeof(float)), memcpy(ky, k, T * KV * sizeof(float));
+        parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), A(Q_NORM)->data, A(K_NORM)->data, qy, ky}, rope_rows);
+    }
+    parallel_for(T, 16, &(struct rope_job){p, rotary, A(Q_NORM)->data, A(K_NORM)->data, q, k}, rope_rows);
+    for (size_t a = 0; a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
+        const float *qa = q + a * D, *ka = k + (a / group) * D, *va = v + (a / group) * D;
+        t0 = seconds();
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)plain_rows, (int)T, (int)D, scale, qa, (int)Q, ka,
+                    (int)KV, 0, scores, (int)T);
+        if (plain_rows < T)
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)(T - plain_rows), (int)T, (int)D, scale,
+                        qy + plain_rows * Q + a * D, (int)Q, ky + (a / group) * D, (int)KV, 0, scores + plain_rows * T, (int)T);
+        blas += seconds() - t0;
+        parallel_for(T, 16, &(struct softmax_job){scores, T}, softmax_rows);
+        t0 = seconds();
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)T, (int)D, (int)T, 1, scores, (int)T, va, (int)KV,
+                    0, mixed + a * D, (int)Q);
+        blas += seconds() - t0;
+    }
+    free(qy), free(ky);
+    if (taps && taps->tap) taps->tap(taps->context, TAP_O, mixed, T, Q);
+    t0 = seconds();
+    tech_linear(mixed, T, A(O), A(O_BIAS)->data, out);
+    blas += seconds() - t0;
+    timers[TIME_BLOCK_BLAS] += blas;
+}
+
+static float *buffer(size_t floats) { return checked_malloc(floats * sizeof(float)); }
+static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
+
+// Each D-long head scaled down to norm threshold when longer.
+static void l2_clip(float *head, size_t D, float threshold)
+{
+    float sum = 0;
+    for (size_t i = 0; i < D; ++i) sum += head[i] * head[i];
+    float factor = threshold / (sqrtf(sum) + 1e-6f);
+    if (factor > 1) factor = 1;
+    for (size_t i = 0; i < D; ++i) head[i] *= factor;
+}
+
+// 1 + alpha log(max((position + 1) / floor, 1)).
+static float log_scale(const struct attention_p *p, size_t position)
+{
+    return 1 + p->log_alpha * logf(fmaxf((float)(position + 1) / p->log_floor, 1));
+}
+
+// Scaled (and, with log scaling, log-scaled) L2 clip of T x heads x D states (rows of L), in place.
+static void scaled_clip(const struct attention_p *p, float *x, size_t T, size_t L, size_t D, const float *scale,
+                        float threshold)
+{
+    for (size_t t = 0; t < T; ++t)
+        for (size_t h = 0; h < p->heads; ++h) {
+            float *head = x + (t * p->heads + h) * D;
+            for (size_t i = 0; i < D; ++i) head[i] *= scale[h * D + i];
+            l2_clip(head, D, threshold);
+            if (p->log_floor)
+                for (size_t i = 0; i < D; ++i) head[i] *= log_scale(p, t % L);
+        }
+}
+
+// The clipped attention on normed inputs (T x W each, rows of L): out T x W.
+static void attention_clipped(const struct attention_p *p, const struct matrix *w, const float *qh, const float *kh,
+                              const float *vh, size_t T, size_t L, float *out, const struct interpret_taps *taps,
+                              bool reuse_workspace)
+{
+    const size_t H = p->heads, KV = p->kv_heads, D = p->head_dim, R = p->d_rel, X = p->extent;
+    const size_t group = H / KV;
+    float *q = buffer(T * H * D), *key = buffer(T * KV * D), *value = buffer(T * KV * D), *rel = buffer(T * H * R);
+    float *bias = buffer(L * H * X), *sink = buffer(T * H), *gate = reuse_workspace ? q : buffer(T * H * D);
+    float *mixed = buffer(T * H * D);
+    float *scores = buffer(L * L);
+    tech_linear(qh, T, A(Q), NULL, q);
+    scaled_clip(p, q, T, L, D, A(Q_SCALE)->data, p->qk_clip);
+    tech_linear(kh, T, A(K), NULL, key);
+    tech_linear(vh, T, A(V), NULL, value);
+    if (A(K_DYNAMIC)->data) {
+        tech_dynamic_convolution(key, kh, T, L, (unsigned)KV, (unsigned)D, A(K_CONV)->data, A(K_DYNAMIC), p->taps);
+        tech_dynamic_convolution(value, vh, T, L, (unsigned)KV, (unsigned)D, A(V_CONV)->data, A(V_DYNAMIC), p->taps);
+    } else {
+        tech_short_convolution(key, T, L, KV * D, A(K_CONV)->data, p->taps);
+        tech_short_convolution(value, T, L, KV * D, A(V_CONV)->data, p->taps);
+    }
+    for (size_t i = 0; i < T * KV; ++i) l2_clip(key + i * D, D, p->qk_clip);
+    if (p->value_norm) tech_rms(value, T * KV, D, p->eps, NULL, value);
+    tech_linear(qh, T, A(RELATIVE), NULL, rel);  // relative position bias per backward distance < extent
+    scaled_clip(p, rel, T, L, R, A(RELATIVE_SCALE)->data, p->relative_clip);
+    tech_linear(qh, T, A(SINK), NULL, sink);
+    if (!reuse_workspace) tech_linear(qh, T, A(GATE), NULL, gate);
+    const float scale = (float)(1 / sqrt((double)D));
+    for (size_t r0 = 0; r0 < T; r0 += L) {  // row by row: each its own sequence
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)(L * H), (int)X, (int)R, 1, rel + r0 * H * R, (int)R,
+                    A(RELATIVE_PROJ)->data, (int)X, 0, bias, (int)X);
+        for (size_t h = 0; h < H; ++h) {
+            const float *qa = q + r0 * H * D + h * D, *ka = key + r0 * KV * D + (h / group) * D;
+            const float *va = value + r0 * KV * D + (h / group) * D, *sk = sink + r0 * H;
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)L, (int)L, (int)D, scale, qa, (int)(H * D), ka,
+                        (int)(KV * D), 0, scores, (int)L);
+            for (size_t t = 0; t < L; ++t) {  // causal, within the window if any; one sink logit with value 0
+                float *row = scores + t * L, peak = sk[t * H + h];
+                const size_t first = !p->window || t < p->window ? 0 : t - p->window + 1;
+                for (size_t s = first; s <= t; ++s) {
+                    if (t - s < X) row[s] += bias[(t * H + h) * X + (t - s)];
+                    peak = fmaxf(peak, row[s]);
+                }
+                float total = expf(sk[t * H + h] - peak);
+                expf_rows(row + first, t + 1 - first, peak);
+                for (size_t s = first; s <= t; ++s) total += row[s];
+                for (size_t s = 0; s < L; ++s) row[s] = s >= first && s <= t ? row[s] / total : 0;
+            }
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)L, (int)D, (int)L, 1, scores, (int)L, va,
+                        (int)(KV * D), 0, mixed + r0 * H * D + h * D, (int)(H * D));
+        }
+    }
+    free(key), free(value), free(rel), free(bias), free(sink), free(scores);
+    // Q is dead after the last row's scores. The gate uses the same shape and can overwrite it.
+    if (reuse_workspace) tech_linear(qh, T, A(GATE), NULL, gate);
+    for (size_t i = 0; i < T * H * D; ++i) mixed[i] *= sigmoid(gate[i]);  // gated output projection
+    if (taps && taps->tap) taps->tap(taps->context, TAP_O, mixed, T, H * D);
+    tech_linear(mixed, T, A(O), NULL, out);
+    if (!reuse_workspace) free(gate);
+    free(q), free(mixed);
+}
+
+void tech_attention(const struct attention_p *p, const struct matrix *w, const float *const in[3], size_t T, size_t L,
+                    float *out, const struct interpret_taps *taps, bool reuse_workspace)
+{
+    if (A(SINK)->data || A(RELATIVE)->data || p->qk_clip) {
+        check(A(SINK)->data && A(RELATIVE)->data && A(GATE)->data && A(Q_SCALE)->data && A(K_CONV)->data && p->qk_clip
+              && p->rope == ROPE_NONE, "reference: a clipped attention needs sinks, relative bias, gate, clips, k/v convolutions and no RoPE");
+        attention_clipped(p, w, in[0], in[1], in[2], T, L, out, taps, reuse_workspace);
+        return;
+    }
+    check(T == L && p->rope != ROPE_NONE && !p->window && p->inputs == 1,
+          "reference: plain attention runs one row with RoPE, no window, one input");
+    attention_rope(p, w, in[0], T, out, taps);
+}

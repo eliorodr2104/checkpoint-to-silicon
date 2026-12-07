@@ -1,0 +1,253 @@
+// Mixture of experts in FP32: the router (softmax over all logits, or sigmoid scores with a selection bias), the top-k
+// (ties: the lower id), then expert by expert in id order, as transformers adds them, each expert a SwiGLU (softcapped
+// when the op has caps) of its tokens times their weight. Gate and up can use two products or one over the combined gate | up rows,
+// depending on the weight layout.
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "interpret.h"
+#include "../quant/quant.h"
+#include "../../runtime/tech/expf.h"
+
+#define M(s) (w + (SLOT_##s - SLOT_ROUTER))
+
+void moe_route_softmax(float *score, size_t T, size_t E, size_t K, bool renormalize, const unsigned *widths,
+                       uint32_t *chosen, float *weight)
+{
+    for (size_t t = 0; t < T; ++t) {
+        float *s = score + t * E, peak = -INFINITY, sum = 0;
+        for (size_t e = 0; e < E; ++e) peak = fmaxf(peak, s[e]);
+        double total = 0;
+        expf_rows(s, E, peak);
+        for (size_t e = 0; e < E; ++e) total += s[e];
+        for (size_t e = 0; e < E; ++e) s[e] = (float)(s[e] / total);
+        for (size_t e = 0; widths && e < E; ++e) if (widths[e] == WIDTH_PRUNED) s[e] = -1;
+        for (size_t k = 0; k < K; ++k) {  // the largest not yet taken (taken ones are set to -1)
+            size_t best = 0;
+            for (size_t e = 1; e < E; ++e) if (s[e] > s[best]) best = e;
+            chosen[t * K + k] = (uint32_t)best, sum += weight[t * K + k] = s[best], s[best] = -1;
+        }
+        for (size_t k = 0; renormalize && k < K; ++k) weight[t * K + k] /= sum;
+    }
+}
+
+// One expert per worker (ordered_for): its tokens gathered, its SwiGLU on them; the outputs added in id order.
+struct moe_work { size_t n, *rows; float *row_weight, *in, *gate, *up, *down, *matrices; };
+struct moe_job {
+    const struct layer_weights *weights;
+    const float *h, *weight;
+    const uint32_t *chosen;
+    size_t T, W, K, F;
+    float *out;
+    struct moe_work *work;
+};
+
+static void moe_expert(void *context, unsigned worker, size_t item)
+{
+    const struct moe_job *j = context;
+    struct moe_work *w = j->work + worker;
+    const size_t W = j->W, K = j->K, F = j->F;
+    const uint32_t e = (uint32_t)item;
+    w->n = 0;
+    for (size_t i = 0; i < j->T * K; ++i)
+        if (j->chosen[i] == e)
+            w->rows[w->n] = i / K, w->row_weight[w->n] = j->weight[i], memcpy(w->in + w->n * W, j->h + i / K * W, W * sizeof(float)), ++w->n;
+    if (!w->n) return;
+    const struct matrix gate_w = j->weights->expert(j->weights->context, e, 0, w->matrices);
+    const struct matrix up_w = j->weights->expert(j->weights->context, e, 1, w->matrices + F * W);
+    const struct matrix down_w = j->weights->expert(j->weights->context, e, 2, w->matrices + 2 * F * W);
+    tech_linear(w->in, w->n, &gate_w, NULL, w->gate);
+    tech_linear(w->in, w->n, &up_w, NULL, w->up);
+    tech_silu(w->gate, w->up, w->n * F);
+    tech_linear(w->gate, w->n, &down_w, NULL, w->down);
+}
+
+static void moe_add(void *context, unsigned worker, size_t item)
+{
+    (void)item;
+    const struct moe_job *j = context;
+    const struct moe_work *w = j->work + worker;
+    for (size_t i = 0; i < w->n; ++i)
+        for (size_t c = 0; c < j->W; ++c) j->out[w->rows[i] * j->W + c] += w->down[i * j->W + c] * w->row_weight[i];
+}
+
+// Softmax router: the top-k weights renormalized to sum 1 if renormalize. Within the memory budget (--memory) several
+// experts run at once, their sums still in id order; one at a time in the block scratch otherwise.
+static void moe_softmax(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, const float *h,
+                        size_t T, float *out, uint32_t *chosen)
+{
+    const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
+    float *score = tech_scratch(SCRATCH_ROUTER, T * E), *weight = checked_malloc(T * K * sizeof(float));
+    tech_linear(h, T, M(ROUTER), NULL, score);
+    moe_route_softmax(score, T, E, K, p->renormalize, weights->widths, chosen, weight);
+    memset(out, 0, T * W * sizeof(float));
+    unsigned workers = 1;
+    size_t most = T;
+    if (memory_budget) {
+        size_t *count = calloc(E, sizeof(size_t));
+        check(count != NULL, "out of memory");
+        for (size_t i = 0; i < T * K; ++i) ++count[chosen[i]];
+        for (size_t e = most = 0; e < E; ++e) most = count[e] > most ? count[e] : most;
+        free(count);
+        workers = memory_workers(0, most * ((2 * W + 2 * F) * sizeof(float) + sizeof(size_t) + sizeof(float)) + 3 * F * W * sizeof(float),
+                                 (unsigned)E);
+    }
+    struct moe_work *work = checked_malloc(workers * sizeof(*work));
+    if (workers == 1) {
+        work[0] = (struct moe_work){0, checked_malloc(T * sizeof(size_t)), checked_malloc(T * sizeof(float)),
+                                    tech_scratch(SCRATCH_GATHER, T * W), tech_scratch(SCRATCH_GATE, T * F),
+                                    tech_scratch(SCRATCH_UP, T * F), tech_scratch(SCRATCH_EXPERT, T * W),
+                                    tech_scratch(SCRATCH_WEIGHTS, 3 * F * W)};
+    } else {
+        for (unsigned i = 0; i < workers; ++i)
+            work[i] = (struct moe_work){0, checked_malloc(most * sizeof(size_t)), checked_malloc(most * sizeof(float)),
+                                        checked_malloc(most * W * sizeof(float)), checked_malloc(most * F * sizeof(float)),
+                                        checked_malloc(most * F * sizeof(float)), checked_malloc(most * W * sizeof(float)),
+                                        checked_malloc(3 * F * W * sizeof(float))};
+    }
+    struct moe_job job = {weights, h, weight, chosen, T, W, K, F, out, work};
+    ordered_for(E, workers, &job, moe_expert, moe_add);
+    for (unsigned i = 0; i < workers; ++i) {
+        free(work[i].rows), free(work[i].row_weight);
+        if (workers > 1) free(work[i].in), free(work[i].gate), free(work[i].up), free(work[i].down), free(work[i].matrices);
+    }
+    free(work), free(weight);
+}
+
+static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
+
+// The nearest float8_e4m3fn value (ties to even), saturating at 448.
+static float e4m3_round(float x)
+{
+    const float a = fabsf(x);
+    if (a == 0) return 0;
+    const int e = (int)floorf(log2f(a));
+    const float step = ldexpf(1, (e < -6 ? -6 : e) - 3), r = fminf(rintf(a / step) * step, 448);
+    return copysignf(r, x);
+}
+
+// The nearest E2M1 value of v (|v| <= 6 expected), rounded as the vendor's equation: half steps below 2, whole below 4,
+// steps of 2 above, each to nearest even.
+static float e2m1_round(float v)
+{
+    const float a = fabsf(v), r = a < 2 ? rintf(2 * a) / 2 : a < 4 ? rintf(a) : fminf(2 * rintf(a / 2), 6);
+    return copysignf(r, v);
+}
+
+void moe_quantize_input(float *x, size_t rows, size_t columns, bool nvfp4)
+{
+    const size_t block = nvfp4 ? 16 : 32;
+    check(columns % block == 0, "reference: %zu columns are not whole blocks of %zu", columns, block);
+    for (size_t r = 0; r < rows; ++r) {
+        float *row = x + r * columns, amax = 0;
+        for (size_t c = 0; c < columns; ++c) amax = fmaxf(amax, fabsf(row[c]));
+        const float alpha = amax / (6 * 256);
+        for (size_t b = 0; b < columns; b += block) {
+            float *v = row + b, top = 0;
+            for (size_t i = 0; i < block; ++i) top = fmaxf(top, fabsf(v[i]));
+            if (top == 0) continue;
+            if (!nvfp4) {
+                const float s = ldexpf(1, (int)floorf(log2f(top)) - 8);
+                for (size_t i = 0; i < block; ++i) v[i] = e4m3_round(v[i] / s) * s;
+                continue;
+            }
+            float best[16], error[2] = {0, 0}, candidate[2][16];
+            for (int k = 0; k < 2; ++k) {  // map the block's maximum to 6 (k 0) or to 4 (k 1)
+                const float scale = alpha * e4m3_round(top / (alpha * (k ? 4 : 6)));
+                for (size_t i = 0; i < block; ++i) {
+                    candidate[k][i] = scale > 0 ? e2m1_round(fminf(fmaxf(v[i] / scale, -6), 6)) * scale : 0;
+                    error[k] += fabsf(candidate[k][i] - v[i]);
+                }
+            }
+            memcpy(best, candidate[error[1] < error[0]], sizeof(best));
+            memcpy(v, best, block * sizeof(float));
+        }
+    }
+}
+
+void moe_route_sigmoid(float *score, size_t T, size_t E, size_t K, const float *bias, float scale, const unsigned *widths,
+                       uint32_t *chosen, float *weight)
+{
+    for (size_t t = 0; t < T; ++t) {
+        float *s = score + t * E, biased[1024], sum = 0;
+        check(E <= 1024, "reference: %zu experts", E);
+        for (size_t e = 0; e < E; ++e) s[e] = sigmoid(s[e]), biased[e] = s[e] + bias[e];
+        for (size_t e = 0; widths && e < E; ++e) if (widths[e] == WIDTH_PRUNED) biased[e] = -INFINITY;
+        for (size_t j = 0; j < K; ++j) {
+            size_t best = 0;
+            for (size_t e = 1; e < E; ++e) if (biased[e] > biased[best]) best = e;
+            chosen[t * K + j] = (uint32_t)best, biased[best] = -INFINITY;
+            sum += weight[t * K + j] = s[best];
+        }
+        for (size_t j = 0; j < K; ++j) weight[t * K + j] = weight[t * K + j] / (sum + 1e-20f) * scale;
+    }
+}
+
+void moe_expert_capped(const struct moe_p *p, const struct matrix *gate_up, const struct matrix *down_w, const float *in,
+                       size_t n, float *hidden, float *act, float *down, bool vendor, bool nvfp4)
+{
+    const size_t F = p->hidden;
+    tech_linear(in, n, gate_up, NULL, hidden);
+    for (size_t i = 0; i < n; ++i)
+        for (size_t f = 0; f < F; ++f) {
+            const float g = hidden[i * 2 * F + f], u = hidden[i * 2 * F + F + f];
+            act[i * F + f] = tanhf(g / p->gate_cap) * p->gate_cap * sigmoid(g) * (tanhf(u / p->up_cap) * p->up_cap);
+        }
+    if (vendor) moe_quantize_input(act, n, F, nvfp4);
+    tech_linear(act, n, down_w, NULL, down);
+}
+
+// Sigmoid scores, top-k of scores + bias, the chosen scores renormalized (always) and times scale; experts from one
+// gate | up product, SwiGLU softcapped by the op's caps. vendor: the experts read their inputs quantized (the router
+// reads them in FP32), as the checkpoint's NVFP4 (nvfp4) or MXFP8 semantics say.
+static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
+                        bool nvfp4, const float *x, size_t T, float *out, uint32_t *chosen)
+{
+    const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
+    float *buffer[8];
+    const size_t floats[8] = {T * E, T * K, T * W, T * 2 * F, T * F, T * W, 2 * F * W + W * F, T};
+    for (int i = 0; i < 8; ++i) buffer[i] = checked_malloc(floats[i] * sizeof(float));
+    float *score = buffer[0], *weight = buffer[1], *in = buffer[2], *hidden = buffer[3], *act = buffer[4];
+    float *down = buffer[5], *expert = buffer[6], *row_weight = buffer[7], *quantized = NULL;
+    size_t *rows = checked_malloc(T * sizeof(size_t));
+    tech_linear(x, T, M(ROUTER), NULL, score);
+    moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
+    if (vendor) {
+        quantized = checked_malloc(T * W * sizeof(float));
+        memcpy(quantized, x, T * W * sizeof(float));
+        moe_quantize_input(quantized, T, W, nvfp4);
+        x = quantized;
+    }
+    memset(out, 0, T * W * sizeof(float));
+    const struct matrix gu = {expert, 2 * F, W}, dw = {expert + 2 * F * W, W, F};
+    for (uint32_t e = 0; e < E; ++e) {
+        size_t n = 0;
+        for (size_t i = 0; i < T * K; ++i)
+            if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * W, x + i / K * W, W * sizeof(float)), ++n;
+        if (!n) continue;
+        weights->expert(weights->context, e, 3, expert);
+        moe_expert_capped(p, &gu, &dw, in, n, hidden, act, down, vendor, nvfp4);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t c = 0; c < W; ++c) out[rows[i] * W + c] += down[i * W + c] * row_weight[i];
+    }
+    for (int i = 0; i < 8; ++i) free(buffer[i]);
+    free(rows), free(quantized);
+}
+
+void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
+              bool nvfp4, const float *x, size_t T, float *out, const struct interpret_taps *taps)
+{
+    check(!p->shared_hidden && !M(SHARED_GATE)->data, "reference: shared experts are not supported yet");
+    uint32_t *chosen = checked_malloc(T * p->top_k * sizeof(uint32_t));
+    if (p->score == SCORE_SIGMOID) {
+        check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
+              "reference: sigmoid routing is implemented with renormalized weights, a selection bias and softcaps");
+        moe_sigmoid(p, w, weights, vendor, nvfp4, x, T, out, chosen);
+    } else {
+        check(!p->gate_cap && !M(ROUTER_BIAS)->data && p->scale == 1, "reference: softmax routing with caps or bias");
+        moe_softmax(p, w, weights, x, T, out, chosen);
+    }
+    if (taps && taps->route) taps->route(taps->context, chosen, T);
+    free(chosen);
+}

@@ -1,0 +1,622 @@
+// MoE sensitivity: per-expert output errors at 2-4 bits, a per-layer KL
+// factor from anchor layers, the head and embedding by measured KL; and the width choice over all of them.
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "sensitivity.h"
+#include "../common/json.h"
+#include "../common/util.h"
+#include "../eval/eval.h"
+#include "../frontend/corpus.h"
+#include "../lower/lower.h"
+#include "../quant/sequential.h"
+
+static void take(const uint32_t *ids, size_t first, size_t n, size_t length, uint32_t *out)
+{
+    memcpy(out, ids + first, n * length * sizeof(uint32_t));
+}
+
+struct rows moe_calibration(const struct model *m, const char *corpora, const size_t per_language[], struct rows *heldout,
+                            uint8_t **language)
+{
+    struct tokenizer *t = tokenizer_open(m->directory);
+    uint32_t *ids = NULL;
+    size_t rows = 0;
+    uint32_t *held = checked_malloc(LANGUAGES * MOE_HELD * MOE_ROW * sizeof(uint32_t));
+    *language = NULL;
+    for (int lang = 0; lang < LANGUAGES; ++lang) {
+        const size_t per = per_language[lang];
+        size_t count, valid, free_rows = 0;
+        uint32_t *tokens = corpus_tokens(t, corpora, language_names[lang], "train", &count);
+        size_t *starts = checked_malloc((count / MOE_ROW + 1) * sizeof(size_t));
+        for (size_t first = 0; first + MOE_ROW <= count; first += MOE_ROW)
+            if (!gate_near(lang, "train", count, first, MOE_ROW, 1024)) starts[free_rows++] = first;
+        check(per && free_rows >= per, "calibration: the %s train split has %zu free rows of %d, %zu wanted", language_names[lang],
+              free_rows, MOE_ROW, per);
+        check(per <= SIZE_MAX / (MOE_ROW * sizeof(uint32_t)) - rows, "calibration: too many rows");
+        ids = checked_realloc(ids, (rows + per) * MOE_ROW * sizeof(uint32_t));
+        *language = checked_realloc(*language, rows + per);
+        for (size_t i = 0; i < per; ++i) {
+            take(tokens, starts[i * free_rows / per], 1, MOE_ROW, ids + (rows + i) * MOE_ROW);
+            (*language)[rows + i] = (uint8_t)lang;
+        }
+        rows += per;
+        free(starts), free(tokens);
+        tokens = corpus_tokens(t, corpora, language_names[lang], "valid", &valid);  // held-out: its last rows
+        check(valid >= MOE_HELD * MOE_ROW, "calibration: the %s valid split is too short", language_names[lang]);
+        take(tokens, valid - MOE_HELD * MOE_ROW, MOE_HELD, MOE_ROW, held + lang * MOE_HELD * MOE_ROW);
+        free(tokens);
+    }
+    tokenizer_close(t);
+    *heldout = (struct rows){held, LANGUAGES * MOE_HELD, MOE_ROW};
+    return (struct rows){ids, rows, MOE_ROW};
+}
+
+// Whether matrix u is a slot of a MoE collection (its experts are the units past the matrix list).
+static bool expert_slot(const struct model *m, size_t u)
+{
+    const struct matrix_entry *e = m->composition->matrices + u;
+    const struct op *op;
+    return e->layer >= 0 && (!e->binding || calibrate_collection(m->composition, (unsigned)e->layer, &op) == u);
+}
+
+double moe_unit_bytes(const struct model *m, size_t u, unsigned bits)
+{
+    const size_t C = matrix_count(m), W = m->width;
+    if (u >= C) return (double)((expert_file_bytes(m, bits) + 16383) / 16384 * 16384);  // lower's EXPERT_ALIGN
+    if (u == 0 || u == C - 1) return (double)pack_bytes(m->vocab, W, bits);
+    if (expert_slot(m, u)) return 0;
+    const struct tensor *t = m->composition->matrices[u].binding->tensor;
+    const size_t columns = (size_t)t->shape[t->rank - 1];
+    return (double)pack_bytes(tensor_elements(t) / columns, columns, bits);
+}
+
+unsigned *moe_ranks(const struct moe_sensitivity *t)
+{
+    const size_t E = t->experts;
+    unsigned *rank = checked_malloc(t->layers * E * sizeof(unsigned));
+    for (size_t l = 0; l < t->layers; ++l)
+        for (size_t e = 0; e < E; ++e) {
+            unsigned r = 0;
+            const uint32_t *u = t->uses + l * E;
+            for (size_t k = 0; k < E; ++k) r += u[k] > u[e] || (u[k] == u[e] && k < e);
+            rank[l * E + e] = r;
+        }
+    return rank;
+}
+
+double moe_fixed_bytes(const struct model *m)
+{
+    if (lower_general_kind(m->composition)) return general_fixed_bytes(m);
+    double bytes = 0;
+    for (size_t i = 0; i < m->tensor_count; ++i)
+        if (m->tensors[i].rank == 1) bytes += 2.0 * tensor_elements(m->tensors + i);
+    return bytes + 2.0 * m->layers * m->experts * m->width + 64.0 * m->tensor_count;  // routers in FP16, alignment
+}
+
+// Per unit its options (widths 0-4): cost (KL) and bytes, INFINITY where a unit has no such width. Experts take 2-4,
+// and the widths of offered (bit b: width b) of 0 (pruned) and 1 (ternary; then only past the first `streamed` ranks
+// of their layer by FP uses, the experts the expected budget's mapped prefix holds: T1 is unpacked on the read path).
+// A width not measured (NAN) is not offered.
+static void unit_options(const struct sensitivity *s, double *cost, double *bytes)
+{
+    const unsigned offered = s->moe->offered;
+    unsigned *rank = moe_ranks(s->moe);
+    const struct moe_sensitivity *t = s->moe;
+    const struct model *m = t->model;
+    const size_t C = matrix_count(m);
+    for (size_t u = 0; u < s->count; ++u)
+        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o) {
+            const unsigned b = EXPERT_MIN_BITS + o;
+            double c = INFINITY, n = INFINITY;
+            if (u >= C) {
+                const size_t l = (u - C) / t->experts;
+                // a layer keeps its top-k most used experts unpruned, so every token still finds k experts to route to
+                const bool low_ok = b >= 2 || (offered >> b & 1 && (b == WIDTH_PRUNED ? rank[u - C] >= m->experts_per_token
+                                                                                        : rank[u - C] >= t->streamed));
+                c = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + o], n = moe_unit_bytes(m, u, b);
+                if (!low_ok || isnan(c)) c = n = INFINITY;
+            } else if (u == 0 || u == C - 1) {
+                if (b >= 3) c = (u ? t->embedding_kl : t->head_kl)[b - 3], n = moe_unit_bytes(m, u, b);
+            } else if (b == 4) {
+                c = 0, n = moe_unit_bytes(m, u, b);
+            }
+            cost[u * EXPERT_WIDTHS + o] = c, bytes[u * EXPERT_WIDTHS + o] = n;
+        }
+    free(rank);
+}
+
+void moe_range(const struct sensitivity *s, double *lo, double *hi)
+{
+    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    unit_options(s, cost, bytes);
+    *lo = *hi = 0;
+    for (size_t u = 0; u < s->count; ++u) {
+        double a = INFINITY, b = 0;
+        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
+            if (isfinite(bytes[u * EXPERT_WIDTHS + o])) a = fmin(a, bytes[u * EXPERT_WIDTHS + o]), b = fmax(b, bytes[u * EXPERT_WIDTHS + o]);
+        *lo += a, *hi += b;
+    }
+    free(cost), free(bytes);
+}
+
+double moe_predicted(const struct sensitivity *s, const unsigned *widths)
+{
+    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    unit_options(s, cost, bytes);
+    double sum = 0;
+    for (size_t u = 0; u < s->count; ++u)  // (gate, up and down slots: their experts are the units)
+        if (bytes[u * EXPERT_WIDTHS + 4 - EXPERT_MIN_BITS] > 0) sum += cost[u * EXPERT_WIDTHS + widths[u] - EXPERT_MIN_BITS];
+    free(cost), free(bytes);
+    return sum;
+}
+
+unsigned *moe_allocate(const struct sensitivity *s, double room)
+{
+    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    unit_options(s, cost, bytes);
+    unsigned *widths = checked_malloc(s->count * sizeof(unsigned));
+    allocate(cost, bytes, s->count, EXPERT_WIDTHS, room, widths);
+    for (size_t u = 0; u < s->count; ++u) widths[u] += EXPERT_MIN_BITS;
+    free(cost), free(bytes);
+    return widths;
+}
+
+double moe_min_bytes(const struct sensitivity *s)
+{
+    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    unit_options(s, cost, bytes);
+    double total = 0;
+    for (size_t u = 0; u < s->count; ++u) {
+        double least = INFINITY;
+        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o) least = fmin(least, bytes[u * EXPERT_WIDTHS + o]);
+        total += least;
+    }
+    free(cost), free(bytes);
+    return total;
+}
+
+void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
+{
+    const struct moe_sensitivity *t = s->moe;
+    fprintf(out, ",\n \"moe_sensitivity\": {\"predicted_kl\": %.6g, \"weighting\": %u, \"prior\": %g, \"head_kl\": [%.6g, %.6g], "
+                 "\"embedding_kl\": [%.6g, %.6g],\n  \"kappa\": [", moe_predicted(s, widths), t->weighting, t->prior,
+            t->head_kl[0], t->head_kl[1], t->embedding_kl[0], t->embedding_kl[1]);
+    for (unsigned l = 0; l < t->layers; ++l) fprintf(out, "%s%.6g", l ? ", " : "", t->kappa[l]);
+    fputs("],\n  \"probes\": [", out);
+    for (int i = 0; i < t->probes; ++i)
+        fprintf(out, "%s{\"what\": \"%s\", \"measured\": %.6g, \"predicted\": %.6g}", i ? ", " : "", t->probe[i].what,
+                t->probe[i].measured, isnan(t->probe[i].predicted) ? -1 : t->probe[i].predicted);
+    fputc(']', out);
+    if (t->anchor4) fputs(", \"anchor_bits\": 4", out);
+    fputc('}', out);
+}
+
+// ---- Measurement ----
+
+double moe_probe(const struct model *m, uint8_t *const *packed, const unsigned *bits, const unsigned *expert_bits,
+                 struct rows held, const uint32_t *top, const float *logp)
+{
+    struct reference p;
+    reference_map(&p, m);
+    p.packed = packed, p.bits = bits, p.expert_bits = expert_bits;
+    struct score *scores = checked_malloc(held.count * sizeof(struct score));
+    reference_score_kl(&p, held.ids, held.count, held.length, scores, top, logp);
+    double kl = 0, tokens = 0;
+    for (size_t i = 0; i < held.count; ++i) kl += scores[i].kl, tokens += scores[i].tokens;
+    free(scores);
+    p.packed = NULL, p.bits = NULL, p.expert_bits = NULL;
+    reference_close(&p);
+    return kl / tokens;
+}
+
+// A vocabulary matrix (the head against h, the embedding to nearest) at bits into codes, 4,096 rows at a time.
+static void word_codes(const struct tensor *t, size_t rows, size_t W, const double *h, unsigned bits, uint8_t *codes)
+{
+    double *copy = h ? checked_malloc(W * W * sizeof(double)) : identity_moment(W);
+    if (h) memcpy(copy, h, W * W * sizeof(double));
+    struct rotation rotation = rotation_make(W);
+    struct prepared p;
+    quant_prepare(copy, W, &rotation, &p);
+    free(copy), rotation_free(&rotation);
+    quantize_rows(NULL, t, rows, W, &p, bits, NULL, codes, 0);
+    quant_prepared_free(&p);
+}
+
+static void moe_allocate_table(const struct model *m, struct sensitivity *s)
+{
+    const size_t C = matrix_count(m), E = m->experts, L = m->layers;
+    memset(s, 0, sizeof(*s));
+    s->count = C + L * E;
+    s->labels = checked_malloc(s->count * sizeof(*s->labels));
+    s->elements = checked_malloc(s->count * sizeof(*s->elements));
+    s->moe = calloc(1, sizeof(*s->moe));
+    check(s->moe != NULL, "out of memory");
+    struct moe_sensitivity *t = s->moe;
+    t->model = m, t->layers = m->layers, t->experts = m->experts;
+    t->errors = checked_malloc(L * E * EXPERT_WIDTHS * sizeof(double));
+    t->uses = calloc(L * E, sizeof(uint32_t));
+    t->residual = checked_malloc(L * sizeof(double)), t->kappa = checked_malloc(L * sizeof(double));
+    check(t->uses != NULL, "out of memory");
+    for (size_t u = 0; u < s->count; ++u) {
+        if (u < C) {
+            matrix_label(m, u, s->labels[u]);
+            const struct binding *b = m->composition->matrices[u].binding;
+            s->elements[u] = u == 0 || u == C - 1 ? (uint64_t)m->vocab * m->width
+                             : expert_slot(m, u) ? 0 : tensor_elements(b->tensor);
+        } else {
+            snprintf(s->labels[u], 16, "%zu.e%zu", (u - C) / E, (u - C) % E);
+            s->elements[u] = 3ull * m->expert_hidden * m->width;
+        }
+    }
+    const unsigned wanted[MOE_ANCHORS] = {0, 1, (unsigned)(L / 12), (unsigned)(L / 3), (unsigned)(2 * L / 3), (unsigned)(L - 1)};
+    t->anchor_count = 0;
+    for (unsigned l = 0; l < L; ++l)
+        for (unsigned a = 0; a < MOE_ANCHORS; ++a)
+            if (wanted[a] == l) { t->anchors[t->anchor_count++] = l; break; }
+}
+
+enum { SOURCE_COUNT = SRC_MXFP8 + 1 };
+
+// Two complete layers per checkpoint encoding, plus the layer used by the existing quality probes.
+static void anchor_widths(const struct composition *c, unsigned probe, enum source *source, unsigned *wanted)
+{
+    unsigned first[SOURCE_COUNT] = {UINT32_MAX, UINT32_MAX, UINT32_MAX}, last[SOURCE_COUNT] = {0};
+    for (unsigned l = 0; l < c->layers; ++l) {
+        const struct op *op;
+        check(calibrate_collection(c, l, &op) != SIZE_MAX, "MODELC_MOE_ANCHOR: layer %u has no expert collection", l);
+        const struct binding *gate = op_binding(c, op, l, SLOT_EXPERT_GATE_UP);
+        const struct binding *down = op_binding(c, op, l, SLOT_EXPERT_DOWN);
+        check(gate->tensor && down->tensor && gate->source == down->source,
+              "MODELC_MOE_ANCHOR: layer %u needs a single source encoding for its expert matrices", l);
+        const enum source format = source[l] = gate->source;
+        if (first[format] == UINT32_MAX) first[format] = l;
+        last[format] = l;
+        wanted[l] = 1u << WIDTH_PRUNED | 1u << 4;
+    }
+    for (int format = 0; format < SOURCE_COUNT; ++format)
+        if (first[format] != UINT32_MAX) wanted[first[format]] = wanted[last[format]] = ~0u;
+    wanted[probe] = ~0u;
+}
+
+static int ratio_order(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static void anchor_errors(struct moe_sensitivity *t, const enum source *source)
+{
+    const size_t count = (size_t)t->layers * t->experts;
+    double *ratios = checked_malloc(count * sizeof(*ratios));
+    size_t estimated = 0;
+    for (int format = 0; format < SOURCE_COUNT; ++format)
+        for (unsigned b = WIDTH_TERNARY; b < 4; ++b) {
+            size_t samples = 0;
+            for (size_t u = 0; u < count; ++u) {
+                const double *error = t->errors + u * EXPERT_WIDTHS;
+                if (source[u / t->experts] == (enum source)format && t->uses[u] >= QUANT_GROUP
+                    && error[4] > 0 && isfinite(error[b]))
+                    ratios[samples++] = error[b] / error[4];
+            }
+            qsort(ratios, samples, sizeof(*ratios), ratio_order);
+            const double median = samples ? (ratios[(samples - 1) / 2] + ratios[samples / 2]) / 2 : NAN;
+            for (size_t u = 0; u < count; ++u) {
+                double *error = t->errors + u * EXPERT_WIDTHS;
+                if (source[u / t->experts] != (enum source)format || !isnan(error[b])) continue;
+                check(isfinite(median) && median > 0 && isfinite(error[4]) && error[4] > 0,
+                      "MODELC_MOE_ANCHOR: no usable 4-bit ratio in format %d, width %u (run full sensitivity)", format, b);
+                error[b] = error[4] * median;
+                ++estimated;
+            }
+        }
+    fprintf(stderr, "experts: 4-bit anchors estimated %zu of %zu quantized expert widths\n", estimated, 4 * count);
+    free(ratios);
+}
+
+static void moe_measure(const struct reference *r, struct rows c, struct rows held, unsigned weighting, double prior,
+                        struct sensitivity *s, float *targets)
+{
+    const struct model *m = r->model;
+    struct moe_sensitivity *t = s->moe;
+    const size_t C = matrix_count(m), E = m->experts, L = m->layers, W = m->width, T = held.length - 1;
+    t->weighting = weighting, t->prior = prior;
+    // The teacher: the FP reference's top tokens on the held-out rows.
+    uint32_t *top = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(uint32_t));
+    float *logp = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(float));
+    struct score *scores = checked_malloc(held.count * sizeof(struct score));
+    reference_score_rows(r, held.ids, held.count, held.length, scores, top, logp);
+    free(scores);
+    // The experts; anchors keep their 3-bit codes, the second anchor its 2-bit codes too (the probes).
+    unsigned *keep = calloc(L, sizeof(unsigned));
+    uint8_t **kept = calloc(L * EXPERT_WIDTHS, sizeof(uint8_t *));
+    check(keep && kept, "out of memory");
+    for (unsigned a = 0; a < t->anchor_count; ++a) keep[t->anchors[a]] |= 1u << 3;
+    const unsigned check_layer = (unsigned)(L / 3);  // an anchor
+    keep[check_layer] |= 1u << 2 | 1u << WIDTH_TERNARY;
+    double *head = checked_malloc(W * W * sizeof(double));
+    const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1};
+    if (r->inkling) {
+        enum source *source = t->anchor4 ? checked_malloc(L * sizeof(*source)) : NULL;
+        unsigned *wanted = t->anchor4 ? checked_malloc(L * sizeof(*wanted)) : NULL;
+        if (wanted) anchor_widths(m->composition, check_layer, source, wanted);
+        measure_applied_experts(r, c, wanted, t->errors, t->uses, keep, kept, t->residual, head, targets);
+        if (source) anchor_errors(t, source);
+        free(wanted), free(source);
+    } else measure_routed_experts(r, c, &options, t->errors, targets, t->uses, keep, kept, t->residual, head, NULL, NULL);
+
+    uint8_t **packed = calloc(C, sizeof(uint8_t *));
+    unsigned *bits = checked_malloc(C * sizeof(unsigned)), *expert_bits = checked_malloc(L * E * sizeof(unsigned));
+    check(packed != NULL, "out of memory");
+    for (size_t i = 0; i < C; ++i) bits[i] = 4;
+    double anchor_kappa[MOE_ANCHORS];
+    for (unsigned a = 0; a < t->anchor_count; ++a) {  // every expert of the anchor layer at 3 bits
+        const unsigned l = t->anchors[a];
+        const struct op *op;
+        const size_t slot = calibrate_collection(m->composition, l, &op);
+        double sum = 0;
+        for (size_t e = 0; e < E; ++e) sum += t->errors[(l * E + e) * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS];
+        packed[slot] = kept[l * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS], bits[slot] = 3;
+        const double kl = moe_probe(m, packed, bits, NULL, held, top, logp);
+        packed[slot] = NULL;
+        anchor_kappa[a] = kl / sum;
+        snprintf(t->probe[t->probes].what, 48, "layer %u, all experts at 3 bits", l);
+        t->probe[t->probes].measured = kl, t->probe[t->probes++].predicted = NAN;
+        fprintf(stderr, "experts: layer %u at 3 bits: KL %.6f nat, summed error %.4g, factor %.4g\n", l, kl, sum, anchor_kappa[a]);
+    }
+    for (unsigned l = 0; l < L; ++l) {  // log-linear between anchors
+        unsigned a = 0;
+        while (a + 2 < t->anchor_count && l > t->anchors[a + 1]) ++a;
+        const double f = t->anchor_count < 2 ? 0 : (double)((int)l - (int)t->anchors[a]) / (t->anchors[a + 1] - t->anchors[a]);
+        const double k0 = fmax(anchor_kappa[a], 1e-12), k1 = t->anchor_count < 2 ? k0 : fmax(anchor_kappa[a + 1], 1e-12);
+        t->kappa[l] = exp(log(k0) + fmin(fmax(f, 0), 1) * (log(k1) - log(k0)));
+    }
+    // The proxy's check on one layer: all at 2 bits, and the coldest and hottest quarter at 2 bits, the rest at 3
+    // (per-expert widths, as the allocator will choose them); then the coldest quarter pruned, and ternary.
+    {
+        const unsigned l = check_layer;
+        const struct op *op;
+        const size_t slot = calibrate_collection(m->composition, l, &op);
+        uint32_t *order = checked_malloc(E * sizeof(uint32_t));
+        for (size_t e = 0; e < E; ++e) order[e] = (uint32_t)e;
+        for (size_t i = 1; i < E; ++i)  // by FP uses, coldest first (ties: lower id)
+            for (size_t j = i; j > 0 && t->uses[l * E + order[j]] < t->uses[l * E + order[j - 1]]; --j) {
+                const uint32_t x = order[j];
+                order[j] = order[j - 1], order[j - 1] = x;
+            }
+        static const char *const what[5] = {"all experts at 2 bits", "coldest quarter at 2 bits", "hottest quarter at 2 bits",
+                                            "coldest quarter pruned", "coldest quarter ternary"};
+        for (int which = 0; which < 5; ++which) {
+            for (size_t i = 0; i < L * E; ++i) expert_bits[i] = 3;
+            if (which == 0) for (size_t e = 0; e < E; ++e) expert_bits[l * E + e] = 2;
+            else for (size_t i = 0; i < E / 4; ++i)
+                expert_bits[l * E + order[which == 2 ? E - 1 - i : i]] = which < 3 ? 2 : which == 3 ? WIDTH_PRUNED : WIDTH_TERNARY;
+            uint8_t *mixed = checked_malloc(layer_expert_bytes(m, expert_bits + l * E, 0));
+            double predicted = 0;
+            for (size_t e = 0, at = 0; e < E; ++e) {
+                const unsigned b = expert_bits[l * E + e];
+                const size_t bytes = expert_bytes(m, b);
+                if (bytes) memcpy(mixed + at, kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] + e * bytes, bytes), at += bytes;
+                predicted += t->kappa[l] * t->errors[(l * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS];
+            }
+            packed[slot] = mixed, bits[slot] = 3;
+            const double kl = moe_probe(m, packed, bits, expert_bits, held, top, logp);
+            packed[slot] = NULL;
+            free(mixed);
+            snprintf(t->probe[t->probes].what, 48, "layer %u, %s", l, what[which]);
+            t->probe[t->probes].measured = kl, t->probe[t->probes++].predicted = predicted;
+            fprintf(stderr, "experts: %s: KL %.6f nat, predicted %.6f\n", t->probe[t->probes - 1].what, kl, predicted);
+        }
+        free(order);
+    }
+    // The head (against its input moment) and the embedding (to nearest) at 3 and 4 bits.
+    const struct tensor *head_tensor = m->composition->matrices[0].binding->tensor;  // the tied head: the embedding
+    const struct tensor *embedding = m->tied_embeddings ? head_tensor : m->composition->matrices[C - 1].binding->tensor;
+    for (int which = 0; which < 2; ++which)
+        for (unsigned b = 3; b <= 4; ++b) {
+            const size_t i = which ? C - 1 : 0;
+            check(which ? !m->tied_embeddings : true, "experts: tied embeddings are not measured apart");
+            uint8_t *codes = checked_malloc(pack_bytes(m->vocab, W, b));
+            word_codes(which ? embedding : head_tensor, m->vocab, W, which ? NULL : head, b, codes);
+            packed[i] = codes, bits[i] = b;
+            const double kl = moe_probe(m, packed, bits, NULL, held, top, logp);
+            packed[i] = NULL, bits[i] = 4;
+            free(codes);
+            (which ? t->embedding_kl : t->head_kl)[b - 3] = kl;
+            fprintf(stderr, "experts: %s at %u bits: KL %.6f nat\n", which ? "embedding" : "head", b, kl);
+        }
+    for (size_t i = 0; i < L * EXPERT_WIDTHS; ++i) scratch_unmap(kept[i], layer_expert_bytes(m, NULL, i % EXPERT_WIDTHS + EXPERT_MIN_BITS));
+    free(kept), free(keep), free(packed), free(bits), free(expert_bits), free(head), free(top), free(logp);
+}
+
+// ---- The cache: a JSON table and the targets file beside it ----
+
+static void moe_key(const struct model *m, const char (*checkpoint)[65], struct rows c, struct rows held, unsigned weighting,
+                    double prior, char key[65])
+{
+    const size_t size = 16 + m->file_count * 64 + (c.count * c.length + held.count * held.length) * sizeof(uint32_t) + 32;
+    uint8_t *bytes = checked_malloc(size);
+    size_t used = 0;
+    const int version = MOE_VERSION;
+    memcpy(bytes, &version, sizeof(version)), used += sizeof(version);
+    for (size_t i = 0; checkpoint && i < m->file_count; ++i) memcpy(bytes + used, checkpoint[i], 64), used += 64;
+    memcpy(bytes + used, &m->layers, sizeof(m->layers)), used += sizeof(m->layers);  // a cut model is another table
+    memcpy(bytes + used, &weighting, sizeof(weighting)), used += sizeof(weighting);
+    memcpy(bytes + used, &prior, sizeof(prior)), used += sizeof(prior);
+    memcpy(bytes + used, c.ids, c.count * c.length * sizeof(uint32_t)), used += c.count * c.length * sizeof(uint32_t);
+    memcpy(bytes + used, held.ids, held.count * held.length * sizeof(uint32_t)), used += held.count * held.length * sizeof(uint32_t);
+    sha256_bytes(bytes, used, key);
+    free(bytes);
+}
+
+static void put(FILE *out, double x)
+{
+    if (isnan(x)) fputs("null", out);
+    else fprintf(out, "%.17g", x);
+}
+
+static double get(const struct json *v)
+{
+    check(v && (v->type == JSON_NUMBER || v->type == JSON_NULL), "sensitivity file: expected a number");
+    return v->type == JSON_NULL ? NAN : v->number;
+}
+
+static void moe_save(const char *file, const char *key, const struct moe_sensitivity *t)
+{
+    FILE *out = fopen(file, "w");
+    check(out, "cannot write %s", file);
+    fprintf(out, "{\"version\": %d, \"key\": \"%s\", \"weighting\": %u, \"prior\": %g,", MOE_VERSION, key, t->weighting, t->prior);
+    if (t->anchor4) fputs(" \"anchor_bits\": 4,", out);
+    fputs("\n \"head_kl\": [", out);
+    put(out, t->head_kl[0]), fputs(", ", out), put(out, t->head_kl[1]), fputs("], \"embedding_kl\": [", out);
+    put(out, t->embedding_kl[0]), fputs(", ", out), put(out, t->embedding_kl[1]), fputs("],\n \"probes\": [", out);
+    for (int i = 0; i < t->probes; ++i) {
+        fprintf(out, "%s{\"what\": \"%s\", \"measured\": ", i ? ", " : "", t->probe[i].what), put(out, t->probe[i].measured);
+        fputs(", \"predicted\": ", out), put(out, t->probe[i].predicted), fputc('}', out);
+    }
+    fputs("],\n \"layers\": [", out);
+    for (unsigned l = 0; l < t->layers; ++l) {
+        fprintf(out, "%s\n  {\"kappa\": ", l ? "," : ""), put(out, t->kappa[l]);
+        fputs(", \"residual\": ", out), put(out, t->residual[l]);
+        fputs(", \"uses\": [", out);
+        for (unsigned e = 0; e < t->experts; ++e) fprintf(out, "%s%u", e ? ", " : "", t->uses[l * t->experts + e]);
+        fputs("], \"errors\": [", out);
+        for (unsigned i = 0; i < t->experts * EXPERT_WIDTHS; ++i) fputs(i ? ", " : "", out), put(out, t->errors[(size_t)l * t->experts * EXPERT_WIDTHS + i]);
+        fputs("]}", out);
+    }
+    fputs("]}\n", out);
+    check(fclose(out) == 0, "cannot write %s", file);
+}
+
+static bool moe_load(const char *file, const char *key, struct moe_sensitivity *t)
+{
+    if (!file_exists(file)) return false;
+    char *text = read_text(file, NULL);
+    const char *error = NULL;
+    struct json *root = json_parse(text, &error);
+    check(root, "%s: %s", file, error);
+    const bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
+                       && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0);
+    if (fresh) {
+        const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
+        check(layers && layers->count == t->layers && probes, "%s: not a table of this model", file);
+        for (int k = 0; k < 2; ++k)
+            t->head_kl[k] = get(json_get(root, "head_kl")->items + k), t->embedding_kl[k] = get(json_get(root, "embedding_kl")->items + k);
+        t->probes = (int)probes->count;
+        for (int i = 0; i < t->probes && i < MOE_PROBES; ++i) {
+            snprintf(t->probe[i].what, 48, "%s", json_string(probes->items + i, "what", ""));
+            t->probe[i].measured = get(json_get(probes->items + i, "measured"));
+            t->probe[i].predicted = get(json_get(probes->items + i, "predicted"));
+        }
+        for (unsigned l = 0; l < t->layers; ++l) {
+            const struct json *y = layers->items + l, *uses = json_get(y, "uses"), *errors = json_get(y, "errors");
+            t->kappa[l] = get(json_get(y, "kappa")), t->residual[l] = get(json_get(y, "residual"));
+            check(uses && uses->count == t->experts && errors && errors->count == t->experts * EXPERT_WIDTHS, "%s: layer %u", file, l);
+            for (unsigned e = 0; e < t->experts; ++e) t->uses[l * t->experts + e] = (uint32_t)uses->items[e].number;
+            for (unsigned i = 0; i < t->experts * EXPERT_WIDTHS; ++i) t->errors[(size_t)l * t->experts * EXPERT_WIDTHS + i] = get(errors->items + i);
+        }
+        fprintf(stderr, "sensitivity: read from %s\n", file);
+    }
+    json_free(root);
+    free(text);
+    return fresh;
+}
+
+size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *r, struct rows c,
+                              struct rows held, unsigned weighting, double prior, bool anchor4, struct sensitivity *s, float **targets)
+{
+    const struct model *m = r->model;
+    check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
+    moe_allocate_table(m, s);
+    s->moe->anchor4 = anchor4;
+    const size_t applications = r->inkling ? m->composition->run_count : m->layers;
+    const size_t bytes = applications * c.count * c.length * m->experts * sizeof(float);
+    char key[65], *path = NULL;
+    moe_key(m, checkpoint, c, held, weighting, prior, key);
+    char *anchor_file = NULL, anchor_key[65];
+    if (anchor4 && file) {
+        anchor_file = checked_malloc(strlen(file) + sizeof(".anchor4"));
+        sprintf(anchor_file, "%s.anchor4", file);
+        char config[65], identity[160];
+        char *config_path = path_join(m->directory, "config.json");
+        sha256_file(config_path, config);
+        free(config_path);
+        snprintf(identity, sizeof(identity), "anchor4-v1:%s:%s", key, config);
+        sha256_bytes((const uint8_t *)identity, strlen(identity), anchor_key);
+    }
+    const char *table_file = anchor_file ? anchor_file : file, *table_key = anchor_file ? anchor_key : key;
+    const char *factor = quant_factor_variant();
+    char *experimental = NULL, factor_key[65];
+    if (table_file && factor) {
+        experimental = checked_malloc(strlen(table_file) + sizeof(".tilechol"));
+        sprintf(experimental, "%s.tilechol", table_file);
+        char identity[128];
+        snprintf(identity, sizeof(identity), "%s:%s", table_key, factor);
+        sha256_bytes((const uint8_t *)identity, strlen(identity), factor_key);
+        table_file = experimental, table_key = factor_key;
+    }
+    const bool table = table_file && moe_load(table_file, table_key, s->moe);
+    // The legacy looped sidecar contains no logits. Keep its sensitivity table and generate the targets separately.
+    if (file && targets) {
+        path = checked_malloc(strlen(file) + 96);
+        if (r->inkling) {
+            char run_key[65], config[65];
+            char *config_path = path_join(m->directory, "config.json");
+            sha256_file(config_path, config);
+            free(config_path);
+            const size_t n = applications * 4 * sizeof(unsigned);
+            unsigned *run = checked_malloc(n + sizeof(key) + sizeof(config));
+            for (size_t a = 0; a < applications; ++a) {
+                const struct application *visit = m->composition->run + a;
+                run[4 * a] = visit->layer, run[4 * a + 1] = visit->block, run[4 * a + 2] = visit->pass, run[4 * a + 3] = visit->control;
+            }
+            memcpy((char *)run + n, key, sizeof(key));
+            memcpy((char *)run + n + sizeof(key), config, sizeof(config));
+            sha256_bytes((const uint8_t *)run, n + sizeof(key) + sizeof(config), run_key);
+            free(run);
+            sprintf(path, "%s.targets.applied-%s", file, run_key);
+        } else sprintf(path, "%s.targets", file);
+    }
+    char *temp = NULL;
+    bool fresh = false;
+    if (targets) {
+        int fd = path && (table || r->inkling) ? open(path, O_RDONLY) : -1;
+        if (fd >= 0) {
+            struct stat st;
+            fresh = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)bytes;
+            if (!fresh) close(fd);
+        }
+        if (!fresh) {
+            if (path) {
+                temp = checked_malloc(strlen(path) + sizeof(".XXXXXX"));
+                sprintf(temp, "%s.XXXXXX", path);
+                fd = mkstemp(temp);
+            } else fd = stream_open(1).fd;
+            check(fd >= 0 && ftruncate(fd, (off_t)bytes) == 0, "cannot create the router targets file");
+        }
+        *targets = mmap(NULL, bytes, fresh ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        check(*targets != MAP_FAILED, "cannot map the router targets file");
+    }
+    const bool measure = !table || (!r->inkling && targets && !fresh);
+    if (measure) {
+        moe_measure(r, c, held, weighting, prior, s, targets && !fresh ? *targets : NULL);
+    } else if (targets && !fresh) {
+        fprintf(stderr, "sensitivity: extracting router targets for %zu teacher applications\n", applications);
+        applied_router_targets(r, c, *targets);
+    }
+    if (temp) {
+        const int renamed = rename(temp, path);
+        if (renamed) unlink(temp);
+        check(renamed == 0, "cannot publish the router targets file");
+    }
+    if (table_file && measure) moe_save(table_file, table_key, s->moe);
+    free(temp), free(path), free(anchor_file), free(experimental);
+    return targets ? bytes : 0;
+}
