@@ -87,17 +87,19 @@ struct message_gate_job {
 enum { MESSAGE_ROWS = 16, MESSAGE_UNITS = (MODEL_WIDTH + MESSAGE_ROWS - 1) / MESSAGE_ROWS };
 static struct { const struct message_gate_job *job; unsigned rank; } message_decode;
 
-static void message_decode_task(const struct phase *p, unsigned u)
+static inline void message_decode_rows(const struct message_gate_job *job, unsigned rank, unsigned begin)
 {
-    (void)p;
-    const struct message_gate_job *job = message_decode.job + u / MESSAGE_UNITS;
-    const unsigned begin = (u % MESSAGE_UNITS) * MESSAGE_ROWS;
     const unsigned rows = MODEL_WIDTH - begin < MESSAGE_ROWS ? MODEL_WIDTH - begin : MESSAGE_ROWS;
-    const unsigned rank = message_decode.rank;
     float forget[MESSAGE_ROWS], gain[MESSAGE_ROWS];
     dot_bf16_rows(job->forget + (size_t)begin * rank, job->latent, rank, rows, forget);
     dot_bf16_rows(job->gain + (size_t)begin * rank, job->latent, rank, rows, gain);
     message_blend(job->hidden + begin, job->message + begin, forget, gain, job->out + begin, rows);
+}
+
+static void message_decode_task(const struct phase *p, unsigned u)
+{
+    (void)p;
+    message_decode_rows(message_decode.job + u / MESSAGE_UNITS, message_decode.rank, (u % MESSAGE_UNITS) * MESSAGE_ROWS);
 }
 
 static bool message_rows_overlap(const float *a, const float *b)
@@ -119,7 +121,7 @@ static bool message_pool_gates(unsigned count, unsigned rank)
     return fuse != 0;
 }
 
-static bool message_gates_neon(const struct message_gate_job *jobs, unsigned count, unsigned rank)
+static bool message_outputs_disjoint(const struct message_gate_job *jobs, unsigned count)
 {
     for (unsigned i = 0; i < count; ++i)
         for (unsigned j = 0; j < count; ++j) {
@@ -129,11 +131,53 @@ static bool message_gates_neon(const struct message_gate_job *jobs, unsigned cou
                 || ((i != j || out != m) && message_rows_overlap(out, m)))
                 return false;
         }
+    return true;
+}
+
+static bool message_gates_neon(const struct message_gate_job *jobs, unsigned count, unsigned rank)
+{
+    if (!message_outputs_disjoint(jobs, count)) return false;
     // Both gates still use the same dot products and rows per unit. Their paired unit also owns those output rows,
     // including an exactly in-place blend. The BF16 work alone decides whether to use the pool.
     message_decode = (typeof(message_decode)){jobs, rank};
     bf16_neon_units(message_decode_task, count * MESSAGE_UNITS, (size_t)2 * count * MODEL_WIDTH * rank, 1);
     return true;
+}
+
+static struct { const struct bf16_job *down; const struct message_gate_job *gate; unsigned rank; } message_chain;
+
+static void message_chain_task(const struct phase *p, unsigned u)
+{
+    (void)p;
+    const struct bf16_job *down = message_chain.down + u;
+    const unsigned rank = message_chain.rank;
+    // The unit owns one controller's latent and output. It does all its dependent work before returning.
+    dot_bf16_rows(down->weight, down->input, 2 * MODEL_WIDTH, rank, down->output);
+    for (unsigned begin = 0; begin < MODEL_WIDTH; begin += MESSAGE_ROWS)
+        message_decode_rows(message_chain.gate + u, rank, begin);
+}
+
+static void message_triplet_neon(const struct bf16_job down[3], const struct message_gate_job gates[3], unsigned rank, bool chain)
+{
+    const size_t phase_elements = (size_t)6 * MODEL_WIDTH * rank;
+    if (chain && workers && phase_elements > BF16_MAIN && MODEL_WIDTH % 4 == 0 && message_outputs_disjoint(gates, 3)) {
+        message_chain = (typeof(message_chain)){down, gates, rank};
+        bf16_neon_units(message_chain_task, 3, 2 * phase_elements, 1);
+        return;
+    }
+
+    bf16_neon(3, down, 2 * MODEL_WIDTH, 1);
+    if (message_pool_gates(3, rank) && message_gates_neon(gates, 3, rank)) return;
+    struct bf16_job projections[6];
+    for (unsigned i = 0; i < 3; ++i) {
+        projections[2 * i] = (struct bf16_job){gates[i].forget, gates[i].latent, message_forget[i], MODEL_WIDTH};
+        projections[2 * i + 1] = (struct bf16_job){gates[i].gain, gates[i].latent, message_gain[i], MODEL_WIDTH};
+    }
+    bf16_neon(6, projections, rank, 1);
+    const uint64_t mark = detail_start();
+    for (unsigned i = 0; i < 3; ++i)
+        message_blend(gates[i].hidden, gates[i].message, message_forget[i], message_gain[i], gates[i].out, MODEL_WIDTH);
+    detail_end(DETAIL_MESSAGE, mark);
 }
 
 #if MODEL_GPU_HYBRID_MESSAGE
@@ -208,8 +252,7 @@ static void message_gate(const struct carry *s, const struct message_w *w, unsig
     detail_end(DETAIL_MESSAGE, mark);
 }
 
-// Three independent controllers on one decode token. They read the same normalized source states in one pass,
-// then issue one BF16 phase for their down projections and one for the dependent forget/gain projections.
+// Three independent controllers on one decode token. They read the same previous-pass states in one pass.
 static void message_gate_triplet(const struct carry *s, const struct message_w *const w[3], unsigned rank, float eps,
                                  row_t *const h[3], unsigned T, row_t *const out[3])
 {
@@ -237,26 +280,16 @@ static void message_gate_triplet(const struct carry *s, const struct message_w *
     for (unsigned i = 0; i < 3; ++i) queries[i] = vector_f32(w[i]->query);
     message_read(s, queries, 3, 1, destinations);
 
-    struct bf16_job down[3], gates[6];
+    struct bf16_job down[3];
+    struct message_gate_job gates[3];
     for (unsigned i = 0; i < 3; ++i) {
         rms_row(h[i][0], MODEL_WIDTH, eps, NULL, message_inputs[i]);
         rms_row(message[i], MODEL_WIDTH, eps, NULL, message_inputs[i] + MODEL_WIDTH);
         float *latent = message_down + (size_t)i * rank;
         down[i] = (struct bf16_job){bf16_rows(w[i]->down), message_inputs[i], latent, rank};
-        gates[2 * i] = (struct bf16_job){bf16_rows(w[i]->forget), latent, message_forget[i], MODEL_WIDTH};
-        gates[2 * i + 1] = (struct bf16_job){bf16_rows(w[i]->gain), latent, message_gain[i], MODEL_WIDTH};
+        gates[i] = (struct message_gate_job){bf16_rows(w[i]->forget), bf16_rows(w[i]->gain), latent, h[i][0], message[i], out[i][0]};
     }
-    bf16_neon(3, down, 2 * MODEL_WIDTH, 1);
-    if (message_pool_gates(3, rank)) {
-        struct message_gate_job jobs[3];
-        for (unsigned i = 0; i < 3; ++i)
-            jobs[i] = (struct message_gate_job){gates[2 * i].weight, gates[2 * i + 1].weight, gates[2 * i].input,
-                                               h[i][0], message[i], out[i][0]};
-        if (message_gates_neon(jobs, 3, rank)) return;
-    }
-    bf16_neon(6, gates, rank, 1);
-    const uint64_t mark = detail_start();
-    for (unsigned i = 0; i < 3; ++i)
-        message_blend(h[i][0], message[i], message_forget[i], message_gain[i], out[i][0], MODEL_WIDTH);
-    detail_end(DETAIL_MESSAGE, mark);
+    static int chain = -1;
+    if (chain < 0) chain = setting("MESSAGE_CHAIN", 0, 1);
+    message_triplet_neon(down, gates, rank, chain);
 }

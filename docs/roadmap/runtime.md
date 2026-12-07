@@ -116,12 +116,12 @@
 
 ## RUN-PERSISTENT-SCHED · Reduce synchronization in one measured decode region
 
-**Priority** P1 · **Models** dense and looped MoE · **Area** decode scheduling · **Stage** experimental · **Tiny** pending · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [MODEL-ABLATION](models.md#model-ablation)
+**Priority** P1 · **Models** dense and looped MoE · **Area** decode scheduling · **Stage** experimental · **Tiny** controller parity and dispatch count in a fixture · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [MODEL-ABLATION](models.md#model-ablation)
 
 - **EN** Measure useful work, idle workers, synchronization, routing and I/O separately. Select one frequent region for local dependencies. Keep necessary barriers for routing, reductions, causal attention and state. Accept only with matched ABBA timing, parity, energy and memory.
 - **IT** Separa lavoro utile, inattività, sincronizzazione, routing e I/O. Prova dipendenze locali in una regione frequente. Mantieni le barriere necessarie per riduzioni, routing, causalità e stato. Confronta ABBA, parità, energia e memoria.
 - **ES-VE** Separa trabajo útil, inactividad, sincronización, enrutamiento y E/S. Prueba dependencias locales en una región frecuente. Conserva las barreras que protegen las reducciones, el enrutamiento, la causalidad y el estado. Compara ABBA, paridad, energía y memoria.
-- **Evidence** The opt-in decode setting `MODEL_CACHE_MESSAGE_SOURCES=1` computes normalized snapshots once per loop restart for a single token when memory permits. The same weighted residual reduction consumes them throughout that pass. Persistent worker scheduling remains open. [Loop runtime](../../runtime/tech/loop.c) · [Cache and restart test](../../tests/test_attention_bf16.c)
+- **Evidence** The opt-in decode setting `MODEL_CACHE_MESSAGE_SOURCES=1` computes normalized snapshots once per loop restart for a single token when memory permits. The same weighted residual reduction consumes them throughout that pass. For eligible independent BF16 controllers, `MODEL_MESSAGE_CHAIN=1` runs each down projection, gates and blend in one work unit. The fixture checks that the triplet uses one pool dispatch instead of two, with identical intermediates and outputs. The region offers at most three independent units. End-to-end latency and energy remain open. [Dispatch and alias test](../../tests/test_message_schedule.c) [Loop runtime](../../runtime/tech/loop.c) · [Cache and restart test](../../tests/test_attention_bf16.c)
 - **Profile** In the documented Inkling profile, 405 pool phases include 49.3 ms work and 19.4 ms between phases. The latter is a ceiling on what eliminating all gaps could save for that run. 2.56 GB/token is estimated operand traffic. [Decode evidence](inkling.md#ink-decode)
 
 <a id="run-adaptive-plan"></a>
