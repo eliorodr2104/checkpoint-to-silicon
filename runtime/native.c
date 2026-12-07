@@ -2058,6 +2058,14 @@ static unsigned sme_input_spans(unsigned cols)
     return spans;
 }
 
+static unsigned sme_int16_levels(unsigned span)
+{
+    unsigned levels = (unsigned)fminf(floorf(sqrtf(2147483647.0f / span)), 32767);
+    // The FP32 quotient and square root can round up to an unsafe endpoint, for example 4096 at span 128.
+    while ((uint64_t)span * levels * levels > INT32_MAX) --levels;
+    return levels;
+}
+
 // An input's spans and levels.
 static void sme_shape(struct sme_input *in, unsigned cols, unsigned tokens, bool narrow)
 {
@@ -2066,7 +2074,7 @@ static void sme_shape(struct sme_input *in, unsigned cols, unsigned tokens, bool
     in->spans = sme_input_spans(cols);
     in->span = cols / in->spans;
     in->narrow = narrow;
-    in->levels = narrow ? 127 : fminf(floorf(sqrtf(2147483647.0f / in->span)), 32767);
+    in->levels = narrow ? 127 : sme_int16_levels(in->span);
 }
 
 #include "tech/sme_fused.c"

@@ -120,6 +120,50 @@ static void check_router_rows(void)
     puts("test_sme_ring: FP16 and BF16 router rows are bit-identical with decode dispatch");
 }
 
+static int32_t max_int16_dot(unsigned levels)
+{
+    enum { COLS = 128, BITS = 4, GROUP = 4 * (2 + 8 * BITS), TILE = 8 + COLS / QUANT_GROUP * GROUP };
+    unsigned char packed[8][TILE];
+    for (unsigned tile = 0; tile < 8; ++tile) {
+        const _Float16 units[] = {.25f, .25f, .25f, .25f};
+        memcpy(packed[tile], units, sizeof(units));
+        for (unsigned g = 0; g < COLS / QUANT_GROUP; ++g) {
+            unsigned char *p = packed[tile] + 8 + g * GROUP;
+            memset(p, 1, 4), memset(p + 4, 16, 4), memset(p + 8, 0xff, GROUP - 8);
+        }
+    }
+    static struct sme_input input;
+    input.cols = input.span = COLS, input.tokens = input.spans = 1, input.levels = (float)levels;
+    uint32_t panel[COLS / 2][32];
+    float scales[32], middles[32];
+    dequant_panel(packed[0], TILE / 4, BITS, false, COLS, levels, panel[0], scales, middles);
+    const uint32_t word = levels | levels << 16;
+    for (unsigned j = 0; j < COLS / 2; ++j) {
+        input.words[0][j][0] = word;
+        for (unsigned r = 0; r < 32; ++r) assert(panel[j][r] == word);
+    }
+    int32_t sum[32][32];
+    fused_span(panel[0], &input, 0, COLS / 2, sum);
+    return sum[0][0];
+}
+
+static void check_int16_levels(void)
+{
+    unsigned reduced = 0;
+    for (unsigned span = QUANT_GROUP; span <= 16384; span += QUANT_GROUP) {
+        const unsigned old = (unsigned)fminf(floorf(sqrtf(2147483647.0f / span)), 32767);
+        const unsigned levels = sme_int16_levels(span);
+        const bool overflow = (uint64_t)span * old * old > INT32_MAX;
+        assert(levels == old - overflow && (uint64_t)span * levels * levels <= INT32_MAX);
+        reduced += overflow;
+    }
+    assert(sme_int16_levels(128) == 4095);
+    assert(max_int16_dot(4096) == INT32_MIN);
+    assert(max_int16_dot(sme_int16_levels(128)) == 128 * 4095 * 4095);
+    printf("test_sme_ring: int16 limits reduce %u of %u spans and keep a maximum affine Q4 dot positive\n",
+           reduced, 16384 / QUANT_GROUP);
+}
+
 static void check_score_bounds(void)
 {
     static float keys[MODEL_KV][STRIDE], values[STRIDE][MODEL_KV];
@@ -184,6 +228,7 @@ static void sliding_window(unsigned position, unsigned tokens)
 int main(void)
 {
 #if SME_PREFILL
+    check_int16_levels();
     int sme = 0;
     size_t size = sizeof(sme);
     check(!sysctlbyname("hw.optional.arm.FEAT_SME2", &sme, &size, NULL, 0) && sme, "test_sme_ring needs SME2");
