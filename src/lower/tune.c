@@ -956,7 +956,7 @@ struct sme_sweep {
     struct score_work score;
     double base[2 * QUALITY_TOKENS / 512];
     unsigned rows;
-    const char *const *neon_settings;
+    const char *const *base_settings, *const *neon_settings;
     double neon_allowance;
 };
 
@@ -977,6 +977,7 @@ static int sme_quality(struct sme_sweep *w, const struct tuning *t, const struct
     *nll = NAN;
     if (time >= 1 + NOISE) return 1;  // slower: cannot win, not scored
     struct environment e;
+    if (!w->rows) w->rows = score_rows(w->binary, w->base_settings, p, 512, work, w->base, &w->score);
     check(score_rows(w->binary, environment(&e, t, on_sme), p, 512, work, rows, &w->score) == w->rows,
           "tune: SME candidate and baseline scored different numbers of rows");
     return quality_change(w->base, rows, w->rows, 512, nll);
@@ -1021,7 +1022,7 @@ static bool sweep_sme(struct tuning *t, const char *binary, const struct tune_in
     const size_t cap = comparison_memory(t);
     const char *const *a_settings = environment_limit(&baseline, t, on_sme, cap);
     if (!cap) server_open(&w.a, binary, a_settings);
-    w.rows = score_rows(binary, environment(&e, t, on_sme), p, 512, work, w.base, &w.score);
+    w.base_settings = environment(&e, t, on_sme);  // capture the original settings before timing changes the knobs
 
     unsigned wide[CANDIDATES], n = 0;
     double time[CANDIDATES + INPUTS] = {1}, nll[CANDIDATES + INPUTS] = {0};

@@ -76,6 +76,7 @@ static void check_sme_deferred(const char *directory, const struct sme_fixture *
     char *binary = path_join(directory, "sme-fixture"), *schedule = path_join(directory, "sme-schedule");
     char *work = path_join(directory, "sme-rows"), *calls = path_join(directory, "sme-fixture.calls");
     char *bench = path_join(directory, "sme-fixture.bench");
+    put(calls, "");
     put(schedule, "#define MODEL_WIDTH 64\n#define MODEL_HIDDEN 64\n#define MODEL_Q 64\n");
     FILE *f = fopen(binary, "w");
     assert(f);
@@ -243,6 +244,11 @@ static void check_protocol(const char *directory)
         {15, 1000, 1022, true}, {14, 1000, 1010, true}, {13, 1029, 1000, true}, {11, 1030, 995, false},
         {7, 970, 1022, true},
     }, 5, 14, 0);
+    // No alternative qualifies for quality scoring; an eager baseline would run in vain.
+    check_sme_deferred(directory, (const struct sme_fixture[]){
+        {15, 1000, 1022, true}, {14, 1100, 1010, false}, {13, 1100, 1000, false},
+        {11, 1100, 995, false}, {7, 1100, 1022, false},
+    }, 5, 15, 1);
     check_payload_digest(directory);
     char *source = path_join(directory, "runtime");
     assert(mkdir(source, 0700) == 0);
