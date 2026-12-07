@@ -1,6 +1,6 @@
 // Compile the shared runtime without a checkpoint. This fixture has no executable forward pass.
 #define MODEL_WIDTH 128
-#ifdef TEST_SME_OUTLIERS
+#if defined(TEST_SME_OUTLIERS) || defined(TEST_EXPERT_IO)
 #define MODEL_HIDDEN 192
 #define MODEL_ROTATION_BLOCK_HIDDEN 64
 #else
@@ -34,7 +34,7 @@
 #define MODEL_EXPERT_COLLECTIONS 1
 #define MODEL_EXPERT_ENTRIES 4
 #define MODEL_EXPERT_LOW_WIDTHS 1
-#ifdef TEST_SME_OUTLIERS
+#if defined(TEST_SME_OUTLIERS) || defined(TEST_EXPERT_IO)
 static const signed char rotation_width[MODEL_WIDTH] = {[0 ... MODEL_WIDTH - 1] = 1};
 static const signed char rotation_hidden[MODEL_HIDDEN] = {[0 ... MODEL_HIDDEN - 1] = 1};
 #else

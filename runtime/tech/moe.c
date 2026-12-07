@@ -177,7 +177,9 @@ static struct {
     unsigned run[MODEL_EXPERTS], unit, units, block;  // the experts of the current phases
 } group;
 static struct activations group_x, group_in, group_down_in;  // the block's inputs, gathered inputs, down inputs
-static float group_hidden[BLOCK][MODEL_HIDDEN], group_up[BLOCK][MODEL_HIDDEN], group_down[BLOCK][MODEL_WIDTH];
+// The grouped products write with the collection's row stride. MODEL_HIDDEN sizes the backing buffers.
+static float group_hidden[BLOCK * MODEL_HIDDEN], group_up[BLOCK * MODEL_HIDDEN];
+static float group_down[BLOCK][MODEL_WIDTH];
 static _Atomic unsigned group_ready[MODEL_EXPERTS][MODEL_HIDDEN / 4];
 
 static void group_gate_up(const struct phase *p, unsigned u)
@@ -187,12 +189,14 @@ static void group_gate_up(const struct phase *p, unsigned u)
     const unsigned F = experts->hidden, j = group.run[u / group.units], begin = u % group.units * group.unit;
     const unsigned end = begin + group.unit < F ? begin + group.unit : F;
     const unsigned r0 = group.first[j], n = group.first[j + 1] - r0;
-    quant_rows_at(expert_matrix(experts, group.where[j], 0), F, group.in, group.in_row[j], n, group_hidden[r0], begin, end);
-    quant_rows_at(expert_matrix(experts, group.where[j], 1), F, group.in, group.in_row[j], n, group_up[r0], begin, end);
-    for (unsigned t = r0; t < r0 + n; ++t) moe_activate(group.c, group_hidden[t] + begin, group_up[t] + begin, end - begin);
+    float *hidden = group_hidden + (size_t)r0 * F, *up = group_up + (size_t)r0 * F;
+    quant_rows_at(expert_matrix(experts, group.where[j], 0), F, group.in, group.in_row[j], n, hidden, begin, end);
+    quant_rows_at(expert_matrix(experts, group.where[j], 1), F, group.in, group.in_row[j], n, up, begin, end);
+    for (unsigned t = 0; t < n; ++t)
+        moe_activate(group.c, hidden + (size_t)t * F + begin, up + (size_t)t * F + begin, end - begin);
     const unsigned block = group.block, first = begin / block * block;
     if (atomic_fetch_add_explicit(group_ready[j] + begin / block, end - begin, memory_order_acq_rel) + (end - begin) == block)
-        for (unsigned t = r0; t < r0 + n; ++t) prepare_span(&group_down_in, group_hidden[t], t, first, first + block);
+        for (unsigned t = 0; t < n; ++t) prepare_span(&group_down_in, hidden + (size_t)t * F, r0 + t, first, first + block);
 }
 
 static void group_down_task(const struct phase *p, unsigned u)
@@ -422,9 +426,6 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #endif
     count_uses(experts, layer, tokens, T);
     const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;
-    const uint64_t mark = detail_start();
-    quant_prepare(&group_x, x[0], MODEL_WIDTH, T, residual);
-    detail_end(DETAIL_QUANT, mark);
     group.c = c;
     group.in = T == 1 ? &group_x : &group_in;
     group_in.cols = MODEL_WIDTH, group_in.residual = residual;
@@ -432,8 +433,15 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const unsigned e = used[i];
         if (i == loaded) {
             group_flush(plan, out, false);  // the next batch may take its slots
-            loaded += issue_experts(experts, layer, used + i, count - i, where + i, pending + i);
-            if (T == 1 && !i) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0]);
+            const struct expert_batch batch = issue_experts(experts, layer, used + i, count - i, where + i, pending + i);
+            loaded += batch.count;
+            if (!i) {
+                // Preparing activations uses fixed storage and can run while the first expert reads are in flight.
+                if (T == 1 && batch.has_unheld_slot) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0]);
+                const uint64_t mark = detail_start();
+                quant_prepare(&group_x, x[0], MODEL_WIDTH, T, residual);
+                detail_end(DETAIL_QUANT, mark);
+            }
         }
 #if SME_PREFILL
         const bool expert_sme = use_sme && tokens[e] >= sme_tokens;

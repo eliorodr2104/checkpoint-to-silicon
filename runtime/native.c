@@ -2676,16 +2676,16 @@ static void expert_wait(_Atomic uint32_t *ready)  // NULL: in the prefix
     detail_end(DETAIL_EXPERT_WAIT, mark);
 }
 
-// Slot replacement (12): the least frequently used slot that the current batch does not hold and no read is filling,
+// Slot replacement: the least frequently used slot the current batch does not hold,
 // the least recently used among equals; -1 when there is none. Frequency: uses per entry, a prompt's routing counts
 // included (the seed), older uses fading by MODEL_DECAY per token (default 0.95; 0: plain LRU). Replayed on 8,192
 // tokens per language (tools/simulate_tiers.py --policy lfu), it reads 3 / 7 / 25% fewer bytes per EN token than LRU at
 // 4.7 / 6 / 8 GiB, 12 / 17 / 52% fewer IT (decay 0.9-0.99 within 1-2 points of each other).
-static int free_slot(void)
+static int victim_slot(bool ready_only)
 {
     int s = -1;
     for (unsigned i = 0; i < tier.active; ++i) {
-        if (tier.used[i] == tier.stamp || !atomic_load_explicit(tier.ready + i, memory_order_relaxed)) continue;
+        if (tier.used[i] == tier.stamp || (ready_only && !atomic_load_explicit(tier.ready + i, memory_order_relaxed))) continue;
         if (s < 0) { s = (int)i; continue; }
         const double a = tier.owner[i] < 0 ? -1 : tier.score[tier.owner[i]];
         const double b = tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
@@ -2770,10 +2770,11 @@ static void expert_fit(void)
 
 // Where the experts list[0..n) of a collection's layer are, into where[], and their slots' ready words into pending[]
 // (NULL: in the prefix): the longest head of the list whose experts outside the prefix fit the slots at once, with its
-// misses' reads started. Returns that head's length (n when the slots allow: decode). Wait with expert_wait before
+// misses' reads started. The unheld slots are the only ones a speculative read could use. Wait with expert_wait before
 // using an expert.
-static unsigned issue_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
-                              struct weight *where, _Atomic uint32_t **pending)
+struct expert_batch { unsigned count; bool has_unheld_slot; };
+static struct expert_batch issue_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
+                                         struct weight *where, _Atomic uint32_t **pending)
 {
     const uint64_t mark = detail_start();
     const uint64_t waited = mark ? atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) : 0;
@@ -2802,8 +2803,13 @@ static unsigned issue_experts(const struct expert_collection *c, unsigned layer,
             if (tier.fetched[s]) ++expert_stats.prefetch_hits, tier.fetched[s] = false;
             tier.used[s] = tier.stamp;
         } else {
-            while ((s = free_slot()) < 0)  // every free slot is being filled by a prefetch
-                for (unsigned i = 0; i < tier.active; ++i) expert_wait(tier.ready + i);
+            s = victim_slot(true);
+            if (s < 0) {
+                // Every unheld slot is being filled. Wait for the normal replacement victim and leave other reads running.
+                s = victim_slot(false);
+                check(s >= 0, "expert batch has no unheld slot");
+                expert_wait(tier.ready + s);
+            }
             const uint64_t ghost = tier.ghost[expert_entry(c, layer, e)];  // a miss GHOST_BYTES more slots would have saved
             if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
                 memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
@@ -2820,14 +2826,14 @@ static unsigned issue_experts(const struct expert_collection *c, unsigned layer,
         const uint64_t blocked = atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) - waited;
         atomic_fetch_add_explicit(&detail_ticks[DETAIL_EXPERT_ISSUE], mach_absolute_time() - mark - blocked, memory_order_relaxed);
     }
-    return taken;
+    return (struct expert_batch){taken, held < tier.active};
 }
 
 static unsigned load_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
                              struct weight *where)  // blocking
 {
     _Atomic uint32_t *pending[MODEL_EXPERTS];
-    const unsigned taken = issue_experts(c, layer, list, n, where, pending);
+    const unsigned taken = issue_experts(c, layer, list, n, where, pending).count;
     for (unsigned i = 0; i < taken; ++i) expert_wait(pending[i]);
     return taken;
 }
@@ -2840,7 +2846,7 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
     for (unsigned k = 0; k < n; ++k) {
         const unsigned e = list[k];
         if (expert_resident(c, layer, e)) continue;
-        const int s = free_slot();
+        const int s = victim_slot(true);
         if (s < 0) return;
         assign_slot((unsigned)s, c, layer, e);
         tier.fetched[s] = true;

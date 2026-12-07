@@ -1,0 +1,151 @@
+// Exercise the expert-slot service and the MoE op with synthetic packed experts.
+#include <assert.h>
+#include <os/os_sync_wait_on_address.h>
+
+static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_address_flags_t);
+
+#define TEST_EXPERT_IO
+#define os_sync_wait_on_address fixture_wait_on_address
+#define main runtime_main
+#include "../runtime/native.c"
+#undef main
+#undef os_sync_wait_on_address
+
+enum { EXTENT = MODEL_EXPERT_SLOT_BYTES, TOKENS = 35 };
+static const struct weight extents[] = {{0, 2}, {EXTENT, 2}, {0, 2}, {EXTENT, 2}};
+static const struct expert_collection collection = {2, MODEL_EXPERTS, MODEL_WIDTH, 0, extents, NULL};
+static const struct moe_c moe_fixture = {.experts = &collection, .top_k = 1, .renormalize = true};
+static const struct moe_w router = {0, SIZE_MAX}, next = {2 * MODEL_WIDTH * sizeof(uint16_t), SIZE_MAX};
+__attribute__((used, section("__MODEL,__weights"))) const uint16_t test_weights[4][MODEL_WIDTH] = {
+    {0x3c00}, {0xbc00}, {0xbc00}, {0x3c00},
+};
+static unsigned char packed[2 * EXTENT];
+static long owner[2];
+static uint64_t used[2], ghost[MODEL_EXPERT_ENTRIES];
+static _Atomic uint32_t ready[2];
+static bool fetched[2], fake_read;
+static unsigned selected_waits;
+
+static int fixture_wait_on_address(void *address, uint64_t value, size_t size, os_sync_wait_on_address_flags_t flags)
+{
+    if ((address != ready && address != ready + 1) || !fake_read)
+        return os_sync_wait_on_address(address, value, size, flags);
+    // The pinned read has no completion in this fixture until the caller has issued the miss.
+    assert(address == ready + 1);
+    ++selected_waits;
+    atomic_store_explicit(ready + 1, 1, memory_order_release);
+    return 0;
+}
+
+static void pack_fixture(void)
+{
+    const uint16_t units[4] = {0x3000, 0x3000, 0x3000, 0x3000};
+    const size_t stride = quant_row_bytes(2, MODEL_WIDTH);
+    assert(expert_size(&collection, 2) == EXTENT);
+    for (unsigned e = 0; e < MODEL_EXPERTS; ++e)
+        for (unsigned r = 0; r < 3 * MODEL_WIDTH; r += 4) {
+            unsigned char *tile = packed + e * EXTENT + r * stride;
+            memcpy(tile, units, sizeof(units));
+            for (unsigned g = 0; g < MODEL_WIDTH / QUANT_GROUP; ++g) {
+                unsigned char *group = tile + sizeof(units) + g * (8 + 64);
+                memset(group, 1 + e, 4);
+                memset(group + 8, 0x55 + g + e, 64);
+            }
+        }
+}
+
+static void reset_slots(unsigned slots, size_t prefix)
+{
+    tier.count = tier.active = slots;
+    tier.prefix_bytes = prefix;
+    tier.owner = owner, tier.used = used, tier.ready = ready, tier.fetched = fetched, tier.ghost = ghost;
+    for (unsigned i = 0; i < MODEL_EXPERT_ENTRIES; ++i) tier.slot_of[i] = -1;
+    for (unsigned s = 0; s < 2; ++s) {
+        owner[s] = -1, used[s] = 0, fetched[s] = false;
+        atomic_store(&ready[s], 1);
+    }
+}
+
+static void compare(unsigned T)
+{
+    static row_t input[TOKENS], expected[TOKENS], resident[TOKENS], actual[TOKENS];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i)
+            input[t][i] = (t & 1 ? -1.0f : 1.0f) * (1 + (int)(i % 7)) / 9;
+    reset_slots(0, sizeof(packed));
+    for (unsigned t = 0; t < T; ++t)
+        moe_block(&moe_fixture, &router, NULL, 0, 0, input + t, 1, expected + t, hidden, up, 0);
+    assert(expected[0][0] != 0);
+    moe_block(&moe_fixture, &router, &router, 0, 0, input, T, resident, hidden, up, 0);
+    assert(!memcmp(expected, resident, T * sizeof(*expected)));
+    reset_slots(1, 0);
+    const uint64_t reads = expert_stats.misses;
+    moe_block(&moe_fixture, &router, &router, 0, 0, input, T, actual, hidden, up, 0);
+    assert(!memcmp(expected, actual, T * sizeof(*expected)));
+    assert(expert_stats.misses - reads == (T == 1 ? 1u : 2u));
+    assert(!forecast.pending && !forecast.rows);
+}
+
+static void check_wait(void)
+{
+    reset_slots(2, 0);
+    assign_slot(0, &collection, 0, 1);  // the demand batch pins this inflight read
+    assign_slot(1, &collection, 1, 0);  // an unrelated inflight prefetch can yield its slot
+    atomic_store(&ready[0], 0);
+    atomic_store(&ready[1], 0);
+    fake_read = true;
+    const unsigned experts[] = {0, 1};
+    struct weight where[2];
+    _Atomic uint32_t *pending[2];
+    issue_experts(&collection, 0, experts, 2, where, pending);
+    fake_read = false;
+    assert(selected_waits == 1 && pending[0] == ready + 1 && pending[1] == ready);
+    assert(!atomic_load(&ready[0]));
+    expert_wait(pending[0]);
+    assert(!memcmp(weight_base(where[0]), packed, EXTENT));
+    atomic_store(&ready[0], 1);
+}
+
+static void check_pressure_and_rewind(void)
+{
+    static row_t input[1], before[1], after[1];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1;
+    reset_slots(2, 0);
+    const uint64_t predicted = expert_stats.prefetches;
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, before, hidden, up, 0);
+    assert(expert_stats.prefetches == predicted + 1 && forecast.pending && tier.slot_of[1] >= 0);
+    const unsigned slot = (unsigned)tier.slot_of[1];
+    expert_wait(tier.ready + slot);
+    assert(!memcmp(tier.slots + (size_t)slot * EXTENT, packed + EXTENT, EXTENT));
+
+    kv_rewind(NULL, 0);  // there is no KV in this fixture, but forecast history must still clear
+    assert(!forecast.pending && !forecast.rows[0].count && tier.slot_of[1] == (int)slot);
+    memory.level = DISPATCH_MEMORYPRESSURE_WARN;
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, after, hidden, up, 0);
+    assert(tier.active == 1 && expert_stats.prefetches == predicted + 1 && tier.slot_of[1] < 0);
+    assert(!memcmp(before, after, sizeof(before)));
+    memory.level = 0;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
+    tier.prefetch = 1;
+    tier.prefix = packed;
+    pack_fixture();
+    char file[PATH_MAX];
+    assert(snprintf(file, sizeof(file), "%s/experts.XXXXXX", argv[1]) < (int)sizeof(file));
+    tier.fd = mkstemp(file);
+    assert(tier.fd >= 0 && !unlink(file) && write(tier.fd, packed, sizeof(packed)) == sizeof(packed));
+    tier.slots = mmap(NULL, sizeof(packed), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    assert(tier.slots != MAP_FAILED);
+    compare(1);
+    compare(7);
+    compare(TOKENS);
+    check_wait();
+    check_pressure_and_rewind();
+    assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
+    puts("Expert reads: exact streamed output, one victim wait, pressure and rewind");
+}
