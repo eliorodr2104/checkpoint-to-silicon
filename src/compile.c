@@ -551,6 +551,11 @@ static double worst_gap(const double *gap, const double *weight)
     return worst;
 }
 
+static double quality_weight(unsigned served, int focus, int lang)
+{
+    return !(served >> lang & 1) ? 0 : focus >= 0 && focus != lang ? 1 / FOCUS_SLACK : 1;
+}
+
 void open_reference(struct reference *r, const struct model *m, bool whole)
 {
     if (!whole) {
@@ -594,11 +599,15 @@ int gate_binary(const struct compile_options *o, const char *binary)
     char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
     for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
     const unsigned served = languages_served(&m, o->languages);
+    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
     struct panels panels;
     panels_open(&panels, o->model, o->corpora, served);
     struct gate *gate = checked_malloc(sizeof(*gate));
     char *scratch = path_join(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", "modelc-gate-XXXXXX");
+    // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
     const struct gate_teacher teacher = gate_reference(gate, &panels, &r, (const char (*)[65])hash, RUNTIME_DIR "/../build/cache");
+    reference_close(&r);
+    model_close(&m);
     const int fd = mkstemp(scratch);
     check(fd >= 0, "gate: cannot make a scratch file");
     close(fd);
@@ -607,8 +616,12 @@ int gate_binary(const struct compile_options *o, const char *binary)
     for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
         gate_native(gate, &panels, binary, scratch, side, false);
         double gaps[LANGUAGES] = {0}, error;
-        for (int lang = 0; lang < LANGUAGES; ++lang)
-            if (served >> lang & 1) gaps[lang] = gate_gap(gate, lang, side, &error), passed = passed && gaps[lang] <= limit;
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            double weight = quality_weight(served, o->focus, lang);
+            if (!weight) continue;
+            gaps[lang] = gate_gap(gate, lang, side, &error);
+            passed = passed && gaps[lang] * weight <= limit;
+        }
         fprintf(stderr, "gate: %s, native perplexity: %s; KL, top-1:", side == GATE_PREFILL ? "prefill" : "decode", gaps_text(gaps, served));
         for (int lang = 0; lang < LANGUAGES; ++lang) {
             double agree, kl = served >> lang & 1 ? gate_kl(gate, lang, side, &agree) : 0;
@@ -624,8 +637,6 @@ int gate_binary(const struct compile_options *o, const char *binary)
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
     remove(scratch), free(scratch), free(gate), free(hash);
     panels_close(&panels);
-    reference_close(&r);
-    model_close(&m);
     return passed ? 0 : 2;
 }
 
@@ -672,9 +683,10 @@ int compile_model(const struct compile_options *o)
     // --languages and --focus: which languages the size search and the gate read, and how hard (worst_gap).
     // Without --languages: English and Italian with the whole vocabulary, and on MoE models code, math and reasoning too.
     const unsigned served = languages_served(&m, o->languages);
+    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
     double weight[LANGUAGES];
     for (int lang = 0; lang < LANGUAGES; ++lang)
-        weight[lang] = !(served >> lang & 1) ? 0 : o->focus >= 0 && o->focus != lang ? 1 / FOCUS_SLACK : 1;
+        weight[lang] = quality_weight(served, o->focus, lang);
     size_t seen = 0;
     bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, served, &seen) : NULL;
     size_t kept_tokens = 0;

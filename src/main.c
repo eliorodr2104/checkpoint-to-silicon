@@ -39,7 +39,7 @@ static int usage(bool help)
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--loop-passes N]\n"
-          "       c2si gate MODEL_DIR BINARY [--corpora DIR] [--languages ...] [--quality PCT]\n"
+          "       c2si gate MODEL_DIR BINARY [--corpora DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"

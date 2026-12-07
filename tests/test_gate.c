@@ -518,6 +518,11 @@ static void test_sample_teacher(const char *directory)
     const char (*identity)[65] = (const char (*)[65])hash;
     struct gate *full = checked_malloc(sizeof(*full)), *sample = checked_malloc(sizeof(*sample));
     check_teacher(gate_reference(full, &p, &reference, NULL, NULL), "scored", GATE_ROWS);
+    // A candidate may have a cropped readout. The held-out checkpoint teacher still scores its full vocabulary.
+    bool *keep = calloc(model.composition->readout, sizeof(*keep));
+    assert(keep);
+    keep[0] = true;
+    p.keep = keep;
     check_teacher(gate_sample_reference(sample, &p, &reference, identity, cache), "scored", 8);
     for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
         if (!(MASK >> lang & 1)) continue;
@@ -534,7 +539,7 @@ static void test_sample_teacher(const char *directory)
     assert(dir);
     char *complete = gate_path(dir, cache, false), *partial = gate_path(dir, cache, true);
     assert(complete && partial && !unlink(complete) && !unlink(partial) && !closedir(dir) && !rmdir(cache));
-    free(complete), free(partial), free(sample), free(full), free(hash);
+    free(complete), free(partial), free(sample), free(full), free(hash), free(keep);
     panels_close(&p);
     reference_close(&reference), model_close(&model);
     puts("test_gate: the tiny Inkling resumable teacher matches the uncached full teacher byte for byte");
