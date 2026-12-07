@@ -573,6 +573,7 @@ static _Atomic unsigned scratch_count;
 #if !defined(MODEL_RUN) && !defined(MODEL_EXPERTS)
 #define MODEL_DENSE_PAGE_SELECTION 1
 static struct scratch attention_page_scratch;  // optional, rebuildable from positional FP16 keys
+static struct scratch attention_superpage_scratch;  // secondary bounds can be dropped before the leaf summaries
 #endif
 
 static void *scratch_get(struct scratch *s, size_t bytes, size_t total)
@@ -2951,6 +2952,8 @@ static void memory_fit(void)
 {
     if (!memory.bounded) return;
 #ifdef MODEL_DENSE_PAGE_SELECTION
+    if (attention_superpage_scratch.used && memory.fixed + memory.scratch + memory.kv + memory.kv_warm > memory.total)
+        scratch_release(&attention_superpage_scratch);
     if (attention_page_scratch.used && memory.fixed + memory.scratch + memory.kv + memory.kv_warm > memory.total)
         scratch_release(&attention_page_scratch);
 #endif
@@ -4130,6 +4133,7 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
             if (v->selected) {
                 fprintf(stderr, "score: page selection applied to %zu/%u target positions\n",
                         attention_pages.applied - selected_before, target);
+                scratch_release(&attention_superpage_scratch);
                 scratch_release(&attention_page_scratch);
                 attention_pages.enabled = false;
             }
@@ -4682,6 +4686,7 @@ int main(int argc, char **argv)
              "Only NEON/CPU one-token steps with MODEL_DRAFT=0. MODEL_ATTN_MIN_TOKENS (default 2048),\n"
              "MODEL_ATTN_RECENT_PAGES (default 1), MODEL_ATTN_TOP_PAGES=all uses full attention. Serve requires MODEL_REUSE=0.\n"
              "MODEL_ATTN_PREFETCH=1 hints reads of the selected layer's previous optional pages after the preceding FFN.\n"
+             "MODEL_ATTN_HIERARCHY=1 tries 512-token superpages with the same shortlist and budget-aware flat fallback.\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
@@ -4977,6 +4982,11 @@ int main(int argc, char **argv)
     if (attention_page_prefetch.enabled)
         fprintf(stderr, "ATTENTION_PREFETCH {\"steps\":%zu,\"kv_head_pages\":%zu,\"read_hints\":%zu}\n",
                 attention_page_prefetch.calls, attention_page_prefetch.pages, attention_page_prefetch.hints);
+    if (attention_hierarchy.enabled)
+        fprintf(stderr, "ATTENTION_HIERARCHY {\"queries\":%zu,\"superpage_bounds_scored\":%zu,"
+                        "\"page_bounds_scored\":%zu,\"page_bounds_pruned\":%zu,\"flat_fallbacks\":%zu}\n",
+                attention_hierarchy.queries, attention_hierarchy.scored, attention_hierarchy.leaves_scored,
+                attention_hierarchy.leaves_pruned, attention_hierarchy.flat_fallbacks);
 #endif
     free(model.work);
     free(ids);

@@ -701,6 +701,15 @@ static struct {
 
 struct attention_page_bound { kv_t lower[MODEL_HEAD_WIDTH], upper[MODEL_HEAD_WIDTH]; };
 struct attention_page_rank { double score; unsigned page; };
+enum { ATTENTION_SUPERPAGE_PAGES = 512 / ATTENTION_TILE };
+_Static_assert(512 % ATTENTION_TILE == 0, "attention must tile a superpage");
+struct attention_superpage_bound { struct attention_page_bound bound; bool finite; };
+
+static struct {
+    bool enabled;
+    unsigned closed;
+    size_t queries, scored, leaves_scored, leaves_pruned, flat_fallbacks;
+} attention_hierarchy;
 #endif
 
 static void attention_pages_open(unsigned format, bool mode)
@@ -721,6 +730,7 @@ static void attention_pages_open(unsigned format, bool mode)
                                      : MODEL_LAYERS - 1;
         attention_pages.enabled = true;
         attention_page_prefetch.enabled = setting("ATTN_PREFETCH", 0, 1);
+        attention_hierarchy.enabled = setting("ATTN_HIERARCHY", 0, 1);
         return;
     }
 #else
@@ -750,6 +760,116 @@ static int attention_rank_order(const void *left, const void *right)
     return (a->page > b->page) - (a->page < b->page);
 }
 
+static bool attention_bound_rank(const struct attention_page_bound *b, const float *query, double *score)
+{
+    double best = -INFINITY;
+    for (unsigned h = 0; h < GROUP_HEADS; ++h) {
+        const float *q = query + (size_t)h * MODEL_HEAD_WIDTH;
+        double bound = 0;
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j)
+            bound += (double)q[j] * (q[j] < 0 ? b->lower[j] : b->upper[j]);
+        if (!isfinite(bound)) return false;
+        if (bound > best) best = bound;
+    }
+    *score = best;
+    return true;
+}
+
+static void attention_superpage_close(struct attention_superpage_bound *super, const struct attention_page_bound *first)
+{
+    *super = (struct attention_superpage_bound){*first, true};
+    for (unsigned page = 0; page < ATTENTION_SUPERPAGE_PAGES; ++page) {
+        const struct attention_page_bound *leaf = first + (size_t)page * MODEL_KV_HEADS;
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) {
+            const float lo = leaf->lower[j], hi = leaf->upper[j];
+            if (!isfinite(lo) || !isfinite(hi)) {
+                super->finite = false;
+                return; // the selector must consult these leaves, including their original nonfinite checks
+            }
+            if (lo < super->bound.lower[j]) super->bound.lower[j] = leaf->lower[j];
+            if (hi > super->bound.upper[j]) super->bound.upper[j] = leaf->upper[j];
+        }
+    }
+}
+
+static const struct attention_superpage_bound *attention_superpages(const struct attention_page_bound *bounds, size_t pages,
+                                                                     unsigned older)
+{
+    const unsigned complete = older / ATTENTION_SUPERPAGE_PAGES;
+    if (!complete) return NULL;
+    const size_t unit = MODEL_KV_HEADS * sizeof(struct attention_superpage_bound);
+    const size_t bytes = complete * unit, used = attention_superpage_scratch.used;
+    const size_t additional = bytes > used ? page_bytes(bytes) - page_bytes(used) : 0;
+    if (memory.bounded && additional > memory_room()) {
+        ++attention_hierarchy.flat_fallbacks;
+        return NULL;
+    }
+    if (!used) attention_hierarchy.closed = 0;
+    struct attention_superpage_bound *super = scratch_workspace(&attention_superpage_scratch, bytes,
+                                                                 pages / ATTENTION_SUPERPAGE_PAGES * unit);
+    for (unsigned p = attention_hierarchy.closed; p < complete; ++p)
+        for (unsigned g = 0; g < MODEL_KV_HEADS; ++g)
+            attention_superpage_close(super + (size_t)p * MODEL_KV_HEADS + g,
+                                      bounds + (size_t)p * ATTENTION_SUPERPAGE_PAGES * MODEL_KV_HEADS + g);
+    attention_hierarchy.closed = complete;
+    ++attention_hierarchy.queries;
+    return super;
+}
+
+// Keep the weakest live candidate at the root. Higher scores and then lower page IDs win.
+static void attention_keep_page(struct attention_page_rank *heap, unsigned *n, unsigned limit, struct attention_page_rank item)
+{
+    if (*n < limit) {
+        unsigned i = (*n)++;
+        while (i) {
+            const unsigned parent = (i - 1) / 2;
+            if (attention_rank_order(&item, heap + parent) <= 0) break;
+            heap[i] = heap[parent];
+            i = parent;
+        }
+        heap[i] = item;
+        return;
+    }
+    if (attention_rank_order(&item, heap) >= 0) return;
+    unsigned i = 0;
+    while (2 * i + 1 < *n) {
+        unsigned child = 2 * i + 1;
+        if (child + 1 < *n && attention_rank_order(heap + child + 1, heap + child) > 0) ++child;
+        if (attention_rank_order(&item, heap + child) >= 0) break;
+        heap[i] = heap[child];
+        i = child;
+    }
+    heap[i] = item;
+}
+
+static bool attention_hierarchical_rank(struct attention_page_rank *rank, const struct attention_page_bound *bounds,
+                                        const struct attention_superpage_bound *super, unsigned g, const float *query,
+                                        unsigned older, unsigned top)
+{
+    unsigned n = 0;
+    for (unsigned first = 0; first < older; first += ATTENTION_SUPERPAGE_PAGES) {
+        const unsigned end = older - first < ATTENTION_SUPERPAGE_PAGES ? older : first + ATTENTION_SUPERPAGE_PAGES;
+        if (end - first == ATTENTION_SUPERPAGE_PAGES && n == top) {
+            const struct attention_superpage_bound *b = super + (size_t)(first / ATTENTION_SUPERPAGE_PAGES) * MODEL_KV_HEADS + g;
+            struct attention_page_rank optimistic = {.page = first};
+            attention_hierarchy.scored += b->finite;
+            // Each term of a finite union bound is at least the corresponding leaf term. Both use the same FP64
+            // reduction order. Even a tied score cannot improve the heap if the first page ID loses the tie.
+            if (b->finite && attention_bound_rank(&b->bound, query, &optimistic.score) && attention_rank_order(&optimistic, rank) >= 0) {
+                attention_hierarchy.leaves_pruned += ATTENTION_SUPERPAGE_PAGES;
+                continue;
+            }
+        }
+        for (unsigned page = first; page < end; ++page) {
+            struct attention_page_rank item = {.page = page};
+            ++attention_hierarchy.leaves_scored;
+            if (!attention_bound_rank(bounds + (size_t)page * MODEL_KV_HEADS + g, query, &item.score)) return false;
+            attention_keep_page(rank, &n, top, item);
+        }
+    }
+    return true;
+}
+
 static const uint8_t *attention_page_mask(const struct attention_c *c, const struct compiled_model *model,
                                           const struct kv_layer *kv, unsigned layer, unsigned T, unsigned position,
                                           const float *query)
@@ -773,8 +893,14 @@ static const uint8_t *attention_page_mask(const struct attention_c *c, const str
     const size_t bytes = offset + older * per;
     const size_t used = attention_page_scratch.used;
     const size_t additional = bytes > used ? page_bytes(bytes) - page_bytes(used) : 0;
-    if (memory.bounded && additional > memory_room()) return NULL;
-    if (!used || kv->keys != attention_pages.keys || position < attention_pages.end) attention_pages.closed = 0;
+    if (memory.bounded && additional > memory_room()) {
+        if (attention_superpage_scratch.used) scratch_release(&attention_superpage_scratch);
+        if (additional > memory_room()) return NULL;
+    }
+    if (!used || kv->keys != attention_pages.keys || position < attention_pages.end) {
+        attention_pages.closed = 0;
+        attention_hierarchy.closed = 0;
+    }
     attention_pages.keys = kv->keys;
     attention_pages.end = position + 1;
     char *arena = scratch_workspace(&attention_page_scratch, bytes, offset + pages * per);
@@ -792,21 +918,19 @@ static const uint8_t *attention_page_mask(const struct attention_c *c, const str
             attention_page_close(bounds + (size_t)page * MODEL_KV_HEADS + g,
                                  (const kv_t *)kv->keys + (size_t)page * ATTENTION_TILE * MODEL_KV + g * MODEL_HEAD_WIDTH);
     attention_pages.closed = older;
+    const struct attention_superpage_bound *super =
+        attention_hierarchy.enabled ? attention_superpages(bounds, pages, older) : NULL;
     for (unsigned g = 0; g < MODEL_KV_HEADS; ++g) {
-        for (unsigned page = 0; page < older; ++page) {
-            const struct attention_page_bound *b = bounds + (size_t)page * MODEL_KV_HEADS + g;
-            double best = -INFINITY;
-            for (unsigned h = 0; h < GROUP_HEADS; ++h) {
-                const float *q = query + (size_t)(g * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
-                double bound = 0;
-                for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j)
-                    bound += (double)q[j] * (q[j] < 0 ? b->lower[j] : b->upper[j]);
-                if (!isfinite(bound)) return NULL;
-                if (bound > best) best = bound;
+        const float *q = query + (size_t)g * GROUP_HEADS * MODEL_HEAD_WIDTH;
+        if (super) {
+            if (!attention_hierarchical_rank(rank, bounds, super, g, q, older, attention_pages.top)) return NULL;
+        } else {
+            for (unsigned page = 0; page < older; ++page) {
+                rank[page].page = page;
+                if (!attention_bound_rank(bounds + (size_t)page * MODEL_KV_HEADS + g, q, &rank[page].score)) return NULL;
             }
-            rank[page] = (struct attention_page_rank){best, page};
+            qsort(rank, older, sizeof(*rank), attention_rank_order);
         }
-        qsort(rank, older, sizeof(*rank), attention_rank_order);
         for (unsigned i = 0; i < attention_pages.top; ++i) mask[(size_t)rank[i].page * MODEL_KV_HEADS + g] = 1;
     }
     if (attention_page_prefetch.enabled) {

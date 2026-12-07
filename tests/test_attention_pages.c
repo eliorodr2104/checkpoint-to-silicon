@@ -21,11 +21,11 @@ static void fill_keys(struct kv_layer kv, bool reversed)
             }
 }
 
-static void run_attention(struct kv_layer kv, const uint8_t *mask, const float *query, float *out)
+static void run_attention(struct kv_layer kv, const uint8_t *mask, const float *query, unsigned position, float *out)
 {
-    const unsigned chunks = POSITION / attention_span(POSITION + 1) + 1;
+    const unsigned chunks = position / attention_span(position + 1) + 1;
     struct partial partials[MODEL_KV_HEADS * chunks];
-    struct phase p = {.position = POSITION, .chunks = chunks, .partials = partials, .query = query, .kv = kv,
+    struct phase p = {.position = position, .chunks = chunks, .partials = partials, .query = query, .kv = kv,
                       .kv_format = KV_FP16, .attention_pages = mask};
     for (unsigned task = 0; task < MODEL_KV_HEADS * chunks; ++task) attend_group(&p, task);
     merge_attention(&p, 1, out);
@@ -41,7 +41,7 @@ static void check_masked_output(struct kv_layer kv, const uint8_t *mask, const f
         for (unsigned g = 0; g < MODEL_KV_HEADS; ++g)
             if (p > POSITION || !mask[(size_t)(p / ATTENTION_TILE) * MODEL_KV_HEADS + g])
                 for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) values[(size_t)p * MODEL_KV + g * MODEL_HEAD_WIDTH + j] = NAN;
-    run_attention(kv, mask, query, actual);
+    run_attention(kv, mask, query, POSITION, actual);
     for (unsigned h = 0; h < MODEL_HEADS; ++h) {
         const unsigned g = h / GROUP_HEADS;
         double mass = 0, expected[MODEL_HEAD_WIDTH] = {0};
@@ -82,7 +82,7 @@ static void check_previous_prefetch(struct compiled_model *model, const struct a
     uint8_t saved[PAGES * MODEL_KV_HEADS];
     memcpy(saved, without, sizeof(saved));
     float baseline[MODEL_Q], candidate[MODEL_Q];
-    run_attention(*kv, without, query, baseline);
+    run_attention(*kv, without, query, POSITION, baseline);
 
     assert(!setenv("MODEL_ATTN_PREFETCH", "1", 1));
     attention_pages_open(KV_FP16, true);
@@ -105,7 +105,7 @@ static void check_previous_prefetch(struct compiled_model *model, const struct a
                 assert(hint_trace.seen[plane][row][g] == (row / ATTENTION_TILE == g ? lines : 0));
     assert(attention_page_prefetch.calls == 1 && attention_page_prefetch.pages == 2 &&
            attention_page_prefetch.hints == 4 * ATTENTION_TILE * lines);
-    run_attention(*kv, with, query, candidate);
+    run_attention(*kv, with, query, POSITION, candidate);
     assert(!memcmp(baseline, candidate, sizeof(baseline)));
 
     attention_prefetch_arm(model, 0, 1, next);
@@ -113,6 +113,95 @@ static void check_previous_prefetch(struct compiled_model *model, const struct a
     kv_rewind(model, 0);
     attention_prefetch_pending(check_hint_address);
     assert(!attention_page_prefetch.pending && attention_page_prefetch.calls == 1 && !attention_page_scratch.used);
+}
+
+enum { HIERARCHY_PAGES = 3 * ATTENTION_SUPERPAGE_PAGES + 7, HIERARCHY_POSITION = HIERARCHY_PAGES * ATTENTION_TILE - 7 };
+
+static void fill_hierarchy_keys(struct kv_layer kv, unsigned preferred, bool random)
+{
+    uint32_t seed = 8721;
+    kv_t *keys = kv.keys, *values = kv.values;
+    for (unsigned row = 0; row <= HIERARCHY_POSITION; ++row) {
+        const unsigned super = row / (ATTENTION_TILE * ATTENTION_SUPERPAGE_PAGES);
+        for (unsigned g = 0; g < MODEL_KV_HEADS; ++g)
+            for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) {
+                seed = seed * 1664525u + 1013904223u;
+                const size_t at = (size_t)row * MODEL_KV + g * MODEL_HEAD_WIDTH + j;
+                keys[at] = random ? (float)((int)(seed >> 24) - 128) / 64
+                                  : j ? 0.f : (g ? -1.f : 1.f) * (super == preferred ? 8.f : 1.f);
+                values[at] = (float)((row + j + 3 * g) % 97) / 16;
+            }
+    }
+}
+
+static void check_hierarchy(struct compiled_model *model, const struct attention_c *plain, struct kv_layer *kv, float *query)
+{
+    assert(!setenv("MODEL_ATTN_PREFETCH", "0", 1) && !setenv("MODEL_ATTN_HIERARCHY", "0", 1));
+    attention_pages_open(KV_FP16, true);
+    for (unsigned h = 0; h < MODEL_HEADS; ++h) query[h * MODEL_HEAD_WIDTH] = h < GROUP_HEADS ? 1.f : -1.f;
+    fill_hierarchy_keys(*kv, 0, false);
+    const uint8_t *mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+    uint8_t flat[HIERARCHY_PAGES * MODEL_KV_HEADS];
+    assert(mask && !attention_superpage_scratch.base);
+    memcpy(flat, mask, sizeof(flat));
+    float baseline[MODEL_Q], candidate[MODEL_Q];
+    run_attention(*kv, mask, query, HIERARCHY_POSITION, baseline);
+
+    assert(!setenv("MODEL_ATTN_HIERARCHY", "1", 1));
+    attention_pages_open(KV_FP16, true);
+    assert(attention_hierarchy.enabled);
+    const size_t headroom = memory.total;
+    memory.total = memory.scratch;
+    mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+    assert(mask && !memcmp(flat, mask, sizeof(flat)) && !attention_superpage_scratch.base && attention_hierarchy.flat_fallbacks == 1);
+    memory.total = headroom;
+    mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+    assert(mask && !memcmp(flat, mask, sizeof(flat)) && attention_superpage_scratch.used);
+    assert(attention_hierarchy.leaves_pruned == 2 * ATTENTION_SUPERPAGE_PAGES * MODEL_KV_HEADS);
+    run_attention(*kv, mask, query, HIERARCHY_POSITION, candidate);
+    assert(!memcmp(baseline, candidate, sizeof(baseline)));
+
+    // Keep the original shortlist when another workspace reclaims the optional parent summaries.
+    memory.total = memory.scratch;
+    memory_charge(1);
+    assert(!attention_superpage_scratch.used && attention_page_scratch.used);
+    memory_uncharge(1);
+    memory.total = headroom;
+
+    kv_valid = HIERARCHY_POSITION + 1;
+    kv_rewind(model, 0);
+    assert(!attention_page_scratch.used && !attention_superpage_scratch.used);
+    fill_hierarchy_keys(*kv, 1, false);
+    mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+    assert(mask && !mask[0] && mask[ATTENTION_SUPERPAGE_PAGES * MODEL_KV_HEADS]);
+
+    // A nonfinite leaf in a normally pruned superpage must still cause the original dense fallback.
+    kv_valid = HIERARCHY_POSITION + 1;
+    kv_rewind(model, 0);
+    fill_hierarchy_keys(*kv, 0, false);
+    kv_t *keys = kv->keys;
+    for (unsigned row = 512; row < 512 + ATTENTION_TILE; ++row) keys[(size_t)row * MODEL_KV] = -INFINITY;
+    assert(!attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query));
+    attention_hierarchy.enabled = false;
+    assert(!attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query));
+
+    // Exercise heap replacement, ties, different query heads and the partial superpage.
+    kv_valid = HIERARCHY_POSITION + 1;
+    kv_rewind(model, 0);
+    fill_hierarchy_keys(*kv, 0, true);
+    const unsigned limits[] = {1, 3, 32, 33, HIERARCHY_PAGES - 3};
+    for (unsigned i = 0; i < sizeof(limits) / sizeof(*limits); ++i) {
+        for (unsigned j = 0; j < MODEL_Q; ++j) query[j] = i == 0 ? 0.f : (float)((int)(17 * j % 23) - 11) / 16;
+        attention_pages.top = limits[i];
+        attention_hierarchy.enabled = false;
+        mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+        assert(mask);
+        memcpy(flat, mask, sizeof(flat));
+        if (!i) assert(flat[0] && flat[1] && !flat[2]);
+        attention_hierarchy.enabled = true;
+        mask = attention_page_mask(plain, model, kv, 1, 1, HIERARCHY_POSITION, query);
+        assert(mask && !memcmp(flat, mask, sizeof(flat)));
+    }
 }
 
 int main(void)
@@ -132,8 +221,8 @@ int main(void)
     const uint8_t *mask = attention_page_mask(&plain, &model, &kv, 1, 1, POSITION, query);
     assert(!mask && !attention_page_scratch.base);
     float dense[MODEL_Q], fallback[MODEL_Q];
-    run_attention(kv, NULL, query, dense);
-    run_attention(kv, mask, query, fallback);
+    run_attention(kv, NULL, query, POSITION, dense);
+    run_attention(kv, mask, query, POSITION, fallback);
     assert(!memcmp(dense, fallback, sizeof(dense)));
 
     assert(!setenv("MODEL_ATTN_TOP_PAGES", "1", 1) && !setenv("MODEL_ATTN_RECENT_PAGES", "2", 1) &&
@@ -182,7 +271,9 @@ int main(void)
     memory.total = 1u << 20;
     fill_keys(kv, false);
     check_previous_prefetch(&model, &plain, &kv, query);
+    check_hierarchy(&model, &plain, &kv, query);
+    assert(!munmap(attention_superpage_scratch.base, attention_superpage_scratch.bytes));
     assert(!munmap(attention_page_scratch.base, attention_page_scratch.bytes) && !munmap(workspace->cache, bytes));
     free(workspace);
-    puts("test_attention_pages: GQA selection, exact fallback, rewind and budget release, and causal page hints");
+    puts("test_attention_pages: GQA selection, causal hints, and exact superpage pruning with rewind and budget fallback");
 }
