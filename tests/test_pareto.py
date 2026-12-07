@@ -154,6 +154,14 @@ class ParetoTest(unittest.TestCase):
         _, result = self.run_archive("--metric", "decode-tps", slow, fast)
         self.assertEqual(result["cohorts"][0]["frontier"], [fast])
 
+    def test_modeled_cost_dominates_only_beyond_both_residuals(self):
+        faster = {"report": "faster", "weight_bytes": 100, "search_delta_ppl_pct": {"en": 2},
+                  "predicted_ms_per_token": 3}
+        slower = {"report": "slower", "weight_bytes": 110, "search_delta_ppl_pct": {"en": 2},
+                  "predicted_ms_per_token": 4}
+        self.assertEqual(pareto.frontier([faster, slower], (), latency_error=.51), ["faster", "slower"])
+        self.assertEqual(pareto.frontier([faster, slower], (), latency_error=.49), ["faster"])
+
     def test_rss_requires_observation_and_is_independent_of_cap(self):
         small = self.write("small", report(100, {"en": 2}))
         large = self.write("large", report(110, {"en": 1}))

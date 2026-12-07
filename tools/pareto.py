@@ -154,10 +154,22 @@ def dominance_vector(candidate, metrics):
             *(-candidate["measurements"][m] if m in MAXIMIZE else candidate["measurements"][m] for m in metrics))
 
 
-def frontier(candidates, metrics):
+def frontier(candidates, metrics, *, latency_error=None):
+    """Keep cost-model guard bands separate from measured point estimates."""
     vectors = [dominance_vector(record, metrics) for record in candidates]
-    return [record["report"] for record, point in zip(candidates, vectors)
-            if not any(other != point and all(a <= b for a, b in zip(other, point)) for other in vectors)]
+
+    def dominates(i, j):
+        other, point = vectors[i], vectors[j]
+        if not all(a <= b for a, b in zip(other, point)):
+            return False
+        if latency_error is None:
+            return other != point
+        upper = candidates[i]["predicted_ms_per_token"] + latency_error
+        lower = candidates[j]["predicted_ms_per_token"] - latency_error
+        return upper <= lower and (other != point or upper < lower)
+
+    return [record["report"] for j, record in enumerate(candidates)
+            if not any(dominates(i, j) for i in range(len(candidates)) if i != j)]
 
 
 def archive(paths, study, limits, max_weights, max_rss, metrics, measurements, panel_consensus=False):

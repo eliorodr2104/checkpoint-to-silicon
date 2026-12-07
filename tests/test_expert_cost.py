@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Use synthetic counters for the fit and the public benchmark/trace shapes for plan selection."""
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -73,25 +74,29 @@ def check_replay(root):
 
 
 def quality(root, name, widths):
-    teacher = {lang: {"nll_reference": 3, "tokens": 6 * 511} for lang in ("en", "it")}
+    teacher = {lang: {"nll_reference": 3, "nll": 3 + math.log1p(.02), "tokens": 6 * 511} for lang in ("en", "it")}
     scores = {lang: {"nll_reference": 3, "nll": 3 + math.log1p(.02), "delta_perplexity_pct": 2, "tokens": 18 * 511}
               for lang in teacher}
     config = {"languages": ["en", "it"], "architecture": "fixture", "quality": scores,
               "panels": {name: teacher for name in ("audit", "heldout", "second_test")},
-              "sha256": {"checkpoint": ["1" * 64], "config.json": "2" * 64, "payload": "3" * 64},
+              "sha256": {"checkpoint": ["1" * 64], "config.json": "2" * 64,
+                         "payload": hashlib.sha256(bytes(128)).hexdigest(), "binary": "3" * 64},
               "search_cohort": {"version": 1, "ids_sha256": "a" * 64, "readout_mask_sha256": "b" * 64},
               "target": {"name": "fixture", "cpu": "test", "source": "probe", "p_cores": 1, "e_cores": 0,
                          "gpu_cores": 0, "memory": 1024},
               "vocabulary": {"tokens": 32, "readout_rows": 32}, "weights_bytes": 3 * 16384 + 128, "experts": [widths],
-              "bits": {"head": 4}}
+              "bits": {"head": 4}, "passed_quality_gate": name != "q2"}
     put(root / f"{name}.json", config)
 
 
-def bench(path, ms):
+def bench(path, ms, rss=None):
     record = {"prompt_tokens": 1, "decode_steps": 3, "reused_tokens": 0, "accepted_drafts": 0, "decode_ms": ms * 3,
               "expert_budget_bytes": 3 * 16384, "expert_prefix_bytes": 3 * 16384,
+              "memory_budget_bytes": 1048576, "weights_bytes": 128,
               "expert_slots": 0, "expert_slots_active": 0, "decode_experts": {"read_bytes": 0, "rounds": 0,
               "prefetches": 0, "skipped": 0, "read_ms": 0, "hits": 6, "slot_hits": 0, "misses": 0}}
+    if rss is not None:
+        record["peak_rss_bytes"] = rss
     path.write_text("METRICS " + json.dumps(record) + "\n")
 
 
@@ -114,6 +119,10 @@ def check_choice(root):
             name = f"{key}-{b}.log"
             bench(root / name, b)
             samples[key].append({"plan": f"q{b}", "language": "en", "row": 0, "benchmark": name})
+            if key == "validate":
+                name = f"{key}-{b}-it.log"
+                bench(root / name, b)
+                samples[key].append({"plan": f"q{b}", "language": "it", "row": 0, "benchmark": name})
     manifest = root / "study.json"
     put(manifest, {"workload": {"backend": "neon", "threads": 2, "prompt_tokens": 1,
                                 "prefetch": 0, "decay": 0, "skip": 0}, "plans": plans,
@@ -123,9 +132,57 @@ def check_choice(root):
     report = study(manifest)
     assert report["selected"] == "q2" and report["errors"]["validation_max_relative"] < 1e-10
     assert "missing calibration" in report["candidates"][1]["excluded"]
+    qualified = study(manifest, include_frontier=True)
+    shortlist = qualified["search_frontier"]
+    assert shortlist["status"] == "qualified" and shortlist["independent_full_gate_required"]
+    assert shortlist["width_reports"] == [str(root / "q2.json")]
+    assert shortlist["observed_memory_budget_bytes"] == 1048576
+
+    original_config = json.loads(manifest.read_text())
+    constrained = json.loads(manifest.read_text())
+    constrained["selection"]["max_peak_rss_bytes"] = 800_000
+    put(manifest, constrained)
+    incomplete = study(manifest, include_frontier=True)
+    assert incomplete["selected"] is None and not incomplete["search_frontier"]["width_reports"]
+    assert "peak RSS is missing" in incomplete["candidates"][0]["excluded"]
+    for b in (2, 4):
+        bench(root / f"validate-{b}.log", b, 900_000 if b == 2 else 600_000)
+        bench(root / f"validate-{b}-it.log", b, 700_000)
+    bounded = study(manifest, include_frontier=True)
+    assert bounded["selected"] == "q4"
+    assert bounded["search_frontier"]["width_reports"] == [str(root / "q4.json")]
+    assert bounded["candidates"][0]["observed_peak_rss"] == {"bytes": 900000, "heldout_rows_measured": 2, "heldout_rows": 2}
+    assert "exceeds the cap" in bounded["candidates"][0]["excluded"]
+    put(manifest, original_config)
+
+    changed = json.loads(manifest.read_text())
+    changed["selection"]["baseline"] = "q3"
+    put(manifest, changed)
+    incomplete = study(manifest, include_frontier=True)
+    assert incomplete["selected"] is None and not incomplete["search_frontier"]["width_reports"]
+    assert "baseline" in incomplete["search_frontier"]["reason"]
+    changed["selection"]["baseline"] = "q4"
+    changed["validate"] = [sample for sample in changed["validate"] if sample["plan"] == "q2"]
+    put(manifest, changed)
+    incomplete = study(manifest, include_frontier=True)
+    assert incomplete["selected"] == "q4" and not incomplete["search_frontier"]["width_reports"]
+    assert "held-out baseline" in incomplete["search_frontier"]["reason"]
+    put(manifest, original_config)
+
+    payload = root / "q2" / "weights.bin"
+    payload.write_bytes(b"1" + bytes(127))
+    try:
+        study(manifest, include_frontier=True)
+    except ValueError as exc:
+        assert "payload digest" in str(exc)
+    else:
+        raise AssertionError("a different payload of the same size qualified")
+    payload.write_bytes(bytes(128))
+
     bench(root / "validate-2.log", 10.)
     report = study(manifest)
     assert report["selected"] == "q4" and "held-out error" in report["selection_reason"]
+    assert not study(manifest, include_frontier=True)["search_frontier"]["width_reports"]
     path = root / "q2.json"
     legacy = json.loads(path.read_text())
     del legacy["search_cohort"]

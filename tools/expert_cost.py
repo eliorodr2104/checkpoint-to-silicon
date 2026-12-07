@@ -2,16 +2,18 @@
 """Fit and validate a decode cost model, then choose a retained MoE width plan.
 
 Usage: python3 tools/expert_cost.py STUDY.json
+Add --frontier to combine the cost with weight and search-panel trade-offs.
 
 Paths are relative to the study. See tests/test_expert_cost.py for a complete
 manifest. Inputs are compile reports with matching search cohort fingerprints,
-schedule.h beside forward.h, train/valid
-c2si route --trace pairs, and stdout from native bench on the corresponding
+schedule.h beside forward.h, train/valid c2si route --trace pairs, and stdout from native bench on the corresponding
 trace rows. Use the same host, NEON, thread count and prompt length throughout,
 fresh requests, MODEL_PREFETCH=0, MODEL_DECAY=0 and MODEL_SKIP=0. Bench must use
 the exact token IDs from that trace row. The fit allows FP teacher routes to
 approximate routes in the quantized binary. Held-out counter errors quantify
 this approximation. It does not model prefetch, pressure or P0.
+With --frontier, selection.max_peak_rss_bytes optionally bounds observed RSS
+on all held-out trace rows at the requested expert budget.
 """
 import argparse
 import json
@@ -19,7 +21,8 @@ import math
 from pathlib import Path
 import statistics
 
-from pareto import load_report, number
+from bench_ablation import file_identity
+from pareto import digest, frontier, json_object, load_report, number
 from routing_locality import Trace
 from simulate_tiers import MixedSchedule, replay_mixed
 
@@ -128,8 +131,8 @@ def features(trace, layout, sample, prompt, slots, prefix):
             "compute": compute, "formats": formats}
 
 
-def measure(data, trace, layout, sample, prompt):
-    runs = [json.loads(line[8:]) for line in data.splitlines() if line.startswith("METRICS ")]
+def measure(data, trace, layout, sample, prompt, qualify=False):
+    runs = [json.loads(line[8:], object_pairs_hook=json_object) for line in data.splitlines() if line.startswith("METRICS ")]
     if len(runs) != 1:
         raise ValueError("each benchmark must contain one native METRICS line")
     m, = runs
@@ -137,7 +140,8 @@ def measure(data, trace, layout, sample, prompt):
     if (m["prompt_tokens"], m["decode_steps"], m["reused_tokens"], m["accepted_drafts"]) != (prompt, n, 0, 0):
         raise ValueError("benchmark must use a fresh, teacher-forced trace row")
     stats = m["decode_experts"]
-    slots, prefix = layout.placement(m["expert_budget_bytes"])
+    expert_budget = number(m["expert_budget_bytes"], "native expert budget", 1, integer=True)
+    slots, prefix = layout.placement(expert_budget)
     if m["expert_prefix_bytes"] != prefix or (slots and (m["expert_slots_active"], m["expert_slots"]) != (slots, slots)):
         raise ValueError("benchmark slot placement differs from the supported LRU configuration")
     if stats["prefetches"] or stats["skipped"]:
@@ -148,6 +152,14 @@ def measure(data, trace, layout, sample, prompt):
     out.update(wall=number(m["decode_ms"], "decode_ms", 1e-9) / n, read=number(stats["read_ms"], "read_ms", 0) / n,
                read_mb=number(stats["read_bytes"], "read_bytes", 0, integer=True) / (1e6 * n),
                rounds=number(stats["rounds"], "rounds", 0, integer=True) / n, point=sample["benchmark"])
+    if qualify:
+        memory = number(m["memory_budget_bytes"], "native memory budget", 1, integer=True)
+        if expert_budget > memory or number(m["weights_bytes"], "native core bytes", 1, integer=True) != layout.weight_bytes - layout.file_bytes:
+            raise ValueError("benchmark memory budget or core byte count disagrees with the study")
+        rss = m.get("peak_rss_bytes")
+        out.update(memory=memory, expert_budget=expert_budget, plan=sample["plan"],
+                   trace_row=(sample["language"], sample["row"]),
+                   rss=number(rss, "native peak RSS", 1, integer=True) if rss is not None else None)
     return out
 
 
@@ -163,8 +175,8 @@ def residuals(model, rows):
     return output
 
 
-def study(path):
-    config = json.loads(path.read_text())
+def study(path, *, include_frontier=False):
+    config = json.loads(path.read_text(), object_pairs_hook=json_object)
     root = path.parent
     workload = config["workload"]
     if (workload["backend"], workload["prefetch"], workload["decay"], workload["skip"]) != ("neon", 0, 0, 0):
@@ -183,9 +195,10 @@ def study(path):
             valid.model, valid.layers, valid.K, valid.E, valid.T):
         raise ValueError("fit and validation need distinct, comparable trace bytes")
 
-    plans, cohort, shape, core_widths = {}, None, None, None
+    plans, cohort, shape, core_widths, report_paths = {}, None, None, None, set()
     for p in config["plans"]:
-        key, record, report = load_report(root / p["report"])
+        report_path = root / p["report"]
+        key, record, report = load_report(report_path, panel_consensus=include_frontier)
         if key is None:
             raise ValueError(f"{p['report']} has no search cohort fingerprint for plan selection")
         schedule = root / p["schedule"]
@@ -199,15 +212,29 @@ def study(path):
         core_widths = report["bits"]
         if p["id"] in plans or record["weight_bytes"] != layout.weight_bytes or report["experts"] != layout.widths:
             raise ValueError("duplicate plan or schedule does not match the compile report")
+        if include_frontier:
+            canonical = report_path.resolve()
+            if canonical in report_paths:
+                raise ValueError("each qualified plan needs a distinct compile report")
+            report_paths.add(canonical)
+            verification = report.get("verification", {})
+            if not isinstance(verification, dict) or verification.get("native_c_agrees") is False:
+                raise ValueError("compile report records native/C disagreement")
+            record["reported_binary_sha256"] = digest(report["sha256"].get("binary"), "compiled binary")
+            if file_identity(schedule.with_name("weights.bin"))["sha256"] != record["payload_sha256"]:
+                raise ValueError("retained core does not match the report's payload digest")
         plans[p["id"]] = layout, record, p["schedule"]
 
     fit_samples, validation = config["fit"], config["validate"]
     used = [{(root / sample["benchmark"]).resolve() for sample in samples} for samples in (fit_samples, validation)]
     if not all(used) or used[0] & used[1]:
         raise ValueError("fit and validation need separate benchmark files")
+    if include_frontier and tuple(map(len, used)) != (len(fit_samples), len(validation)):
+        raise ValueError("a qualified fit or validation may use each benchmark file only once")
 
     def rows(split, points):
-        return [measure((root / p["benchmark"]).read_text(), traces[split], plans[p["plan"]][0], p, prompt) for p in points]
+        return [measure((root / p["benchmark"]).read_text(), traces[split], plans[p["plan"]][0], p, prompt, include_frontier)
+                for p in points]
 
     fit_rows, validation_rows = rows("train", fit_samples), rows("valid", validation)
     model = fit(fit_rows)
@@ -219,11 +246,37 @@ def study(path):
     cap = number(selection["max_weight_bytes"], "weight byte cap", 1, integer=True)
     tolerance = number(selection["max_validation_relative_error"], "validation error cap", 0)
     limits = selection["max_search_ppl_pct"]
+    rss_cap = selection.get("max_peak_rss_bytes")
+    if rss_cap is not None:
+        if not include_frontier:
+            raise ValueError("max_peak_rss_bytes requires --frontier")
+        rss_cap = number(rss_cap, "observed peak RSS cap", 1, integer=True)
+    if include_frontier:
+        memories = {row["memory"] for row in fit_rows + validation_rows}
+        if len(memories) != 1 or budget > next(iter(memories)):
+            raise ValueError("qualification needs one observed native memory cap covering the requested expert budget")
+        scope_rows = {(lang, row) for lang, indices in valid.groups.items() for row in range(len(indices))}
+        compute_range = {bits: (min(row["compute"].get(bits, 0.) for row in fit_rows),
+                                max(row["compute"].get(bits, 0.) for row in fit_rows))
+                         for bits in model["ms_per_routed_expert_delta"]}
     candidates = []
     for identity, (layout, report, schedule) in plans.items():
         item = {"id": identity, "schedule": schedule, **report}
         candidates.append(item)
         try:
+            if include_frontier:
+                observations = [row for row in validation_rows if row["plan"] == identity and row["expert_budget"] == budget]
+                measured = [row for row in observations if row["rss"] is not None]
+                measured_rows = {row["trace_row"] for row in measured}
+                item["observed_peak_rss"] = {"bytes": max((row["rss"] for row in measured), default=None),
+                                             "heldout_rows_measured": len(measured_rows), "heldout_rows": len(scope_rows)}
+                if rss_cap is not None:
+                    if measured_rows != scope_rows:
+                        raise ValueError("native peak RSS is missing for held-out rows at the requested expert budget")
+                    peak = item["observed_peak_rss"]["bytes"]
+                    if peak > rss_cap:
+                        raise ValueError("observed native peak RSS exceeds the cap")
+                    item["measurements"] = {"peak-rss-bytes": peak}
             quality = report["search_delta_ppl_pct"]
             if set(limits) != set(quality):
                 raise ValueError("supply a search quality limit for each served domain")
@@ -235,6 +288,9 @@ def study(path):
             predicted = [predict(model, row) for row in samples]
             if any(value > model["max_io_per_token"][key] for row in samples for key, value in zip(IO, row["io"])):
                 raise ValueError("I/O demand exceeds the calibration range")
+            if include_frontier and any(not lo <= row["compute"].get(bits, 0.) <= hi
+                                        for row in samples for bits, (lo, hi) in compute_range.items()):
+                raise ValueError("routed format mix exceeds the calibration range")
             item.update(predicted_ms_per_token=mean(p[0] for p in predicted), predicted_read_ms_per_token=mean(p[1] for p in predicted),
                         prefix_bytes=prefix, slots=slots)
             item["formats"] = {
@@ -251,26 +307,56 @@ def study(path):
     eligible = sorted((p for p in candidates if "excluded" not in p), key=lambda p: (p["predicted_ms_per_token"], p["id"]))
     base = next((p for p in eligible if p["id"] == baseline), None)
     chosen, reason = None, "no feasible plan"
-    if eligible:
+    if eligible and base is None:
+        reason = "baseline is outside the calibrated and feasible set"
+    elif eligible:
         best = eligible[0]
         if worst_relative > tolerance:
             chosen, reason = base, "held-out error exceeds the configured tolerance"
-        elif base and base["predicted_ms_per_token"] - best["predicted_ms_per_token"] <= 2 * bound:
+        elif base["predicted_ms_per_token"] - best["predicted_ms_per_token"] <= 2 * bound:
             chosen, reason = base, "no gain above twice the largest held-out absolute error"
         else:
             chosen, reason = best, "lowest predicted cost within weight and quality caps"
-    return {"workload": workload, "shape": {"width": shape[0], "hidden": shape[1]}, "expert_budget_bytes": budget,
-            "fit": model, "errors": {"fit": fit_error, "validation": valid_error, "validation_max_relative": worst_relative},
-            "candidates": candidates, "selected": chosen["id"] if chosen else None,
+    result = {"workload": workload, "shape": {"width": shape[0], "hidden": shape[1]}, "expert_budget_bytes": budget,
+              "fit": model, "errors": {"fit": fit_error, "validation": valid_error, "validation_max_relative": worst_relative},
+              "candidates": candidates}
+    if include_frontier:
+        blocker, width_reports = None, []
+        if base is None:
+            blocker = "baseline is outside the calibrated and feasible set"
+        elif worst_relative > tolerance:
+            blocker = "held-out error exceeds the configured tolerance"
+        elif not any(row["expert_budget"] == budget and row["plan"] == baseline for row in validation_rows):
+            blocker = "no held-out baseline measurement at the requested expert budget"
+        elif set(valid.groups) - {row["trace_row"][0] for row in validation_rows}:
+            blocker = "held-out measurements do not cover the trace domains"
+        else:
+            metrics = ("peak-rss-bytes",) if rss_cap is not None else ()
+            width_reports = frontier(eligible, metrics, latency_error=bound)
+            if chosen["report"] not in width_reports and chosen is not base:
+                chosen = next(p for p in eligible if p["report"] in width_reports)
+        if blocker:
+            chosen, reason = base, blocker
+        result["search_frontier"] = {
+            "status": "unqualified" if blocker else "qualified", "reason": blocker, "width_reports": width_reports,
+            "baseline": baseline, "max_heldout_absolute_error_ms_per_token": bound,
+            "observed_memory_budget_bytes": next(iter(memories)), "cost": "predicted decode time",
+            "max_observed_peak_rss_bytes": rss_cap, "trace_domains": sorted(valid.groups),
+            "conditions": ["retained core digests, expert file lengths and native byte counters checked",
+                           "benchmark token IDs, host, backend and runtime controls attested by study"],
+            "independent_full_gate_required": True,
+        }
+    return {**result, "selected": chosen["id"] if chosen else None,
             "selected_width_report": chosen["report"] if chosen else None, "selection_reason": reason}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("study", type=Path)
+    parser.add_argument("--frontier", action="store_true", help="screen on search panels with a held-out decode cost guard band")
     args = parser.parse_args()
     try:
-        print(json.dumps(study(args.study), indent=2, allow_nan=False))
+        print(json.dumps(study(args.study, include_frontier=args.frontier), indent=2, allow_nan=False))
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.exit(1, f"expert_cost: {error}\n")
 
