@@ -148,37 +148,6 @@ static unsigned plan_entries(const struct op *o) { return o->tech == TECH_ATTENT
 
 static bool has_state(const struct op *o) { return o->tech == TECH_ATTENTION; }
 
-bool lower_read_into_norm(const struct block *block, unsigned first)
-{
-    if (first >= block->count || block->count - first < 2) return false;
-    const struct op *read = block->ops + first, *norm = read + 1;
-    const unsigned tmp = read->out[0], dest = norm->out[0];
-    if (read->tech != TECH_READ || read->p.read.queries != 1 || norm->tech != TECH_NORM || norm->in[0] != tmp
-        || !tmp || !dest || dest == tmp || dest == read->in[0]) return false;
-    // A later consumer of the unnormalized value needs its original buffer. A new definition ends that lifetime.
-    for (unsigned i = first + 2; i < block->count; ++i) {
-        const struct op *o = block->ops + i;
-        for (unsigned j = 0; j < 3; ++j) if (o->in[j] == tmp) return false;
-        if (o->out[0] == tmp) break;
-    }
-    return true;
-}
-
-static bool message_triplet(const struct block *block, unsigned first)
-{
-    if (block->count - first < 3) return false;
-    const struct op *ops = block->ops + first;
-    for (unsigned i = 0; i < 3; ++i) {
-        if (ops[i].tech != TECH_MESSAGE || ops[i].p.message.rank != ops[0].p.message.rank
-            || ops[i].p.message.eps != ops[0].p.message.eps)
-            return false;
-        for (unsigned j = 0; j < i; ++j)
-            if (ops[i].out[0] == ops[j].out[0] || ops[i].in[0] == ops[j].out[0] || ops[i].out[0] == ops[j].in[0])
-                return false;
-    }
-    return true;
-}
-
 // Describe only the call shapes whose outputs have block-local ownership. Pool phases and hybrid
 // kernels complete before these calls return; ring, carry and expert I/O state keep separate storage.
 static bool row_operands(const struct op *o, struct row_step *step)
@@ -227,12 +196,12 @@ static bool row_operands(const struct op *o, struct row_step *step)
 }
 
 static unsigned block_row_slots(const struct composition *c, unsigned kind, const struct block *block,
-                                struct row_step *steps, unsigned *baseline)
+                                const uint8_t *calls, struct row_step *steps, unsigned *baseline)
 {
     unsigned held = 0;
     for (unsigned i = 0; i < block->count;) {
         const struct op *o = block->ops + i;
-        const unsigned count = message_triplet(block, i) ? 3 : 1;
+        const unsigned count = calls[i];
         // A missing query binding copies only the first output. Its sibling ids cannot be planned as definitions.
         if (o->tech == TECH_READ && o->p.read.queries > 1)
             for (unsigned a = 0; a < c->run_count; ++a)
@@ -364,7 +333,7 @@ static void emit_dspark(FILE *out, const struct model *m)
 }
 
 static void emit_block(FILE *f, const struct composition *c, const struct block *k, const char *norm,
-                       const struct row_step *steps, unsigned slots, unsigned baseline)
+                       const uint8_t *calls, const struct row_step *steps, unsigned slots, unsigned baseline)
 {
     char name[96], field[96];
     c_name(name, sizeof(name), k->name, NULL);
@@ -378,14 +347,14 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                    "    for (unsigned j = 0; j < %u; ++j) scratch[j] = take();\n", baseline, slots, slots);
     unsigned plan_in = 0;
     size_t ring = 0;
-    for (unsigned i = 0; i < k->count; ++i) {
+    for (unsigned i = 0; i < k->count; i += calls[i]) {
         const struct op *o = k->ops + i;
         const struct row_step *step = slots ? steps + i : NULL;
-        const bool triplet = o->tech == TECH_MESSAGE && message_triplet(k, i);
+        const bool triplet = calls[i] == 3;
         snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
         char constant[96];
         snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);
-        emit_block_rows(f, o, triplet ? 3 : 1, step);
+        emit_block_rows(f, o, calls[i], step);
         switch (o->tech) {
         case TECH_READ:
             fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
@@ -405,7 +374,6 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                            "                         (row_t *const[]){b[%u], b[%u], b[%u]}, T, (row_t *const[]){b[%u], b[%u], b[%u]});\n",
                         fields[0], fields[1], fields[2], o->p.message.rank, o->p.message.eps,
                         o[0].in[0], o[1].in[0], o[2].in[0], o[0].out[0], o[1].out[0], o[2].out[0]);
-                i += 2;  // message ops have no plan entries or rings
             } else
                 fprintf(f, "    message_gate(s, &w->%s, %u, %.9ef, b[%u], T, b[%u]);\n", field, o->p.message.rank, o->p.message.eps,
                         o->in[0], o->out[0]);
@@ -703,29 +671,22 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
     for (unsigned b = 0; b < c->block_count; ++b) {
         const struct block *original = c->blocks + b;
-        struct block emitted = *original;
-        if (coalesce_norm && original->count) {
-            emitted.ops = checked_malloc(original->count * sizeof(*emitted.ops));
-            memcpy(emitted.ops, original->ops, original->count * sizeof(*emitted.ops));
-            for (unsigned i = 0; i < original->count; ++i)
-                if (lower_read_into_norm(original, i)) {
-                    emitted.ops[i].out[0] = emitted.ops[i + 1].in[0] = emitted.ops[i + 1].out[0];
-                    ++i;
-                }
-        }
+        struct op *rewritten = coalesce_norm && original->count ? checked_malloc(original->count * sizeof(*rewritten)) : NULL;
+        uint8_t *calls = original->count ? checked_malloc(original->count) : NULL;
+        const struct block emitted = lower_plan_block(original, rewritten, calls);
         const struct block *k = &emitted;
         struct row_step *steps = reuse && k->count ? calloc(k->count, sizeof(*steps)) : NULL;
         check(steps || !reuse || !k->count, "lower: out of memory planning row buffers");
         unsigned baseline = 0;
-        const unsigned slots = steps ? block_row_slots(c, b, k, steps, &baseline) : 0;
-        emit_block(f, c, k, norm, NULL, 0, 0);
+        const unsigned slots = steps ? block_row_slots(c, b, k, calls, steps, &baseline) : 0;
+        emit_block(f, c, k, norm, calls, NULL, 0, 0);
         planned_blocks[b] = slots != 0;
         if (slots) {
             fputs("#if MODEL_REUSE_WORKSPACE\n", f);
-            emit_block(f, c, k, norm, steps, slots, baseline);
+            emit_block(f, c, k, norm, calls, steps, slots, baseline);
             fputs("#endif\n", f);
         }
-        if (emitted.ops != original->ops) free(emitted.ops);
+        free(calls), free(rewritten);
         free(steps);
     }
     fprintf(f, "\n#define MODEL_RUN %u\nstatic const struct run_entry model_run[MODEL_RUN] = {\n", c->run_count);
