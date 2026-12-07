@@ -1155,6 +1155,15 @@ static inline __attribute__((always_inline)) void quant_tile(const unsigned char
 
 #include "tech/table.c"
 
+#if MODEL_EMITTED_Q4 && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_SME2)
+#define C2SI_Q4_KERNELS_ONLY
+#include "forward.h"
+#undef C2SI_Q4_KERNELS_ONLY
+#define USE_EMITTED_Q4 1
+#else
+#define USE_EMITTED_Q4 0
+#endif
+
 // y[t * rows + i] for rows [begin, end) and the tokens [first, first + tokens) of in (t counted from first), in
 // slices of up to 8 tokens; width and T are constants per case. A token's sums do not depend on its slice.
 static void quant_rows_at(struct weight weight, unsigned rows, const struct activations *in, unsigned first,
@@ -1165,8 +1174,11 @@ static void quant_rows_at(struct weight weight, unsigned rows, const struct acti
         return;
     }
     const unsigned char *base = weight_base(weight);
-    const size_t stride = quant_row_bytes(weight.bits, in->cols);  // a tile of 4 rows takes 4 strides
     check(begin % 4 == 0 && end % 4 == 0, "quantized rows come in tiles of 4");
+#if USE_EMITTED_Q4
+    if (weight.bits == 4 && tokens == 1 && !in->residual && emitted_q4_rows(base, in, first, y, begin, end)) return;
+#endif
+    const size_t stride = quant_row_bytes(weight.bits, in->cols);  // a tile of 4 rows takes 4 strides
     for (unsigned t0 = 0; t0 < tokens; t0 += TILE_TOKENS)  // a slice's activations stay in L1
         for (unsigned i = begin; i < end; i += 4) {
             const unsigned char *tile = base + i * stride;

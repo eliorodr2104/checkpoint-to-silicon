@@ -17,6 +17,7 @@
 #include "../quant/quant.h"
 #include "lower.h"
 #include "norm_emit.h"
+#include "quant_emit.h"
 
 enum { CONV_RESTART = 17, LEGACY_CONV_RING = 16 };  // keep a prompt boundary through a 16-step decode
 enum { RING_MARGIN = 32 };  // runtime/tech/attention.c: a window ring's rows past the window
@@ -366,6 +367,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
 
     FILE *out = fopen(schedule_path, "w");
     check(out, "lower: cannot write %s", schedule_path);
+    const struct q4_kernel_plan q4 = plan_q4(c->width, (size_t)heads * head, hidden);
+    if (q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
     const unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
     const struct op *final_norm = c->epilogue + c->epilogue_count - 2;
     fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
@@ -488,6 +491,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     char *forward = path_sibling(schedule_path, "forward.h");
     FILE *f = fopen(forward, "w");
     check(f, "lower: cannot write %s", forward);
+    if (q4.count) emit_q4_forward(f, &q4);
     const char *coalesce = getenv("MODELC_COALESCE_READ_NORM");
     const bool coalesce_norm = coalesce && !strcmp(coalesce, "1");
     const char *emit_rms = getenv("MODELC_EMIT_RMS");
@@ -668,6 +672,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                "                       float *logits, bool all)\n{\n"
                "    block_run(model, ids, T, position, logits, all, NULL);\n}\n",
             final_norm->p.norm.eps, c->logit_cap, c->logit_cap);
+    if (q4.count) fputs("#endif\n", f);
     check(fclose(f) == 0, "lower: cannot write %s", forward);
     free(binding_row), free(first_visit), free(row_count);
     free(forward), free(state), free(conv_at), free(plan_at), free(place);
