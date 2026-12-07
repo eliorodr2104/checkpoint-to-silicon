@@ -1,7 +1,7 @@
 // Included by metal.m after the shared device, pipeline and command wait declarations.
 #include "metal_experts.h"
 
-static id<MTLComputePipelineState> expert_project;
+static id<MTLComputePipelineState> expert_project, expert_project_pair;
 static id<MTLBuffer> expert_packed, expert_activation, expert_output;
 static unsigned expert_capacity;
 
@@ -47,6 +47,11 @@ static size_t gpu_hybrid_experts_open(id<MTLLibrary> library, unsigned width, un
     id<MTLBuffer> result = [device newBufferWithLength:output options:MTLResourceStorageModeShared];
     if (!weights || !input || !result) return 0;
     expert_project = project, expert_packed = weights, expert_activation = input, expert_output = result, expert_capacity = (unsigned)lo;
+    expert_project_pair = nil;
+    if ([library.functionNames containsObject:@"affine_expert_project_pair"]) {
+        id<MTLComputePipelineState> pair = pipeline(library, @"affine_expert_project_pair");
+        if (pair.threadExecutionWidth && pair.maxTotalThreadsPerThreadgroup >= pair.threadExecutionWidth) expert_project_pair = pair;
+    }
     return packed + activation + output;
 }
 
@@ -94,17 +99,19 @@ bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struc
         id<MTLCommandBuffer> command = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!command || !encoder) return false;
-        [encoder setComputePipelineState:expert_project];
+        const bool paired = T > 1 && expert_project_pair;
+        id<MTLComputePipelineState> project = paired ? expert_project_pair : expert_project;
+        [encoder setComputePipelineState:project];
         [encoder setBuffer:expert_activation offset:0 atIndex:1];
         [encoder setBuffer:expert_activation offset:input->residual ? plane : 0 atIndex:2];
         [encoder setBuffer:expert_activation offset:meta atIndex:3];
-        const NSUInteger threads = expert_project.threadExecutionWidth;
+        const NSUInteger threads = project.threadExecutionWidth;
         for (unsigned i = 0; i < count; ++i) {
             const struct metal_expert_args args = {matrix[i].rows, cols, T, matrix[i].bits, input->residual, input->centered};
             [encoder setBuffer:expert_packed offset:wi[i] atIndex:0];
             [encoder setBuffer:expert_output offset:yi[i] atIndex:4];
             [encoder setBytes:&args length:sizeof(args) atIndex:5];
-            [encoder dispatchThreadgroups:MTLSizeMake((args.rows + threads - 1) / threads, T, 1)
+            [encoder dispatchThreadgroups:MTLSizeMake((args.rows + threads - 1) / threads, paired ? (T + 1) / 2 : T, 1)
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         }
         [encoder endEncoding];

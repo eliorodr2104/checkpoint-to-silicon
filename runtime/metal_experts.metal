@@ -25,37 +25,61 @@ static inline uchar4 expert_codes(device const uchar *packed, uint row, uint bit
     return n;
 }
 
+template <uint Tokens>
+static inline void expert_project_tokens(device const uchar *weights, device const char4 *q, device const char4 *r,
+                                         device const metal_expert_stats *stats, device float *out,
+                                         constant metal_expert_args &a, uint row_id, uint first)
+{
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+    if (row_id >= a.rows || first >= a.tokens) return;
+    const uint groups = a.cols / 64, group_bytes = 4 * (2 + 8 * a.bits), row = row_id % 4;
+    device const uchar *tile = weights + ulong(row_id / 4) * (8 + groups * group_bytes);
+    const float unit = expert_half(((device const ushort *)tile)[row]);
+    tile += 8;
+    const uint start = first * groups;
+    float acc[Tokens] = {};
+    for (uint g = 0; g < groups; ++g, tile += group_bytes) {
+        int4 sum[Tokens] = {}, residual[Tokens] = {};
+        const uint col = 16 * (start + g);
+        // The two activation rows share each packed code load and keep independent accumulators.
+        for (uint b = 0; b < 16; ++b) {
+            const int4 code = int4(expert_codes(tile + 8, row, a.bits, b));
+            for (uint t = 0; t < Tokens; ++t) {
+                const uint index = col + 16 * t * groups + b;
+                sum[t] += code * int4(q[index]);
+                if (a.residual) residual[t] += code * int4(r[index]);
+            }
+        }
+        const float scale = unit * float(tile[row]);
+        const float low = -(float(as_type<char>(tile[4 + row])) * 0.5f) * scale;
+        for (uint t = 0; t < Tokens; ++t) {
+            const int4 total = a.residual ? 254 * sum[t] + residual[t] : sum[t];
+            const int integer = total.x + total.y + total.z + total.w;
+            const metal_expert_stats input = stats[start + t * groups + g];
+            const float step = input.scale * (a.residual ? 1.0f / 254 : 1.0f);
+            acc[t] = fma(float(integer), scale * step, acc[t]);
+            acc[t] = fma(low, input.sum, acc[t]);
+            if (!a.residual && a.centered) acc[t] = fma(scale * (float((1u << a.bits) - 1) / 2), input.rest, acc[t]);
+        }
+    }
+    for (uint t = 0; t < Tokens; ++t) out[ulong(first + t) * a.rows + row_id] = acc[t];
+}
+
 kernel void affine_expert_project(device const uchar *weights [[buffer(0)]], device const char4 *q [[buffer(1)]],
                                   device const char4 *r [[buffer(2)]], device const metal_expert_stats *stats [[buffer(3)]],
                                   device float *out [[buffer(4)]], constant metal_expert_args &a [[buffer(5)]],
                                   uint2 tid [[thread_position_in_grid]])
 {
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
-    if (tid.x >= a.rows || tid.y >= a.tokens) return;
-    const uint groups = a.cols / 64, group_bytes = 4 * (2 + 8 * a.bits), row = tid.x % 4;
-    device const uchar *tile = weights + ulong(tid.x / 4) * (8 + groups * group_bytes);
-    const float unit = expert_half(((device const ushort *)tile)[row]);
-    tile += 8;
-    const uint start = tid.y * groups;
-    float acc = 0;
-    for (uint g = 0; g < groups; ++g, tile += group_bytes) {
-        int4 sum(0), residual(0);
-        const uint col = 16 * (start + g);
-        for (uint b = 0; b < 16; ++b) {
-            const int4 code = int4(expert_codes(tile + 8, row, a.bits, b));
-            sum += code * int4(q[col + b]);
-            if (a.residual) residual += code * int4(r[col + b]);
-        }
-        if (a.residual) sum = 254 * sum + residual;
-        const int integer = sum.x + sum.y + sum.z + sum.w;
-        const float scale = unit * float(tile[row]);
-        const float low = -(float(as_type<char>(tile[4 + row])) * 0.5f) * scale;
-        const metal_expert_stats input = stats[start + g];
-        const float step = input.scale * (a.residual ? 1.0f / 254 : 1.0f);
-        acc = fma(float(integer), scale * step, acc);
-        acc = fma(low, input.sum, acc);
-        if (!a.residual && a.centered) acc = fma(scale * (float((1u << a.bits) - 1) / 2), input.rest, acc);
-    }
-    out[ulong(tid.y) * a.rows + tid.x] = acc;
+    expert_project_tokens<1>(weights, q, r, stats, out, a, tid.x, tid.y);
+}
+
+kernel void affine_expert_project_pair(device const uchar *weights [[buffer(0)]], device const char4 *q [[buffer(1)]],
+                                       device const char4 *r [[buffer(2)]], device const metal_expert_stats *stats [[buffer(3)]],
+                                       device float *out [[buffer(4)]], constant metal_expert_args &a [[buffer(5)]],
+                                       uint2 tid [[thread_position_in_grid]])
+{
+    const uint first = 2 * tid.y;
+    if (first + 1 < a.tokens) expert_project_tokens<2>(weights, q, r, stats, out, a, tid.x, first);
+    else expert_project_tokens<1>(weights, q, r, stats, out, a, tid.x, first);
 }

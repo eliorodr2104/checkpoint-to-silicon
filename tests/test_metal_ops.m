@@ -149,6 +149,12 @@ static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MT
             dispatch(device, queue, library, @"affine_expert_project", @[wbuf, qbuf, rbuf, sbuf, out], &args, sizeof(args),
                      MTLSizeMake((ROWS + METAL_OP_THREADS - 1) / METAL_OP_THREADS, TOKENS, 1), true);
             assert(result[TOKENS * ROWS] == -321);
+            float scalar[TOKENS * ROWS];
+            memcpy(scalar, result, sizeof(scalar));
+            memset(result, 0x5a, sizeof(scalar));
+            dispatch(device, queue, library, @"affine_expert_project_pair", @[wbuf, qbuf, rbuf, sbuf, out], &args, sizeof(args),
+                     MTLSizeMake((ROWS + METAL_OP_THREADS - 1) / METAL_OP_THREADS, (TOKENS + 1) / 2, 1), true);
+            assert(result[TOKENS * ROWS] == -321 && !memcmp(scalar, result, sizeof(scalar)));
             for (unsigned t = 0; t < TOKENS; ++t)
                 for (unsigned r = 0; r < ROWS; ++r) {
                     _Float16 raw;
@@ -174,7 +180,7 @@ static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MT
                 }
         }
     }
-    puts("test_metal_ops: 2/3/4-bit expert projections match the integer-dot and FP32 epilogue bit for bit");
+    puts("test_metal_ops: single-token and paired 2/3/4-bit expert projections match the integer-dot and FP32 epilogue bit for bit");
 }
 
 static void check_loop(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
