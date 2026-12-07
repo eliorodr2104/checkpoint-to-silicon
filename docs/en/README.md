@@ -39,6 +39,8 @@ python3 frontend/chat/run.py --binary build/qwen --model data/models/qwen2.5-0.5
 
 The recorded M4 comparison with the 0.5B Qwen favored CPU decode and GPU prefill at 512 prompt tokens. Dense Qwen builds passed their native EN/IT quality checks. Qwen3-30B-A3B and Inkling have partial results with different protocols. The measurement chapter keeps those cases separate. [Results and conditions](measurements/results.md)
 
+With a 29-token Italian prompt, the Inkling runtime generated the same 32 tokens at total RAM caps of 4, 6 and 8 GiB. The matched trials separate the effect of more resident expert weights from the effect of prefetch depth. [Inkling throughput and expert reads](../measurements/inkling-runtime.md)
+
 ## Repository and tests
 
 The compiler lives in `src/`. Weight fitting is in `src/quant/` and `src/analysis/`. Generated schedules call the kernels in `runtime/`. The chat client is in `frontend/chat/`. `tests/` contains parity and integration checks, `tools/` prepares and evaluates data, and `bench/` isolates individual kernels. `make runtime-check` syntax-checks the runtime. `make test` and `make features` require their local fixtures/checkpoints. [Source map](compiler/pipeline.md) · [Build and test prerequisites](../../README.md#tests)

@@ -32,7 +32,7 @@ The executable contains 524,280 bytes in `__TEXT,__text`, 947,775,744 bytes in `
 | `_table_rows` | 48,856 | Table-format row kernels. |
 | `_block_run` | 43,300 | Linked driver for the lowered block schedule. |
 
-The spans include compiler padding. Static instruction counts establish code size. They do not identify cycles or instruction-cache stalls. Short decode spends enough time on expert waits to obscure a change to arithmetic throughput. For this reason the next fixed-weight A/B varies the I/O schedule, generated code and memory cap independently.
+The spans include compiler padding. Static instruction counts establish code size. They do not identify cycles or instruction-cache stalls. Short decode spends enough time on expert waits to obscure a change to arithmetic throughput. The same-weight comparisons below vary I/O policy and memory separately. Testing the emitted packed-width mask requires new lowering.
 
 - **Expert reads.** Start the first demand batch while preparing activations, skip speculative routing when all slots are pinned and wait for one eligible eviction victim. This changes when data becomes ready while preserving the original expert and accumulation order. [RUN-EXPERT-LOCALITY](../roadmap/runtime.md#run-expert-locality)
 - **Code size.** Inspect the packed widths that actually reach row dispatch, including ternary experts expanded into two-bit slots. Compare the emitted text and the same logit sequence before measuring the application. [CMP-KERNEL-IR](../roadmap/compiler.md#cmp-kernel-ir)
@@ -51,3 +51,39 @@ xcrun otool -tvV "$bin" | less
 ```
 
 The local receipts are `q4.json` (role B at 4 GiB), `memory-6g-8g.json` and `memory-6g-8g-generation.json` under `data/builds/inkling-4g/qualification-runtime/`. The binary SHA-256 begins `7675152e50e6af40`. The common sidecar SHA-256 begins `632a561fce5cf339`. For future measurements, `tools/bench_compare.py ablate` accepts `--memory 6G --candidate-memory 8G` with a single executable. It checks each process's reported cap and output parity before computing the ABBA summary. Use the same input IDs and explicit controls for each run. [Comparison harness](../../tools/bench_ablation.py)
+
+## Fixed-weight relink on M4
+
+Runtime revision `8b828e1` linked in 13.83 seconds with a sampled group peak of 1,947 MiB under the 4 GiB build cap. The same 947,775,744 embedded weight bytes and 9,951,903,744 expert bytes are present in both binaries. The new executable is 955,950,496 bytes. Its machine-code section grew from 524,280 to 530,764 bytes. The old lowered schedule has no packed-width specialization mask or mixed-projection plan.
+
+Each arrow compares the retained executable at `be21cb8` with the relink in the same ABBA block. Each number is the median of two timed requests per executable after one untimed warm-up per configuration. Each request starts a new process. Fixed decode consumes the same 16 continuation tokens after 16 prompt tokens. Greedy generation consumes a 29-token Italian prompt and emits the same 32 tokens, including the first prediction from prefill. The process-group peak covers the whole A/B comparison at that cap. The JSON contains all four timed requests and the parity checks.
+
+| Runtime cap | Fixed prefill, tok/s | Fixed decode, tok/s | Greedy prefill, tok/s | Greedy decode, tok/s | Peak group RSS, MiB |
+|---:|---:|---:|---:|---:|---:|
+| 4 GiB | 10.96 → 11.05 | 5.16 → 5.15 | 12.95 → 13.01 | 6.15 → 6.00 | 3405 |
+| 6 GiB | 15.27 → 15.31 | 8.99 → 8.96 | 17.27 → 17.27 | 10.70 → 10.56 | 5372 |
+| 8 GiB | 17.83 → 17.87 | 14.04 → 13.84 | 22.04 → 22.14 | 16.10 → 16.18 | 7233 |
+
+At 4 GiB both binaries requested about 10.06 GB of expert reads in the fixed continuation and spent about 2.33 s waiting for them. The 8 GiB runs requested about 2.01 GB. The small runtime differences overlap the observed spread on the short decode. Request energy includes process startup and both phases. GPU energy is system-wide and CPU, ANE and DRAM counters require a live PMGR sample. The independent five-panel gate is still open.
+
+### How does the prefetch horizon interact with the RAM cap?
+
+| Matched intervention | Prefill, tok/s | Decode, tok/s | Decode expert reads, GB |
+|---|---:|---:|---:|
+| Fixed decode, 4 GiB, prefetch 8 → 2 | 10.64 → 10.96 | 5.11 → 5.30 | 10.06 → 7.57 |
+| Greedy, 4 GiB, prefetch 8 → 2 | 12.89 → 12.89 | 6.35 → 6.90 | 14.90 → 10.96 |
+| Fixed decode, 4 GiB, prefetch 0 → 2 | 10.49 → 10.87 | 5.46 → 5.65 | 7.50 → 7.57 |
+| Fixed decode, 4 GiB, adaptive disabled → enabled at horizon 2 | 10.92 → 10.96 | 5.71 → 5.55 | 7.57 → 7.57 |
+| 128-token prefill, 6 GiB, SME worker epilogue disabled → enabled | 35.49 → 35.37 | 10.08 → 10.13 | 2.03 → 2.02 |
+| 128-token prefill, 4 GiB, previous → relinked runtime (NEON) | 28.51 → 28.55 | 5.45 → 5.47 | 4.71 → 4.71 |
+| Greedy, 6 GiB, prefetch 8 → 2 | 15.81 → 17.25 | 10.65 → 11.36 | 7.31 → 5.03 |
+| Greedy, 8 GiB, prefetch 8 → 2 | 21.93 → 22.06 | 16.14 → 16.45 | 3.09 → 1.90 |
+| Greedy, 4 GiB, prefetch 0 → 2 | 13.05 → 12.17 | 6.81 → 7.03 | 10.87 → 10.96 |
+
+The retained schedule tuned expert residency with a 512 MiB allowance. Its settings apply below 768 MiB. At 4 GiB total, the runtime assigned 2.60 GiB to experts, outside that range. The default horizon therefore became the router’s top-k of eight. Reducing the horizon affects when and how many compressed extents are read. It leaves routing and all packed weights unchanged. In these trials the fixed-sequence logit checksum and greedy tokens matched across horizons. The adaptive policy at horizon two chose its normal mode on all 752 decisions per request. This sample establishes no benefit from switching between modes. The SME trial executed 3,597 capped batches per candidate request with identical output checksums. Its prefill rate stayed within the spread of the control. Neither experiment justifies a new default across models.
+
+On the 29-token prompt, reducing the horizon from eight to two raised median decode by 8.6% at 4 GiB, 6.6% at 6 GiB and 2.0% at 8 GiB. Logical expert reads fell at all three caps. At 4 GiB the main thread spent 3.03 s waiting for experts during decode, down from 3.39 s. Each comparison has two timed requests per setting on one prompt. Longer conversations may visit a different sequence of experts.
+
+The fixed-continuation logit checksum was collected in separate parity requests to keep its cost out of the timings. Each timed greedy request also records its own token digest. The PMGR energy counter supplied no live sample in the 60 timed requests.
+
+[Per-request counters, energy, output digests and memory guards](inkling-runtime-samples.json)

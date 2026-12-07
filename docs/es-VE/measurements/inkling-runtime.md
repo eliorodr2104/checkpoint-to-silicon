@@ -32,8 +32,44 @@ La sección `__text` ocupa 524.280 bytes. Los pesos incorporados ocupan 947.775.
 | `_table_rows` | 48.856 | Calcula las proyecciones que usan tablas. |
 | `_block_run` | 43.300 | Ejecuta la secuencia de operaciones emitida para el bloque. |
 
-Los tamaños incluyen la alineación entre símbolos. El recuento estático permite estudiar el tamaño del código. Atribuir ciclos o fallos de caché requiere contadores durante la ejecución. En la prueba NEON, emitir solo los anchos necesarios redujo el código de 154.984 a 57.396 bytes. Los 540.672 bytes de salida coincidieron. El ensayo A/B en el modelo debe aislar este efecto de las lecturas de expertos y de la distribución del trabajo. [CMP-KERNEL-IR](../../roadmap/compiler.md#cmp-kernel-ir) · [MODEL-ABLATION](../../roadmap/models.md#model-ablation)
+Los tamaños incluyen la alineación entre símbolos. El recuento estático permite estudiar el tamaño del código. Atribuir ciclos o fallos de caché requiere contadores durante la ejecución. En la prueba NEON, emitir solo los anchos necesarios redujo el código de 154.984 a 57.396 bytes. Los 540.672 bytes de salida coincidieron. Para medir esta selección de anchos en Inkling hace falta volver a emitir la planificación y comparar ambos ejecutables con los mismos pesos. [CMP-KERNEL-IR](../../roadmap/compiler.md#cmp-kernel-ir) · [MODEL-ABLATION](../../roadmap/models.md#model-ablation)
 
 ## Cómo reproducir la inspección
 
 Para el binario conservado, `xcrun llvm-objdump --section-headers "$bin"` muestra las secciones, `nm -n "$bin"` ordena los símbolos y `xcrun otool -tvV "$bin"` muestra las llamadas arm64. En el directorio local `data/builds/inkling-4g/qualification-runtime/` están `q4.json`, `memory-6g-8g.json` y `memory-6g-8g-generation.json`. Los primeros dígitos del SHA-256 son `7675152e50e6af40` para el ejecutable y `632a561fce5cf339` para el archivo de expertos. [Herramienta de comparación](../../../tools/bench_ablation.py)
+
+## Enlace en M4 con los mismos pesos
+
+El runtime de la revisión `8b828e1` se enlazó en 13,83 segundos. El pico de RSS observado en el grupo fue de 1.947 MiB con un límite de compilación de 4 GiB. Ambos ejecutables contienen los mismos 947.775.744 bytes de pesos incorporados y comparten los 9.951.903.744 bytes de expertos. El nuevo ejecutable ocupa 955.950.496 bytes. La sección de código de máquina pasó de 524.280 a 530.764 bytes. La planificación conservada es anterior a la máscara de anchos NEON y a los planes con precisiones distintas por proyección.
+
+Cada flecha compara el ejecutable conservado de la revisión `be21cb8` con el nuevo en el mismo bloque ABBA. Cada cifra es la mediana de dos solicitudes cronometradas por ejecutable, después de un calentamiento por configuración. Cada solicitud arranca en un proceso nuevo. El decode fijo sigue una continuación de 16 tokens después de una entrada de 16 tokens. La generación greedy parte de una entrada de 29 tokens en italiano y produce los mismos 32 tokens, incluido el primero que sale del prefill. El pico de RSS del grupo cubre la comparación A/B a ese límite. El JSON conserva las cuatro solicitudes cronometradas y las comprobaciones de paridad.
+
+| Límite del runtime | Prefill fijo, tok/s | Decode fijo, tok/s | Prefill greedy, tok/s | Decode greedy, tok/s | Pico de RSS del grupo, MiB |
+|---:|---:|---:|---:|---:|---:|
+| 4 GiB | 10,96 → 11,05 | 5,16 → 5,15 | 12,95 → 13,01 | 6,15 → 6,00 | 3405 |
+| 6 GiB | 15,27 → 15,31 | 8,99 → 8,96 | 17,27 → 17,27 | 10,70 → 10,56 | 5372 |
+| 8 GiB | 17,83 → 17,87 | 14,04 → 13,84 | 22,04 → 22,14 | 16,10 → 16,18 | 7233 |
+
+Con 4 GiB ambos ejecutables solicitaron unos 10,06 GB de expertos durante la continuación fija y pasaron unos 2,33 s esperándolos. Con 8 GiB solicitaron unos 2,01 GB. En el decode corto, las pequeñas diferencias entre los runtimes son comparables con la variación observada. La energía por solicitud incluye el arranque, el prefill y el decode. El contador de GPU abarca todo el sistema. Las mediciones de CPU, ANE y DRAM requieren un muestreo activo de PMGR. La evaluación independiente en los cinco dominios sigue pendiente.
+
+### ¿Cuánto influye la profundidad de prefetch con cada límite de RAM?
+
+| Comparación con los mismos pesos | Prefill, tok/s | Decode, tok/s | GB solicitados para expertos durante el decode |
+|---|---:|---:|---:|
+| Decode fijo, 4 GiB, prefetch 8 → 2 | 10,64 → 10,96 | 5,11 → 5,30 | 10,06 → 7,57 |
+| Greedy, 4 GiB, prefetch 8 → 2 | 12,89 → 12,89 | 6,35 → 6,90 | 14,90 → 10,96 |
+| Decode fijo, 4 GiB, prefetch 0 → 2 | 10,49 → 10,87 | 5,46 → 5,65 | 7,50 → 7,57 |
+| Decode fijo, 4 GiB, política adaptativa desactivada → activa con profundidad 2 | 10,92 → 10,96 | 5,71 → 5,55 | 7,57 → 7,57 |
+| Prefill de 128 tokens, 6 GiB, epílogo SME en los hilos desactivado → activo | 35,49 → 35,37 | 10,08 → 10,13 | 2,03 → 2,02 |
+| Prefill de 128 tokens, 4 GiB, runtime anterior → nuevo (NEON) | 28,51 → 28,55 | 5,45 → 5,47 | 4,71 → 4,71 |
+| Greedy, 6 GiB, prefetch 8 → 2 | 15,81 → 17,25 | 10,65 → 11,36 | 7,31 → 5,03 |
+| Greedy, 8 GiB, prefetch 8 → 2 | 21,93 → 22,06 | 16,14 → 16,45 | 3,09 → 1,90 |
+| Greedy, 4 GiB, prefetch 0 → 2 | 13,05 → 12,17 | 6,81 → 7,03 | 10,87 → 10,96 |
+
+La planificación conservada ajustó la residencia de los expertos con un presupuesto de 512 MiB. Sus valores se aplican por debajo de 768 MiB. Con 4 GiB totales, el runtime asignó 2,60 GiB a los expertos, fuera de ese intervalo. La profundidad predeterminada pasó a ser el top-k del enrutador, ocho. Reducirla cambia cuándo y cuántos intervalos comprimidos se leen. Los pesos y los expertos elegidos siguen siendo los mismos. En estas pruebas coincidieron tanto la suma de comprobación de los logits en la secuencia fija como los tokens generados. Con profundidad dos, la política adaptativa eligió el modo normal en las 752 decisiones por solicitud. Esta muestra deja pendiente el beneficio del cambio de modo. La variante SME ejecutó 3.597 lotes con softcap por solicitud y conservó la misma suma de comprobación. Su velocidad de prefill quedó dentro de la variación del control. Las dos pruebas mantienen el valor predeterminado general.
+
+Con la entrada de 29 tokens, al pasar de ocho a dos expertos anticipados, la mediana de decode subió 8,6% con 4 GiB, 6,6% con 6 GiB y 2,0% con 8 GiB. Las lecturas lógicas de expertos bajaron con los tres límites. Con 4 GiB, el hilo principal esperó 3,03 s por los expertos durante el decode, frente a los 3,39 s anteriores. Cada comparación incluye dos solicitudes cronometradas por configuración con una sola entrada. Una conversación más larga puede activar otra secuencia de expertos.
+
+La suma de comprobación de la secuencia fija se calculó en solicitudes de paridad separadas para excluir su costo de los tiempos. En la generación greedy también se guardó la huella de los tokens de cada solicitud cronometrada. El contador de energía PMGR no produjo muestras válidas en las 60 solicitudes cronometradas.
+
+[Contadores por solicitud, energía, huellas de las salidas y controles de memoria](../../measurements/inkling-runtime-samples.json)

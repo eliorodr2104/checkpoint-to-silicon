@@ -39,6 +39,8 @@ python3 frontend/chat/run.py --binary build/qwen --model data/models/qwen2.5-0.5
 
 En la comparación con Qwen 0.5B en M4, la CPU fue más rápida al decodificar y la GPU al procesar una entrada de 512 tokens. Las compilaciones densas de Qwen pasaron las pruebas nativas en inglés e italiano. Los resultados de Qwen3-30B-A3B e Inkling son parciales y usan protocolos distintos. [Resultados y condiciones](measurements/results.md)
 
+Con una entrada de 29 tokens en italiano, Inkling generó los mismos 32 tokens con límites de RAM total de 4, 6 y 8 GiB. Las pruebas permiten distinguir el efecto de mantener más pesos en RAM del efecto de anticipar menos lecturas de expertos. [Velocidad de Inkling y lecturas de expertos](measurements/inkling-runtime.md)
+
 ## Estructura y pruebas
 
 El compilador está en `src/`. El ajuste de los pesos está en `src/quant/` y `src/analysis/`. Los planes generados llaman las rutinas de `runtime/`. El cliente de chat está en `frontend/chat/`. `tests/` contiene pruebas de paridad e integración, `tools/` prepara y evalúa los datos y `bench/` aísla las rutinas. `make runtime-check` revisa la sintaxis del entorno de ejecución. `make test` y `make features` requieren sus checkpoints y datos de prueba locales. [Mapa de los archivos fuente](compiler/pipeline.md) · [Requisitos de compilación y prueba](../../README.md#tests)

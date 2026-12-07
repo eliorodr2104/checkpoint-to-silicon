@@ -39,6 +39,8 @@ python3 frontend/chat/run.py --binary build/qwen --model data/models/qwen2.5-0.5
 
 Nel confronto su M4 con Qwen 0.5B, la CPU è risultata più veloce in decode e la GPU in prefill a 512 token di prompt. Le build Qwen dense hanno superato le verifiche di qualità native EN/IT. Per Qwen3-30B-A3B e Inkling i risultati sono parziali e seguono protocolli diversi. [Risultati e condizioni](measurements/results.md)
 
+Su un prompt italiano di 29 token, Inkling ha generato gli stessi 32 token con limiti di RAM totale di 4, 6 e 8 GiB. Le prove mostrano quanto incidono i pesi degli esperti che restano in RAM e quante letture si possono evitare regolando il prefetch. [Velocità di Inkling e letture degli esperti](measurements/inkling-runtime.md)
+
 ## Struttura e test
 
 Il compilatore è in `src/`. L’adattamento dei pesi è in `src/quant/` e `src/analysis/`. I piani generati chiamano i kernel di `runtime/`. Il client chat è in `frontend/chat/`. `tests/` contiene i controlli di parità e integrazione, `tools/` prepara e valuta i dati, `bench/` isola i singoli kernel. `make runtime-check` verifica la sintassi del runtime. `make test` e `make features` richiedono i rispettivi checkpoint e fixture locali. [Mappa dei sorgenti](compiler/pipeline.md) · [Requisiti per build e test](../../README.md#tests)
