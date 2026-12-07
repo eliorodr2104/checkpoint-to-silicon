@@ -2545,14 +2545,15 @@ static struct {
     pthread_mutex_t lock;                      // reads in flight and the time the SSD had one
     unsigned inflight, prefetch;               // prefetch: MODEL_PREFETCH, predicted experts read ahead per layer
     uint64_t busy_since;
+    _Atomic uint64_t busy_ticks;                // total durations of completed intervals with reads in flight
     float skip;                                // MODEL_SKIP
 } tier = {.lock = PTHREAD_MUTEX_INITIALIZER};
 // Per expert use: in the prefix (hits), in a slot (slot_hits), read on demand (misses); prefetches: reads of predicted
 // experts, prefetch_hits: those used by the next layer; skipped: cold uses dropped (MODEL_SKIP); bytes: all reads;
-// read_ms: wall time with at least one read in flight; wait_ms: main's wait for reads.
+// Only the main thread updates these per-request counters, including its wait for reads.
 static struct expert_stats {
     uint64_t hits, slot_hits, misses, rounds, bytes, prefetches, prefetch_hits, skipped;
-    double read_ms, wait_ms;
+    double wait_ms;
 } expert_stats;
 
 static struct {
@@ -2749,15 +2750,12 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
             t1_unpack(in, MODEL_WIDTH, F, &out);
         }
 #endif
+        pthread_mutex_lock(&tier.lock);
+        if (--tier.inflight == 0)
+            atomic_fetch_add_explicit(&tier.busy_ticks, mach_absolute_time() - tier.busy_since, memory_order_relaxed);
+        pthread_mutex_unlock(&tier.lock);
         atomic_store_explicit(tier.ready + s, 1, memory_order_release);
         os_sync_wake_by_address_all(tier.ready + s, sizeof(*tier.ready), OS_SYNC_WAKE_BY_ADDRESS_NONE);
-        pthread_mutex_lock(&tier.lock);
-        if (--tier.inflight == 0) {
-            mach_timebase_info_data_t base;
-            mach_timebase_info(&base);
-            expert_stats.read_ms += (double)(mach_absolute_time() - tier.busy_since) * base.numer / base.denom / 1e6;
-        }
-        pthread_mutex_unlock(&tier.lock);
     });
 }
 
@@ -2870,12 +2868,15 @@ static void expert_fit(void)
 // misses' reads started. The unheld slots are the only ones a speculative read could use. Wait with expert_wait before
 // using an expert.
 struct expert_batch { unsigned count; bool has_unheld_slot; };
+static void reserve_expert_forecasts(void);
+
 static struct expert_batch issue_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
-                                         struct weight *where, _Atomic uint32_t **pending)
+                                         struct weight *where, _Atomic uint32_t **pending, bool forecast_next)
 {
     const uint64_t mark = detail_start();
     const uint64_t waited = mark ? atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) : 0;
     expert_fit();
+    if (forecast_next) reserve_expert_forecasts();
     ++tier.stamp;
     unsigned taken = 0, held = 0, missed = 0;
     unsigned cold = 0;
@@ -2934,7 +2935,7 @@ static unsigned load_experts(const struct expert_collection *c, unsigned layer, 
                              struct weight *where)  // blocking
 {
     _Atomic uint32_t *pending[MODEL_EXPERTS];
-    const unsigned taken = issue_experts(c, layer, list, n, where, pending).count;
+    const unsigned taken = issue_experts(c, layer, list, n, where, pending, false).count;
     for (unsigned i = 0; i < taken; ++i) expert_wait(pending[i]);
     return taken;
 }
@@ -4423,6 +4424,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     struct rusage before_prefill, after_prefill;
     unsigned decode_tokens = count - prompt;
     if (page_profile) check(getrusage(RUSAGE_SELF, &before_prefill) == 0, "could not measure prefill start faults");
+#ifdef MODEL_EXPERTS
+    const uint64_t expert_begin = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
+#endif
     double start = milliseconds();
 #if MODEL_GPU_HYBRID
     hybrid_residual_batches = hybrid_message_batches = hybrid_bf16_batches = hybrid_conv_batches = 0;
@@ -4443,6 +4447,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     if (page_profile) check(getrusage(RUSAGE_SELF, &after_prefill) == 0, "could not measure prefill end faults");
 #ifdef MODEL_EXPERTS
     const struct expert_stats prefill_experts = expert_stats;
+    const uint64_t expert_prefilled = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
 #endif
     start = milliseconds();
     const bool check_bench = bench && SETTING("BENCH_VERIFY_CHECK");
@@ -4566,6 +4571,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         memcpy(history, ids, cached * sizeof(*ids));
     }
     double decode = milliseconds() - start;
+#ifdef MODEL_EXPERTS
+    const uint64_t expert_decoded = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
+#endif
     if (verify_step && verify_prefix_safe(model, prompt, count)) {
         ensure_history();
         if (reused != prompt) memcpy(history, ids, (size_t)prompt * sizeof(*ids));
@@ -4614,11 +4622,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #ifdef MODEL_EXPERTS
     // Expert uses of the prefill (one per expert, layer and block) and of the decode (one per expert, layer and token).
     // rounds: batches of parallel reads (a decode layer with at least one miss is one).
+    // Attribute each continuous busy interval to the phase in which its last read completes. An interval can span
+    // phases or requests. Intervals that finish between requests are outside these counters.
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const double tick_ms = (double)base.numer / base.denom / 1e6;
+    const uint64_t expert_ticks[] = {expert_prefilled - expert_begin, expert_decoded - expert_prefilled};
     const struct expert_stats *a = &prefill_experts, *b = &expert_stats;
     const struct expert_stats d[2] = {*a, {b->hits - a->hits, b->slot_hits - a->slot_hits, b->misses - a->misses,
                                            b->rounds - a->rounds, b->bytes - a->bytes, b->prefetches - a->prefetches,
-                                           b->prefetch_hits - a->prefetch_hits, b->skipped - a->skipped, b->read_ms - a->read_ms,
-                                           b->wait_ms - a->wait_ms}};
+                                           b->prefetch_hits - a->prefetch_hits, b->skipped - a->skipped, b->wait_ms - a->wait_ms}};
     printf(",\"expert_budget_bytes\":%zu,\"expert_prefix_bytes\":%zu,\"expert_slots\":%u,\"expert_slots_active\":%u,"
            "\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes, tier.count, tier.active, tier.calibration_hit);
 #if SME_PREFILL
@@ -4630,7 +4643,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                "\"prefetches\":%llu,\"prefetch_hits\":%llu,\"skipped\":%llu,\"read_ms\":%.3f,\"wait_ms\":%.3f}", i ? "decode" : "prefill",
                (unsigned long long)d[i].hits, (unsigned long long)d[i].slot_hits, (unsigned long long)d[i].misses,
                (unsigned long long)d[i].rounds, (unsigned long long)d[i].bytes, (unsigned long long)d[i].prefetches,
-               (unsigned long long)d[i].prefetch_hits, (unsigned long long)d[i].skipped, d[i].read_ms, d[i].wait_ms);
+               (unsigned long long)d[i].prefetch_hits, (unsigned long long)d[i].skipped, expert_ticks[i] * tick_ms, d[i].wait_ms);
     if (forecast.rows) {
         printf(",\"history_expert_predictions\":%llu,\"history_expert_matches\":%llu",
                forecast.predictions, forecast.matches);

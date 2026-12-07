@@ -98,13 +98,49 @@ static void check_wait(void)
     const unsigned experts[] = {0, 1};
     struct weight where[2];
     _Atomic uint32_t *pending[2];
-    issue_experts(&collection, 0, experts, 2, where, pending);
+    issue_experts(&collection, 0, experts, 2, where, pending, false);
     fake_read = false;
     assert(selected_waits == 1 && pending[0] == ready + 1 && pending[1] == ready);
     assert(!atomic_load(&ready[0]));
     expert_wait(pending[0]);
     assert(!memcmp(weight_base(where[0]), packed, EXTENT));
     atomic_store(&ready[0], 1);
+}
+
+static void check_dormant_forecast(void)
+{
+    static row_t input[1], resident[1], streamed[1];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1;
+    reset_slots(2, sizeof(packed));
+    tier.active = 0;
+    tier.prefix = mmap(NULL, sizeof(packed), PROT_READ, MAP_SHARED, tier.fd, 0);
+    assert(tier.prefix != MAP_FAILED);
+    memory.bounded = true;
+    memory.total = 3 * EXTENT;
+    open_expert_forecasts();
+    assert(forecast.history && !forecast.rows);
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, resident, hidden, up, 0);
+    assert(!forecast.rows && !memory.scratch && !tier.active && tier.prefix_bytes == sizeof(packed));
+
+    memory.kv = 2 * EXTENT;
+    const uint64_t before = atomic_load(&tier.busy_ticks);
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, streamed, hidden, up, 0);
+    const uint64_t after = atomic_load(&tier.busy_ticks);
+    assert(after > before && !memcmp(resident, streamed, sizeof(resident)));
+    assert(tier.active == 1 && !tier.prefix_bytes && !forecast.rows && !memory.scratch);
+
+    memory.kv = 0;
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, streamed, hidden, up, 0);
+    assert(forecast.rows && forecast.pending && tier.slot_of[1] >= 0);
+    assert(memory.scratch == page_bytes(MODEL_PLAN * sizeof(*forecast.rows)) && !memcmp(resident, streamed, sizeof(resident)));
+    expert_wait(tier.ready + tier.slot_of[1]);
+    assert(atomic_load(&tier.busy_ticks) > after);
+    free(forecast.rows);
+    forecast.rows = forecast.pending = NULL;
+    memory.scratch = memory.total = 0;
+    memory.bounded = false;
+    tier.prefix = packed;
 }
 
 static void check_pressure_and_rewind(void)
@@ -214,6 +250,7 @@ int main(int argc, char **argv)
     compare(7);
     compare(TOKENS);
     check_wait();
+    check_dormant_forecast();
     check_pressure_and_rewind();
     check_adaptive_timeline();
     check_adaptive_moe();

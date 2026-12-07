@@ -293,6 +293,11 @@ static struct {
 static void open_expert_forecasts(void)
 {
     forecast.history = tier.skip == 0 && tier.prefetch && tier.count && setting("PREFETCH_HISTORY", 0, 1);
+}
+
+static void reserve_expert_forecasts(void)
+{
+    // expert_fit has already activated slots if other work needed room from a fully mapped prefix.
     if (!forecast.history || !tier.active || forecast.rows) return;
     const size_t bytes = MODEL_PLAN * sizeof(*forecast.rows), floor = MOE_K * (size_t)MODEL_EXPERT_SLOT_BYTES;
     if (memory.bounded) {
@@ -482,7 +487,8 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const unsigned e = used[i];
         if (i == loaded) {
             group_flush(plan, out, false);  // the next batch may take its slots
-            const struct expert_batch batch = issue_experts(experts, layer, used + i, count - i, where + i, pending + i);
+            const struct expert_batch batch = issue_experts(experts, layer, used + i, count - i, where + i, pending + i,
+                                                           !i && T == 1 && next);
             loaded += batch.count;
             if (!i) {
                 // Preparing activations uses fixed storage and can run while the first expert reads are in flight.
