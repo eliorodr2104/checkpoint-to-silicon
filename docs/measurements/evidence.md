@@ -53,6 +53,20 @@ The resident-memory guard stopped two attempts around 4,000 MiB RSS. The first p
 
 The default quality limit is +5% per served panel. Code exceeds it in this search. The [native quality record](../roadmap/inkling.md#ink-gate) identifies what remains to be demonstrated on the linked executable. [Reference cache checks](../../tests/test_gate.c) · [Calibration](../../src/quant/calibrate.c)
 
+### Native scores and free generation under the memory cap
+
+The final link took 8.5 s after 2 h 34 min 50 s of host tuning. Core executable and expert sidecar occupied 10,907,837,344 bytes. Peak sampled group RSS was 3,901 MiB. On the same 90 search rows the native executable took 769.94 s. Its maximum gap from the candidate C scorer was 0.0016 nat/token, within the 0.025 agreement limit. Code exceeded the configured +5% perplexity limit against the checkpoint on both implementations.
+
+| Native perplexity change against the checkpoint | EN | IT | Code | Math | Reasoning |
+|---|---:|---:|---:|---:|---:|
+| Search, 18 rows per domain | +2.53% | +4.17% | +5.46% | +1.39% | −0.14% |
+| Held-out sample, prefill | +2.903% | +3.133% | +2.796% | −0.235% | +0.058% |
+| Held-out sample, decode | +3.001% | +2.257% | +2.997% | +0.149% | −0.028% |
+
+The sample scored the same five 512-token rows in both modes, one per domain, yielding 511 next-token predictions per row and 2,555 per mode. Scoring took 46.71 s in prefill and 467.71 s in teacher-forced decode. Each domain has only one sampled row. The full held-out gate remains deferred.
+
+A separate free-generation check used the official template, a 29-token Italian prompt, greedy selection, drafting off and a 3 GiB runtime limit. Prefill took 2.597 s and the first token arrived at 2.659 s. After that first token the runtime took 6.680 s for 31 decode steps (**4.64 tok/s**). The 32-token allowance expired in the reasoning segment, with no EOS or visible answer. Total elapsed time was 9.36 s and peak sampled group RSS was 2,679 MiB. This single request measures latency at that cap. An answer-quality comparison requires completed visible replies. [Chat frontend](../../frontend/chat/run.py) · [Inkling qualification](../roadmap/inkling.md#ink-gate)
+
 ### Expert widths in the linked Inkling build
 
 The retained schedule of this 10.91 GB build gives a direct check on which low-width options were selected. Count each entry once in `model_experts[MODEL_LAYERS][MODEL_EXPERTS]` in `schedule.h`. Its pair contains a byte offset and a format tag. Count the tag even when the offset is zero, since an ordinary live expert can start at byte zero. The 24 stored layers contain 128 entries each. The 48 runtime applications revisit some of those entries.

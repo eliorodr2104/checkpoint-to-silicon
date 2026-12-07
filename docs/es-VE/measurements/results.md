@@ -62,6 +62,8 @@ Los pesos principales y los expertos después del lowering sumaban 10.899.679.48
 
 El código pasa de +5 % en la búsqueda en C. La tabla cubre el candidato previo a la evaluación nativa. El registro nativo describe la concordancia con C y la cobertura del contraste con el checkpoint. [Evaluación nativa](../../roadmap/inkling.md#ink-gate)
 
+En la búsqueda nativa, la perplejidad aumentó un 5,46% en código. La diferencia máxima entre el ejecutable y la evaluación en C fue de 0,0016 nat/token. En cinco filas reservadas, el mayor aumento entre dominios fue de 3,133% en prefill y 3,001% en decode. En una prueba de chat aparte con selección greedy y 3 GiB, el primer token llegó a los 2,659 s y los 31 siguientes se generaron a 4,64 tok/s. El modelo agotó los 32 tokens durante el razonamiento, antes de emitir una respuesta visible. La evaluación completa sigue pendiente. [Resultados por dominio y condiciones de la prueba](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+
 ## ¿Qué comprobaron las pruebas pequeñas?
 
 - **Reutilización en el compilador.** Una prueba emparejada de tiny Inkling con objetivo de 3 MB, dos trabajadores, un hilo BLAS y referencia de evaluación ya en caché tomó 127,74 s en frío y 39,25 s en caliente. La evaluación y las pruebas de rendimiento corrieron en ambos casos. Coincidieron por SHA-256 el ejecutable final, los expertos y los archivos de lowering, con estadísticas de evaluación idénticas. La comparación cubre un modelo de prueba y condiciones de caché emparejadas. [Requisitos de las cachés](../../roadmap/compiler.md#cmp-cache)

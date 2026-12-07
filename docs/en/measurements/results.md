@@ -60,6 +60,8 @@ The resumed run loaded all 24 layers in 162.74 s, scored the 90 candidate-C rows
 
 Code exceeds +5% on C search. The table covers the candidate before native validation. The separate native record tracks agreement with C and the scope of any checkpoint comparison. [Native validation](../../roadmap/inkling.md#ink-gate)
 
+The final native search gave +5.46% perplexity on code and a maximum difference from the C scorer of 0.0016 nat/token. On five held-out rows the maximum increase across domains was +3.133% in prefill and +3.001% in decode. A separate 3 GiB greedy chat took 2.659 s to the first token and then generated 31 further tokens at 4.64 tok/s. All 32 tokens were spent in reasoning. The request produced no visible answer. The full gate is deferred. [Results by domain and measurement conditions](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+
 ## What did the smaller tests establish?
 
 - **Compiler reuse.** One paired tiny Inkling experiment, at a 3 MB target with two workers, one BLAS thread and the gate teacher already cached, took 127.74 s cold and 39.25 s warm. The gate and runtime probes ran both times. The final executable, expert file and lowered inputs matched by SHA-256, with identical gate statistics. This measures a matched fixture and cache setup. [Cache requirements](../../roadmap/compiler.md#cmp-cache)

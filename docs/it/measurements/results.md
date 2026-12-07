@@ -60,6 +60,8 @@ La ripresa ha caricato tutti i 24 layer in 162,74 s, valutato le 90 righe del ca
 
 Il codice supera +5% nella ricerca C. La tabella copre il candidato prima della verifica nativa. Il record nativo separato descrive l’accordo col C e la copertura del confronto con il checkpoint. [Verifica nativa](../../roadmap/inkling.md#ink-gate)
 
+Nella ricerca nativa il dominio codice ha registrato +5,46% di perplessità. Lo scarto massimo fra nativo e scorer C era 0,0016 nat/token. Su cinque righe riservate, il maggior aumento fra i domini è stato +3,133% in prefill e +3,001% in decode. In una chat greedy separata a 3 GiB, il primo token è arrivato dopo 2,659 s e i successivi 31 sono stati generati a 4,64 tok/s. Il modello ha esaurito i 32 token durante il ragionamento, prima di dare una risposta visibile. Il gate completo resta differito. [Risultati per dominio e condizioni di misura](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+
 ## Cosa hanno verificato le prove piccole?
 
 - **Riuso nel compilatore.** In una prova accoppiata su tiny Inkling con target 3 MB, due worker, un thread BLAS e riferimento del gate già in cache, 127,74 s a freddo e 39,25 s a caldo. Gate e prove prestazionali sono stati eseguiti entrambe le volte. SHA-256 coincidenti per eseguibile finale, file esperti e file del lowering, con statistiche del gate identiche. Il confronto misura un fixture e condizioni di cache abbinate. [Requisiti delle cache](../../roadmap/compiler.md#cmp-cache)
