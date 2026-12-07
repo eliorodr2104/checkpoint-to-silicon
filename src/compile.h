@@ -27,6 +27,7 @@ struct compile_options {
     int focus;                // --focus, the language whose quality matters most (-1: none): the other kept languages
                               // are held to FOCUS_SLACK times the gate's limit
     bool reconstruct;         // block reconstruction after GPTQ (quant/block.h)
+    bool domain_alloc;        // choose expert widths using the optional per-domain routing proxy
     const char *keep_build;    // a new directory for the files needed to relink, or NULL for a temporary build
     unsigned loop_passes;      // 0 uses the checkpoint's loop count; 2–4 tests a shared learned transition
 };

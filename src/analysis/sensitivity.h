@@ -47,6 +47,7 @@ struct sensitivity {
 // anchors of their own); the head and the embedding by their measured KL at 3 and 4 bits. Attention matrices stay at 4 bits.
 // Probes: measured against predicted KL of a few configurations (the proxy's check).
 enum { MOE_ANCHORS = 6, MOE_PROBES = 16 };
+struct moe_domains;
 struct moe_sensitivity {
     const struct model *model;
     unsigned layers, experts;
@@ -65,7 +66,14 @@ struct moe_sensitivity {
     // default until a full build confirms them at the gate) and the ranks per layer (by FP uses) the expected mapped prefix holds,
     // which take no ternary (MODELC_MOE_PREFIX bytes, default 3 GiB: half of a 6 GiB expert budget).
     unsigned offered, streamed;
+    struct moe_domains *domains;   // optional routing-frequency proxy used only for expert width allocation
 };
+// Measure routes on the existing calibration rows, using their corpus labels. The optional sidecar is independent of
+// the pooled sensitivity and router-target caches.
+void moe_domain_profile(struct moe_sensitivity *s, const struct reference *reference, struct rows calibration,
+                        const uint8_t *language, const char *cache, const char (*checkpoint)[65]);
+// Exposure by domain comes from the calibration rows. Counts are domain x stored layer x expert.
+void moe_domain_uses(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts);
 // Per expert (layers x experts) its rank in its layer by FP uses, 0 the most used (ties: the lower id). malloc'd.
 unsigned *moe_ranks(const struct moe_sensitivity *t);
 // Mean KL per held-out token of the mapped reference with some matrices from codes (packed: matrix_count pointers,

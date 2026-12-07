@@ -598,6 +598,7 @@ int compile_model(const struct compile_options *o)
               o->keep_build, strerror(errno));
     struct model m;
     model_open(&m, o->model);
+    check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
     composition_check_loop_passes(m.composition, o->loop_passes);
     const unsigned checkpoint_passes = m.composition->loop.passes;
     // Streaming compilation: the reference stays mapped and widens one layer at a time, unless block
@@ -648,6 +649,8 @@ int compile_model(const struct compile_options *o)
         if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])checkpoint_hash, &r, &s);
     } else if (experts) {  // no norm fold (the router reads the FFN norm's output too); the budget decides
         moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])checkpoint_hash, &r, &s);
+        if (o->domain_alloc)
+            moe_domain_profile(s.moe, &r, moe.calibration, moe.language, o->sensitivity, (const char (*)[65])checkpoint_hash);
         widths = allocate_widths(&s, room);
     } else {
         sensitivity_cached(o->sensitivity, (const char (*)[65])checkpoint_hash, &r, calibration, english, italian, &s);

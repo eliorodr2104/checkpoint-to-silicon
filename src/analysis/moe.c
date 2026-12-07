@@ -16,6 +16,7 @@
 #include "../frontend/corpus.h"
 #include "../lower/lower.h"
 #include "../quant/sequential.h"
+#include "../reference/inkling.h"
 
 static void take(const uint32_t *ids, size_t first, size_t n, size_t length, uint32_t *out)
 {
@@ -56,6 +57,190 @@ struct rows moe_calibration(const struct model *m, const char *corpora, const si
     tokenizer_close(t);
     *heldout = (struct rows){held, LANGUAGES * MOE_HELD, MOE_ROW};
     return (struct rows){ids, rows, MOE_ROW};
+}
+
+enum { DOMAIN_PRIOR_ROUTES = 8, DOMAIN_BATCH_ROWS = 8 };
+extern const char modelc_reference_id[65] __attribute__((weak_import));
+struct moe_domains {
+    size_t rows[LANGUAGES];
+    double baseline[LANGUAGES], baseline_bytes;
+    double scale[];  // domain x stored layer x expert
+};
+
+void moe_domain_uses(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts)
+{
+    const size_t units = (size_t)s->layers * s->experts;
+    struct moe_domains *d = checked_malloc(sizeof(*d) + LANGUAGES * units * sizeof(double));
+    size_t total_rows = 0;
+    for (unsigned g = 0; g < LANGUAGES; ++g) {
+        check(rows[g], "experts: domain %s has no calibration rows", language_names[g]);
+        total_rows += d->rows[g] = rows[g];
+    }
+    for (size_t e = 0; e < units; ++e) {
+        double total = 0;
+        for (unsigned g = 0; g < LANGUAGES; ++g) total += (double)counts[g * units + e];
+        for (unsigned g = 0; g < LANGUAGES; ++g) {
+            // Shrink the domain's route rate toward the pooled rate with eight prior assignments.
+            const double balanced = (double)counts[g * units + e] * (double)total_rows / (double)rows[g];
+            d->scale[g * units + e] = (balanced + DOMAIN_PRIOR_ROUTES) / (total + DOMAIN_PRIOR_ROUTES);
+        }
+    }
+    free(s->domains);
+    s->domains = d;
+}
+
+struct domain_routes {
+    uint64_t *counts;
+    const uint8_t *group;
+    size_t row_tokens, experts_per_token, domain_stride;
+};
+
+static void count_domain_routes(void *context, const uint32_t *chosen, size_t tokens)
+{
+    const struct domain_routes *d = context;
+    for (size_t t = 0; t < tokens; ++t) {
+        uint64_t *own = d->counts + d->group[t / d->row_tokens] * d->domain_stride;
+        for (size_t k = 0; k < d->experts_per_token; ++k) ++own[chosen[t * d->experts_per_token + k]];
+    }
+}
+
+static void domain_routes(const struct reference *r, struct rows c, const uint8_t *language, uint64_t *counts)
+{
+    const struct model *m = r->model;
+    if (!r->inkling) {
+        const size_t bytes = c.length * m->width * sizeof(float);
+        struct stream stream = stream_open(bytes);
+        unsigned *group = checked_malloc(c.count * sizeof(unsigned));
+        float *row = checked_malloc(bytes);
+        for (size_t i = 0; i < c.count; ++i) {
+            reference_embed(r, NULL, c.ids + i * c.length, c.length, row);
+            stream_write(&stream, i, 1, row);
+            group[i] = language[i];
+        }
+        free(row);
+        reference_sweep(r, &stream, c.count, c.length, counts, group, NULL);
+        free(group);
+        stream_close(&stream);
+        return;
+    }
+
+    const struct inkling *k = r->inkling;
+    struct domain_routes d = {.row_tokens = c.length, .experts_per_token = m->experts_per_token,
+                              .domain_stride = (size_t)m->layers * m->experts};
+    const struct inkling_taps taps = {NULL, count_domain_routes, &d};
+    for (size_t row = 0; row < c.count; row += DOMAIN_BATCH_ROWS) {
+        const size_t n = c.count - row < DOMAIN_BATCH_ROWS ? c.count - row : DOMAIN_BATCH_ROWS;
+        struct inkling_state state;
+        inkling_begin(k, &state, c.ids + row * c.length, n, c.length);
+        d.group = language + row;
+        for (unsigned a = 0; a < inkling_applications(k); ++a) {
+            const unsigned l = inkling_layer_of(k, a);
+            struct inkling_layer y;
+            inkling_layer_open(k, l, &y);
+            d.counts = counts + (size_t)l * m->experts;  // route decisions are distinct; expert widths are shared
+            inkling_apply(k, &state, l, &y, &taps);
+            inkling_layer_close(&y);
+            model_drop_pages(m);
+        }
+        inkling_state_free(k, &state);
+        if (c.count > DOMAIN_BATCH_ROWS)
+            fprintf(stderr, "experts: domain routes %zu/%zu rows\n", row + n, c.count);
+    }
+}
+
+static void domain_key(const struct model *m, struct rows c, const uint8_t *language, const char (*checkpoint)[65], char key[65])
+{
+    char config[65], ids[65], groups[65], rope[65], shape[128];
+    char *config_path = path_join(m->directory, "config.json");
+    sha256_file(config_path, config);
+    free(config_path);
+    sha256_bytes((const uint8_t *)c.ids, c.count * c.length * sizeof(*c.ids), ids);
+    sha256_bytes(language, c.count, groups);
+    const char *scaling = getenv("MODELC_ROPE_SCALING");
+    if (!scaling) scaling = "";
+    sha256_bytes((const uint8_t *)scaling, strlen(scaling), rope);
+    const struct composition *composition = m->composition;
+    snprintf(shape, sizeof(shape), "domain-routes-v2:%u:%u:%u:%zu:%zu:%u:%u", m->layers, m->experts, m->experts_per_token,
+             c.count, c.length, (unsigned)DOMAIN_BATCH_ROWS, composition->run_count);
+    const size_t fixed = 5 * 65 + sizeof(shape), runs = fixed + m->file_count * 64;
+    // Four 32-bit integers per application, explicitly little-endian and free of C padding.
+    const size_t length = runs + (size_t)composition->run_count * 16;
+    uint8_t *identity = calloc(length, 1);
+    check(identity, "out of memory");
+    memcpy(identity, shape, strlen(shape));
+    memcpy(identity + sizeof(shape), config, 65);
+    memcpy(identity + sizeof(shape) + 65, ids, 65);
+    memcpy(identity + sizeof(shape) + 2 * 65, groups, 65);
+    memcpy(identity + sizeof(shape) + 3 * 65, rope, 65);
+    memcpy(identity + sizeof(shape) + 4 * 65, modelc_reference_id, 65);
+    for (size_t i = 0; i < m->file_count; ++i) memcpy(identity + fixed + i * 64, checkpoint[i], 64);
+    for (size_t a = 0; a < composition->run_count; ++a) {
+        const struct application *app = composition->run + a;
+        const uint32_t fields[] = {app->block, app->layer, app->pass, app->control};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i)
+            for (unsigned b = 0; b < 4; ++b) identity[runs + a * 16 + i * 4 + b] = (uint8_t)(fields[i] >> (8 * b));
+    }
+    sha256_bytes(identity, length, key);
+    free(identity);
+}
+
+static bool domain_load(const char *file, const char key[65], uint64_t *counts, size_t bytes)
+{
+    FILE *in = fopen(file, "rb");
+    if (!in) return false;
+    char identity[65], digest[65], computed[65];
+    const bool found = fread(identity, 1, sizeof(identity), in) == sizeof(identity) && !memcmp(identity, key, sizeof(identity))
+                       && fread(digest, 1, sizeof(digest), in) == sizeof(digest) && fread(counts, 1, bytes, in) == bytes
+                       && fgetc(in) == EOF && !ferror(in);
+    fclose(in);
+    if (!found) return false;
+    sha256_bytes((const uint8_t *)counts, bytes, computed);
+    return !memcmp(digest, computed, sizeof(digest));
+}
+
+static void domain_save(const char *file, const char key[65], const uint64_t *counts, size_t bytes)
+{
+    char digest[65], *temp = checked_malloc(strlen(file) + sizeof(".XXXXXX"));
+    sha256_bytes((const uint8_t *)counts, bytes, digest);
+    sprintf(temp, "%s.XXXXXX", file);
+    const int fd = mkstemp(temp);
+    FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    bool ok = out && fwrite(key, 1, 65, out) == 65 && fwrite(digest, 1, 65, out) == 65 && fwrite(counts, 1, bytes, out) == bytes;
+    if (out) ok = fclose(out) == 0 && ok;
+    else if (fd >= 0) close(fd);
+    if (ok) ok = rename(temp, file) == 0;
+    if (!ok) unlink(temp);
+    free(temp);
+    check(ok, "experts: could not write domain routing cache %s", file);
+}
+
+void moe_domain_profile(struct moe_sensitivity *s, const struct reference *r, struct rows c, const uint8_t *language,
+                        const char *cache, const char (*checkpoint)[65])
+{
+    size_t rows[LANGUAGES] = {0};
+    for (size_t i = 0; i < c.count; ++i) {
+        check(language[i] < LANGUAGES, "experts: invalid domain at calibration row %zu", i);
+        ++rows[language[i]];
+    }
+    const size_t bytes = LANGUAGES * (size_t)s->layers * s->experts * sizeof(uint64_t);
+    uint64_t *counts = checked_malloc(bytes);
+    char key[65], *file = NULL;
+    if (cache && modelc_reference_id) {
+        check(checkpoint, "experts: domain routing cache needs checkpoint hashes");
+        domain_key(r->model, c, language, checkpoint, key);
+        file = checked_malloc(strlen(cache) + sizeof(".domain-routes"));
+        sprintf(file, "%s.domain-routes", cache);
+    }
+    if (file && domain_load(file, key, counts, bytes)) {
+        fprintf(stderr, "experts: reused domain routes from %s\n", file);
+    } else {
+        fprintf(stderr, "experts: profiling domain routes on %zu training rows (%zu tokens)\n", c.count, c.count * c.length);
+        memset(counts, 0, bytes);
+        domain_routes(r, c, language, counts);
+        if (file) domain_save(file, key, counts, bytes);
+    }
+    moe_domain_uses(s, rows, counts);
+    free(counts), free(file);
 }
 
 // Whether matrix u is a slot of a MoE collection (its experts are the units past the matrix list).
@@ -157,12 +342,67 @@ double moe_predicted(const struct sensitivity *s, const unsigned *widths)
     return sum;
 }
 
+static double domain_cost(const struct sensitivity *s, const double *cost, size_t u, unsigned o, unsigned g)
+{
+    const struct moe_sensitivity *t = s->moe;
+    const size_t C = matrix_count(t->model);
+    const double value = cost[u * EXPERT_WIDTHS + o];
+    return u < C ? value : value * t->domains->scale[g * (s->count - C) + u - C];
+}
+
+static double domain_scores(const struct sensitivity *s, const double *cost, const unsigned *bits, unsigned first,
+                            double scores[LANGUAGES])
+{
+    double worst = -INFINITY;
+    for (unsigned g = 0; g < LANGUAGES; ++g) {
+        double sum = 0;
+        for (size_t u = 0; u < s->count; ++u) sum += domain_cost(s, cost, u, bits[u] - first, g);
+        scores[g] = sum, worst = fmax(worst, sum);
+    }
+    return worst;
+}
+
+static double choice_bytes(const struct sensitivity *s, const double *bytes, const unsigned *bits, unsigned first)
+{
+    double total = 0;
+    for (size_t u = 0; u < s->count; ++u) total += bytes[u * EXPERT_WIDTHS + bits[u] - first];
+    return total;
+}
+
+static void allocate_domains(const struct sensitivity *s, const double *cost, double *bytes, unsigned *choice)
+{
+    struct moe_domains *d = s->moe->domains;
+    const size_t C = matrix_count(s->moe->model), options = s->count * EXPERT_WIDTHS;
+    double worst = domain_scores(s, cost, choice, 0, d->baseline);
+    d->baseline_bytes = choice_bytes(s, bytes, choice, 0);
+    double *target = checked_malloc(options * sizeof(*target));
+    unsigned *candidate = checked_malloc(s->count * sizeof(*candidate));
+    // Keep the baseline's core and matrix byte cap fixed while trying one route-weighted choice per domain.
+    for (size_t u = 0; u < C; ++u)
+        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
+            if (o != choice[u]) bytes[u * EXPERT_WIDTHS + o] = INFINITY;
+    for (unsigned g = 0; g < LANGUAGES; ++g) {
+        for (size_t u = 0; u < s->count; ++u)
+            for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
+                target[u * EXPERT_WIDTHS + o] = domain_cost(s, cost, u, o, g);
+        allocate(target, bytes, s->count, EXPERT_WIDTHS, d->baseline_bytes, candidate);
+        double scores[LANGUAGES];
+        const double candidate_worst = domain_scores(s, cost, candidate, 0, scores);
+        if (candidate_worst < worst) {
+            memcpy(choice, candidate, s->count * sizeof(*choice));
+            worst = candidate_worst;
+        }
+    }
+    free(candidate), free(target);
+}
+
 unsigned *moe_allocate(const struct sensitivity *s, double room)
 {
     double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
     unit_options(s, cost, bytes);
     unsigned *widths = checked_malloc(s->count * sizeof(unsigned));
     allocate(cost, bytes, s->count, EXPERT_WIDTHS, room, widths);
+    if (s->moe->domains) allocate_domains(s, cost, bytes, widths);
     for (size_t u = 0; u < s->count; ++u) widths[u] += EXPERT_MIN_BITS;
     free(cost), free(bytes);
     return widths;
@@ -195,6 +435,22 @@ void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
                 t->probe[i].measured, isnan(t->probe[i].predicted) ? -1 : t->probe[i].predicted);
     fputc(']', out);
     if (t->anchor4) fputs(", \"anchor_bits\": 4", out);
+    if (t->domains) {
+        const struct moe_domains *d = t->domains;
+        const size_t options = s->count * EXPERT_WIDTHS;
+        double *cost = checked_malloc(options * sizeof(*cost)), *bytes = checked_malloc(options * sizeof(*bytes));
+        unit_options(s, cost, bytes);
+        double scores[LANGUAGES];
+        domain_scores(s, cost, widths, EXPERT_MIN_BITS, scores);
+        fprintf(out, ",\n  \"domain_allocation\": {\"proxy\": \"routing-frequency-scaled-local-error\", \"prior_routes\": %d,"
+                     " \"baseline_matrix_bytes\": %.0f, \"selected_matrix_bytes\": %.0f, \"domains\": {",
+                DOMAIN_PRIOR_ROUTES, d->baseline_bytes, choice_bytes(s, bytes, widths, EXPERT_MIN_BITS));
+        for (unsigned g = 0; g < LANGUAGES; ++g)
+            fprintf(out, "%s\"%s\": {\"training_rows\": %zu, \"baseline_proxy\": %.9g, \"selected_proxy\": %.9g}",
+                    g ? ", " : "", language_names[g], d->rows[g], d->baseline[g], scores[g]);
+        fputs("}}", out);
+        free(bytes), free(cost);
+    }
     fputc('}', out);
 }
 
@@ -326,7 +582,6 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     const struct model *m = r->model;
     struct moe_sensitivity *t = s->moe;
     const size_t C = matrix_count(m), E = m->experts, L = m->layers, W = m->width, T = held.length - 1;
-    t->weighting = weighting, t->prior = prior;
     // The teacher: the FP reference's top tokens on the held-out rows.
     uint32_t *top = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(uint32_t));
     float *logp = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(float));
@@ -535,6 +790,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
     moe_allocate_table(m, s);
     s->moe->anchor4 = anchor4;
+    s->moe->weighting = weighting, s->moe->prior = prior;
     const size_t applications = r->inkling ? m->composition->run_count : m->layers;
     const size_t bytes = applications * c.count * c.length * m->experts * sizeof(float);
     char key[65], *path = NULL;

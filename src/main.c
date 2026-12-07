@@ -27,12 +27,14 @@ static int usage(bool help)
           "                     [--bits BITS.json] [--target host|m2|m3|m4|PROFILE.json] [--report FILE]\n"
           "                     [--sensitivity FILE] [--prefer speed|eco] [--stop PCT] [--languages en,it] [--focus en|it]\n"
           "                     [--reconstruct on|off] [--memory GIB] [--cache DIR] [--keep-build DIR] [--loop-passes N]\n"
+          "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N]\n"
           "       c2si tokenize MODEL_DIR [FILE]\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE]\n"
           "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
+          "                  [--domain-alloc on|off] [--memory GIB]\n"
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--loop-passes N]\n"
@@ -57,6 +59,8 @@ static int usage(bool help)
           "language whose quality matters most; the other kept languages may lose twice the --quality limit.\n"
           "MODELC_MOE_CALIBRATION_BOOST=code:2 doubles the code train rows for MoE calibration and width allocation.\n"
           "It accepts en, it, code, math or reasoning with a positive integer multiplier and leaves the gate limits and panels unchanged.\n"
+          "--domain-alloc on: at the same MoE budget, use training routes by domain to minimize the worst local error proxy.\n"
+          "The report shows the proxy by domain. The gate continues to measure held-out perplexity. Default off.\n"
           "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
           "--memory: the RAM the compile may hold (GiB of footprint; compile, quantize, lower). More RAM buys time: experts,\n"
           "matrices and row blocks are quantized side by side, each still one at a time inside, so the output is the same\n"
@@ -198,6 +202,8 @@ static void moe_bits(const struct compile_options *o, struct model *m)
     reference_map(&r, m);
     struct sensitivity s = {0};
     moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])hash, &r, &s);
+    if (o->domain_alloc)
+        moe_domain_profile(s.moe, &r, moe.calibration, moe.language, o->sensitivity, (const char (*)[65])hash);
     unsigned *widths = allocate_widths(&s, room);
     printf("{\"model\": \"%s\", \"budget_bytes\": %.1f, \"group\": %d, \"rotation\": true,\n ", o->model, budget, QUANT_GROUP);
     if (o->loop_passes)
@@ -214,6 +220,7 @@ static void bits(const struct compile_options *o)
 {
     struct model m;
     model_open(&m, o->model);
+    check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
         moe_bits(o, &m);
@@ -442,6 +449,11 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--cache")) calibrate_cache = argv[i + 1];
             else if (!strcmp(argv[i], "--keep-build") && !strcmp(argv[1], "compile")) o.keep_build = argv[i + 1];
             else if (!strcmp(argv[i], "--loop-passes") && !gate_command) o.loop_passes = parse_loop_passes(argv[i + 1]);
+            else if (!strcmp(argv[i], "--domain-alloc")) {
+                check(!quantize_command && !gate_command, "--domain-alloc: applies to compile and bits");
+                check(!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off"), "--domain-alloc: on or off");
+                o.domain_alloc = !strcmp(argv[i + 1], "on");
+            }
             else if (!strcmp(argv[i], "--memory")) {
                 const double gib = atof(argv[i + 1]);
                 check(gib > 0, "--memory: a positive number of GiB");
@@ -459,6 +471,7 @@ int main(int argc, char **argv)
         check(o.reduction >= 0 && o.reduction < 100 && o.budget >= 0 && o.quality > 0 && o.stop >= 0 && o.stop < 100,
               "invalid reduction, budget, quality or stop");
         check(!o.prefer || !strcmp(o.prefer, "speed") || !strcmp(o.prefer, "eco"), "--prefer: speed or eco");
+        check(!o.domain_alloc || !o.bits, "--domain-alloc on: cannot be combined with --bits");
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
         if (gate_command) return gate_binary(&o, o.bits);
