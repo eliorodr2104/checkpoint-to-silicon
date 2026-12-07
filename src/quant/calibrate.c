@@ -1543,7 +1543,10 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         q->values.inkling->bits = q->bits;
         q->values.inkling->expert_bits = q->expert_bits;
         if (memory_budget) q->values.inkling->code_owner = q;
-    } else if (mapped) q->values.packed = q->packed, q->values.bits = q->bits;
+    } else if (mapped) {
+        q->values.packed = q->packed, q->values.bits = q->bits;
+        if (memory_budget) q->values.code_owner = q;
+    }
     if (calibrate_cache) {
         check(mkdir(calibrate_cache, 0755) == 0 || errno == EEXIST, "--cache: cannot create %s", calibrate_cache);
         CC_SHA256_CTX h;

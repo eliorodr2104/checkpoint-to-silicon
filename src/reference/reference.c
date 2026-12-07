@@ -220,6 +220,15 @@ void reference_release(const struct reference *r, unsigned l)
     model_drop_pages(r->model);
 }
 
+static void release_codes(const struct reference *r, size_t first, size_t count)
+{
+    const struct quantized_model *q = r->code_owner;
+    // Copies of a reference and sensitivity probes can share codes without owning the scoring sweep.
+    if (!q || r != &q->values || r->packed != q->packed || !q->codes) return;
+    for (size_t i = first; i < first + count; ++i)
+        if (q->packed_bytes[i] && r->packed[i] == q->codes + q->codes_offset[i]) quantized_release(q, i);
+}
+
 struct matrix *reference_slot(struct reference_layer *y, enum role role)
 {
     switch (role) {
@@ -360,10 +369,15 @@ void reference_block_routed(const struct model *m, const struct reference_layer 
     if (taps.attention_only && inputs->ffn) tech_rms(x, T, m->width, m->norm_eps, y->ffn_norm, inputs->ffn);
 }
 
+static size_t embedding_slot(const struct model *m)
+{
+    return m->tied_embeddings ? 0 : matrix_count(m) - 1;
+}
+
 // A quantized model's embedding codes (the word's when tied), or NULL.
 static const uint8_t *embedding_codes(const struct reference *r, unsigned *bits)
 {
-    const size_t i = r->model->tied_embeddings ? 0 : matrix_count(r->model) - 1;
+    const size_t i = embedding_slot(r->model);
     if (!r->packed || !r->packed[i]) return NULL;
     *bits = r->bits[i];
     return r->packed[i];
@@ -462,6 +476,7 @@ void reference_sweep(const struct reference *r, const struct stream *s, size_t r
             }
         }
         reference_release(r, l);
+        release_codes(r, 1 + (size_t)l * LAYER_MATRICES, LAYER_MATRICES);
     }
     free(x), free(chosen);
 }
@@ -721,6 +736,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
     float *hidden = checked_malloc(T * W * sizeof(float));
     for (size_t row = 0; row < rows; ++row)
         reference_embed(r, NULL, ids + row * count, T, hidden), stream_write(&s, row, 1, hidden);
+    release_codes(r, embedding_slot(r->model), 1);
     reference_sweep(r, &s, rows, T, NULL, NULL, NULL);
     struct matrix head = r->head;  // a mapped reference widens its head for this call, from its codes once quantized
     if (!head.data && r->packed && r->packed[0]) {
@@ -728,6 +744,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         struct rotation rotation = rotation_make(head.columns);
         unpack_matrix(r->packed[0], head.rows, head.columns, r->bits[0], &rotation, head.data);
         rotation_free(&rotation);
+        release_codes(r, 0, 1);
     } else if (!head.data) {
         const struct tensor *t = model_find(r->model, ROLE_HEAD, -1, -1);
         if (!t) t = model_find(r->model, ROLE_EMBEDDING, -1, -1);

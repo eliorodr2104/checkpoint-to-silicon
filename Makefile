@@ -133,6 +133,7 @@ test: test-planning runtime-check build/test_message_schedule build/test_expert_
 	build/test_quant
 	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin
 	@for t in $(MODEL_TESTS); do $(with_model) build/$$t "$(MODEL)" || exit 1; done
+	$(with_model) build/test_score_rows "$(TINY_MOE)" packed-score
 	$(with_model) build/test_moe "$(TINY_MOE)"
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json

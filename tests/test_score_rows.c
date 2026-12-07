@@ -1,8 +1,21 @@
-// Checkpoint-free comparison against the three-pass scorer. Optional --bench times 200,058-token logits.
+// Checkpoint-free comparison against the three-pass scorer. Optional --bench or MODEL_DIR packed-score.
+#define quantized_release observed_release
 #include "../src/reference/reference.c"
+#undef quantized_release
 
 #include <assert.h>
 #include <sys/wait.h>
+
+void quantized_release(const struct quantized_model *q, size_t i);
+
+static size_t remapped[64], remaps;
+
+void observed_release(const struct quantized_model *q, size_t i)
+{
+    assert(remaps < sizeof(remapped) / sizeof(remapped[0]));
+    remapped[remaps++] = i;
+    quantized_release(q, i);
+}
 
 static void previous_score_rows(const void *context, size_t begin, size_t end)
 {
@@ -180,8 +193,83 @@ static void check_target_readout(void)
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
 }
 
+static void check_packed_score(const char *directory)
+{
+    enum { CALIBRATION = 2, ROWS = 4, TOKENS = 24, TOP = ROWS * (TOKENS - 1) * REFERENCE_TOP };
+    struct model model;
+    model_open(&model, directory);
+    assert(model.layers == 2 && model.experts);
+    struct reference reference;
+    reference_map(&reference, &model);
+    assert(!reference.inkling);
+    const size_t count = matrix_count(&model), previous_budget = memory_budget;
+    unsigned *widths = checked_malloc(count * sizeof(*widths));
+    for (size_t i = 0; i < count; ++i) widths[i] = 4;
+    uint32_t ids[ROWS][TOKENS];
+    for (unsigned row = 0; row < ROWS; ++row)
+        for (unsigned t = 0; t < TOKENS; ++t) ids[row][t] = 2 + (row * 73 + t * 11) % (model.vocab - 2);
+
+    memory_budget = 2ULL << 30;
+    struct quantized_model q;
+    const struct expert_options options = {.weighting = 1, .prior = 16, .focus = -1};
+    quantize_model(&reference, (struct rows){ids[0], CALIBRATION, TOKENS}, widths, &q, NULL, &options);
+    assert(q.codes && q.values.code_owner == &q);
+    free(widths);
+
+    size_t expected[64], expected_count = 0;
+    expected[expected_count++] = embedding_slot(&model);
+    for (size_t i = 1; i < 1 + model.layers * LAYER_MATRICES; ++i)
+        if (q.packed_bytes[i]) expected[expected_count++] = i;
+    expected[expected_count++] = 0;
+
+    uint32_t top[2][TOP];
+    float logp[2][TOP];
+    struct score scores[2][ROWS], kl[2][ROWS];
+    q.values.code_owner = NULL;
+    reference_score_rows(&q.values, ids[0], ROWS, TOKENS, scores[0], top[0], logp[0]);
+    reference_score_kl(&q.values, ids[0], ROWS, TOKENS, kl[0], top[0], logp[0]);
+    assert(remaps == 0);
+
+    q.values.code_owner = &q;
+    reference_score_rows(&q.values, ids[0], ROWS, TOKENS, scores[1], top[1], logp[1]);
+    assert(remaps == expected_count && !memcmp(remapped, expected, remaps * sizeof(*remapped)));
+    remaps = 0;
+    reference_score_kl(&q.values, ids[0], ROWS, TOKENS, kl[1], top[0], logp[0]);
+    assert(remaps == expected_count && !memcmp(remapped, expected, remaps * sizeof(*remapped)));
+    assert(!memcmp(scores[0], scores[1], sizeof(scores[0])) && !memcmp(kl[0], kl[1], sizeof(kl[0])));
+    assert(!memcmp(top[0], top[1], sizeof(top[0])) && !memcmp(logp[0], logp[1], sizeof(logp[0])));
+
+    // A worker with its own widened layers can borrow packed codes, but may not remap the owner's file.
+    struct reference borrowed = q.values;
+    borrowed.layers = calloc(model.layers, sizeof(*borrowed.layers));
+    assert(borrowed.layers);
+    remaps = 0;
+    reference_score_rows(&borrowed, ids[0], ROWS, TOKENS, scores[1], top[1], logp[1]);
+    assert(remaps == 0 && !memcmp(scores[0], scores[1], sizeof(scores[0])));
+    free(borrowed.layers);
+
+    // A slot supplied by a separate cache does not identify a range of this codes file.
+    const size_t slot = 2, bytes = q.packed_bytes[slot];
+    assert(bytes);
+    uint8_t *own = q.packed[slot], *cache = checked_malloc(bytes);
+    q.packed[slot] = memcpy(cache, own, bytes);
+    reference_score_rows(&q.values, ids[0], ROWS, TOKENS, scores[1], top[1], logp[1]);
+    assert(remaps == expected_count - 1 && !memcmp(scores[0], scores[1], sizeof(scores[0])));
+    for (size_t i = 0; i < remaps; ++i) assert(remapped[i] != slot);
+    q.packed[slot] = own;
+    free(cache);
+    quantized_model_free(&q);
+    model_close(&model);
+    memory_budget = previous_budget;
+    puts("test_score_rows: Qwen3 MoE packed scoring remaps only owned ranges with exact scores and repeated reads");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[2], "packed-score")) {
+        check_packed_score(argv[1]);
+        return 0;
+    }
     check_target_readout();
     parity();
     short_vocabulary();

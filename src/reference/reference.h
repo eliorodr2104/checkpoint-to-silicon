@@ -26,6 +26,8 @@ struct reference_layer {
     bool open;  // widened (reference_layer_open, or reference_layer on a mapped reference)
 };
 
+struct quantized_model;
+
 struct reference {
     const struct model *model;
     float *embedding, *final_norm;  // embedding: vocab x width
@@ -40,6 +42,7 @@ struct reference {
     const bool *folds;
     uint8_t *const *packed;
     const unsigned *bits;
+    const struct quantized_model *code_owner;  // backing file of this mapped reference under a memory limit
     // MoE, once quantized with per-expert widths: layers x experts widths of the gate slots' experts (NULL: the
     // slot's width), and per layer a refit router (experts x width, or NULL: the checkpoint's), both read by
     // reference_layer. A gate slot's codes may be set before the layer's q (a sensitivity probe): only the experts
