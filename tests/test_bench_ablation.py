@@ -56,6 +56,8 @@ metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=int(env["MO
 if proof:
     metrics["bench_checksum"] = "093fe8298467543a" if variant == 1 and env.get("MOCK_DIVERGE") else "28bee3673e77fffa"
 print("METRICS " + json.dumps(metrics))
+if env.get("MODEL_ATTN_PREFETCH") == "1" and not env.get("MOCK_NO_PREFETCH"):
+    print('ATTENTION_PREFETCH {"steps":1,"kv_head_pages":2,"read_hints":64}', file=sys.stderr)
 '''
 
 
@@ -109,6 +111,16 @@ class BenchAblation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no interpreted block program"):
             ablation.run_ablation(self.args(control=[("MODEL_BLOCK_PROGRAM", "0")], change=("MODEL_BLOCK_PROGRAM", "1")))
         self.assertFalse(self.log.exists())
+
+    def test_prefetch_ablation_requires_and_retains_native_counts(self):
+        controls = [("MODEL_UNIT_BYTES", "1"), ("MODEL_ATTN_TOP_PAGES", "1"), ("MODEL_ATTN_PREFETCH", "0")]
+        args = self.args(control=controls, change=("MODEL_ATTN_PREFETCH", "1"), warmup=0, reps=1)
+        report = ablation.run_ablation(args)
+        self.assertNotIn("attention_prefetch", report["samples"][0])
+        self.assertEqual(report["samples"][1]["attention_prefetch"], {"steps": 1, "kv_head_pages": 2, "read_hints": 64})
+        with patch.dict(os.environ, {"MOCK_NO_PREFETCH": "1"}):
+            with self.assertRaisesRegex(ValueError, "expected exactly one ATTENTION_PREFETCH line"):
+                ablation.run_ablation(args)
 
     def test_cap_is_the_only_change_and_native_honors_each_cap(self):
         report = ablation.run_ablation(self.args(change=None, candidate_memory="96M", reps=1, warmup=0))

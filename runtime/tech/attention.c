@@ -690,6 +690,15 @@ static struct {
     size_t applied;
 } attention_pages;
 
+static struct {
+    bool enabled;
+    const uint8_t *mask;
+    const void *values;
+    const struct compiled_model *pending;
+    unsigned position;
+    size_t calls, pages, hints;
+} attention_page_prefetch;
+
 struct attention_page_bound { kv_t lower[MODEL_HEAD_WIDTH], upper[MODEL_HEAD_WIDTH]; };
 struct attention_page_rank { double score; unsigned page; };
 #endif
@@ -711,6 +720,7 @@ static void attention_pages_open(unsigned format, bool mode)
         attention_pages.layer = layer ? number(layer, MODEL_LAYERS, "MODEL_ATTN_PAGE_LAYER: expected a 1-based layer") - 1
                                      : MODEL_LAYERS - 1;
         attention_pages.enabled = true;
+        attention_page_prefetch.enabled = setting("ATTN_PREFETCH", 0, 1);
         return;
     }
 #else
@@ -744,6 +754,7 @@ static const uint8_t *attention_page_mask(const struct attention_c *c, const str
                                           const struct kv_layer *kv, unsigned layer, unsigned T, unsigned position,
                                           const float *query)
 {
+    if (attention_page_prefetch.enabled && layer == attention_pages.layer) attention_page_prefetch.mask = NULL;
     if (!attention_pages.enabled || layer != attention_pages.layer || T != 1 || model->format != KV_FP16 ||
         c->heads != MODEL_HEADS || c->kv_heads != MODEL_KV_HEADS || c->head_width != MODEL_HEAD_WIDTH ||
         c->window || c->d_rel || c->taps || c->sink || rope_scale || position + 1 < attention_pages.threshold)
@@ -798,8 +809,59 @@ static const uint8_t *attention_page_mask(const struct attention_c *c, const str
         qsort(rank, older, sizeof(*rank), attention_rank_order);
         for (unsigned i = 0; i < attention_pages.top; ++i) mask[(size_t)rank[i].page * MODEL_KV_HEADS + g] = 1;
     }
+    if (attention_page_prefetch.enabled) {
+        attention_page_prefetch.mask = mask;
+        attention_page_prefetch.values = kv->values;
+    }
     ++attention_pages.applied;
     return mask;
+}
+
+static void attention_prefetch_arm(const struct compiled_model *model, unsigned layer, unsigned T, unsigned position)
+{
+    if (attention_page_prefetch.enabled && attention_pages.enabled && T == 1 && layer + 1 == attention_pages.layer &&
+        attention_page_prefetch.mask && attention_page_scratch.used && position == attention_pages.end &&
+        position < model->context && position <= kv_valid && model->format == KV_FP16 && !rope_scale) {
+        attention_page_prefetch.pending = model;
+        attention_page_prefetch.position = position;
+    }
+}
+
+static inline void attention_prefetch_line(const void *p)
+{
+    __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(p));
+}
+
+static void attention_prefetch_pending(void (*hint)(const void *))
+{
+    const struct compiled_model *model = attention_page_prefetch.pending;
+    attention_page_prefetch.pending = NULL;
+    // The preceding FFN can grow its scratch and release this optional workspace. A rewind releases it as well.
+    if (!model || !attention_pages.enabled || !attention_page_prefetch.enabled || !attention_page_prefetch.mask ||
+        !attention_page_scratch.used || rope_scale || model->format != KV_FP16)
+        return;
+    const unsigned position = attention_page_prefetch.position;
+    if (position != attention_pages.end || position > kv_valid || position >= model->context) return;
+    const struct kv_layer kv = kv_layer(model->work->cache, model->context, KV_FP16, attention_pages.layer);
+    if (kv.keys != attention_pages.keys || kv.values != attention_page_prefetch.values) return;
+
+    // Only the previous token's optional selected pages. The mask and attention arithmetic have no hint-dependent state.
+    const unsigned visible = (position - 1) / ATTENTION_TILE + 1;
+    const unsigned older = visible - attention_pages.recent;
+    ++attention_page_prefetch.calls;
+    for (unsigned page = 0; page < older && (page + 1) * ATTENTION_TILE <= position; ++page)
+        for (unsigned group = 0; group < MODEL_KV_HEADS; ++group) {
+            if (!attention_page_prefetch.mask[(size_t)page * MODEL_KV_HEADS + group]) continue;
+            ++attention_page_prefetch.pages;
+            for (unsigned row = 0; row < ATTENTION_TILE; ++row) {
+                const size_t at = ((size_t)page * ATTENTION_TILE + row) * MODEL_KV + group * MODEL_HEAD_WIDTH;
+                for (unsigned col = 0; col < MODEL_HEAD_WIDTH; col += 128 / sizeof(kv_t)) {
+                    hint((const kv_t *)kv.keys + at + col);
+                    hint((const kv_t *)kv.values + at + col);
+                    attention_page_prefetch.hints += 2;
+                }
+            }
+        }
 }
 #endif
 
@@ -845,6 +907,10 @@ __attribute__((cold, noinline)) static void attention_trace_row(const struct att
 static void attention_layer(const struct attention_c *c, const struct attention_w *w, struct compiled_model *model,
                             unsigned layer, unsigned T, unsigned position, unsigned plan)
 {
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    // If the previous attention had no following FFN, its hint is no longer ahead of this layer.
+    if (attention_page_prefetch.pending) attention_page_prefetch.pending = NULL;
+#endif
     static struct scratch partial_scratch;
     struct compiled_workspace *work = model->work;
     float (*query)[MODEL_Q] = step.query, (*mixed)[MODEL_Q] = step.mixed;
@@ -907,6 +973,9 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     float *out = step.residual[0];
     upcoming = pool_after(plan + 1, T);
     quant_multiply_many(1, &w->o, &out, &width, mixed[0], MODEL_Q, T, false, INPUT_O);
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    if (attention_page_prefetch.enabled) attention_prefetch_arm(model, layer, T, position);
+#endif
 }
 
 // ---- Attention with options (the generated driver of compositions with block residuals or loops) ----

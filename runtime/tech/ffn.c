@@ -16,4 +16,7 @@ static void ffn_layer(const struct ffn_c *c, const struct ffn_w *w, unsigned T, 
     quant_multiply_many(2, gate_up, gate_up_out, gate_up_rows, step.normalized[0], MODEL_WIDTH, T, true, INPUT_GATE_UP);
     upcoming = pool_after(plan + 1, T);
     quant_multiply_many(1, &w->down, &out, &width, step.hidden[0], inner, T, false, INPUT_DOWN);
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    if (attention_page_prefetch.pending) attention_prefetch_pending(attention_prefetch_line);
+#endif
 }

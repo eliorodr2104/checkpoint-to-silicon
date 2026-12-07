@@ -57,6 +57,64 @@ static void check_masked_output(struct kv_layer kv, const uint8_t *mask, const f
     }
 }
 
+static struct {
+    uintptr_t plane[2];
+    unsigned seen[2][ROWS][MODEL_KV_HEADS];
+} hint_trace;
+
+static void check_hint_address(const void *p)
+{
+    const uintptr_t address = (uintptr_t)p;
+    const unsigned plane = address >= hint_trace.plane[1] ? 1 : 0;
+    assert(address >= hint_trace.plane[plane]);
+    const size_t index = (address - hint_trace.plane[plane]) / sizeof(kv_t);
+    const size_t row = index / MODEL_KV, group = index % MODEL_KV / MODEL_HEAD_WIDTH;
+    assert(row < POSITION + 1);
+    assert(row / ATTENTION_TILE == group);  // the fixture selects optional page 0 for head 0 and page 1 for head 1
+    assert(index % MODEL_HEAD_WIDTH % (128 / sizeof(kv_t)) == 0);
+    ++hint_trace.seen[plane][row][group];
+}
+
+static void check_previous_prefetch(struct compiled_model *model, const struct attention_c *plain, struct kv_layer *kv, const float *query)
+{
+    const uint8_t *without = attention_page_mask(plain, model, kv, 1, 1, POSITION, query);
+    assert(without && !attention_page_prefetch.enabled);
+    uint8_t saved[PAGES * MODEL_KV_HEADS];
+    memcpy(saved, without, sizeof(saved));
+    float baseline[MODEL_Q], candidate[MODEL_Q];
+    run_attention(*kv, without, query, baseline);
+
+    assert(!setenv("MODEL_ATTN_PREFETCH", "1", 1));
+    attention_pages_open(KV_FP16, true);
+    const uint8_t *with = attention_page_mask(plain, model, kv, 1, 1, POSITION, query);
+    assert(with && !memcmp(with, saved, sizeof(saved)));
+    kv_valid = POSITION + 1;
+    const unsigned next = POSITION + 1;
+    attention_prefetch_arm(model, 1, 1, next);  // after the selected layer would be too late
+    attention_prefetch_arm(model, 0, 2, next);
+    attention_prefetch_arm(model, 0, 1, next + 1);
+    assert(!attention_page_prefetch.pending);
+    attention_prefetch_arm(model, 0, 1, next);
+    assert(attention_page_prefetch.pending == model);
+    hint_trace.plane[0] = (uintptr_t)kv->keys, hint_trace.plane[1] = (uintptr_t)kv->values;
+    attention_prefetch_pending(check_hint_address);
+    const unsigned lines = (MODEL_HEAD_WIDTH * sizeof(kv_t) + 127) / 128;
+    for (unsigned plane = 0; plane < 2; ++plane)
+        for (unsigned row = 0; row < ROWS; ++row)
+            for (unsigned g = 0; g < MODEL_KV_HEADS; ++g)
+                assert(hint_trace.seen[plane][row][g] == (row / ATTENTION_TILE == g ? lines : 0));
+    assert(attention_page_prefetch.calls == 1 && attention_page_prefetch.pages == 2 &&
+           attention_page_prefetch.hints == 4 * ATTENTION_TILE * lines);
+    run_attention(*kv, with, query, candidate);
+    assert(!memcmp(baseline, candidate, sizeof(baseline)));
+
+    attention_prefetch_arm(model, 0, 1, next);
+    assert(attention_page_prefetch.pending == model);
+    kv_rewind(model, 0);
+    attention_prefetch_pending(check_hint_address);
+    assert(!attention_page_prefetch.pending && attention_page_prefetch.calls == 1 && !attention_page_scratch.used);
+}
+
 int main(void)
 {
     const struct attention_c plain = {.heads = MODEL_HEADS, .kv_heads = MODEL_KV_HEADS, .head_width = MODEL_HEAD_WIDTH};
@@ -81,7 +139,7 @@ int main(void)
     assert(!setenv("MODEL_ATTN_TOP_PAGES", "1", 1) && !setenv("MODEL_ATTN_RECENT_PAGES", "2", 1) &&
            !setenv("MODEL_ATTN_MIN_TOKENS", "74", 1) && !setenv("MODEL_ATTN_PAGE_LAYER", "2", 1) &&
            !setenv("MODEL_PREFILL", "neon", 1) && !setenv("MODEL_DECODE", "cpu", 1) &&
-           !setenv("MODEL_DRAFT", "0", 1) && !unsetenv("MODEL_MTP_DIR"));
+           !setenv("MODEL_DRAFT", "0", 1) && !setenv("MODEL_ATTN_PREFETCH", "0", 1) && !unsetenv("MODEL_MTP_DIR"));
     attention_pages_open(KV_FP16, true);
     assert(attention_pages.enabled);
     assert(!score_variant_selected("dense", true) && score_variant_selected("selected", true));
@@ -121,7 +179,10 @@ int main(void)
     assert(!attention_page_mask(&plain, &model, &kv, 1, 1, POSITION, query));
     memory_uncharge(1);
     assert(!memory.scratch);
+    memory.total = 1u << 20;
+    fill_keys(kv, false);
+    check_previous_prefetch(&model, &plain, &kv, query);
     assert(!munmap(attention_page_scratch.base, attention_page_scratch.bytes) && !munmap(workspace->cache, bytes));
     free(workspace);
-    puts("test_attention_pages: GQA selection, skipped FP16 payload, exact fallback, rewind and budget release");
+    puts("test_attention_pages: GQA selection, exact fallback, rewind and budget release, and causal page hints");
 }

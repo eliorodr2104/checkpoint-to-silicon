@@ -4617,6 +4617,7 @@ int main(int argc, char **argv)
              "MODEL_ATTN_TOP_PAGES=N: experimental FP16 dense selection on MODEL_ATTN_PAGE_LAYER (1-based, default last).\n"
              "Only NEON/CPU one-token steps with MODEL_DRAFT=0. MODEL_ATTN_MIN_TOKENS (default 2048),\n"
              "MODEL_ATTN_RECENT_PAGES (default 1), MODEL_ATTN_TOP_PAGES=all uses full attention. Serve requires MODEL_REUSE=0.\n"
+             "MODEL_ATTN_PREFETCH=1 hints reads of the selected layer's previous optional pages after the preceding FFN.\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
@@ -4894,6 +4895,11 @@ int main(int argc, char **argv)
     else run_tokens(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid length"), bench, 0, &sampler);
 #if MODEL_DSPARK
     mtp_close();
+#endif
+#ifdef MODEL_DENSE_PAGE_SELECTION
+    if (attention_page_prefetch.enabled)
+        fprintf(stderr, "ATTENTION_PREFETCH {\"steps\":%zu,\"kv_head_pages\":%zu,\"read_hints\":%zu}\n",
+                attention_page_prefetch.calls, attention_page_prefetch.pages, attention_page_prefetch.hints);
 #endif
     free(model.work);
     free(ids);
