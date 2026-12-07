@@ -52,6 +52,17 @@ int main(int argc, char **argv)
     struct quantized_model q;
     char *text = read_text(argv[2], NULL);
     const struct expert_options per_expert = {.bits = widths + matrix_count(&m), .weighting = 1, .prior = MOE_PRIOR, .focus = -1};
+    bool projected = false, padding = false;
+    size_t expert_total = 0;
+    if (strstr(text, "\"experts\"")) {
+        for (size_t i = 0; i < (size_t)m.layers * m.experts; ++i) {
+            const unsigned b = per_expert.bits[i];
+            const size_t extent = expert_file_bytes(&m, b);
+            expert_total += (extent + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN;
+            projected |= (b & EXPERT_PROJECTION_FORMAT_V1) != 0;
+            padding |= expert_layout_padding(extent);
+        }
+    }
     quantize_model(&r, calibration, widths, &q, NULL, strstr(text, "\"experts\"") ? &per_expert : NULL);
     free(text);
     struct panels panels;
@@ -95,6 +106,14 @@ int main(int argc, char **argv)
     if (outer) outer = strdup(outer);
     struct stat file;
     assert(stat(experts, &file) == 0);
+    if (projected) {
+        char *header = read_text(schedule, NULL);
+        assert(strstr(header, "#define MODEL_EXPERT_PROJECTION_V1 1") && strstr(header, "model_expert_layout_record"));
+        free(header);
+        const size_t expected = expert_total + (padding ? 0 : EXPERT_ALIGN);
+        assert((size_t)file.st_size == expected);
+        printf("test_moe_native: projection version 1 sidecar %zu aligned bytes\n", expected);
+    }
     snprintf(half, sizeof(half), "%lld", (long long)file.st_size / 2);
     const char *budgets[3] = {outer, "1", half};  // resident, or the caller's budget (15.5 GB > RAM)
     char *sme = strdup(score(binary, work, "cpu", NULL));

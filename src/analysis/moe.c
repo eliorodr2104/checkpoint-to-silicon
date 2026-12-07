@@ -309,15 +309,36 @@ double moe_unit_bytes(const struct model *m, size_t u, unsigned bits)
     return (double)pack_bytes(tensor_elements(t) / columns, columns, bits);
 }
 
+static bool split_projection_source(const struct composition *c, const struct op *moe, unsigned l)
+{
+    if (c->residual.kind != RESIDUAL_SUM || c->loop.passes || moe->p.moe.score != SCORE_SOFTMAX
+        || moe->p.moe.gate_cap || moe->p.moe.up_cap || c->width % QUANT_GROUP || moe->p.moe.hidden % QUANT_GROUP)
+        return false;
+    for (enum slot slot = SLOT_EXPERT_GATE; slot <= SLOT_EXPERT_DOWN; ++slot) {
+        const struct binding *b = op_binding(c, moe, (int)l, slot);
+        if (!b->experts || b->source != SRC_PLAIN || b->stride) return false;
+        for (unsigned e = 0; e < moe->p.moe.experts; ++e) {
+            const struct tensor *t = b->experts[e];  // composition has already validated each matrix's geometry
+            if (!t || (t->dtype != DTYPE_F16 && t->dtype != DTYPE_BF16 && t->dtype != DTYPE_F32)) return false;
+        }
+    }
+    return true;
+}
+
 bool moe_projection_supported(const struct model *m)
 {
     const struct composition *c = m->composition;
-    if (!m->experts || c->checkpoint_layout != CHECKPOINT_LOOPED_TEXT_V1) return false;
+    if (!m->experts) return false;
     for (unsigned l = 0; l < m->layers; ++l) {
         const struct op *moe;
-        if (calibrate_collection(c, l, &moe) == SIZE_MAX || moe->p.moe.score != SCORE_SIGMOID || moe->p.moe.shared_hidden
-            || moe->p.moe.experts != m->experts || moe->p.moe.hidden != m->expert_hidden
-            || !op_binding(c, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor) return false;
+        if (calibrate_collection(c, l, &moe) == SIZE_MAX || moe->p.moe.shared_hidden
+            || moe->p.moe.experts != m->experts || moe->p.moe.hidden != m->expert_hidden) return false;
+        const bool stacked = op_binding(c, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor != NULL;
+        if (stacked) {
+            if (c->checkpoint_layout != CHECKPOINT_LOOPED_TEXT_V1 || moe->p.moe.score != SCORE_SIGMOID) return false;
+        } else if (c->checkpoint_layout != CHECKPOINT_ROLE_TAGGED || !split_projection_source(c, moe, l)) {
+            return false;
+        }
     }
     return true;
 }

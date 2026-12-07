@@ -330,7 +330,7 @@ unsigned *read_widths(const struct model *m, const char *file)
     if (projection_version)
         check(projection_version->type == JSON_NUMBER && projection_version->number == 1
               && experts && moe_projection_supported(m),
-              "%s: projection version 1 needs a stacked sigmoid-routed looped-text collection", file);
+              "%s: projection version 1 needs a supported stacked or split expert collection", file);
     if (experts && m->experts)
         check(experts->type == JSON_ARRAY && experts->count >= m->layers, "%s: incomplete expert width table", file);
     for (size_t l = 0; l < (m->experts ? m->layers : 0); ++l) {

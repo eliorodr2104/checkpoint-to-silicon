@@ -268,10 +268,11 @@ struct matrix reference_expert(const struct model *m, const struct reference_lay
         return (struct matrix){into, own->rows, own->columns};
     }
     const size_t F = m->expert_hidden, W = m->width;
-    const unsigned bits = y->expert_bits ? y->expert_bits[e] : y->bits;
+    const unsigned format = y->expert_bits ? y->expert_bits[e] : y->bits;
+    const unsigned gate = expert_gate_width(format), bits = which == 2 ? expert_down_width(format) : gate;
     size_t before = 0;
     for (unsigned k = 0; k < e; ++k) before += expert_bytes(m, y->expert_bits ? y->expert_bits[k] : y->bits);
-    const uint8_t *at = y->packed + before + (size_t)which * pack_bytes(F, W, bits);
+    const uint8_t *at = y->packed + before + (size_t)which * pack_bytes(F, W, gate);
     struct rotation rotation = rotation_make(own->columns);
     unpack_matrix(at, own->rows, own->columns, bits, &rotation, into);
     rotation_free(&rotation);

@@ -1,4 +1,4 @@
-// MoE weights: the plain router uses FP16. Gate | up | down share one contiguous extent and one width per expert.
+// MoE weights: the plain router uses FP16. Gate | up | down share one contiguous extent per expert.
 // quantize_routed_experts fits each expert by GPTQ on its routed tokens. measure_routed_experts estimates width costs.
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
@@ -323,8 +323,9 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
     prepare_moment(w->h, W, &p);
     uint8_t *codes = j->codes + j->offset[e];
     reference_expert(m, j->y, e, 0, w->wg), reference_expert(m, j->y, e, 1, w->wu);
-    quantize_prepared(w->wg, F, &p, bits, w->vg, codes);
-    quantize_prepared(w->wu, F, &p, bits, w->vu, codes + pack_bytes(F, W, bits));
+    const unsigned gate = expert_gate_width(bits);
+    quantize_prepared(w->wg, F, &p, gate, w->vg, codes);
+    quantize_prepared(w->wu, F, &p, gate, w->vu, codes + pack_bytes(F, W, gate));
     quant_prepared_free(&p);
     down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d);
     j->samples[e] = weighted_moment(w->d, w->gate, n, F, o->weighting, w->scratch, w->hd);
@@ -347,13 +348,15 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     struct prepared p;
     prepare_moment(w->hd, F, &p);
     uint8_t *codes = j->codes + j->offset[e];
+    const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
+    const size_t gate_bytes = pack_bytes(F, W, gate);
     reference_expert(m, j->y, e, 2, w->wd);
-    quantize_prepared(w->wd, W, &p, bits, w->vd, codes + 2 * pack_bytes(F, W, bits));
+    quantize_prepared(w->wd, W, &p, down, w->vd, codes + 2 * gate_bytes);
     quant_prepared_free(&p);
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
     if (!n) return;
-    unpack_matrix(codes, F, W, bits, j->rotation, w->vg);  // quantize_prepared's values, bit for bit
-    unpack_matrix(codes + pack_bytes(F, W, bits), F, W, bits, j->rotation, w->vu);
+    unpack_matrix(codes, F, W, gate, j->rotation, w->vg);  // quantize_prepared's values, bit for bit
+    unpack_matrix(codes + gate_bytes, F, W, gate, j->rotation, w->vu);
     down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d);
     product(w->d, n, w->vd, W, F, w->ye);
 }
@@ -364,7 +367,9 @@ void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct
     struct reference_layer *y = reference_layer(&q->values, l);
     const struct model *m = q->values.model;
     const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
-    const size_t slot = 1 + (size_t)l * LAYER_MATRICES + 4;
+    const struct op *moe;
+    const size_t slot = calibrate_collection(m->composition, l, &moe);
+    check(slot != SIZE_MAX, "quantize: missing expert collection for layer %u", l);
     const unsigned *bits = q->expert_bits + (size_t)l * E;
     float *x = checked_malloc(N * W * sizeof(float));
     ffn_inputs(m, y, stream, c, x);

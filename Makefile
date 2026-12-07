@@ -137,6 +137,7 @@ test: test-planning runtime-check build/test_message_schedule build/test_expert_
 	$(with_model) build/test_moe "$(TINY_MOE)"
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json
+	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-projection-bits.json
 	$(with_model) build/test_moe_small "$(TINY_MOE)"
 	$(with_model) build/test_inkling "$(TINY_INKLING)"
 	$(with_model) build/test_inkling_native "$(TINY_INKLING)"
