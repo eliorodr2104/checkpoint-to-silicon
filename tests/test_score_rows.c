@@ -2,6 +2,7 @@
 #include "../src/reference/reference.c"
 
 #include <assert.h>
+#include <sys/wait.h>
 
 static void previous_score_rows(const void *context, size_t begin, size_t end)
 {
@@ -164,8 +165,24 @@ static void bench(void)
     free(logits);
 }
 
+static void check_target_readout(void)
+{
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        float weight = 1, hidden = 1;
+        const struct matrix head = {&weight, 1, 1};
+        const uint32_t ids[] = {0, 1};
+        score_hidden(&head, -1, &hidden, ids, 2, NULL, NULL, NULL, NULL, 0, NULL);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+}
+
 int main(int argc, char **argv)
 {
+    check_target_readout();
     parity();
     short_vocabulary();
     if (argc == 2 && !strcmp(argv[1], "--bench")) bench();

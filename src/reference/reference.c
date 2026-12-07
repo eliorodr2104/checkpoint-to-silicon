@@ -693,6 +693,8 @@ static struct score score_hidden(const struct matrix *head, int head_file, const
     struct score score = {0, 0, 0, 0};
     const size_t W = head->columns, V = head->rows;
     check(V > 0, "reference: empty vocabulary");
+    for (size_t t = 1; t < count; ++t)
+        if (ids[t] >= V) check(false, "reference: target token %u outside the readout vocabulary of %zu tokens", ids[t], V);
     float *logits = checked_malloc(SCORE_CHUNK * V * sizeof(float));
     float *tile = head_file >= 0 ? checked_malloc(SCORE_CHUNK * INKLING_HEAD_BLOCK * sizeof(float)) : NULL;
     const size_t page = tile && !head->data ? (size_t)getpagesize() : 1;
