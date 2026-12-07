@@ -55,9 +55,8 @@ static bool schedule_dimension(const char *text, const char *name, size_t *dimen
 
 static void copy_forward(const char *schedule_copy, const char *schedule, const char *path, const char *driver, size_t size)
 {
-    const char *enable = getenv("MODELC_EMIT_Q4");
     struct q4_kernel_plan q4 = {0};
-    if (enable && !strcmp(enable, "1")) {
+    if (kernel_emission_enabled("MODELC_EMIT_Q4")) {
         const bool marker = strstr(schedule, "MODEL_EMITTED_Q4") != NULL;
         const bool prefix = driver && strstr(driver, "C2SI_Q4_KERNELS_ONLY");
         size_t width, query, hidden;

@@ -9,12 +9,66 @@
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     char *end;
     const unsigned long width = strtoul(argv[1], &end, 10);
     assert(width && width <= UINT_MAX && width % 16 == 0 && !*end);
-    emit_rms_norm(stdout, (unsigned)width);
+    const enum rms_weights weights = argc == 3 ? RMS_WEIGHTS_F16 : RMS_WEIGHTS_F32;
+    const struct rms_kernel_plan plan = plan_rms(width, weights);
+    assert(plan.tile.columns == width && plan.tile.rows == (argc == 3 ? 1u : 2u));
+    emit_rms_norm(stdout, &plan);
     assert(!fflush(stdout));
+}
+#elif defined(TEST_EMIT_DENSE_NORM)
+#define main runtime_main
+#include "../runtime/native.c"
+#undef main
+
+#include <assert.h>
+
+_Static_assert(MODEL_EMITTED_RMS == EXPECT_EMITTED_RMS, "wrong target path for the emitted dense norm");
+enum { TEST_ROWS = SPREAD_TOKENS + 3 };
+
+// Two weight offsets and signed zero, normal and subnormal FP16 scales.
+#define SCALES 0x3c00, 0xbc00, 0x8000, 0x0000, 0x3555, 0xbaaa, 0x0001, 0x4200
+__attribute__((used, section("__MODEL,__weights"))) const uint16_t test_weights[] = {
+    SCALES, SCALES, SCALES, SCALES, SCALES, SCALES, SCALES, SCALES,
+    SCALES, SCALES, SCALES, SCALES, SCALES, SCALES, SCALES, SCALES, SCALES,
+};
+#undef SCALES
+_Static_assert(sizeof(test_weights) >= (MODEL_WIDTH + 4) * sizeof(test_weights[0]), "insufficient test weights");
+
+int main(void)
+{
+    assert(!setenv("MODEL_THREADS", "2", 1));
+    row_t input[TEST_ROWS], residual[TEST_ROWS], expected[TEST_ROWS], actual[TEST_ROWS];
+    row_t expected_x[TEST_ROWS], actual_x[TEST_ROWS];
+    step.residual = residual;
+    uint32_t random = 17;
+    for (unsigned t = 0; t < TEST_ROWS; ++t)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i) {
+            random = random * 1664525u + 1013904223u;
+            input[t][i] = i % 23 ? ldexpf((float)((int)(random >> 16) - 32768), (int)(random % 32) - 24) : -0.0f;
+            residual[t][i] = i % 19 ? 0x1.924p-7f * (float)((int)(i % 7) - 3) : -0.0f;
+        }
+    memset(input[1], 0, sizeof(input[1]));
+    const size_t offsets[] = {0, 8, SIZE_MAX};
+    for (unsigned T = 0; T <= TEST_ROWS; ++T)
+        for (unsigned add = 0; add < 2; ++add)
+            for (unsigned w = 0; w < sizeof(offsets) / sizeof(*offsets); ++w) {
+                memcpy(expected_x, input, sizeof(input));
+                memcpy(actual_x, input, sizeof(input));
+                memset(expected, 0x5a, sizeof(expected));
+                memset(actual, 0x5a, sizeof(actual));
+                step.x = expected_x, step.normalized = expected;
+                norm_tokens(T, add, offsets[w]);
+                step.x = actual_x, step.normalized = actual;
+                emitted_norm_tokens(T, add, offsets[w]);
+                assert(!memcmp(expected_x, actual_x, sizeof(expected_x)));
+                assert(!memcmp(expected, actual, sizeof(expected)));
+            }
+    printf("FP16 weighted RMSNorm, emitted %d: bit-identical with and without residuals, including worker dispatch\n",
+           MODEL_EMITTED_RMS);
 }
 #else
 #include <arm_neon.h>

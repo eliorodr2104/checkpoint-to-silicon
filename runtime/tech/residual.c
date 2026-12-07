@@ -1,19 +1,29 @@
 // The sum residual (technology write with residual sum): carry += the op's output, applied by the next norm's per-token
 // pass (one pool round for both). Included by native.c.
 
+static inline void step_add_residual(unsigned t)
+{
+    if (step.add)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i) step.x[t][i] += step.residual[t][i];
+}
+
 static void step_norm(const struct phase *p, unsigned t)
 {
     (void)p;
-    if (step.add)
-        for (unsigned i = 0; i < MODEL_WIDTH; ++i) step.x[t][i] += step.residual[t][i];
+    step_add_residual(t);
     if (step.norm != SIZE_MAX) norm_half(step.x[t], step.norm, step.normalized[t]);
+}
+
+static void norm_tokens_apply(unsigned T, bool add, size_t norm, void (*weighted)(const struct phase *, unsigned))
+{
+    step.add = add, step.norm = norm;
+    per_token(norm == SIZE_MAX ? step_norm : weighted, T);
 }
 
 // The residual add of the layer before (none in the first), then the norm (SIZE_MAX: none).
 static void norm_tokens(unsigned T, bool add, size_t norm)
 {
-    step.add = add, step.norm = norm;
-    per_token(step_norm, T);
+    norm_tokens_apply(T, add, norm, step_norm);
 }
 
 // ---- Block attention residuals (residual scheme block attention, technologies read and write) ----

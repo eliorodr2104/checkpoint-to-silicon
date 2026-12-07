@@ -11,8 +11,16 @@ int main(void)
     assert(plan_q4(64, 128, 2304).count == 0);
     assert(!setenv("MODELC_EMIT_Q4", "1", 1));
     const struct q4_kernel_plan unique = plan_q4(128, 128, 2304);
-    assert(unique.count == 2 && unique.columns[0] == 128 && unique.columns[1] == 2304);
+    assert(unique.count == 2 && unique.tile[0].columns == 128 && unique.tile[1].columns == 2304);
+    assert(unique.tile[0].rows == 4 && unique.tile[1].rows == 4);
     assert(plan_q4(0, 65, 128).count == 1);
+    assert(!unsetenv("MODELC_EMIT_RMS"));
+    const struct driver_kernel_plan driver = plan_driver_kernels(64, 128, 2304, RMS_WEIGHTS_F32);
+    assert(driver.q4.count == 3 && !driver.rms.tile.rows);
+    assert(!setenv("MODELC_EMIT_RMS", "1", 1));
+    assert(!plan_driver_kernels(65, 128, 2304, RMS_WEIGHTS_F16).rms.tile.rows);
+    assert(plan_driver_kernels(64, 128, 2304, RMS_WEIGHTS_F16).rms.tile.rows == 1);
+    assert(plan_driver_kernels(64, 128, 2304, RMS_WEIGHTS_F32).rms.tile.rows == 2);
     const struct q4_kernel_plan plan = plan_q4(64, 128, 2304);
     emit_q4_forward(stdout, &plan);
     fputs("#include \"fixture_forward.h\"\n#endif\n", stdout);

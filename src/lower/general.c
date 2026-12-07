@@ -510,8 +510,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
 
     FILE *out = fopen(schedule_path, "w");
     check(out, "lower: cannot write %s", schedule_path);
-    const struct q4_kernel_plan q4 = plan_q4(c->width, (size_t)heads * head, hidden);
-    if (q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
+    const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
+    if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
     const unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
     const struct op *final_norm = c->epilogue + c->epilogue_count - 2;
     fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
@@ -634,18 +634,17 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     char *forward = path_sibling(schedule_path, "forward.h");
     FILE *f = fopen(forward, "w");
     check(f, "lower: cannot write %s", forward);
-    if (q4.count) emit_q4_forward(f, &q4);
+    if (kernels.q4.count) emit_q4_forward(f, &kernels.q4);
     const char *coalesce = getenv("MODELC_COALESCE_READ_NORM");
     const bool coalesce_norm = coalesce && !strcmp(coalesce, "1");
-    const char *emit_rms = getenv("MODELC_EMIT_RMS");
-    const bool emitted_rms = emit_rms && !strcmp(emit_rms, "1") && c->width % 16 == 0;
+    const bool emitted_rms = kernels.rms.tile.rows != 0;
     const char *norm = emitted_rms ? "emitted_norm_rows" : "norm_rows";
     if (reuse) fputs("#define MODEL_REUSE_WORKSPACE 1\n", f);
     fputs("// forward.h, written by modelc lower from the model's composition (src/lower/general.c): the general driver. Op\n"
           "// constants, one function per block kind (its ops as calls into runtime/tech, buffers by the composition's ids),\n"
           "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n", f);
     fputs(emitted_rms ? "// application), block_step and experimental RMSNorm.\n" : "// application) and block_step; no arithmetic.\n", f);
-    if (emitted_rms) emit_rms_norm(f, c->width);
+    if (emitted_rms) emit_rms_norm(f, &kernels.rms);
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
@@ -761,7 +760,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                "                       float *logits, bool all)\n{\n"
                "    block_run(model, ids, T, position, logits, all, NULL);\n}\n",
             final_norm->p.norm.eps, c->logit_cap, c->logit_cap);
-    if (q4.count) fputs("#endif\n", f);
+    if (kernels.q4.count) fputs("#endif\n", f);
     check(fclose(f) == 0, "lower: cannot write %s", forward);
     free(binding_row), free(first_visit), free(row_count);
     free(forward), free(state), free(conv_at), free(plan_at), free(place);
