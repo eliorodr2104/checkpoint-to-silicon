@@ -265,6 +265,8 @@ def measure(binary, args, settings, request, cap, continuation, core_bytes, chec
             if not numbers(hints, key):
                 raise ValueError("requested page prefetch issued no read hints on this workload")
         prefetch["attention_prefetch"] = hints
+    if settings.get("MODEL_SME_CAPPED") == "1" and not native.get("sme_capped_batches", 0):
+        raise ValueError("requested softcapped SME kernel processed no expert batches")
     prefill_ms = milliseconds(native, "prefill_ms")
     decode_ms = milliseconds(native, "decode_ms")
     return {

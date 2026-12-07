@@ -53,6 +53,8 @@ metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=int(env["MO
                decode_steps=steps, accepted_drafts=0, prefill_ms=12 - variant,
                decode_ms=20 - 2 * variant, peak_rss_bytes=200, memory_bytes=180, footprint_bytes=190,
                kv_capacity_bytes=50, decode_experts=dict(read_bytes=3 * steps))
+if env.get("MODEL_SME_CAPPED") == "1" and not env.get("MOCK_NO_CAPPED"):
+    metrics["sme_capped_batches"] = 2
 if proof:
     metrics["bench_checksum"] = "093fe8298467543a" if variant == 1 and env.get("MOCK_DIVERGE") else "28bee3673e77fffa"
 print("METRICS " + json.dumps(metrics))
@@ -144,6 +146,15 @@ class BenchAblation(unittest.TestCase):
         with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):
             with self.assertRaisesRegex(ValueError, "failed native output parity"):
                 ablation.run_ablation(self.args(mode="greedy", tokens=3))
+
+    def test_softcapped_sme_requires_an_executed_expert_batch(self):
+        args = self.args(control=[("MODEL_UNIT_BYTES", "1"), ("MODEL_SME_CAPPED", "0")],
+                         change=("MODEL_SME_CAPPED", "1"), warmup=0, reps=1)
+        report = ablation.run_ablation(args)
+        self.assertEqual(report["samples"][1]["native"]["sme_capped_batches"], 2)
+        with patch.dict(os.environ, {"MOCK_NO_CAPPED": "1"}):
+            with self.assertRaisesRegex(ValueError, "no expert batches"):
+                ablation.run_ablation(args)
 
     def test_reject_different_payloads_even_if_equal_size(self):
         other = self.root / "other-native"
