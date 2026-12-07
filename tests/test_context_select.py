@@ -7,9 +7,10 @@ import random
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from context_select import KV, evaluate, replay
+from context_select import KV, evaluate, parse_budgets, replay
 
 
 def fixture():
@@ -122,6 +123,70 @@ class Selecting(unittest.TestCase):
             bound = cache.upper(0, 0, query)
             scores = [cache.scale * math.fsum(q * k for q, k in zip(query, cache.read(p, 0)[0])) for p in range(rows)]
             self.assertGreaterEqual(bound, max(scores))
+
+
+def locality_events(window=0, capacity=12):
+    return [{"schema": 1, "capacity": capacity, "query_heads": 1, "kv_heads": 1, "width": 1,
+             "page_tokens": 2, "window": window}]
+
+
+def write(position):
+    return {"op": "write", "position": position, "key": [float(position)], "value": [float(position)]}
+
+
+def query(position):
+    return {"op": "query", "position": position, "query": [1.]}
+
+
+class Locality(unittest.TestCase):
+    def summary(self, events, *budgets):
+        with patch("context_select.attention", side_effect=AssertionError("locality must skip the attention oracles")):
+            result, = replay(iter(map(json.dumps, events)), None, 1, 0, 1 << 20, budgets, locality_only=True)
+        return result["lru"]
+
+    def test_capacity_misses_and_working_set(self):
+        events = locality_events()
+        events.extend(write(i) for i in range(6))
+        events.extend(query(i) for i in (1, 1, 3, 5))
+        report = self.summary(events, 0, 8, 24)
+        empty, small, full = report["caches"]
+        self.assertEqual(report["bytes_per_slot"], 8)
+        self.assertEqual(report["peak_referenced_working_set_bytes"], 24)
+        self.assertEqual((empty["hits"], empty["misses"], empty["capacity_evictions"]), (0, 7, 0))
+        self.assertEqual((small["hits"], small["misses"], small["capacity_misses"], small["miss_payload_bytes"]), (2, 5, 2, 40))
+        self.assertEqual((full["hits"], full["misses"], full["capacity_misses"], full["miss_payload_bytes"]), (4, 3, 0, 24))
+        self.assertEqual(full["hit_payload_bytes"], 32)
+        self.assertFalse(small["capacity_covers_working_set"])
+        self.assertTrue(full["capacity_covers_working_set"])
+
+    def test_append_and_rewind_start_new_versions(self):
+        events = locality_events()
+        events.extend((write(0), query(0), query(0), write(1), query(1), write(2), query(2),
+                       {"op": "rewind", "keep": 1}, query(0), write(1), query(1), {"op": "rewind", "keep": 0}, write(0), query(0)))
+        report, = self.summary(events, 64 << 20)["caches"]
+        self.assertEqual((report["hits"], report["misses"], report["cold_or_invalidated_misses"]), (2, 6, 6))
+        self.assertEqual((report["miss_payload_bytes"], report["hit_payload_bytes"]), (32, 12))
+        self.assertEqual(report["capacity_misses"], 0)
+        self.assertTrue(report["capacity_covers_working_set"])
+
+    def test_wrap_invalidates_the_partial_old_page_and_replacement(self):
+        events = locality_events(window=4, capacity=4)
+        events.extend((write(0), write(1), query(1), write(2), write(3), query(3), write(4), query(4), write(5), query(5)))
+        locality = self.summary(events, 24)
+        report, = locality["caches"]
+        self.assertEqual(locality["peak_referenced_working_set_bytes"], 24)
+        self.assertEqual((report["hits"], report["misses"], report["miss_payload_bytes"]), (3, 5, 32))
+        self.assertEqual(report["capacity_misses"], 0)
+
+    def test_combined_replay_counts_the_same_selected_pages(self):
+        lines = list(map(json.dumps, fixture()))
+        budgets = parse_budgets("64M,128M,256M,512M,1024M")
+        full = list(replay(iter(lines), 1, 1, 0, 1 << 20, budgets))
+        without_attention, = replay(iter(lines), 1, 1, 0, 1 << 20, budgets, locality_only=True)
+        self.assertEqual(without_attention["lru"], full[-1]["lru"])
+        self.assertTrue(all(c["capacity_covers_working_set"] for c in without_attention["lru"]["caches"]))
+        count = sum(len(pages) for event in full[:-1] for pages in event["selected_pages_by_kv_head"])
+        self.assertTrue(all(c["page_requests"] == count for c in without_attention["lru"]["caches"]))
 
 
 if __name__ == "__main__":

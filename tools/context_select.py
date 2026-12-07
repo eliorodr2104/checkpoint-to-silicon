@@ -26,8 +26,19 @@ errors refer to the scalar attention oracle, independent of LM readout.
 The best pages by oracle mass use the same budget averaged over each
 GQA group's heads. Token mass excludes the sink from normalization.
 Logged payload bytes count the logical FP16 group rows read by selection.
+
+Use --locality-only for a summary of 64, 128, 256, 512 and 1024 MiB LRU
+caches without computing either attention output. --lru-budgets can choose
+different byte capacities (for example 8,64M,512M) and can also add locality
+to the normal attention replay. The cache uses full logical FP16 page slots
+per KV head. Miss payload counts all already-written live rows in that page,
+including any masked rows. Writes and rewind invalidate copies. Each trace
+starts cold and rewind to zero starts a new session. These are demand-only
+simulation counters; the capacity covers the working set when all concurrently
+live referenced versions fit without capacity eviction.
 """
 import argparse
+from collections import OrderedDict
 import json
 import math
 import struct
@@ -136,6 +147,86 @@ class KV:
         return self.head.unpack_from(self.keys, offset), self.head.unpack_from(self.values, offset)
 
 
+class PageLRU:
+    def __init__(self, budget, page_bytes):
+        self.budget = budget
+        self.slots = budget // page_bytes
+        self.entries = OrderedDict()
+        self.hits = self.misses = self.evictions = self.peak = 0
+        self.hit_bytes = self.miss_bytes = 0
+
+    def access(self, key, payload_bytes):
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            self.hits += 1
+            self.hit_bytes += payload_bytes
+            return
+        self.misses += 1
+        self.miss_bytes += payload_bytes
+        if self.slots:
+            if len(self.entries) == self.slots:
+                self.entries.popitem(last=False)
+                self.evictions += 1
+            self.entries[key] = None
+            self.peak = max(self.peak, len(self.entries))
+
+
+class PageLocality:
+    def __init__(self, kv, budgets):
+        self.row_bytes = 2 * kv.head.size
+        self.page_bytes = kv.page * self.row_bytes
+        self.groups = kv.groups
+        self.caches = [PageLRU(budget, self.page_bytes) for budget in budgets]
+        self.live = set()  # pages ever demanded in their current live version, without capacity evictions
+        self.peak = self.version_misses = 0
+
+    def invalidate(self, key):
+        if key in self.live:
+            self.live.remove(key)
+            for cache in self.caches:
+                cache.entries.pop(key, None)
+
+    def write(self, kv, position, previous_start):
+        for group in range(self.groups):
+            self.invalidate((position // kv.page, group))
+            if kv.start > previous_start:
+                self.invalidate((previous_start // kv.page, group))
+
+    def rewind(self, kv, previous_end):
+        if kv.end != previous_end:
+            for key in [key for key in self.live if key[0] >= kv.end // kv.page]:
+                self.invalidate(key)
+
+    def query(self, kv, pages_by_group):
+        for group, pages in enumerate(pages_by_group):
+            for page in pages:
+                first = max(kv.start, page * kv.page)
+                end = min(kv.end, (page + 1) * kv.page)
+                assert end > first  # selection only returns pages with live K/V
+                key = (page, group)
+                if key not in self.live:
+                    self.live.add(key)
+                    self.peak = max(self.peak, len(self.live))
+                    self.version_misses += 1
+                for cache in self.caches:
+                    cache.access(key, (end - first) * self.row_bytes)
+
+    def summary(self):
+        working_set = self.peak * self.page_bytes
+        caches = []
+        for cache in self.caches:
+            requests = cache.hits + cache.misses
+            caches.append({"capacity_bytes": cache.budget, "slots": cache.slots, "page_requests": requests,
+                           "hits": cache.hits, "misses": cache.misses, "miss_rate": cache.misses / requests,
+                           "cold_or_invalidated_misses": self.version_misses,
+                           "capacity_misses": cache.misses - self.version_misses, "capacity_evictions": cache.evictions,
+                           "hit_payload_bytes": cache.hit_bytes, "miss_payload_bytes": cache.miss_bytes,
+                           "peak_slot_bytes": cache.peak * self.page_bytes,
+                           "capacity_covers_working_set": cache.budget >= working_set})
+        return {"scope": "single_attention_state", "object": "logical_fp16_kv_head_page", "bytes_per_slot": self.page_bytes,
+                "peak_referenced_working_set_bytes": working_set, "caches": caches}
+
+
 def bias_at(bias, distance):
     return bias[distance] if distance < len(bias) else 0.
 
@@ -183,7 +274,7 @@ def attention(cache, queries, biases, sinks, group_pages, first, end):
     return heads, reads
 
 
-def evaluate(cache, event, top, recent, threshold):
+def evaluate(cache, event, top, recent, threshold, selection_only=False):
     position = integer(event["position"], "position")
     end = position + 1
     first = max(0, end - cache.window) if cache.window else 0
@@ -224,6 +315,9 @@ def evaluate(cache, event, top, recent, threshold):
         chosen = sorted(older, key=lambda p: (-rank(p), p))[:take] if take else []
         selected.append(sorted(mandatory.union(chosen)))
 
+    result = {"type": "query", "position": position, "visible_tokens": end - first, "selected_pages_by_kv_head": selected}
+    if selection_only:
+        return result
     sparse, selected_reads = attention(cache, queries, biases, sinks, selected, first, end)
     full, full_reads = attention(cache, queries, biases, sinks, [visible] * cache.groups, first, end)
     heads = []
@@ -239,17 +333,19 @@ def evaluate(cache, event, top, recent, threshold):
                           "max_abs_value_error": max(abs(x - y) for x, y in zip(chosen["value"], oracle["value"])),
                           "log_normalizer_error": chosen["log_normalizer"] - oracle["log_normalizer"],
                           "selected_value": chosen["value"], "exact_value": oracle["value"]})
-    return {"type": "query", "position": position, "visible_tokens": end - first, "head_metrics": heads,
-            "selected_pages_by_kv_head": selected, "selected_kv_group_rows": selected_reads, "exact_kv_group_rows": full_reads,
+    return {**result, "head_metrics": heads, "selected_kv_group_rows": selected_reads, "exact_kv_group_rows": full_reads,
             "selected_kv_payload_bytes": selected_reads * cache.head.size * 2,
             "resident_summary_bytes": len(cache.summaries) * cache.summary_bytes}
 
 
-def replay(lines, top, recent, threshold, payload_limit):
+def replay(lines, top, recent, threshold, payload_limit, lru_budgets=(), locality_only=False):
     header = next(lines, None)
     if header is None:
         raise ValueError("empty trace")
     cache = KV(json.loads(header), payload_limit)
+    if locality_only and not lru_budgets:
+        lru_budgets = parse_budgets(LRU_BUDGETS)
+    locality = PageLocality(cache, lru_budgets) if lru_budgets else None
     count = 0
     selected = full = 0
     least_mass, max_error = 1., 0.
@@ -257,12 +353,22 @@ def replay(lines, top, recent, threshold, payload_limit):
         event = json.loads(line)
         kind = event["op"]
         if kind == "write":
+            previous_start = cache.start
             cache.append(event["position"], event["key"], event["value"])
+            if locality:
+                locality.write(cache, event["position"], previous_start)
         elif kind == "rewind":
+            previous_end = cache.end
             cache.rewind(event["keep"])
+            if locality:
+                locality.rewind(cache, previous_end)
         elif kind == "query":
-            result = evaluate(cache, event, top, recent, threshold)
+            result = evaluate(cache, event, top, recent, threshold, locality_only)
             count += 1
+            if locality:
+                locality.query(cache, result["selected_pages_by_kv_head"])
+            if locality_only:
+                continue
             selected += result["selected_kv_group_rows"]
             full += result["exact_kv_group_rows"]
             least_mass = min(least_mass, *(h["retained_token_mass"] for h in result["head_metrics"]))
@@ -272,8 +378,27 @@ def replay(lines, top, recent, threshold, payload_limit):
             raise ValueError(f"unknown trace operation: {kind}")
     if not count:
         raise ValueError("trace has no queries")
-    yield {"type": "summary", "queries": count, "selected_kv_group_rows": selected, "exact_kv_group_rows": full,
-           "minimum_retained_token_mass": least_mass, "max_abs_value_error": max_error}
+    summary = {"type": "summary", "queries": count}
+    if not locality_only:
+        summary.update(selected_kv_group_rows=selected, exact_kv_group_rows=full,
+                       minimum_retained_token_mass=least_mass, max_abs_value_error=max_error)
+    if locality:
+        summary["lru"] = locality.summary()
+    yield summary
+
+
+LRU_BUDGETS = "64M,128M,256M,512M,1024M"
+
+
+def parse_budgets(text):
+    sizes = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
+    result = []
+    for token in text.upper().split(","):
+        token = token.strip()
+        scale = sizes.get(token[-1:], 1)
+        amount = token[:-1] if scale != 1 else token
+        result.append(integer(int(amount), "LRU budget") * scale)
+    return result
 
 
 def main():
@@ -283,18 +408,21 @@ def main():
     parser.add_argument("--recent-pages", type=int, default=1)
     parser.add_argument("--threshold", type=int, default=0, help="use all pages below this many visible tokens")
     parser.add_argument("--payload-mib", type=int, default=128, help="limit for the KV arrays and packed summaries")
+    parser.add_argument("--lru-budgets", nargs="?", const=LRU_BUDGETS, help="comma-separated byte budgets, with K, M or G suffixes")
+    parser.add_argument("--locality-only", action="store_true", help="summarize LRU demand without the attention oracles")
     args = parser.parse_args()
     try:
         top = None if args.top_pages == "all" else integer(int(args.top_pages), "top-pages")
         recent = integer(args.recent_pages, "recent-pages")
         threshold = integer(args.threshold, "threshold")
         limit = integer(args.payload_mib, "payload-mib", 1) << 20
+        budgets = parse_budgets(args.lru_budgets or LRU_BUDGETS) if args.locality_only or args.lru_budgets is not None else ()
         if args.trace == "-":
-            for result in replay(iter(sys.stdin), top, recent, threshold, limit):
+            for result in replay(iter(sys.stdin), top, recent, threshold, limit, budgets, args.locality_only):
                 print(json.dumps(result, allow_nan=False))
         else:
             with open(args.trace, encoding="utf-8") as file:
-                for result in replay(iter(file), top, recent, threshold, limit):
+                for result in replay(iter(file), top, recent, threshold, limit, budgets, args.locality_only):
                     print(json.dumps(result, allow_nan=False))
     except (OSError, KeyError, TypeError, ValueError, OverflowError, struct.error) as error:
         parser.exit(1, f"context_select: {error}\n")
