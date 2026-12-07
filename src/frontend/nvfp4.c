@@ -4,7 +4,6 @@
 
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 float fp8_e4m3(uint8_t b)
@@ -17,33 +16,57 @@ float fp8_e4m3(uint8_t b)
 
 static const float E2M1[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, -0.0f, -0.5f, -1, -1.5f, -2, -3, -4, -6};
 
-void nvfp4_widen(const uint8_t *codes, const uint8_t *scales, float factor, size_t rows, size_t columns, float *out)
+struct row_output { float *values; size_t first, split; };
+
+// For an interleaved tensor, place even source rows first and odd rows after them in gate | up order.
+static inline float *output_row(struct row_output out, size_t r, size_t columns)
+{
+    const size_t row = out.first + r;
+    return out.values + (out.split ? row / 2 + (row % 2) * out.split : row) * columns;
+}
+
+static void nvfp4_rows(const uint8_t *codes, const uint8_t *scales, float factor, size_t rows, size_t columns,
+                       struct row_output out)
 {
     check(columns % 16 == 0, "nvfp4: %zu columns are not a multiple of 16", columns);
     float table[256];
     for (int i = 0; i < 256; ++i) table[i] = fp8_e4m3((uint8_t)i);
-    for (size_t r = 0; r < rows; ++r)
+    for (size_t r = 0; r < rows; ++r) {
+        float *row = output_row(out, r, columns);
         for (size_t b = 0; b < columns / 16; ++b) {
             const float scale = table[scales[r * (columns / 16) + b]];
             const uint8_t *in = codes + r * (columns / 2) + b * 8;
-            float *o = out + r * columns + b * 16;
+            float *o = row + b * 16;
             for (int i = 0; i < 8; ++i) {
                 o[2 * i] = E2M1[in[i] & 15] * scale * factor;
                 o[2 * i + 1] = E2M1[in[i] >> 4] * scale * factor;
             }
         }
+    }
 }
 
-void mxfp8_widen(const uint8_t *values, const uint8_t *scales, size_t rows, size_t columns, float *out)
+void nvfp4_widen(const uint8_t *codes, const uint8_t *scales, float factor, size_t rows, size_t columns, float *out)
+{
+    nvfp4_rows(codes, scales, factor, rows, columns, (struct row_output){out, 0, 0});
+}
+
+static void mxfp8_rows(const uint8_t *values, const uint8_t *scales, size_t rows, size_t columns, struct row_output out)
 {
     check(columns % 32 == 0, "mxfp8: %zu columns are not a multiple of 32", columns);
     float table[256];
     for (int i = 0; i < 256; ++i) table[i] = fp8_e4m3((uint8_t)i);
-    for (size_t r = 0; r < rows; ++r)
+    for (size_t r = 0; r < rows; ++r) {
+        float *row = output_row(out, r, columns);
         for (size_t b = 0; b < columns / 32; ++b) {
             const float scale = ldexpf(1, (int)scales[r * (columns / 32) + b] - 127);
-            for (size_t i = b * 32; i < b * 32 + 32; ++i) out[r * columns + i] = table[values[r * columns + i]] * scale;
+            for (size_t i = b * 32; i < b * 32 + 32; ++i) row[i] = table[values[r * columns + i]] * scale;
         }
+    }
+}
+
+void mxfp8_widen(const uint8_t *values, const uint8_t *scales, size_t rows, size_t columns, float *out)
+{
+    mxfp8_rows(values, scales, rows, columns, (struct row_output){out, 0, 0});
 }
 
 static unsigned count(const struct json *object, const char *key)
@@ -84,24 +107,25 @@ const struct tensor *model_tensor(const struct model *m, const char *name)
     return NULL;
 }
 
-struct widen_job { const struct tensor *values, *scales; float factor; size_t columns, first; float *out; };
+struct widen_job { const struct tensor *values, *scales; float factor; size_t columns, first, split; float *out; };
 
 static void widen_rows(const void *context, size_t begin, size_t end)
 {
     const struct widen_job *j = context;
     const size_t row = j->first + begin;
+    const struct row_output out = {j->out, begin, j->split};
     if (j->factor) {
-        nvfp4_widen(j->values->data + row * (j->columns / 2), j->scales->data + row * (j->columns / 16), j->factor,
-                    end - begin, j->columns, j->out + begin * j->columns);
+        nvfp4_rows(j->values->data + row * (j->columns / 2), j->scales->data + row * (j->columns / 16), j->factor,
+                   end - begin, j->columns, out);
     } else {
-        mxfp8_widen(j->values->data + row * j->columns, j->scales->data + row * (j->columns / 32), end - begin,
-                    j->columns, j->out + begin * j->columns);
+        mxfp8_rows(j->values->data + row * j->columns, j->scales->data + row * (j->columns / 32), end - begin,
+                   j->columns, out);
     }
 }
 
 // Expert e of "model.llm.layers.L.mlp.experts.NAME" (rows x columns) into out.
 static void widen_expert(const struct model *m, unsigned layer, const char *name, unsigned e, size_t rows,
-                         size_t columns, float *out)
+                         size_t columns, size_t split, float *out)
 {
     char key[160];
     snprintf(key, sizeof(key), "model.llm.layers.%u.mlp.experts.%s", layer, name);
@@ -127,18 +151,12 @@ static void widen_expert(const struct model *m, unsigned layer, const char *name
         check(values->dtype == DTYPE_F8_E4M3 && scales->dtype == DTYPE_U8 && values->shape[2] == columns
               && scales->shape[2] * 32 == columns, "layer %u: %s is not MXFP8 as expected", layer, name);
     }
-    parallel_for(rows, 64, &(struct widen_job){values, scales, factor, columns, e * rows, out}, widen_rows);
+    parallel_for(rows, 64, &(struct widen_job){values, scales, factor, columns, e * rows, split, out}, widen_rows);
 }
 
 void stacked_expert(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down)
 {
     const size_t W = m->width, F = m->expert_hidden;
-    float *interleaved = checked_malloc(2 * F * W * sizeof(float));
-    widen_expert(m, layer, "w13_weight", e, 2 * F, W, interleaved);
-    for (size_t i = 0; i < F; ++i) {  // checkpoint rows gate 0, up 0, gate 1, up 1, ...
-        memcpy(gate_up + i * W, interleaved + 2 * i * W, W * sizeof(float));
-        memcpy(gate_up + (F + i) * W, interleaved + (2 * i + 1) * W, W * sizeof(float));
-    }
-    free(interleaved);
-    widen_expert(m, layer, "w2_weight", e, W, F, down);
+    widen_expert(m, layer, "w13_weight", e, 2 * F, W, F, gate_up);
+    widen_expert(m, layer, "w2_weight", e, W, F, 0, down);
 }

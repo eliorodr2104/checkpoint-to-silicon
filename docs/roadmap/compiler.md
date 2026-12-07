@@ -41,12 +41,12 @@
 
 ## CMP-REFERENCE · Reuse weights during cold teacher forward
 
-**Priority** P1 · **Models** mapped MoE, starting with Inkling · **Area** reference · **Stage** planned · **Tiny** exact tiled arithmetic verified · **Real** main I/O cost observed · **Depends on** [CMP-MEMORY](#cmp-memory)
+**Priority** P1 · **Models** mapped MoE, starting with Inkling · **Area** reference · **Stage** experimental · **Tiny** packed expert widening verified · **Real** main I/O cost observed · **Depends on** [CMP-MEMORY](#cmp-memory)
 
 - **EN** Measure checkpoint reads, expert widening and forward separately. Try reusing a layer's weights across multiple fixed-shape row batches within the cap. Require the same logits and row scores and compare read bytes and wall time.
 - **IT** Misura a parte letture del checkpoint, conversione degli esperti e forward. Prova a riusare i pesi di un layer fra batch della stessa forma entro il limite. Richiedi gli stessi logit e score per riga e confronta byte letti e tempo reale.
 - **ES-VE** Mide por separado la lectura del checkpoint, la conversión de expertos y el forward. Prueba reutilizar los pesos de una capa entre lotes de forma fija dentro del límite. Exige los mismos logits y puntajes por fila y compara bytes leídos y tiempo transcurrido.
-- **Evidence** The real cold teacher completed 320 gate rows in 5,540.13 s and 90 search rows in 2,067.87 s. Each forward used eight fixed-shape rows. The guard attributed 30.5 GiB of reads between its 170 s and 310 s samples. Warm runs can restore both teacher caches. [Reference forward](../../src/reference/reference.c) · [Teacher cache](../../src/eval/eval.c) · [Real run](inkling.md#ink-build)
+- **Evidence** The reference decoder widens interleaved gate/up weights directly into their final FP32 row order for NVFP4 and MXFP8. At width 2,304 and expert hidden width 1,152 this removes 20.25 MiB of temporary storage and 40.5 MiB of logical copy traffic per expert expansion. The fixture checks both layouts across chunk and expert boundaries. Read bandwidth, resident memory and elapsed time on the real teacher still require measurement. Reusing the expanded weights across batches remains open. [Decoder](../../src/frontend/nvfp4.c) · [Layout regression](../../tests/test_expert_widen.c)
 
 <a id="cmp-tune"></a>
 
