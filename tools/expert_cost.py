@@ -4,7 +4,9 @@
 Usage: python3 tools/expert_cost.py STUDY.json
 Add --frontier to combine the cost with weight and search-panel trade-offs.
 
-Paths are relative to the study. See tests/test_expert_cost.py for a complete
+Paths are relative to the study. A plan may name its packed core in "weights";
+by default it is weights.bin beside the schedule. The expert file uses the same
+name with .experts appended. See tests/test_expert_cost.py for a complete
 manifest. Inputs are compile reports with matching search cohort fingerprints,
 schedule.h beside forward.h, train/valid c2si route --trace pairs, and stdout from native bench on the corresponding
 trace rows. Use the same host, NEON, thread count and prompt length throughout,
@@ -251,8 +253,9 @@ def study(path, *, include_frontier=False):
             raise ValueError(f"{p['report']} has no search cohort fingerprint for plan selection")
         schedule = root / p["schedule"]
         layout = MixedSchedule(schedule)
-        expert_file = schedule.with_name("weights.bin.experts")
-        if (schedule.with_name("weights.bin").stat().st_size != layout.weight_bytes - layout.file_bytes or
+        core_file = root / p["weights"] if "weights" in p else schedule.with_name("weights.bin")
+        expert_file = core_file.with_name(core_file.name + ".experts")
+        if (core_file.stat().st_size != layout.weight_bytes - layout.file_bytes or
                 expert_file.stat().st_size != layout.file_bytes):
             raise ValueError("retained payload sizes disagree with the schedule")
         if cohort is not None and (key != cohort or layout.shape != shape or report["bits"] != core_widths):
@@ -268,7 +271,7 @@ def study(path, *, include_frontier=False):
                 raise ValueError("each qualified plan needs a distinct compile report")
             report_paths.add(canonical)
             record["reported_binary_sha256"] = digest(report["sha256"].get("binary"), "compiled binary")
-            if file_identity(schedule.with_name("weights.bin"))["sha256"] != record["payload_sha256"]:
+            if file_identity(core_file)["sha256"] != record["payload_sha256"]:
                 raise ValueError("retained core does not match the report's payload digest")
             expert_hash = report["sha256"].get("experts")
             if expert_hash is not None:

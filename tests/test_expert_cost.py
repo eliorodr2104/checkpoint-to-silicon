@@ -288,6 +288,12 @@ def check_choice(root):
     report_path = root / "q2.json"
     report = json.loads(report_path.read_text())
     experts = root / "q2" / "weights.bin.experts"
+    retained = payload.with_name("weights.0.bin")
+    payload.rename(retained)
+    experts = experts.rename(retained.with_name(retained.name + ".experts"))
+    retained_config = json.loads(manifest.read_text())
+    retained_config["plans"][0]["weights"] = str(retained.relative_to(root))
+    put(manifest, retained_config)
     report["sha256"]["experts"] = hashlib.sha256(experts.read_bytes()).hexdigest()
     put(report_path, report)
     identity = study(manifest, include_frontier=True)["candidates"][0]["expert_payload_identity"]
