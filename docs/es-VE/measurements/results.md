@@ -84,3 +84,7 @@ En el ANE del M4, un producto de matrices con 256 posiciones llegó a 11,8 TFLOP
 ## Comparación breve del runtime con los mismos pesos
 
 El enlace del runtime tomó 13,73 s con los pesos originales de la compilación. Con 4 GiB y cuatro hilos de CPU, el prefill de 16 tokens desde cero alcanzó unos 11 tok/s. En una continuación fija de 16 pasos, el kernel Q4 generado registró 5,19 tok/s frente a 5,18 con el kernel genérico. El encadenamiento de los controladores alcanzó 4,43 tok/s frente a 5,10 con la opción desactivada. Las sumas de verificación coincidieron. [Mediciones y condiciones](../../measurements/evidence.md#retained-inkling-runtime-comparisons)
+
+## ¿Cómo afecta el límite de RAM a Inkling?
+
+Con los mismos 16 tokens de entrada y 16 pasos de continuación, el ejecutable conservado del M4 alcanzó 5,19 tok/s con 4 GiB, 8,96 con 6 GiB y 15,02 con 8 GiB durante la decodificación. La espera por los pesos de los expertos pasó de 2,30 a 0,32 segundos. El desensamblado muestra dónde se solicitan esos datos y dónde espera el hilo de cálculo. [Instrucciones, contadores y reproducción](inkling-runtime.md)

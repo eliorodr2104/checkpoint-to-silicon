@@ -82,3 +82,7 @@ Su ANE dell’M4, un prodotto di matrici a 256 posizioni ha raggiunto 11,8 TFLOP
 ## Confronto breve sul runtime a pesi fissi
 
 Il relink ha richiesto 13,73 s riutilizzando i pesi originali della build. Con 4 GiB e quattro thread CPU il prefill di 16 token da zero ha raggiunto circa 11 tok/s. Sulla continuazione fissa di 16 passi il kernel Q4 generato ha misurato 5,19 tok/s contro i 5,18 del generico. Lo scheduling concatenato dei controller ha misurato 4,43 tok/s contro 5,10 con la concatenazione disattivata. I checksum coincidevano. [Misure e condizioni](../../measurements/evidence.md#retained-inkling-runtime-comparisons)
+
+## Perché il limite di RAM cambia la velocità di Inkling?
+
+Sul binario M4 conservato, con gli stessi 16 token di prompt e 16 passi di continuazione, il decode passa da 5,19 tok/s a 4 GiB a 8,96 a 6 GiB e 15,02 a 8 GiB. Nel frattempo l’attesa degli esperti scende da 2,30 a 0,32 secondi. Il disassemblato identifica le chiamate di lettura e di attesa che collegano questi due risultati. [Istruzioni, contatori e riproduzione](inkling-runtime.md)
