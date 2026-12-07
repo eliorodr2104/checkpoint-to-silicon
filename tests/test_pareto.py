@@ -61,6 +61,23 @@ class ParetoTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(result["cohorts"][0]["frontier"], [files[0], files[2], files[3]])
 
+    def test_panel_reversal_keeps_both_candidates(self):
+        baseline = self.write("baseline", report(110, {"en": 2, "code": 2}))
+        candidate = report(100, {"en": 1, "code": 1})
+        for panel in ("heldout", "second_test"):
+            candidate["panels"][panel]["code"].update(nll=2, delta_perplexity_pct=0)
+        gap = 3 * math.log1p(.01)
+        candidate["panels"]["audit"]["code"].update(nll=round(2 + gap, 6), delta_perplexity_pct=round(100 * math.expm1(gap), 3))
+        contender = self.write("candidate", candidate)
+        _, means = self.run_archive(baseline, contender)
+        self.assertEqual(means["cohorts"][0]["frontier"], [contender])
+        options = ["--panel-consensus", baseline, contender]
+        _, consensus = self.run_archive(*options)
+        self.assertEqual(consensus["cohorts"][0]["frontier"], [baseline, contender])
+        self.write("candidate", report(100, {"en": 1, "code": 1}))
+        _, consensus = self.run_archive(*options)
+        self.assertEqual(consensus["cohorts"][0]["frontier"], [contender])
+
     def test_explicit_domain_limit_and_missing_domain(self):
         kept = self.write("kept", report(110, {"en": 4, "code": 5}))
         loses_code = self.write("loses-code", report(100, {"en": 0, "code": 5.1}))

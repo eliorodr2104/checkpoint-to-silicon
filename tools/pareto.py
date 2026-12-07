@@ -52,7 +52,7 @@ def reference(rows, domain, tokens):
     return number(row["nll_reference"], f"{domain} reference NLL", 0)
 
 
-def load_report(path):
+def load_report(path, panel_consensus=False):
     report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=json_object)
     declared = report["languages"]
     if not isinstance(declared, list) or not declared or len(set(declared)) != len(declared) or set(declared) - set(DOMAINS):
@@ -99,6 +99,12 @@ def load_report(path):
         "weight_bytes": number(report["weights_bytes"], "weights_bytes", 1, integer=True),
         "search_delta_ppl_pct": quality,
     }
+    if panel_consensus:
+        # Within a cohort all candidates share these teachers. NLL gives the same order as perplexity.
+        record["panel_nll"] = {
+            panel: {domain: number(report["panels"][panel][domain]["nll"], f"{panel}/{domain} NLL", 0)
+                    for domain in domains} for panel in PANELS
+        }
     return key, record, report
 
 
@@ -133,6 +139,7 @@ def observed(report, metric, rss):
 
 def dominance_vector(candidate, metrics):
     return (candidate["weight_bytes"], *candidate["search_delta_ppl_pct"].values(),
+            *(nll for panel in candidate.get("panel_nll", {}).values() for nll in panel.values()),
             *(-candidate["measurements"][m] if m in MAXIMIZE else candidate["measurements"][m] for m in metrics))
 
 
@@ -142,14 +149,14 @@ def frontier(candidates, metrics):
             if not any(other != point and all(a <= b for a, b in zip(other, point)) for other in vectors)]
 
 
-def archive(paths, study, limits, max_weights, max_rss, metrics, measurements):
+def archive(paths, study, limits, max_weights, max_rss, metrics, measurements, panel_consensus=False):
     cohorts, excluded = {}, []
     requested = list(metrics)
     if max_rss is not None and "peak-rss-bytes" not in requested:
         requested.append("peak-rss-bytes")
     for path in paths:
         try:
-            key, record, report = load_report(path)
+            key, record, report = load_report(path, panel_consensus)
             quality = record["search_delta_ppl_pct"]
             for domain, limit in limits.items():
                 if domain not in quality:
@@ -184,7 +191,8 @@ def archive(paths, study, limits, max_weights, max_rss, metrics, measurements):
         complete = all("unavailable" not in row for row in records)
         groups.append({"status": "complete" if complete else "incomplete", "candidates": records,
                        "frontier": frontier(records, metrics) if complete else None})
-    return {"study": study, "scope": "C search screening (point estimates)", "extra_axes": metrics,
+    scope = "C search screening (agreement across the three search panels)" if panel_consensus else "C search screening (point estimates)"
+    return {"study": study, "scope": scope, "extra_axes": metrics,
             "constraints": {"max_search_delta_ppl_pct": limits, "max_weight_bytes": max_weights,
                             "max_measured_peak_rss_bytes": max_rss},
             "cohorts": groups, "excluded": excluded}
@@ -218,6 +226,8 @@ def main(argv=None):
     parser.add_argument("--rss", nargs=2, action="append", default=[], metavar=("REPORT", "BYTES"),
                         help="externally observed peak RSS under the study workload, not a configured memory limit")
     parser.add_argument("--metric", choices=METRICS, action="append", default=[])
+    parser.add_argument("--panel-consensus", action="store_true",
+                        help="require no worse NLL on each search panel and domain before declaring dominance")
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args(argv)
     path_ids = {p.resolve() for p in args.reports}
@@ -236,7 +246,7 @@ def main(argv=None):
         except argparse.ArgumentTypeError as error:
             parser.error(str(error))
     result = archive(args.reports, args.study, limits, args.max_weight_bytes, args.max_rss_bytes,
-                     list(dict.fromkeys(args.metric)), measurements)
+                     list(dict.fromkeys(args.metric)), measurements, args.panel_consensus)
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0 if any(group["frontier"] for group in result["cohorts"]) else 1
 
