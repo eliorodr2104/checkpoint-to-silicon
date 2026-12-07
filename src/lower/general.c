@@ -4,7 +4,7 @@
 // that are not in it as the checkpoint stores them (STORE_BF16: sinks, relative bias, dynamic convolutions, routers,
 // message gates), every other tensor widened to F32 (STORE_F32: norms, queries, scales, convolution weights); experts
 // go to the expert file (write_experts). schedule.h gets the dimensions, the state classes' sizes, per block kind a
-// struct of its ops' rows and a table of one row per application, the prefetch plan; forward.h the op constants, one
+// struct of its ops' rows and a table of one row per distinct stored layer of that kind, the prefetch plan; forward.h the op constants, one
 // function per block kind (the ops as calls, buffers by the composition's ids), the run list and block_step.
 #include <limits.h>
 #include <math.h>
@@ -290,6 +290,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (c->blocks[b].ops[i].tech == TECH_ATTENTION)
                 check(kv_heads % c->blocks[b].ops[i].p.attention.kv_heads == 0 && heads % kv_heads == 0, "lower: KV heads that do not divide");
 
+    // Bindings depend on the block and its stored layer. KV, loop control and prefetch positions belong to each visit.
+    unsigned *binding_row = checked_malloc(c->run_count * sizeof(*binding_row));
+    bool *first_visit = checked_malloc(c->run_count * sizeof(*first_visit));
+    unsigned *row_count = calloc(c->block_count, sizeof(*row_count));
+    unsigned *layer_row = checked_malloc(c->layers * sizeof(*layer_row));
+    check(row_count, "out of memory");
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        for (unsigned l = 0; l < c->layers; ++l) layer_row[l] = UINT_MAX;
+        for (unsigned a = 0; a < c->run_count; ++a) {
+            if (c->run[a].block != b) continue;
+            const unsigned l = c->run[a].layer;
+            first_visit[a] = layer_row[l] == UINT_MAX;
+            if (first_visit[a]) layer_row[l] = row_count[b]++;
+            binding_row[a] = layer_row[l];
+        }
+    }
+    free(layer_row);
+
     // The payload: model-level bindings, then each stored layer's (every block it runs in).
     struct payload p = {fopen(weights_path, "wb"), 0};
     check(p.file, "lower: cannot write %s", weights_path);
@@ -298,7 +316,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     for (unsigned i = 0; i < c->epilogue_count; ++i) put_op(&p, q, c, c->epilogue + i, -1, words);
     for (unsigned l = 0; l < c->layers; ++l) {
         for (unsigned a = 0; a < c->run_count; ++a) {
-            if (c->run[a].layer != l) continue;
+            if (c->run[a].layer != l || !first_visit[a]) continue;
             const struct block *k = c->blocks + c->run[a].block;
             for (unsigned i = 0; i < k->count; ++i) put_op(&p, q, c, k->ops + i, (int)l, words);
         }
@@ -359,12 +377,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     fprintf(out, "static const struct weight embedding = {%zu, %u}, head = {%zu, %u};\nstatic const size_t output_norm = SIZE_MAX;\n",
             embed_at->offset, embed_at->bits, head_at->offset, head_at->bits);
 
-    // Per block kind its struct (field o<i>_<label> per op that reads weights) and one row per application.
+    // Per block kind its struct (field o<i>_<label> per op that reads weights) and one row per stored layer of that kind.
     char name[96], field[96];
     for (unsigned b = 0; b < c->block_count; ++b) {
         const struct block *k = c->blocks + b;
-        unsigned rows = 0;
-        for (unsigned a = 0; a < c->run_count; ++a) rows += c->run[a].block == b;
+        const unsigned rows = row_count[b];
         if (!rows) continue;
         c_name(name, sizeof(name), k->name, NULL);
         fprintf(out, "struct block_%s {", name);
@@ -378,7 +395,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         }
         fprintf(out, " };\nstatic const struct block_%s blocks_%s[%u] = {\n", name, name, rows);
         for (unsigned a = 0; a < c->run_count; ++a) {
-            if (c->run[a].block != b) continue;
+            if (c->run[a].block != b || !first_visit[a]) continue;
             const int l = c->run[a].layer;
             fputs("    {", out);
             const char *comma = "";
@@ -555,8 +572,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     }
     fprintf(f, "\n#define MODEL_RUN %u\nstatic const struct run_entry model_run[MODEL_RUN] = {\n", c->run_count);
     for (unsigned a = 0; a < c->run_count; ++a) {
-        unsigned row = 0, next = a + 1;
-        for (unsigned j = 0; j < a; ++j) row += c->run[j].block == c->run[a].block;
+        unsigned next = a + 1;
         const struct op *moe = NULL;
         for (; next < c->run_count && !moe; ++next)
             for (unsigned i = 0; i < c->blocks[c->run[next].block].count; ++i)
@@ -565,14 +581,12 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         unsigned next_layer = 0;
         if (moe) {
             const unsigned n = next - 1, b = c->run[n].block;
-            unsigned next_row = 0;
-            for (unsigned j = 0; j < n; ++j) next_row += c->run[j].block == b;
             c_name(name, sizeof(name), c->blocks[b].name, NULL);
             snprintf(field, sizeof(field), "o%u_%s", (unsigned)(moe - c->blocks[b].ops), moe->label), c_name(field, sizeof(field), field, NULL);
-            snprintf(after, sizeof(after), "&blocks_%s[%u].%s", name, next_row, field);
+            snprintf(after, sizeof(after), "&blocks_%s[%u].%s", name, binding_row[n], field);
             next_layer = c->run[n].layer;
         }
-        fprintf(f, "    {%u, %u, %u, %u, %u, %u, %zu, %s, %u},\n", c->run[a].block, row, c->run[a].layer, c->run[a].control, state[a],
+        fprintf(f, "    {%u, %u, %u, %u, %u, %u, %zu, %s, %u},\n", c->run[a].block, binding_row[a], c->run[a].layer, c->run[a].control, state[a],
                 plan_at[a], conv_at[a], after, next_layer);
     }
     fputs("};\n\n#if MODEL_DSPARK\nstatic void dspark_anchor(unsigned id, row_t *x)\n{\n    embed(id, *x);\n", f);
@@ -620,6 +634,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                "    block_run(model, ids, T, position, logits, all, NULL);\n}\n",
             final_norm->p.norm.eps, c->logit_cap, c->logit_cap);
     check(fclose(f) == 0, "lower: cannot write %s", forward);
+    free(binding_row), free(first_visit), free(row_count);
     free(forward), free(state), free(conv_at), free(plan_at), free(place);
     place = NULL, places = 0;
     return p.position;
