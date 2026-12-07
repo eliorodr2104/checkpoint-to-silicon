@@ -81,7 +81,8 @@ build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildca
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config
+test-planning: build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config
+	build/test_row_plan
 	build/test_domain_alloc
 	build/test_lower_plan
 	build/test_expert_widen

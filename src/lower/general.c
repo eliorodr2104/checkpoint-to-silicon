@@ -18,6 +18,7 @@
 #include "lower.h"
 #include "norm_emit.h"
 #include "quant_emit.h"
+#include "row_plan.h"
 
 enum { CONV_RESTART = 17, LEGACY_CONV_RING = 16 };  // keep a prompt boundary through a 16-step decode
 enum { RING_MARGIN = 32 };  // runtime/tech/attention.c: a window ring's rows past the window
@@ -178,6 +179,92 @@ static bool message_triplet(const struct block *block, unsigned first)
     return true;
 }
 
+// Describe only the call shapes whose outputs have block-local ownership. Pool phases and hybrid
+// kernels complete before these calls return; ring, carry and expert I/O state keep separate storage.
+static bool row_operands(const struct op *o, struct row_step *step)
+{
+    unsigned inputs = 1, outputs = 1;
+    switch (o->tech) {
+    case TECH_READ:
+        outputs = o->p.read.queries;
+        if (!outputs || outputs > 3) return false;
+        break;
+    case TECH_ATTENTION:
+        inputs = o->p.attention.inputs;
+        if (inputs != 1 && inputs != 3) return false;
+        break;
+    case TECH_WRITE:
+        inputs = 2;
+        if (!o->out[0] && o->p.write.partial) return false;
+        break;
+    case TECH_CONV:
+    case TECH_NORM:
+    case TECH_MESSAGE:
+    case TECH_MOE:
+        break;
+    default: return false;
+    }
+    unsigned reads = 0, writes = 0;
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned in = o->in[j], out = o->out[j];
+        if (in >= BUFFERS || out >= BUFFERS) return false;
+        if (j >= inputs && in) return false;
+        if (j >= outputs && out) return false;
+        if (j < outputs && !out && o->tech != TECH_WRITE) return false;
+        if (j < inputs && in) reads |= 1u << in;
+        if (j < outputs && out) {
+            const unsigned id = 1u << out;
+            if (writes & id) return false;
+            writes |= id;
+        }
+    }
+    if (reads & writes) {
+        if (o->tech == TECH_NORM) step->inplace |= reads & writes;
+        else if (o->tech != TECH_CONV) return false;
+    }
+    step->reads |= reads, step->writes |= writes;
+    return true;
+}
+
+static unsigned block_row_slots(const struct composition *c, unsigned kind, const struct block *block,
+                                struct row_step *steps, unsigned *baseline)
+{
+    unsigned held = 0;
+    for (unsigned i = 0; i < block->count;) {
+        const struct op *o = block->ops + i;
+        const unsigned count = message_triplet(block, i) ? 3 : 1;
+        // A missing query binding copies only the first output. Its sibling ids cannot be planned as definitions.
+        if (o->tech == TECH_READ && o->p.read.queries > 1)
+            for (unsigned a = 0; a < c->run_count; ++a)
+                if (c->run[a].block == kind && !bound(c, o, c->run[a].layer, SLOT_READ_QUERIES)) return 0;
+        for (unsigned j = 0; j < count; ++j)
+            if (!row_operands(o + j, steps + i)) return 0;
+        held |= steps[i].writes;
+        const bool conv_swap = o->tech == TECH_CONV && o->in[0] == o->out[0];
+        const unsigned peak = (unsigned)__builtin_popcount(held) + conv_swap;
+        if (peak > *baseline) *baseline = peak;
+        i += count;
+    }
+    const unsigned slots = plan_row_slots(steps, block->count);
+    return slots < *baseline ? slots : 0;
+}
+
+static void emit_block_rows(FILE *f, const struct op *ops, unsigned count, const struct row_step *step)
+{
+    const struct op *first = ops;
+    if (first->tech == TECH_CONV && first->in[0] == first->out[0]) return;  // swap after convolution
+    if (step) {
+        for (unsigned b = 1; b < BUFFERS; ++b)
+            if (step->slot[b]) fprintf(f, "    b[%u] = scratch[%u];\n", b, step->slot[b] - 1);
+        return;
+    }
+    if (first->tech == TECH_WRITE) return;
+    for (unsigned i = 0; i < count; ++i)
+        for (unsigned j = 0; j < 3; ++j)
+            if (ops[i].out[j] && (!j || ops[i].tech == TECH_READ))
+                fprintf(f, "    if (!b[%u]) b[%u] = take();\n", ops[i].out[j], ops[i].out[j]);
+}
+
 // Conv ring channels an op keeps per application: an attention's k and v (narrow), a conv's channels.
 static unsigned ring_channels(const struct op *o)
 {
@@ -276,8 +363,96 @@ static void emit_dspark(FILE *out, const struct model *m)
     dspark_checkpoint_close(&d);
 }
 
+static void emit_block(FILE *f, const struct composition *c, const struct block *k, const char *norm,
+                       const struct row_step *steps, unsigned slots, unsigned baseline)
+{
+    char name[96], field[96];
+    c_name(name, sizeof(name), k->name, NULL);
+    fprintf(f, "\nstatic void %sblock_%s(struct carry *s, const struct run_entry *r, struct compiled_model *model, unsigned T,\n"
+               "                     unsigned position)\n{\n    const struct block_%s *w = blocks_%s + r->row;\n"
+               "    row_t *b[%d] = {s->h};\n    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n",
+            slots ? "planned_" : "", name, name, name, BUFFERS);
+    if (slots)
+        fprintf(f, "    // Compiler-assigned row slots for this visit (%u before reuse, excluding kernel-private scratch).\n"
+                   "    row_t *scratch[%u];\n"
+                   "    for (unsigned j = 0; j < %u; ++j) scratch[j] = take();\n", baseline, slots, slots);
+    unsigned plan_in = 0;
+    size_t ring = 0;
+    for (unsigned i = 0; i < k->count; ++i) {
+        const struct op *o = k->ops + i;
+        const struct row_step *step = slots ? steps + i : NULL;
+        const bool triplet = o->tech == TECH_MESSAGE && message_triplet(k, i);
+        snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
+        char constant[96];
+        snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);
+        emit_block_rows(f, o, triplet ? 3 : 1, step);
+        switch (o->tech) {
+        case TECH_READ:
+            fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
+                    field, o->p.read.queries, o->out[0], o->out[1], o->out[2], o->label);
+            break;
+        case TECH_NORM:
+            fprintf(f, "    %s(b[%u], w->%s, %.9ef, T, b[%u]);\n", norm, o->in[0], field, o->p.norm.eps, o->out[0]);
+            break;
+        case TECH_MESSAGE:
+            if (triplet) {
+                char fields[3][96];
+                for (unsigned j = 0; j < 3; ++j) {
+                    snprintf(field, sizeof(field), "o%u_%s", i + j, o[j].label);
+                    c_name(fields[j], sizeof(fields[j]), field, NULL);
+                }
+                fprintf(f, "    message_gate_triplet(s, (const struct message_w *const[]){&w->%s, &w->%s, &w->%s}, %u, %.9ef,\n"
+                           "                         (row_t *const[]){b[%u], b[%u], b[%u]}, T, (row_t *const[]){b[%u], b[%u], b[%u]});\n",
+                        fields[0], fields[1], fields[2], o->p.message.rank, o->p.message.eps,
+                        o[0].in[0], o[1].in[0], o[2].in[0], o[0].out[0], o[1].out[0], o[2].out[0]);
+                i += 2;  // message ops have no plan entries or rings
+            } else
+                fprintf(f, "    message_gate(s, &w->%s, %u, %.9ef, b[%u], T, b[%u]);\n", field, o->p.message.rank, o->p.message.eps,
+                        o->in[0], o->out[0]);
+            break;
+        case TECH_CONV:  // in place: into a new buffer that takes the id
+            if (o->in[0] == o->out[0]) {
+                if (step) {
+                    const unsigned out = step->slot[o->out[0]] - 1;
+                    fprintf(f, "    conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, scratch[%u]);\n"
+                               "    b[%u] = scratch[%u];\n", o->in[0], ring, field, o->p.conv.taps, out, o->out[0], out);
+                } else fprintf(f, "    {\n        row_t *y = take();\n        conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, y);\n"
+                           "        give(b[%u]), b[%u] = y;\n    }\n", o->in[0], ring, field, o->p.conv.taps, o->in[0], o->in[0]);
+            } else fprintf(f, "    conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, b[%u]);\n", o->in[0], ring, field,
+                         o->p.conv.taps, o->out[0]);
+            break;
+        case TECH_ATTENTION: {
+            const bool three = o->p.attention.inputs == 3;
+            const size_t C = (size_t)o->p.attention.kv_heads * o->p.attention.head_dim;
+            if (o->p.attention.taps)
+                fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, conv + %zu * CONV_RING, conv + %zu * CONV_RING, ",
+                        constant, field, ring, ring + C);
+            else fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, NULL, NULL, ", constant, field);
+            fprintf(f, "b[%u], b[%u], b[%u], T, position, b[%u], r->plan + %u);\n", o->in[0], o->in[three], o->in[2 * three],
+                    o->out[0], plan_in);
+            break;
+        }
+        case TECH_WRITE:
+            fprintf(f, "    residual_write(s, b, %u, %u, %u, %s, r->layer %% %u == 0, T);\n", o->in[0], o->in[1], o->out[0],
+                    o->p.write.partial ? "true" : "false", c->residual.block);
+            break;
+        case TECH_MOE:
+            fprintf(f, "    moe_block(&%s, &w->%s, r->next, r->next_layer, r->layer, b[%u], T, b[%u], moe_hidden, moe_up, r->plan + %u);\n",
+                    constant, field, o->in[0], o->out[0], plan_in);
+            break;
+        default: break;
+        }
+        ring += ring_channels(o), plan_in += plan_entries(o);
+    }
+    fputs("    s->h = b[0];\n", f);
+    if (slots)
+        fprintf(f, "    for (unsigned j = 0; j < %u; ++j) give(scratch[j]);\n", slots);
+    else fprintf(f, "    for (int i = 1; i < %d; ++i) give(b[i]);\n", BUFFERS);
+    fputs("}\n", f);
+}
+
 size_t lower_general(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
-                     const struct readout_order *words)
+                     const struct readout_order *words, bool reuse)
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
@@ -497,6 +672,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     const char *emit_rms = getenv("MODELC_EMIT_RMS");
     const bool emitted_rms = emit_rms && !strcmp(emit_rms, "1") && c->width % 16 == 0;
     const char *norm = emitted_rms ? "emitted_norm_rows" : "norm_rows";
+    if (reuse) fputs("#define MODEL_REUSE_WORKSPACE 1\n", f);
     fputs("// forward.h, written by modelc lower from the model's composition (src/lower/general.c): the general driver. Op\n"
           "// constants, one function per block kind (its ops as calls into runtime/tech, buffers by the composition's ids),\n"
           "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n", f);
@@ -524,90 +700,33 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         }
     fputs("struct run_entry { unsigned block, row, layer, control, state, plan; size_t conv; const struct moe_w *next; unsigned next_layer; };\n"
           "static float conv_state[MODEL_CONV_FLOATS], moe_hidden[BLOCK][MODEL_HIDDEN], moe_up[BLOCK][MODEL_HIDDEN];\n", f);
+    bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
     for (unsigned b = 0; b < c->block_count; ++b) {
-        const struct block *k = c->blocks + b;
-        c_name(name, sizeof(name), k->name, NULL);
-        fprintf(f, "\nstatic void block_%s(struct carry *s, const struct run_entry *r, struct compiled_model *model, unsigned T,\n"
-                   "                     unsigned position)\n{\n    const struct block_%s *w = blocks_%s + r->row;\n"
-                   "    row_t *b[%d] = {s->h};\n    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n",
-                name, name, name, BUFFERS);
-        unsigned plan_in = 0;
-        size_t ring = 0;
-        unsigned norm_input = 0;
-        for (unsigned i = 0; i < k->count; ++i) {
-            const struct op *o = k->ops + i;
-            struct op rewritten;
-            if (norm_input) {
-                rewritten = *o;
-                rewritten.in[0] = norm_input;
-                norm_input = 0;
-                o = &rewritten;
-            } else if (coalesce_norm && lower_read_into_norm(k, i)) {
-                rewritten = *o;
-                rewritten.out[0] = norm_input = k->ops[i + 1].out[0];
-                o = &rewritten;
-            }
-            snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
-            char constant[96];
-            snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);
-            for (int j = 0; j < 3 && o->tech != TECH_WRITE; ++j)
-                if (o->out[j] && (j == 0 || o->tech == TECH_READ) && !(o->tech == TECH_CONV && o->in[0] == o->out[0])) fprintf(f, "    if (!b[%u]) b[%u] = take();\n", o->out[j], o->out[j]);
-            switch (o->tech) {
-            case TECH_READ:
-                fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
-                        field, o->p.read.queries, o->out[0], o->out[1], o->out[2], o->label);
-                break;
-            case TECH_NORM:
-                fprintf(f, "    %s(b[%u], w->%s, %.9ef, T, b[%u]);\n", norm, o->in[0], field, o->p.norm.eps, o->out[0]);
-                break;
-            case TECH_MESSAGE:
-                if (message_triplet(k, i)) {
-                    char fields[3][96];
-                    for (unsigned j = 0; j < 3; ++j) {
-                        snprintf(field, sizeof(field), "o%u_%s", i + j, o[j].label);
-                        c_name(fields[j], sizeof(fields[j]), field, NULL);
-                        if (j && o[j].out[0]) fprintf(f, "    if (!b[%u]) b[%u] = take();\n", o[j].out[0], o[j].out[0]);
-                    }
-                    fprintf(f, "    message_gate_triplet(s, (const struct message_w *const[]){&w->%s, &w->%s, &w->%s}, %u, %.9ef,\n"
-                               "                         (row_t *const[]){b[%u], b[%u], b[%u]}, T, (row_t *const[]){b[%u], b[%u], b[%u]});\n",
-                            fields[0], fields[1], fields[2], o->p.message.rank, o->p.message.eps,
-                            o[0].in[0], o[1].in[0], o[2].in[0], o[0].out[0], o[1].out[0], o[2].out[0]);
-                    i += 2;  // message ops have no plan entries or rings
-                } else
-                    fprintf(f, "    message_gate(s, &w->%s, %u, %.9ef, b[%u], T, b[%u]);\n", field, o->p.message.rank, o->p.message.eps,
-                            o->in[0], o->out[0]);
-                break;
-            case TECH_CONV:  // in place: into a new buffer that takes the id
-                if (o->in[0] == o->out[0])
-                    fprintf(f, "    {\n        row_t *y = take();\n        conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, y);\n"
-                               "        give(b[%u]), b[%u] = y;\n    }\n", o->in[0], ring, field, o->p.conv.taps, o->in[0], o->in[0]);
-                else fprintf(f, "    conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, b[%u]);\n", o->in[0], ring, field,
-                             o->p.conv.taps, o->out[0]);
-                break;
-            case TECH_ATTENTION: {
-                const bool three = o->p.attention.inputs == 3;
-                const size_t C = (size_t)o->p.attention.kv_heads * o->p.attention.head_dim;
-                if (o->p.attention.taps)
-                    fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, conv + %zu * CONV_RING, conv + %zu * CONV_RING, ",
-                            constant, field, ring, ring + C);
-                else fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, NULL, NULL, ", constant, field);
-                fprintf(f, "b[%u], b[%u], b[%u], T, position, b[%u], r->plan + %u);\n", o->in[0], o->in[three], o->in[2 * three],
-                        o->out[0], plan_in);
-                break;
-            }
-            case TECH_WRITE:
-                fprintf(f, "    residual_write(s, b, %u, %u, %u, %s, r->layer %% %u == 0, T);\n", o->in[0], o->in[1], o->out[0],
-                        o->p.write.partial ? "true" : "false", c->residual.block);
-                break;
-            case TECH_MOE:
-                fprintf(f, "    moe_block(&%s, &w->%s, r->next, r->next_layer, r->layer, b[%u], T, b[%u], moe_hidden, moe_up, r->plan + %u);\n",
-                        constant, field, o->in[0], o->out[0], plan_in);
-                break;
-            default: break;
-            }
-            ring += ring_channels(o), plan_in += plan_entries(o);
+        const struct block *original = c->blocks + b;
+        struct block emitted = *original;
+        if (coalesce_norm && original->count) {
+            emitted.ops = checked_malloc(original->count * sizeof(*emitted.ops));
+            memcpy(emitted.ops, original->ops, original->count * sizeof(*emitted.ops));
+            for (unsigned i = 0; i < original->count; ++i)
+                if (lower_read_into_norm(original, i)) {
+                    emitted.ops[i].out[0] = emitted.ops[i + 1].in[0] = emitted.ops[i + 1].out[0];
+                    ++i;
+                }
         }
-        fprintf(f, "    s->h = b[0];\n    for (int i = 1; i < %d; ++i) give(b[i]);\n}\n", BUFFERS);
+        const struct block *k = &emitted;
+        struct row_step *steps = reuse && k->count ? calloc(k->count, sizeof(*steps)) : NULL;
+        check(steps || !reuse || !k->count, "lower: out of memory planning row buffers");
+        unsigned baseline = 0;
+        const unsigned slots = steps ? block_row_slots(c, b, k, steps, &baseline) : 0;
+        emit_block(f, c, k, norm, NULL, 0, 0);
+        planned_blocks[b] = slots != 0;
+        if (slots) {
+            fputs("#if MODEL_REUSE_WORKSPACE\n", f);
+            emit_block(f, c, k, norm, steps, slots, baseline);
+            fputs("#endif\n", f);
+        }
+        if (emitted.ops != original->ops) free(emitted.ops);
+        free(steps);
     }
     fprintf(f, "\n#define MODEL_RUN %u\nstatic const struct run_entry model_run[MODEL_RUN] = {\n", c->run_count);
     for (unsigned a = 0; a < c->run_count; ++a) {
@@ -652,8 +771,17 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         c_name(name, sizeof(name), c->blocks[b].name, NULL);
         unsigned used = 0;
         for (unsigned a = 0; a < c->run_count; ++a) used += c->run[a].block == b;
-        if (used) fprintf(f, "        case %u: block_%s(&s, r, model, T, position); break;\n", b, name);
+        if (!used) continue;
+        if (planned_blocks[b]) {
+            fprintf(f, "        case %u:\n#if MODEL_REUSE_WORKSPACE\n"
+                       "#ifdef MODEL_EXPERTS\n"
+                       "            if (!(tier.skip > 0))\n"
+                       "#endif\n"
+                       "            { planned_block_%s(&s, r, model, T, position); break; }\n"
+                       "#endif\n            block_%s(&s, r, model, T, position); break;\n", b, name, name);
+        } else fprintf(f, "        case %u: block_%s(&s, r, model, T, position); break;\n", b, name);
     }
+    free(planned_blocks);
     fputs("        }\n    }\n    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"
           "        const unsigned first = capture ? 0 : read_first;\n        row_t *x = take();\n", f);
     if (c->epilogue_count == 3) {

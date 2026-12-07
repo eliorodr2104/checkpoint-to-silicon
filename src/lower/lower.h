@@ -31,7 +31,7 @@ bool lower_general_kind(const struct composition *composition);
 double general_fixed_bytes(const struct model *model);
 struct readout_order { unsigned *ids; unsigned count, vocab, padded; };
 size_t lower_general(const struct quantized_model *quantized, const char *schedule, const char *weights,
-                     const struct readout_order *words);
+                     const struct readout_order *words, bool reuse);
 
 // Shared by lower.c and general.c.
 struct payload { FILE *file; size_t position; };

@@ -651,8 +651,7 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     }
     words.padded = (words.count + tile - 1) / tile * tile;
     if (lower_general_kind(c)) {
-        if (reuse) fputs("lower: the general driver keeps its own workspace layout\n", stderr);
-        const size_t bytes = lower_general(q, schedule_path, weights_path, &words);
+        const size_t bytes = lower_general(q, schedule_path, weights_path, &words, reuse);
         free(words.ids);
         return bytes;
     }
