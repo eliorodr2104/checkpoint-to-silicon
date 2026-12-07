@@ -55,6 +55,7 @@ struct recipe {
     const char *companions[4];              // suffixes of tensors stored with a bound one (block scales)
     struct recipe_matrix matrices[8];
     enum residual residual;
+    enum checkpoint_layout checkpoint_layout;
 };
 
 // The rope_scaling type of the banded scaling (composition.h's ROPE_SCALED_BANDS), as transformers names it.

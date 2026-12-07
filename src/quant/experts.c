@@ -967,7 +967,7 @@ void applied_router_targets(const struct reference *r, struct rows c, float *tar
         struct inkling_layer y;
         inkling_layer_open(k, l, &y);
         struct router_target target = {&y.router, targets + (size_t)a * stride};
-        inkling_apply(k, &state, l, &y, &(struct inkling_taps){router_target_tap, NULL, &target});
+        inkling_apply(k, &state, m->composition->run + a, &y, &(struct inkling_taps){router_target_tap, NULL, &target});
         inkling_layer_close(&y);
         model_drop_pages(m);
     }
@@ -995,7 +995,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         struct applied_tap tap = {xs[l] + seen[l]++ * T * W, 0};
         struct inkling_layer y;
         inkling_layer_open(k, l, &y);
-        inkling_apply(k, &state, l, &y, &(struct inkling_taps){applied_tap, NULL, &tap});
+        inkling_apply(k, &state, comp->run + a, &y, &(struct inkling_taps){applied_tap, NULL, &tap});
         model_drop_pages(m);
         double square = 0;
         for (size_t i = 0; i < T * W; ++i) square += (double)state.carry.h[i] * state.carry.h[i];

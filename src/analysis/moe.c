@@ -138,7 +138,7 @@ static void domain_routes(const struct reference *r, struct rows c, const uint8_
             struct inkling_layer y;
             inkling_layer_open(k, l, &y);
             d.counts = counts + (size_t)l * m->experts;  // route decisions are distinct; expert widths are shared
-            inkling_apply(k, &state, l, &y, &taps);
+            inkling_apply(k, &state, m->composition->run + a, &y, &taps);
             inkling_layer_close(&y);
             model_drop_pages(m);
         }

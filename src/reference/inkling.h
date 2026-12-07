@@ -61,8 +61,7 @@ struct inkling {
 
 void inkling_open(struct inkling *inkling, const struct model *model);
 void inkling_close(struct inkling *inkling);
-// Decoder layer applications per token: layers + (passes - 1) x looped layers (48 for Inkling 2 Mini), and the stored
-// layer of application a.
+// The composition's application count (48 for Inkling 2 Mini) and the stored layer of application a.
 unsigned inkling_applications(const struct inkling *inkling);
 unsigned inkling_layer_of(const struct inkling *inkling, unsigned application);
 // Layer l's weights widened into y (from the codes where quantized); inkling_layer_close frees them.
@@ -82,11 +81,12 @@ struct inkling_taps {
 
 // The forward pass, layer-major over rows sequences of length L each (T = rows x L tokens, each row its own sequence
 // from position 0): the state between layer applications. inkling_begin embeds; inkling_apply runs the next application
-// (l: its stored layer, inkling_layer_of; y: its weights, opened by the caller; taps may be NULL); inkling_finish returns
+// (a: its composition run entry; y: its stored layer's weights, opened by the caller; taps may be NULL); inkling_finish returns
 // the final normed hidden states (T x W, malloc'd) and frees the state.
 struct inkling_state { struct carry carry; };
 void inkling_begin(const struct inkling *inkling, struct inkling_state *state, const uint32_t *ids, size_t rows, size_t L);
-void inkling_apply(const struct inkling *inkling, struct inkling_state *state, unsigned l, const struct inkling_layer *y,
+void inkling_apply(const struct inkling *inkling, struct inkling_state *state, const struct application *a,
+                   const struct inkling_layer *y,
                    const struct inkling_taps *taps);
 float *inkling_finish(const struct inkling *inkling, struct inkling_state *state);
 void inkling_state_copy(const struct inkling *inkling, struct inkling_state *to, const struct inkling_state *from);

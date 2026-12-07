@@ -1,4 +1,4 @@
-// Inkling 2 reference in FP32: transformers 5.26 modeling_inkling2_loop.py, module by module (names in comments).
+// FP32 reference for the fixed-loop text checkpoint with stacked experts (transformers 5.26 Inkling 2).
 // One forward over whole rows, no cache: each loop pass's attention sees that pass's own keys and values, as the
 // vendor's per-pass cache layers give. Several rows run as one batch: token-wise steps over all of them, attention and
 // the short convolutions row by row (each row its own sequence from position 0).
@@ -109,10 +109,11 @@ static void read_config(struct inkling *k, struct model const *m, bool *full)
     // layer_types as transformers reads it (default: every 6th layer full); local_layer_ids, when given, must agree.
     const struct json *types = json_get(c, "layer_types"), *local = json_get(c, "local_layer_ids");
     check(!types || (types->type == JSON_ARRAY && types->count == m->layers), "%s: bad layer_types", path);
+    check(!local || local->type == JSON_ARRAY, "%s: bad local_layer_ids", path);
     for (unsigned l = 0; l < m->layers; ++l) {
-        full[l] = types ? !strcmp(types->items[l].type == JSON_STRING ? types->items[l].string : "", "hybrid")
-                        : (l + 1) % 6 == 0;
-        check(!types || full[l] || !strcmp(types->items[l].string, "hybrid_sliding"), "%s: layer type %u", path, l);
+        const char *type = types && types->items[l].type == JSON_STRING ? types->items[l].string : "";
+        full[l] = types ? !strcmp(type, "hybrid") : (l + 1) % 6 == 0;
+        check(!types || full[l] || !strcmp(type, "hybrid_sliding"), "%s: layer type %u", path, l);
         bool is_local = false;
         for (size_t i = 0; local && i < local->count; ++i) is_local |= local->items[i].number == l;
         check(!local || is_local != full[l], "%s: local_layer_ids disagrees with layer_types at %u", path, l);
@@ -241,7 +242,12 @@ void inkling_expert_weights(const struct inkling *k, unsigned l, unsigned e, flo
 
 void inkling_open(struct inkling *k, const struct model *m)
 {
-    check(!strcmp(m->model_type, "inkling2_loop"), "inkling: %s is not inkling2_loop", m->directory);
+    const struct composition *c = m->composition;
+    check(c && c->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1 && m->roles_absent,
+          "reference: expected fixed-loop text checkpoint weight layout");
+    check(c->residual.kind == RESIDUAL_BLOCK_ATTENTION && c->layers == m->layers && c->width == m->width
+          && c->vocab == m->vocab && m->experts && m->experts_per_token && m->expert_hidden,
+          "reference: incompatible fixed-loop text composition");
     memset(k, 0, sizeof(*k));
     k->model = m;
     k->layers = checked_malloc(m->layers * sizeof(*k->layers));
@@ -286,15 +292,13 @@ void inkling_close(struct inkling *k)
 
 unsigned inkling_applications(const struct inkling *k)
 {
-    return k->model->layers + (k->passes - 1) * (k->loop_end - k->loop_start);
+    return k->model->composition->run_count;
 }
 
 unsigned inkling_layer_of(const struct inkling *k, unsigned a)
 {
-    const unsigned loops = k->loop_end - k->loop_start;
-    if (a < k->loop_start) return a;
-    a -= k->loop_start;
-    return a < k->passes * loops ? k->loop_start + a % loops : k->loop_end + (a - k->passes * loops);
+    check(a < inkling_applications(k), "inkling: invalid application %u", a);
+    return k->model->composition->run[a].layer;
 }
 
 static float *buffer(size_t floats) { return checked_malloc(floats * sizeof(float)); }
@@ -394,42 +398,38 @@ static struct matrix expert(const void *context, unsigned e, int which, float *i
     return (struct matrix){into, 2 * F, W};
 }
 
-// One application (interpret.c): the pre-loop layers, the looped layers once per pass, the post-loop layers, as the
-// caller orders them (inkling_layer_of).
 static void copy_feature(uint16_t *feature, size_t stride, const float *hidden, size_t rows, size_t width)
 {
     for (size_t t = 0; t < rows; ++t)
         for (size_t j = 0; j < width; ++j) feature[t * stride + j] = bfloat16_bits(hidden[t * width + j]);
 }
 
-static void apply_visit(const struct inkling *k, struct inkling_state *s, unsigned l, const struct inkling_layer *y,
+static void apply_visit(const struct inkling *k, struct inkling_state *s, const struct application *a, const struct inkling_layer *y,
                   const struct inkling_taps *taps, uint16_t *feature, size_t stride)
 {
     const struct composition *c = k->model->composition;
-    const unsigned pass = l >= k->loop_start && l < k->loop_end ? s->carry.pass + 1 : 0;
-    unsigned a = 0;
-    while (a < c->run_count && (c->run[a].layer != l || c->run[a].pass != pass)) ++a;
-    check(a < c->run_count, "inkling: no application of layer %u in pass %u", l, pass);
+    const unsigned l = a->layer;
+    check(!a->pass || a->pass == s->carry.pass + 1, "inkling: layer %u out of order in pass %u", l, a->pass);
     if (feature) {
-        const float *input = c->run[a].control & CONTROL_RESTART ? s->carry.pre_h : s->carry.h;
+        const float *input = a->control & CONTROL_RESTART ? s->carry.pre_h : s->carry.h;
         copy_feature(feature, stride, input, s->carry.T, c->width);
     }
     struct matrix *slot = calloc(c->blocks[0].bindings, sizeof(*slot));
     check(slot, "out of memory");
-    inkling_slots(k, c->blocks + c->run[a].block, l, y, slot);
+    inkling_slots(k, c->blocks + a->block, l, y, slot);
     const struct expert_source source = {k, l};
     const struct interpret_taps t = {taps ? taps->tap : NULL, taps ? taps->route : NULL, taps ? taps->context : NULL, false};
     const unsigned *widths = k->packed && k->packed[inkling_matrix(l, INKLING_EXPERTS)] && k->expert_bits
                              ? k->expert_bits + (size_t)l * k->model->experts : NULL;
-    interpret_application(c, c->run + a, &(struct layer_weights){slot, expert, &source, widths}, &s->carry, &t, k->vendor);
+    interpret_application(c, a, &(struct layer_weights){slot, expert, &source, widths}, &s->carry, &t, k->vendor);
     free(slot);
     release_codes(k, inkling_matrix(l, INKLING_Q), INKLING_MATRICES);
 }
 
-void inkling_apply(const struct inkling *k, struct inkling_state *s, unsigned l, const struct inkling_layer *y,
+void inkling_apply(const struct inkling *k, struct inkling_state *s, const struct application *a, const struct inkling_layer *y,
                    const struct inkling_taps *taps)
 {
-    apply_visit(k, s, l, y, taps, NULL, 0);
+    apply_visit(k, s, a, y, taps, NULL, 0);
 }
 
 float *inkling_finish(const struct inkling *k, struct inkling_state *s)
@@ -459,16 +459,17 @@ void inkling_state_free(const struct inkling *k, struct inkling_state *s)
 static float *forward(const struct inkling *k, const uint32_t *ids, size_t T, float *states,
                       const unsigned *visits, size_t taps, uint16_t *features)
 {
-    const size_t W = k->model->width, applications = inkling_applications(k);
+    const struct composition *c = k->model->composition;
+    const size_t W = k->model->width, applications = c->run_count;
     size_t tap = 0;
     struct inkling_state s;
     inkling_begin(k, &s, ids, 1, T);
     for (unsigned a = 0; a < applications; ++a) {
-        const unsigned l = inkling_layer_of(k, a);
+        const struct application *visit = c->run + a;
         struct inkling_layer y;
-        inkling_layer_open(k, l, &y);
+        inkling_layer_open(k, visit->layer, &y);
         uint16_t *feature = tap < taps && a == visits[tap] ? features + tap++ * W : NULL;
-        apply_visit(k, &s, l, &y, NULL, feature, taps * W);
+        apply_visit(k, &s, visit, &y, NULL, feature, taps * W);
         inkling_layer_close(&y);
         model_drop_pages(k->model);  // the checkpoint pages this application read stop counting against the process
         if (states) memcpy(states + a * T * W, s.carry.h, T * W * sizeof(float));
@@ -496,13 +497,14 @@ float *inkling_dspark_features(const struct inkling *k, const uint32_t *ids, siz
 
 float *inkling_rows(const struct inkling *k, const uint32_t *ids, size_t rows, size_t L)
 {
+    const struct composition *c = k->model->composition;
     struct inkling_state s;
     inkling_begin(k, &s, ids, rows, L);
-    for (unsigned a = 0; a < inkling_applications(k); ++a) {
-        const unsigned l = inkling_layer_of(k, a);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct application *visit = c->run + a;
         struct inkling_layer y;
-        inkling_layer_open(k, l, &y);
-        inkling_apply(k, &s, l, &y, NULL);
+        inkling_layer_open(k, visit->layer, &y);
+        inkling_apply(k, &s, visit, &y, NULL);
         inkling_layer_close(&y);
         model_drop_pages(k->model);
     }

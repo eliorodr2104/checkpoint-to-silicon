@@ -176,6 +176,6 @@ const struct recipe recipes[] = {
      .ignored = {"model.visual."}, .companions = {"_scale", "_amax", "_outer_scale_denominator"},
      .matrices = {{"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"gate", "attn", SLOT_GATE},
                   {"o", "attn", SLOT_O}, {"experts", "mlp", SLOT_EXPERT_GATE_UP}},
-     .residual = RESIDUAL_BLOCK_ATTENTION},
+     .residual = RESIDUAL_BLOCK_ATTENTION, .checkpoint_layout = CHECKPOINT_LOOPED_TEXT_V1},
 };
 const unsigned recipe_count = sizeof(recipes) / sizeof(*recipes);

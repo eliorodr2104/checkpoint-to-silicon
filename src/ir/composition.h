@@ -108,8 +108,12 @@ struct application { uint16_t block, layer, pass; uint8_t control; };
 // layer (-1: model level) and the binding (NULL: a slot kept only for the order, as a MoE layer's up and down).
 struct matrix_entry { char label[16]; int layer; const struct binding *binding; };
 
+// How the frontend validated the source tensors for readers that still widen a checkpoint directly.
+enum checkpoint_layout { CHECKPOINT_ROLE_TAGGED, CHECKPOINT_LOOPED_TEXT_V1 };
+
 struct composition {
     const char *model_type;
+    enum checkpoint_layout checkpoint_layout;
     unsigned width, vocab, readout, layers, context;   // readout: logits used (<= vocab)
     float logit_cap;                                   // tanh(x / cap) cap on the logits, 0: none
     bool tied;

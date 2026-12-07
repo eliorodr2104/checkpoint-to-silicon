@@ -135,6 +135,7 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
                     const char *trace_path)
 {
     const struct model *m = k->model;
+    const struct application *run = m->composition->run;
     const size_t E = m->experts, K = m->experts_per_token, L = tokens < 512 ? tokens : 512, A = inkling_applications(k);
     check(E && K && (!trace_path || E <= 256), "route: expected a routed model, up to 256 experts for a byte trace");
     check(L, "route: no tokens");
@@ -176,7 +177,7 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
         struct inkling_layer y;
         inkling_layer_open(k, l, &y);
         memset(step, 0, 2 * E * sizeof(*step));
-        inkling_apply(k, &s, l, &y, &taps);
+        inkling_apply(k, &s, run + a, &y, &taps);
         inkling_layer_close(&y);
         model_drop_pages(m);
         for (int g = 0; g < 2; ++g) memcpy(counts + ((size_t)g * A + a) * E, step + g * E, E * sizeof(*step));
@@ -192,11 +193,9 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
         fprintf(out, "%s\n  \"%s\": {\"tokens\": %zu, \"applications\": [", g ? "," : "", LANGUAGES[g], rows[g] * L);
         memset(mean, 0, n * sizeof(double));
         memset(stored, 0, m->layers * E * sizeof(*stored));
-        for (unsigned a = 0, pass = 0; a < A; ++a) {
-            const unsigned l = inkling_layer_of(k, a);
-            const bool loop = l >= k->loop_start && l < k->loop_end;
-            if (loop && a > 0 && l == k->loop_start && inkling_layer_of(k, a - 1) != l - 1) ++pass;
-            routing_json(out, "application", a, loop ? (int)pass : -1, cg + a * E, E, hit, n, mean, !a);
+        for (unsigned a = 0; a < A; ++a) {
+            const unsigned l = run[a].layer;
+            routing_json(out, "application", a, (int)run[a].pass - 1, cg + a * E, E, hit, n, mean, !a);
             for (size_t e = 0; e < E; ++e) stored[l * E + e] += cg[a * E + e];
         }
         fputs("],\n   \"hit\": [", out);

@@ -321,6 +321,7 @@ struct composition *compose(const struct model *m)
     check(c, "out of memory");
     const struct recipe *r = recipe_of(m->model_type);
     c->model_type = r->model_type;
+    c->checkpoint_layout = r->checkpoint_layout;
     char *path = path_join(m->directory, "config.json"), *text = read_text(path, NULL);
     const char *error = NULL;
     struct json *config = json_parse(text, &error);

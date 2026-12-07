@@ -12,10 +12,13 @@
 //                                                   1,000 tokens apart (the tiny checkpoint: its fixed row)
 #include <assert.h>
 #include <math.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/compile.h"
 #include "../src/frontend/corpus.h"
@@ -68,7 +71,7 @@ static void vendor_row(struct inkling *k, const uint32_t *ids, size_t count, con
     free(logits), free(logp[0]), free(logp[1]);
 }
 
-static void write(const char *path, const float *data, size_t count)
+static void write_floats(const char *path, const float *data, size_t count)
 {
     FILE *f = fopen(path, "wb");
     check(f && fwrite(data, sizeof(float), count, f) == count && !fclose(f), "%s: cannot write", path);
@@ -286,6 +289,50 @@ static void check_packed_score(const struct model *model)
     puts("test_inkling: packed release preserves NLL, hits, KL and top-16 log probabilities across two batches and tiled readout");
 }
 
+static void check_reference_layout(struct model *m, const struct inkling *expected, const uint32_t *ids)
+{
+    const size_t tokens = 3;
+    float *known = inkling_rows(expected, ids, 1, tokens);
+    char alias[] = "compatible_test_recipe";
+    char *name = m->model_type;
+    const char *composition_name = m->composition->model_type;
+    m->model_type = alias, m->composition->model_type = alias;
+    void (*const open[])(struct reference *, const struct model *) = {reference_open, reference_map};
+    for (unsigned i = 0; i < sizeof(open) / sizeof(*open); ++i) {
+        struct reference r;
+        open[i](&r, m);
+        assert(r.inkling && r.mapped);
+        float *result = inkling_rows(r.inkling, ids, 1, tokens);
+        assert(!memcmp(result, known, tokens * m->width * sizeof(*result)));
+        free(result);
+        reference_close(&r);
+    }
+    m->model_type = name, m->composition->model_type = composition_name;
+    free(known);
+}
+
+static void check_reference_rejection(char *binary, char *directory, char *mode, const char *expected)
+{
+    extern char **environ;
+    int diagnostic[2];
+    assert(!pipe(diagnostic));
+    posix_spawn_file_actions_t actions;
+    assert(!posix_spawn_file_actions_init(&actions));
+    assert(!posix_spawn_file_actions_adddup2(&actions, diagnostic[1], STDERR_FILENO));
+    assert(!posix_spawn_file_actions_addclose(&actions, diagnostic[0]));
+    char *const argv[] = {binary, directory, mode, NULL};
+    pid_t pid;
+    assert(!posix_spawn(&pid, binary, &actions, NULL, argv, environ));
+    assert(!posix_spawn_file_actions_destroy(&actions) && !close(diagnostic[1]));
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    char output[256];
+    const ssize_t size = read(diagnostic[0], output, sizeof(output) - 1);
+    assert(size > 0 && !close(diagnostic[0]));
+    output[size] = '\0';
+    assert(strstr(output, expected));
+}
+
 static void dspark_target_features(const struct inkling *k, const uint32_t *ids)
 {
     enum { TOKENS = 3, TAPS = 5 };
@@ -320,7 +367,10 @@ int main(int argc, char **argv)
     }
     const bool dspark = (argc == 3 || argc == 4) && !strcmp(argv[2], "--dspark");
     const bool packed_score = argc == 3 && !strcmp(argv[2], "--packed-score");
-    if (!dspark && !packed_score && argc != 2 && !(argc == 4 && !strcmp(argv[2], "--hidden")) && !(argc == 6 && !strcmp(argv[2], "--expert"))
+    const bool bad_layout = argc == 3 && !strcmp(argv[2], "--bad-reference-layout");
+    const bool bad_graph = argc == 3 && !strcmp(argv[2], "--bad-reference-graph");
+    if (!dspark && !packed_score && !bad_layout && !bad_graph && argc != 2
+        && !(argc == 4 && !strcmp(argv[2], "--hidden")) && !(argc == 6 && !strcmp(argv[2], "--expert"))
         && !(argc == 4 && !strcmp(argv[2], "--vendor"))) {
         fputs("usage: test_inkling DIR [--hidden OUT | --expert LAYER E OUT | --vendor ROWS | --packed-score]\n"
               "       test_inkling DIR --dspark [MTP_FILE] < TOKEN_IDS\n"
@@ -329,6 +379,19 @@ int main(int argc, char **argv)
     }
     struct model m;
     model_open(&m, argv[1]);
+    if (bad_layout || bad_graph) {
+        struct reference r;
+        if (bad_layout) {
+            m.composition->checkpoint_layout = CHECKPOINT_ROLE_TAGGED;
+            reference_open(&r, &m);
+        } else {
+            m.composition->residual.kind = RESIDUAL_SUM;
+            reference_map(&r, &m);
+        }
+        reference_close(&r);
+        model_close(&m);
+        return 0;
+    }
     if (packed_score) {
         check_packed_score(&m);
         model_close(&m);
@@ -340,7 +403,7 @@ int main(int argc, char **argv)
         check(layer < m.layers && e < m.experts, "no expert %u of layer %u", e, layer);
         float *weights = checked_malloc(3 * F * W * sizeof(float));
         stacked_expert(&m, layer, e, weights, weights + 2 * F * W);
-        write(argv[5], weights, 3 * F * W);
+        write_floats(argv[5], weights, 3 * F * W);
         free(weights);
         model_close(&m);
         return 0;
@@ -392,7 +455,7 @@ int main(int argc, char **argv)
         float *final = inkling_forward(&k, ids, T, out);
         memcpy(out + A * T * W, final, T * W * sizeof(float));
         inkling_logits(&k, final, T, out + (A + 1) * T * W);
-        write(argv[3], out, (A + 1) * T * W + T * V);
+        write_floats(argv[3], out, (A + 1) * T * W + T * V);
         free(final), free(out), free(ids);
     } else {
         static const uint32_t ids[] = {5, 17, 254, 3, 99, 99, 42, 7, 180, 299, 0, 64, 12, 12, 12, 140,
@@ -407,6 +470,9 @@ int main(int argc, char **argv)
         assert(s.tokens == 23 && s.hits == 0);
         // transformers FP32 6.238963230 (FP64 6.238962961); a wrong attention-residual eps (1e-5) moves it by 1e-4.
         assert(fabs(s.nll / s.tokens - 6.238963230) < 1e-6);
+        check_reference_layout(&m, &k, ids);
+        check_reference_rejection(argv[0], argv[1], "--bad-reference-layout", "unsupported checkpoint weight layout");
+        check_reference_rejection(argv[0], argv[1], "--bad-reference-graph", "incompatible fixed-loop text composition");
         assert(!check_readout_logits(false));
         check_score_readout(&k);
         check_packed_score(&m);

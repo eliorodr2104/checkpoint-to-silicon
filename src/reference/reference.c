@@ -68,43 +68,46 @@ static struct matrix widen_matrix(const struct tensor *t)
     return t ? (struct matrix){widen(t), (size_t)t->shape[0], (size_t)t->shape[1]} : (struct matrix){NULL, 0, 0};
 }
 
-void reference_open(struct reference *r, const struct model *m)
+static void reference_init(struct reference *r, const struct model *m, bool mapped)
 {
-    if (!strcmp(m->model_type, "inkling2_loop")) {
-        memset(r, 0, sizeof(*r));
-        r->model = m, r->mapped = true, r->inkling = checked_malloc(sizeof(*r->inkling));
+    const struct composition *c = m->composition;
+    check(c, "reference: missing composition");
+    memset(r, 0, sizeof(*r));
+    r->model = m;
+    if (c->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1) {
+        r->mapped = true, r->inkling = checked_malloc(sizeof(*r->inkling));
         inkling_open(r->inkling, m);
         return;
     }
+    check(c->checkpoint_layout == CHECKPOINT_ROLE_TAGGED && !m->roles_absent,
+          "reference: unsupported checkpoint weight layout");
     check(!m->shared_expert_hidden, "reference: shared experts are not supported yet");
     check(!m->sliding_window, "reference: sliding-window attention is not supported yet");
-    memset(r, 0, sizeof(*r));
-    r->model = m;
-    r->embedding = widen(model_find(m, ROLE_EMBEDDING, -1, -1));
+    check(c->block_count == 1 && c->residual.kind == RESIDUAL_SUM && !c->loop.passes,
+          "reference: %s is not a one-block running-sum model", m->model_type);
+    r->mapped = mapped;
     r->final_norm = widen(model_find(m, ROLE_FINAL_NORM, -1, -1));
+    if (mapped) {
+        r->head = (struct matrix){NULL, m->vocab, m->width};
+        r->layers = calloc(m->layers, sizeof(*r->layers));
+        check(r->layers, "out of memory");
+        return;
+    }
+    r->embedding = widen(model_find(m, ROLE_EMBEDDING, -1, -1));
     const struct tensor *head = model_find(m, ROLE_HEAD, -1, -1);
     r->head = head ? widen_matrix(head) : (struct matrix){r->embedding, m->vocab, m->width};
     r->layers = checked_malloc(m->layers * sizeof(*r->layers));
     for (unsigned l = 0; l < m->layers; ++l) reference_layer_open(r->layers + l, m, l);
 }
 
+void reference_open(struct reference *r, const struct model *m)
+{
+    reference_init(r, m, false);
+}
+
 void reference_map(struct reference *r, const struct model *m)
 {
-    if (!strcmp(m->model_type, "inkling2_loop")) {
-        memset(r, 0, sizeof(*r));
-        r->model = m, r->mapped = true, r->inkling = checked_malloc(sizeof(*r->inkling));
-        inkling_open(r->inkling, m);
-        return;
-    }
-    check(!m->shared_expert_hidden, "reference: shared experts are not supported yet");
-    check(!m->sliding_window, "reference: sliding-window attention is not supported yet");
-    memset(r, 0, sizeof(*r));
-    r->model = m;
-    r->mapped = true;
-    r->final_norm = widen(model_find(m, ROLE_FINAL_NORM, -1, -1));
-    r->head = (struct matrix){NULL, m->vocab, m->width};
-    r->layers = calloc(m->layers, sizeof(*r->layers));
-    check(r->layers, "out of memory");
+    reference_init(r, m, true);
 }
 
 // Layer weights widened from the checkpoint, the dense matrices too unless matrices is false (they come from codes).

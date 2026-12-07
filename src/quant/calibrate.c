@@ -383,7 +383,7 @@ static void inkling_store_apply(struct calibration *x, const struct application 
     struct inkling_layer y;
     inkling_layer_open(k, a->layer, &y);  // its weights as they are now: codes where quantized
     const struct inkling_taps t = {taps ? taps->tap : NULL, taps ? taps->route : NULL, taps ? taps->context : NULL};
-    inkling_apply(k, (struct inkling_state *)carry, a->layer, &y, taps ? &t : NULL);
+    inkling_apply(k, (struct inkling_state *)carry, a, &y, taps ? &t : NULL);
     inkling_layer_close(&y);
     model_drop_pages(x->m);
 }
