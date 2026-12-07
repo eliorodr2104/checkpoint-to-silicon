@@ -36,6 +36,15 @@ including any masked rows. Writes and rewind invalidate copies. Each trace
 starts cold and rewind to zero starts a new session. These are demand-only
 simulation counters; the capacity covers the working set when all concurrently
 live referenced versions fit without capacity eviction.
+
+Use --previous-token to forecast optional pages for token t+1 from pages
+selected at token t, separately for each KV head in this trace's one attention
+state. The forecast uses the same optional page budget as the selector and
+only complete pages visible at t. It uses no query or scores from t+1. A rewind
+clears the forecast, and gaps or repeated positions do not form scored pairs.
+With LRU budgets, the report also counts which demand misses were forecast.
+This measures opportunities against the demand-only LRU, without warming it
+or assuming any observed I/O or latency benefit.
 """
 import argparse
 from collections import OrderedDict
@@ -154,13 +163,15 @@ class PageLRU:
         self.entries = OrderedDict()
         self.hits = self.misses = self.evictions = self.peak = 0
         self.hit_bytes = self.miss_bytes = 0
+        self.forecast_misses = {"capacity": 0, "cold_or_invalidated": 0}
+        self.covered_misses = self.forecast_misses.copy()
 
     def access(self, key, payload_bytes):
         if key in self.entries:
             self.entries.move_to_end(key)
             self.hits += 1
             self.hit_bytes += payload_bytes
-            return
+            return True
         self.misses += 1
         self.miss_bytes += payload_bytes
         if self.slots:
@@ -169,16 +180,24 @@ class PageLRU:
                 self.evictions += 1
             self.entries[key] = None
             self.peak = max(self.peak, len(self.entries))
+        return False
+
+    def forecast_summary(self):
+        misses, covered = sum(self.forecast_misses.values()), sum(self.covered_misses.values())
+        return {"target_demand_misses": misses, "covered_demand_misses": covered,
+                "uncovered_demand_misses": misses - covered, "recall": covered / misses if misses else None,
+                "misses_by_class": self.forecast_misses, "covered_misses_by_class": self.covered_misses}
 
 
 class PageLocality:
-    def __init__(self, kv, budgets):
+    def __init__(self, kv, budgets, previous_token=False):
         self.row_bytes = 2 * kv.head.size
         self.page_bytes = kv.page * self.row_bytes
         self.groups = kv.groups
         self.caches = [PageLRU(budget, self.page_bytes) for budget in budgets]
         self.live = set()  # pages ever demanded in their current live version, without capacity evictions
         self.peak = self.version_misses = 0
+        self.previous_token = previous_token
 
     def invalidate(self, key):
         if key in self.live:
@@ -197,19 +216,26 @@ class PageLocality:
             for key in [key for key in self.live if key[0] >= kv.end // kv.page]:
                 self.invalidate(key)
 
-    def query(self, kv, pages_by_group):
+    def query(self, kv, pages_by_group, forecast=None):
+        targets, predicted = forecast if forecast is not None else (None, None)
         for group, pages in enumerate(pages_by_group):
             for page in pages:
                 first = max(kv.start, page * kv.page)
                 end = min(kv.end, (page + 1) * kv.page)
                 assert end > first  # selection only returns pages with live K/V
                 key = (page, group)
-                if key not in self.live:
+                first_use = key not in self.live
+                if first_use:
                     self.live.add(key)
                     self.peak = max(self.peak, len(self.live))
                     self.version_misses += 1
+                targeted = targets is not None and page in targets[group]
                 for cache in self.caches:
-                    cache.access(key, (end - first) * self.row_bytes)
+                    hit = cache.access(key, (end - first) * self.row_bytes)
+                    if targeted and not hit:
+                        kind = "cold_or_invalidated" if first_use else "capacity"
+                        cache.forecast_misses[kind] += 1
+                        cache.covered_misses[kind] += page in predicted[group]
 
     def summary(self):
         working_set = self.peak * self.page_bytes
@@ -223,12 +249,81 @@ class PageLocality:
                            "hit_payload_bytes": cache.hit_bytes, "miss_payload_bytes": cache.miss_bytes,
                            "peak_slot_bytes": cache.peak * self.page_bytes,
                            "capacity_covers_working_set": cache.budget >= working_set})
+            if self.previous_token:
+                caches[-1]["previous_token"] = cache.forecast_summary()
         return {"scope": "single_attention_state", "object": "logical_fp16_kv_head_page", "bytes_per_slot": self.page_bytes,
                 "peak_referenced_working_set_bytes": working_set, "caches": caches}
 
 
 def bias_at(bias, distance):
     return bias[distance] if distance < len(bias) else 0.
+
+
+def page_geometry(cache, end, top, recent, threshold):
+    first = max(0, end - cache.window) if cache.window else 0
+    page = cache.page
+    visible = range(first // page, (end - 1) // page + 1)
+    # Complete older pages exclude the clipped first page and at least the last (possibly partial) page.
+    older = range((first + page - 1) // page, visible.stop - max(1, recent))
+    take = len(older) if top is None or end - first < threshold else min(top, len(older))
+    return first, visible, older, take
+
+
+def forecast_summary(targets, predicted, correct):
+    return {"target_page_requests": targets, "predicted_page_requests": predicted, "correct_page_requests": correct,
+            "uncovered_page_requests": targets - correct, "unused_predictions": predicted - correct,
+            "recall": correct / targets if targets else None, "precision": correct / predicted if predicted else None}
+
+
+class PreviousPages:
+    def __init__(self, cache, header, top, recent, threshold):
+        self.layer = integer(header["layer"], "layer") if "layer" in header else None
+        self.visit = integer(header["visit"], "visit") if "visit" in header else None
+        self.settings = top, recent, threshold
+        self.targets = [0] * cache.groups
+        self.predicted = [0] * cache.groups
+        self.correct = [0] * cache.groups
+        self.pairs = self.no_previous = self.unscored_targets = 0
+        self.rewind()
+
+    def rewind(self):
+        self.next_position = None
+        self.forecast = None
+
+    def query(self, cache, position, selected):
+        _, _, older, _ = page_geometry(cache, position + 1, *self.settings)
+        actual = [{p for p in pages if p in older} for pages in selected]
+        assessed = None
+        if position == self.next_position:
+            self.pairs += 1
+            for group, (wanted, forecast) in enumerate(zip(actual, self.forecast)):
+                self.targets[group] += len(wanted)
+                self.predicted[group] += len(forecast)
+                self.correct[group] += len(wanted & forecast)
+            assessed = actual, self.forecast
+        else:
+            self.no_previous += 1
+            self.unscored_targets += sum(map(len, actual))
+
+        # Determine next eligibility from position alone. The producer may have written a tile ahead of this query.
+        # Prefer today's optional pages; if there is room, retain completed mandatory pages aging into eligibility.
+        _, _, next_older, take = page_geometry(cache, position + 2, *self.settings)
+        complete = (position + 1) // cache.page
+        self.forecast = [
+            set(sorted((p for p in pages if p < complete and p in next_older), key=lambda p: (p not in older, -p))[:take])
+            if take else set() for pages in selected
+        ]
+        self.next_position = position + 1
+        return assessed
+
+    def summary(self):
+        top, recent, threshold = self.settings
+        return {"scope": "single_attention_state", "layer": self.layer, "visit": self.visit,
+                "target": "optional_kv_head_pages", "top_pages": top, "recent_pages": recent, "threshold": threshold,
+                "adjacent_query_pairs": self.pairs, "queries_without_previous_token": self.no_previous,
+                "unscored_target_page_requests": self.unscored_targets,
+                "by_kv_head": [forecast_summary(*counts) for counts in zip(self.targets, self.predicted, self.correct)],
+                **forecast_summary(sum(self.targets), sum(self.predicted), sum(self.correct))}
 
 
 def attention(cache, queries, biases, sinks, group_pages, first, end):
@@ -277,7 +372,7 @@ def attention(cache, queries, biases, sinks, group_pages, first, end):
 def evaluate(cache, event, top, recent, threshold, selection_only=False):
     position = integer(event["position"], "position")
     end = position + 1
-    first = max(0, end - cache.window) if cache.window else 0
+    first, visible, older, take = page_geometry(cache, end, top, recent, threshold)
     if end > cache.end or first < cache.start:
         raise ValueError("the query needs unwritten or overwritten history")
     flat = numbers(event["query"], cache.heads * cache.width, "query")
@@ -294,11 +389,8 @@ def evaluate(cache, event, top, recent, threshold, selection_only=False):
         numbers(bias, len(bias), "bias")
     sinks = numbers(event["sink"], cache.heads, "sink") if "sink" in event else [None] * cache.heads
 
-    visible = list(range(first // cache.page, position // cache.page + 1))
-    mandatory = {p for p in visible if p * cache.page < first or (p + 1) * cache.page > end}
-    mandatory.update(visible[-max(1, recent):])
-    older = [p for p in visible if p not in mandatory]
-    take = len(older) if top is None or end - first < threshold else min(top, len(older))
+    visible = list(visible)
+    mandatory = {p for p in visible if p not in older}
     group_size = cache.heads // cache.groups
     selected = []
     for group in range(cache.groups):
@@ -338,14 +430,16 @@ def evaluate(cache, event, top, recent, threshold, selection_only=False):
             "resident_summary_bytes": len(cache.summaries) * cache.summary_bytes}
 
 
-def replay(lines, top, recent, threshold, payload_limit, lru_budgets=(), locality_only=False):
-    header = next(lines, None)
-    if header is None:
+def replay(lines, top, recent, threshold, payload_limit, lru_budgets=(), locality_only=False, previous_token=False):
+    first = next(lines, None)
+    if first is None:
         raise ValueError("empty trace")
-    cache = KV(json.loads(header), payload_limit)
+    header = json.loads(first)
+    cache = KV(header, payload_limit)
     if locality_only and not lru_budgets:
         lru_budgets = parse_budgets(LRU_BUDGETS)
-    locality = PageLocality(cache, lru_budgets) if lru_budgets else None
+    locality = PageLocality(cache, lru_budgets, previous_token) if lru_budgets else None
+    predictor = PreviousPages(cache, header, top, recent, threshold) if previous_token else None
     count = 0
     selected = full = 0
     least_mass, max_error = 1., 0.
@@ -360,13 +454,17 @@ def replay(lines, top, recent, threshold, payload_limit, lru_budgets=(), localit
         elif kind == "rewind":
             previous_end = cache.end
             cache.rewind(event["keep"])
+            if predictor:
+                predictor.rewind()
             if locality:
                 locality.rewind(cache, previous_end)
         elif kind == "query":
             result = evaluate(cache, event, top, recent, threshold, locality_only)
             count += 1
+            pages = result["selected_pages_by_kv_head"]
+            forecast = predictor.query(cache, result["position"], pages) if predictor else None
             if locality:
-                locality.query(cache, result["selected_pages_by_kv_head"])
+                locality.query(cache, pages, forecast)
             if locality_only:
                 continue
             selected += result["selected_kv_group_rows"]
@@ -384,6 +482,8 @@ def replay(lines, top, recent, threshold, payload_limit, lru_budgets=(), localit
                        minimum_retained_token_mass=least_mass, max_abs_value_error=max_error)
     if locality:
         summary["lru"] = locality.summary()
+    if predictor:
+        summary["previous_token"] = predictor.summary()
     yield summary
 
 
@@ -410,6 +510,7 @@ def main():
     parser.add_argument("--payload-mib", type=int, default=128, help="limit for the KV arrays and packed summaries")
     parser.add_argument("--lru-budgets", nargs="?", const=LRU_BUDGETS, help="comma-separated byte budgets, with K, M or G suffixes")
     parser.add_argument("--locality-only", action="store_true", help="summarize LRU demand without the attention oracles")
+    parser.add_argument("--previous-token", action="store_true", help="measure causal previous-token optional-page prediction")
     args = parser.parse_args()
     try:
         top = None if args.top_pages == "all" else integer(int(args.top_pages), "top-pages")
@@ -418,11 +519,11 @@ def main():
         limit = integer(args.payload_mib, "payload-mib", 1) << 20
         budgets = parse_budgets(args.lru_budgets or LRU_BUDGETS) if args.locality_only or args.lru_budgets is not None else ()
         if args.trace == "-":
-            for result in replay(iter(sys.stdin), top, recent, threshold, limit, budgets, args.locality_only):
+            for result in replay(iter(sys.stdin), top, recent, threshold, limit, budgets, args.locality_only, args.previous_token):
                 print(json.dumps(result, allow_nan=False))
         else:
             with open(args.trace, encoding="utf-8") as file:
-                for result in replay(iter(file), top, recent, threshold, limit, budgets, args.locality_only):
+                for result in replay(iter(file), top, recent, threshold, limit, budgets, args.locality_only, args.previous_token):
                     print(json.dumps(result, allow_nan=False))
     except (OSError, KeyError, TypeError, ValueError, OverflowError, struct.error) as error:
         parser.exit(1, f"context_select: {error}\n")

@@ -50,12 +50,12 @@
 
 ## CTX-PREFETCH · KV prefetch one layer ahead
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** KV prefetch · **Stage** planned · **Tiny** pending · **Real** pending · **Depends on** [CTX-TRACE](#ctx-trace), [CTX-SPILL](#ctx-spill) for SSD reads
+**Priority** P3 · **Models** long-context dense and MoE · **Area** KV prefetch · **Stage** experimental · **Tiny** previous-token page prediction on a native dense trace · **Real** 32k decode pending · **Depends on** [CTX-TRACE](#ctx-trace), [CTX-SPILL](#ctx-spill) for SSD reads
 
 - **EN** Compare previous-token and optional query hints on the trace. Report recall and matched ABBA decode at 32k with identical output.
 - **IT** Confronta sulla traccia i suggerimenti dal token precedente e, se utile, dalla query. Riporta richiamo e misure ABBA di decode a 32k con output identico.
 - **ES-VE** Compara en la traza las pistas del token anterior y, si vale la pena, de la consulta. Registra cuántas predicciones aciertan y mide decode ABBA a 32k con la misma salida.
-- **Evidence** Planned KV prefetch uses the shared read service. The existing expert prefetch is a separate measurement. [Storage service example](../../runtime/tech/ngram.c) · [Expert prefetch](inkling.md#ink-prefetch)
+- **Evidence** Replay `--previous-token` predicts optional page requests using the previous query in the same attention state and head. A rewind discards the prediction. On a 72-token native trace from the second tiny Qwen2 layer, one optional page plus one recent page predicted 91 of 112 optional requests (81.25%). With one 8 KiB slot, this covered 91 of 112 capacity misses. At 64 MiB all 80 KiB of referenced slots fit, leaving zero capacity misses. These counts describe the demand trace. SSD reads, shared-service contention with experts and latency at 32k still need qualification. [Causal replay](../../tools/context_select.py) · [Prediction and rewind tests](../../tests/test_context_select.py) [Storage service example](../../runtime/tech/ngram.c) · [Expert prefetch](inkling.md#ink-prefetch)
 
 <a id="ctx-options"></a>
 

@@ -189,6 +189,69 @@ class Locality(unittest.TestCase):
         self.assertTrue(all(c["page_requests"] == count for c in without_attention["lru"]["caches"]))
 
 
+class PrefetchReplay(unittest.TestCase):
+    def summary(self, events, *budgets, top=None):
+        with patch("context_select.attention", side_effect=AssertionError("prefetch replay must not compute the oracle")):
+            result, = replay(iter(map(json.dumps, events)), top, 1, 0, 1 << 20, budgets, locality_only=True, previous_token=True)
+        return result
+
+    def test_same_optional_budget_and_independent_heads_with_written_ahead_rows(self):
+        header = {"schema": 1, "capacity": 10, "query_heads": 4, "kv_heads": 2, "width": 1, "page_tokens": 2,
+                  "layer": 5, "visit": 11}
+        keys = ([10., 1.], [0., 9.], [-8., -7.], [3., 4.], [1000., 1000.])
+        events = [header, *({"op": "write", "position": p, "key": keys[p // 2], "value": [0., 0.]} for p in range(10)),
+                  {"op": "query", "position": 7, "query": [1., 1., 1., 1.]},
+                  {"op": "query", "position": 8, "query": [1., 1., -1., -1.]}]
+        report = self.summary(events, 32, top=1)
+        pairs = report["previous_token"]
+        self.assertEqual((pairs["layer"], pairs["visit"]), (5, 11))
+        self.assertEqual((pairs["adjacent_query_pairs"], pairs["queries_without_previous_token"]), (1, 1))
+        self.assertEqual((pairs["target_page_requests"], pairs["predicted_page_requests"], pairs["correct_page_requests"]), (2, 2, 1))
+        self.assertEqual([head["recall"] for head in pairs["by_kv_head"]], [1., 0.])
+        self.assertEqual((pairs["uncovered_page_requests"], pairs["unused_predictions"]), (1, 1))
+        self.assertEqual(pairs["unscored_target_page_requests"], 2)
+        misses = report["lru"]["caches"][0]["previous_token"]
+        self.assertEqual(misses["misses_by_class"], {"capacity": 0, "cold_or_invalidated": 1})
+        self.assertEqual(misses["covered_demand_misses"], 0)
+
+    def test_coverage_counts_demand_misses_without_changing_lru(self):
+        events = locality_events()
+        for i in range(8):
+            events.extend((write(i), query(i)))
+        result = self.summary(events, 8, 32)
+        self.assertEqual(result["previous_token"]["target_page_requests"], 12)
+        self.assertEqual(result["previous_token"]["recall"], 1.)
+        small, full = result["lru"]["caches"]
+        self.assertEqual(small["previous_token"]["misses_by_class"], {"capacity": 11, "cold_or_invalidated": 0})
+        self.assertEqual(small["previous_token"]["covered_demand_misses"], 11)
+        self.assertEqual(full["previous_token"]["target_demand_misses"], 0)
+        self.assertIsNone(full["previous_token"]["recall"])
+        baseline, = replay(iter(map(json.dumps, events)), None, 1, 0, 1 << 20, (8, 32), locality_only=True)
+        for old, new in zip(baseline["lru"]["caches"], (small, full)):
+            self.assertEqual(old, {k: v for k, v in new.items() if k != "previous_token"})
+
+    def test_rewind_and_ring_never_reuse_a_forecast_across_sequences(self):
+        events = locality_events(window=4, capacity=4)
+        for i in range(7):
+            events.extend((write(i), query(i)))
+        events.extend(({"op": "rewind", "keep": 6}, write(6), write(7), query(7),
+                       {"op": "rewind", "keep": 0}, write(0), query(0), write(1), query(1)))
+        result = self.summary(events, 8)["previous_token"]
+        self.assertEqual((result["adjacent_query_pairs"], result["queries_without_previous_token"]), (7, 3))
+        self.assertEqual((result["predicted_page_requests"], result["target_page_requests"], result["recall"]), (5, 5, 1.))
+        self.assertEqual(result["unscored_target_page_requests"], 1)
+
+    def test_gap_repeat_and_absence_of_targets(self):
+        events = [*locality_events(), *(write(i) for i in range(5)), *(query(i) for i in (0, 0, 3, 4))]
+        result = self.summary(events, 8, top=0)
+        forecast = result["previous_token"]
+        self.assertEqual((forecast["adjacent_query_pairs"], forecast["queries_without_previous_token"]), (1, 3))
+        self.assertEqual((forecast["target_page_requests"], forecast["predicted_page_requests"]), (0, 0))
+        self.assertIsNone(forecast["recall"])
+        self.assertIsNone(forecast["precision"])
+        self.assertIsNone(result["lru"]["caches"][0]["previous_token"]["recall"])
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--dump-fixture"]:
         for event in fixture():
