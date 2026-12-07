@@ -332,6 +332,61 @@ static void emit_dspark(FILE *out, const struct model *m)
     dspark_checkpoint_close(&d);
 }
 
+static void emit_block_program(FILE *f, const struct composition *c, const struct block *k, const uint8_t *calls)
+{
+    char name[96];
+    c_name(name, sizeof(name), k->name, NULL);
+    fprintf(f, "static const struct block_op program_%s[] = {\n", name);
+    unsigned plan = 0;
+    size_t ring = 0;
+    for (unsigned i = 0; i < k->count; i += calls[i]) {
+        const struct op *o = k->ops + i;
+        const bool triplet = calls[i] == 3;
+        const char *code = NULL;
+        unsigned arg = 0;
+        float eps = 0;
+        switch (o->tech) {
+        case TECH_READ: code = "READ"; arg = o->p.read.queries; break;
+        case TECH_NORM: code = "NORM"; eps = o->p.norm.eps; break;
+        case TECH_CONV: code = "CONV"; arg = o->p.conv.taps; break;
+        case TECH_MESSAGE: code = triplet ? "TRIPLET" : "MESSAGE"; arg = o->p.message.rank; eps = o->p.message.eps; break;
+        case TECH_ATTENTION: code = "ATTENTION"; break;
+        case TECH_WRITE: code = "WRITE"; arg = c->residual.block; break;
+        case TECH_MOE: code = "MOE"; break;
+        default: check(false, "unsupported block instruction: %s", tech_name(o->tech));
+        }
+        unsigned in[3], out[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            in[j] = triplet ? o[j].in[0] : o->in[j];
+            out[j] = triplet ? o[j].out[0] : o->out[j];
+            if (o->tech == TECH_ATTENTION && o->p.attention.inputs == 1) in[j] = o->in[0];
+        }
+        fprintf(f, "    {.code=BC_%s,.in={%u,%u,%u},.out={%u,%u,%u},.arg=%u,.eps=%.9ef,.ring=%zu,.plan=%u",
+                code, in[0], in[1], in[2], out[0], out[1], out[2], arg, eps, ring, plan);
+        if (o->tech == TECH_WRITE) fprintf(f, ",.partial=%u", (unsigned)o->p.write.partial);
+        else {
+            fputs(",.field={", f);
+            for (unsigned j = 0; j < calls[i]; ++j) {
+                char field[96];
+                snprintf(field, sizeof(field), "o%u_%s", i + j, o[j].label);
+                c_name(field, sizeof(field), field, NULL);
+                fprintf(f, "%soffsetof(struct block_%s,%s)", j ? "," : "", name, field);
+            }
+            fputs("}", f);
+        }
+        if (o->tech == TECH_ATTENTION || o->tech == TECH_MOE) {
+            char constant[96];
+            snprintf(constant, sizeof(constant), "%s_o%u", k->name, i);
+            c_name(constant, sizeof(constant), constant, NULL);
+            fprintf(f, ",.params=&%s", constant);
+        }
+        fputs("},\n", f);
+        ring += ring_channels(o);
+        plan += plan_entries(o);
+    }
+    fputs("};\n", f);
+}
+
 static void emit_block(FILE *f, const struct composition *c, const struct block *k, const char *norm,
                        const uint8_t *calls, const struct row_step *steps, unsigned slots, unsigned baseline)
 {
@@ -510,6 +565,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
 
     FILE *out = fopen(schedule_path, "w");
     check(out, "lower: cannot write %s", schedule_path);
+    const char *setting = getenv("MODELC_BLOCK_PROGRAM");
+    const bool program = setting && !strcmp(setting, "1");
+    if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
     const unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
@@ -644,6 +702,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
           "// constants, one function per block kind (its ops as calls into runtime/tech, buffers by the composition's ids),\n"
           "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n", f);
     fputs(emitted_rms ? "// application), block_step and experimental RMSNorm.\n" : "// application) and block_step; no arithmetic.\n", f);
+    if (program) fprintf(f, "#define PROGRAM_NORM %s\n", norm);
     if (emitted_rms) emit_rms_norm(f, &kernels.rms);
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
@@ -678,6 +737,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         check(steps || !reuse || !k->count, "lower: out of memory planning row buffers");
         unsigned baseline = 0;
         const unsigned slots = steps ? block_row_slots(c, b, k, calls, steps, &baseline) : 0;
+        if (program) emit_block_program(f, c, k, calls);
         emit_block(f, c, k, norm, calls, NULL, 0, 0);
         planned_blocks[b] = slots != 0;
         if (slots) {
@@ -732,6 +792,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         unsigned used = 0;
         for (unsigned a = 0; a < c->run_count; ++a) used += c->run[a].block == b;
         if (!used) continue;
+        if (program) {
+            fprintf(f, "        case %u:\n            if (use_block_program) interpret_block(&s, r, model, T, position,"
+                       " program_%s, sizeof(program_%s) / sizeof(*program_%s), (const unsigned char *)(blocks_%s + r->row));\n"
+                       "            else block_%s(&s, r, model, T, position);\n            break;\n",
+                    b, name, name, name, name, name);
+            continue;
+        }
         if (planned_blocks[b]) {
             fprintf(f, "        case %u:\n#if MODEL_REUSE_WORKSPACE\n"
                        "#ifdef MODEL_EXPERTS\n"

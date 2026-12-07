@@ -676,6 +676,10 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     const char *plan = getenv("MODELC_MEMORY_PLAN");
     check(!plan || !strcmp(plan, "0") || !strcmp(plan, "1"), "MODELC_MEMORY_PLAN: expected 0 or 1");
     const bool reuse = plan && plan[0] == '1';
+    const char *program = getenv("MODELC_BLOCK_PROGRAM");
+    check(!program || !strcmp(program, "0") || !strcmp(program, "1"), "MODELC_BLOCK_PROGRAM: expected 0 or 1");
+    check(!program || *program == '0' || (!reuse && lower_general_kind(c)),
+          "MODELC_BLOCK_PROGRAM requires the general block driver and MODELC_MEMORY_PLAN=0 for matched buffers");
     const unsigned tile = q->bits[0] & QUANT_TABLE ? TABLE_PANEL : 4;
     struct readout_order words = {.count = c->readout, .vocab = c->readout};
     if (keep) {

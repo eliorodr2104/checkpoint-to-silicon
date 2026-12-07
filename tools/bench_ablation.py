@@ -29,7 +29,7 @@ SECTION = struct.Struct("<16s16sQQIIIIIIII")
 MODEL_SEGMENT = b"__MODEL".ljust(16, b"\0")
 WEIGHT_SECTION = b"__weights".ljust(16, b"\0")
 VARIANT_SETTINGS = {
-    "MODEL_ADAPTIVE_PLAN", "MODEL_ATTEND_MAIN", "MODEL_CACHE_MESSAGE_SOURCES", "MODEL_DECAY", "MODEL_DECODE", "MODEL_FUSE_MESSAGE", "MODEL_MESSAGE_CHAIN",
+    "MODEL_BLOCK_PROGRAM", "MODEL_ADAPTIVE_PLAN", "MODEL_ATTEND_MAIN", "MODEL_CACHE_MESSAGE_SOURCES", "MODEL_DECAY", "MODEL_DECODE", "MODEL_FUSE_MESSAGE", "MODEL_MESSAGE_CHAIN",
     "MODEL_GENERATED_Q4", "MODEL_GPU_TOKENS",
     "MODEL_HYBRID_OPS", "MODEL_POOL_WFET", "MODEL_PREFER", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY", "MODEL_PREFETCH_KB",
     "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
@@ -336,7 +336,9 @@ def run_ablation(args):
     for field in ("weights_bytes", "expert_file_bytes", "vocab_size", "readout_rows", "layers", "context_limit"):
         if a["info"][field] != b["info"][field]:
             raise ValueError(f"native comparison requires matching {field}")
-    for artifact in artifacts.values():
+    for tag, artifact in artifacts.items():
+        if envs[tag].get("MODEL_BLOCK_PROGRAM") == "1" and artifact["info"].get("block_program_available") is not True:
+            raise ValueError(f"{artifact['path']} has no interpreted block program")
         if not numbers(artifact["info"], "kv_formats") & (1 << args.kv):
             raise ValueError(f"{artifact['path']} does not support requested KV format {args.kv}")
     shape = a["info"]

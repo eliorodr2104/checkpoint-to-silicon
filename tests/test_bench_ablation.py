@@ -105,6 +105,11 @@ class BenchAblation(unittest.TestCase):
         self.assertIsNone(report["samples"][0]["output"]["bench_checksum"])
         self.assertTrue(report["parity_checks"][0]["output"]["bench_checksum"])
 
+    def test_old_binary_cannot_silently_ignore_driver_switch(self):
+        with self.assertRaisesRegex(ValueError, "no interpreted block program"):
+            ablation.run_ablation(self.args(control=[("MODEL_BLOCK_PROGRAM", "0")], change=("MODEL_BLOCK_PROGRAM", "1")))
+        self.assertFalse(self.log.exists())
+
     def test_cap_is_the_only_change_and_native_honors_each_cap(self):
         report = ablation.run_ablation(self.args(change=None, candidate_memory="96M", reps=1, warmup=0))
         budgets = [s["native"]["memory_budget_bytes"] >> 20 for s in report["samples"]]

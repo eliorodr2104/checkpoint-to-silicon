@@ -3121,7 +3121,26 @@ static void state_wrote(unsigned position, unsigned T)
 #include "tech/mtp.c"
 struct score_pass;
 static void score_readout(float (*x)[MODEL_WIDTH], unsigned T, float cap, struct score_pass *score);
+#if MODEL_HAS_BLOCK_PROGRAM
+enum block_code { BC_READ, BC_NORM, BC_CONV, BC_MESSAGE, BC_TRIPLET, BC_WRITE, BC_ATTENTION, BC_MOE };
+struct block_op {
+    enum block_code code;
+    unsigned char in[3], out[3];
+    size_t field[3], ring;
+    unsigned plan, arg;
+    float eps;
+    bool partial;
+    const void *params;
+};
+struct run_entry;
+static bool use_block_program;
+static void interpret_block(struct carry *, const struct run_entry *, struct compiled_model *, unsigned, unsigned,
+                            const struct block_op *, unsigned, const unsigned char *);
+#endif
 #include "forward.h"  // lower's driver: block_step for the model's composition, the Metal layer table
+#if MODEL_HAS_BLOCK_PROGRAM
+#include "tech/block_program.c"
+#endif
 #ifndef MODEL_SCORE_READOUT
 #define MODEL_SCORE_READOUT 0
 #endif
@@ -4482,6 +4501,15 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 
 int main(int argc, char **argv)
 {
+    if (SETTING("BLOCK_PROGRAM")) {
+        const char *value = SETTING("BLOCK_PROGRAM");
+        check(!strcmp(value, "0") || !strcmp(value, "1"), "MODEL_BLOCK_PROGRAM: expected 0 or 1");
+#if MODEL_HAS_BLOCK_PROGRAM
+        use_block_program = *value == '1';
+#else
+        check(*value == '0', "runtime was lowered without MODELC_BLOCK_PROGRAM=1");
+#endif
+    }
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--help"))) {
         puts("qwen score | generate MAX_TOKENS [TEMPERATURE TOP_K TOP_P SEED] | bench PREFILL_TOKENS"
              " | logits PREFIX_TOKENS | attention-trace LAYER | serve | info\n"
@@ -4547,7 +4575,12 @@ int main(int argc, char **argv)
           "this binary needs FEAT_I8MM (USDOT): Apple M2 or later");
     if (argc == 2 && !strcmp(argv[1], "info")) {
         const bool fast = SETTING("PREFER") ? !strcmp(SETTING("PREFER"), "speed") : TUNE_PREFER;
-        fputs("{\"stop_ids\":[", stdout);
+#if MODEL_HAS_BLOCK_PROGRAM
+        fputs("{\"block_program_available\":true,", stdout);
+#else
+        fputs("{\"block_program_available\":false,", stdout);
+#endif
+        fputs("\"stop_ids\":[", stdout);
         for (size_t j = 0; j < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++j)
             printf("%s%u", j ? "," : "", model_stop_ids[j]);
         printf("],\"weights_bytes\":%zu,\"vocab_size\":%u,\"readout_rows\":%u,\"layers\":%u,\"context_limit\":%u,\"sme\":%s,\"sme_tokens\":%u,\"sme_units\":%u,"

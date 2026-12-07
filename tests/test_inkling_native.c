@@ -309,6 +309,8 @@ int main(int argc, char **argv)
     assert(mkdtemp(dir));
     char *schedule = path_join(dir, "schedule.h"), *weights = path_join(dir, "weights.bin"), *binary = path_join(dir, "bin");
     char *work = path_join(dir, "ids"), *precise = path_join(dir, "precise");
+    const bool compare_program = !getenv("MODELC_MEMORY_PLAN") && !getenv("MODELC_BLOCK_PROGRAM");
+    if (compare_program) setenv("MODELC_BLOCK_PROGRAM", "1", 1);
     lower(&q, schedule, weights, NULL);
     if (refit) check_refit(&q, weights);
     emit_binary(schedule, weights, binary, "native");
@@ -326,6 +328,18 @@ int main(int argc, char **argv)
     fclose(f);
     double native[TESTS], exact[TESTS], decode[TESTS], c_model = 0, gap = 0, median;
     char *prefill = strdup(score(binary, work, "neon", NULL, native));
+    if (compare_program) {
+        char *direct, *interpreted;
+        const char *args[] = {binary, "logits", "17", NULL};
+        run_program(args, work, &direct);
+        setenv("MODEL_BLOCK_PROGRAM", "1", 1);
+        run_program(args, work, &interpreted);
+        assert(!memcmp(direct, interpreted, (size_t)(LENGTH - 17 + 1) * vocab * sizeof(float)));
+        score(binary, work, "neon", "1", decode);
+        assert(!memcmp(native, decode, sizeof(native)));
+        unsetenv("MODEL_BLOCK_PROGRAM");
+        free(direct), free(interpreted);
+    }
     check_score_groups(binary, work, dir);
     check_score_chunks(binary, dir, vocab);
     score(precise, work, "neon", NULL, exact);
