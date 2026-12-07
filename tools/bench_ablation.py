@@ -30,7 +30,7 @@ MODEL_SEGMENT = b"__MODEL".ljust(16, b"\0")
 WEIGHT_SECTION = b"__weights".ljust(16, b"\0")
 VARIANT_SETTINGS = {
     "MODEL_BLOCK_PROGRAM", "MODEL_ADAPTIVE_PLAN", "MODEL_ATTEND_MAIN", "MODEL_CACHE_MESSAGE_SOURCES", "MODEL_DECAY", "MODEL_DECODE", "MODEL_FUSE_MESSAGE", "MODEL_MESSAGE_CHAIN",
-    "MODEL_ATTN_PREFETCH", "MODEL_GENERATED_Q4", "MODEL_GPU_TOKENS",
+    "MODEL_ATTN_HIERARCHY", "MODEL_ATTN_PREFETCH", "MODEL_GENERATED_Q4", "MODEL_GPU_TOKENS",
     "MODEL_HYBRID_OPS", "MODEL_POOL_WFET", "MODEL_PREFER", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY", "MODEL_PREFETCH_KB",
     "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CAPPED", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
     "MODEL_SME_FUSED", "MODEL_SME_INT16", "MODEL_SME_INT8_FROM", "MODEL_SME_LUTI", "MODEL_SME_TABLES",
@@ -258,19 +258,26 @@ def measure(binary, args, settings, request, cap, continuation, core_bytes, chec
             raise ValueError("native bench did not provide its logit checksum")
         output["bench_checksum"] = value
     _, energy = one_json(events, "ENERGY ", required=bool(args.energy_meter and not checksum))
-    prefetch = {}
+    attention = {}
     if settings.get("MODEL_ATTN_PREFETCH", "0") != "0":
         _, hints = one_json(events, "ATTENTION_PREFETCH ")
         for key in ("steps", "kv_head_pages", "read_hints"):
             if not numbers(hints, key):
                 raise ValueError("requested page prefetch issued no read hints on this workload")
-        prefetch["attention_prefetch"] = hints
+        attention["attention_prefetch"] = hints
+    if settings.get("MODEL_ATTN_HIERARCHY") == "1":
+        _, counters = one_json(events, "ATTENTION_HIERARCHY ")
+        if not numbers(counters, "queries") or not numbers(counters, "superpage_bounds_scored"):
+            raise ValueError("requested attention hierarchy did not evaluate a superpage")
+        for key in ("page_bounds_scored", "page_bounds_pruned", "flat_fallbacks"):
+            numbers(counters, key)
+        attention["attention_hierarchy"] = counters
     if settings.get("MODEL_SME_CAPPED") == "1" and not native.get("sme_capped_batches", 0):
         raise ValueError("requested softcapped SME kernel processed no expert batches")
     prefill_ms = milliseconds(native, "prefill_ms")
     decode_ms = milliseconds(native, "decode_ms")
     return {
-        "output": output, "native": native, "energy": energy, "host_before": before, "host_after": after, **prefetch,
+        "output": output, "native": native, "energy": energy, "host_before": before, "host_after": after, **attention,
         "request_wall_ms": finished, "process_wall_ms": wall_ms, "ttft_ms": tokens[0][0] if ids else None,
         "prefill_tokens_per_s": args.prompt * 1000 / prefill_ms if prefill_ms else None,
         "decode_tokens_per_s": steps * 1000 / decode_ms if steps and decode_ms else None,

@@ -58,6 +58,9 @@ if env.get("MODEL_SME_CAPPED") == "1" and not env.get("MOCK_NO_CAPPED"):
 if proof:
     metrics["bench_checksum"] = "093fe8298467543a" if variant == 1 and env.get("MOCK_DIVERGE") else "28bee3673e77fffa"
 print("METRICS " + json.dumps(metrics))
+if env.get("MODEL_ATTN_HIERARCHY") == "1":
+    print("ATTENTION_HIERARCHY " + json.dumps(dict(queries=2, superpage_bounds_scored=int(not env.get("MOCK_FLAT")),
+          page_bounds_scored=4, page_bounds_pruned=0, flat_fallbacks=0)), file=sys.stderr)
 if env.get("MODEL_ATTN_PREFETCH") == "1" and not env.get("MOCK_NO_PREFETCH"):
     print('ATTENTION_PREFETCH {"steps":1,"kv_head_pages":2,"read_hints":64}', file=sys.stderr)
 '''
@@ -146,6 +149,15 @@ class BenchAblation(unittest.TestCase):
         with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):
             with self.assertRaisesRegex(ValueError, "failed native output parity"):
                 ablation.run_ablation(self.args(mode="greedy", tokens=3))
+
+    def test_hierarchy_requires_a_bound_evaluation_and_can_prune_zero_pages(self):
+        args = self.args(control=[("MODEL_UNIT_BYTES", "1"), ("MODEL_ATTN_HIERARCHY", "0")],
+                         change=("MODEL_ATTN_HIERARCHY", "1"), warmup=0, reps=1)
+        report = ablation.run_ablation(args)
+        self.assertEqual(report["samples"][1]["attention_hierarchy"]["page_bounds_pruned"], 0)
+        with patch.dict(os.environ, {"MOCK_FLAT": "1"}):
+            with self.assertRaisesRegex(ValueError, "did not evaluate a superpage"):
+                ablation.run_ablation(args)
 
     def test_softcapped_sme_requires_an_executed_expert_batch(self):
         args = self.args(control=[("MODEL_UNIT_BYTES", "1"), ("MODEL_SME_CAPPED", "0")],
