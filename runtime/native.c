@@ -1,0 +1,4528 @@
+// The runtime of a compiled model: the lowering's schedule.h (dimensions, rotation signs, the offset and width of
+// every operand) and a read-only __MODEL,__weights payload of 4-row quantized tiles and FP16 vectors. A MoE model's
+// experts are in a file next to the binary (OUTPUT.experts).
+#include <arm_neon.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <math.h>
+#include <os/os_sync_wait_on_address.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <time.h>
+
+struct weight { size_t offset; unsigned bits; };
+// Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
+// TABLE_PREFIX bytes before offset, rows in panels of TABLE_PANEL. The compiler's QUANT_TABLE, TABLE_PREFIX, TABLE_PANEL.
+#define WEIGHT_TABLE 16
+#define TABLE_PREFIX 16
+#define TABLE_PANEL 32
+// The technologies' weight rows: lower's schedule.h has per block kind a struct of its ops' rows, one per layer of the
+// kind, built from the composition's bindings (src/lower/lower.c). Vectors are byte offsets of FP16 values (the dense
+// driver) or F32 ones (the general driver: gate on, the attention options' vectors), SIZE_MAX when the model has none;
+// sink, relative and the dynamic convolutions' projections are BF16 matrices (tech/bf16.c).
+struct attention_w {
+    struct weight q, k, v, o;
+    size_t bias_q, bias_k, bias_v, q_norm, k_norm;
+    struct weight gate;
+    size_t sink, relative, q_scale, relative_scale, relative_proj, k_conv, v_conv, k_dynamic, v_dynamic;
+};
+struct ffn_w { struct weight gate, up, down; };
+struct message_w { size_t down, forget, gain, query; };  // a message gate: BF16 down, forget, gain; its read's F32 query
+struct moe_w { size_t router, bias; };  // the router (FP16, or BF16 with moe_c.bf16_router) [experts][width]; its F32
+                                         // selection bias, SIZE_MAX: none
+// An expert collection (schedule.h, one per collection of the composition: a MoE op over its stored layers; an MTP
+// head's experts would be a second): per stored layer its experts' extents in the expert file. The expert-tier service
+// below serves every collection from the one file, budget and slot pool; base is the collection's first entry in the
+// service's per-expert state (entry = base + layer * count + expert).
+struct expert_collection {
+    unsigned layers, count, hidden;  // experts per layer, their inner width (whole quantization groups)
+    size_t base;
+    const struct weight *table;      // per entry (from base): offset in the expert file and width (0 pruned, 1 T1)
+    const unsigned *uses;            // per entry: the calibration's routing uses (the file's order)
+};
+// A MoE op instance's parameters (forward.h: one static const per op, from the composition's moe_p; tech/moe.c).
+// Router: softmax over all experts, the top_k renormalized when renormalize; or sigmoid scores, the top_k of score +
+// selection bias (the bias only selects), renormalized (+1e-20) and times scale. Expert FFN: SwiGLU, softcapped when
+// gate_cap is set: tanh(g / gate_cap) gate_cap sigmoid(g) tanh(u / up_cap) up_cap. shared_hidden: a shared expert's
+// width, 0 for none. The reference rejects shared experts before lowering.
+struct moe_c {
+    const struct expert_collection *experts;
+    unsigned top_k;
+    bool sigmoid, renormalize;
+    float scale, gate_cap, up_cap;
+    unsigned shared_hidden;
+    bool bf16_router;  // the router stored as BF16 (tech/bf16.c), else FP16
+};
+// A matrix phase of the prefetch plan (schedule.h's model_plan: every matrix phase of a token in run order, then the
+// readout): the matrices one pool phase reads, idle workers prefetch them. count 0: not known before the phase runs (a
+// MoE layer's experts).
+struct ahead { unsigned count, rows[4], cols; struct weight weight[4]; bool gated; };
+#include "schedule.h"
+#include "tech/expf.h"
+// State sizes come from schedule.h: MODEL_KV_LAYERS positional KV states (one
+// per application of an attention without a window, any KV format), MODEL_RING_STATES window rings of MODEL_RING_SLOTS
+// FP16 rows (sliding attention), MODEL_CONV_FLOATS of convolution rings. A dense composition has one positional state
+// per layer and neither ring.
+#ifndef MODEL_KV_LAYERS
+#define MODEL_KV_LAYERS MODEL_LAYERS
+#endif
+#ifndef MODEL_RING_STATES
+#define MODEL_RING_STATES 0
+#define MODEL_RING_SLOTS 0
+#endif
+// Vocabulary pruning (modelc --languages): the readout has MODEL_READOUT rows, the kept tokens; logits and sampling
+// work on rows, and token ids cross over only here. A dropped token can be read (its embedding row stays when the
+// word matrix is tied) but never generated.
+#ifdef MODEL_READOUT
+static unsigned token_of(unsigned row) { return model_token_of[row]; }
+static unsigned row_of(unsigned id) { return model_row_of[id]; }  // >= MODEL_READOUT: dropped
+#else
+#define MODEL_READOUT MODEL_VOCAB
+#define MODEL_EMBED_PERMUTED 0
+static unsigned token_of(unsigned row) { return row; }
+static unsigned row_of(unsigned id) { return id; }
+#endif
+// Settings come from MODEL_<NAME> in the environment, or from the old QWEN_<NAME>.
+#define SETTING(name) (getenv("MODEL_" name) ? getenv("MODEL_" name) : getenv("QWEN_" name))
+// Thresholds the compiler measured on the target (src/lower/tune.c); these defaults come from measurements on Apple M4.
+#ifndef TUNE_THREADS
+#define TUNE_THREADS 0  // pool threads including main, 0: all active cores
+#endif
+#ifndef TUNE_SME_UNITS
+#define TUNE_SME_UNITS 2  // 2: the E cluster's SME unit helps the P cluster's in prefill GEMMs
+#endif
+#ifndef TUNE_GPU_TOKENS
+#define TUNE_GPU_TOKENS 96  // auto without SME: fewest prompt tokens for a GPU pass, one request
+#endif
+#ifndef TUNE_GPU_TOKENS_SERVE
+#define TUNE_GPU_TOKENS_SERVE 48  // the same in serve, where the weights are already mapped for the GPU
+#endif
+#ifndef TUNE_GPU_GROUPS
+#define TUNE_GPU_GROUPS 48  // fewest threadgroups for a 64-row Metal matmul tile, else 32 rows (metal.m, tile_for)
+#endif
+#ifndef TUNE_GPU_SHORT
+#define TUNE_GPU_SHORT 96  // longest GPU pass with 16- or 32-token matmul tiles
+#endif
+#ifndef TUNE_GPU_SPLIT
+#define TUNE_GPU_SPLIT 0  // 1: split-K for the Metal down matmul with too few threadgroups (faster, not bit-exact)
+#endif
+#ifndef TUNE_GPU_STAGING
+#define TUNE_GPU_STAGING 0  // Metal matmul staging: 0 64-column steps, 1 32 in 8x8 blocks, 2 the same double-buffered
+#endif
+#ifndef GPU_PREFILL
+#define GPU_PREFILL 0  // 1: prefill and score run the decoder layers on the GPU (metal.m, prefill.metal)
+#endif
+#ifndef MODEL_DSPARK
+#define MODEL_DSPARK 0  // a compatible general driver captures the DSpark target visits
+#endif
+// The Metal path exists only when every op of the composition has a Metal kernel: lower's capability rule writes
+// MODEL_GPU, and MODEL_GPU_LACKS names the first op without one (info prints it; link builds no Metal kernels then).
+#ifndef MODEL_GPU
+#define MODEL_GPU 0
+#define MODEL_GPU_LACKS "no capability rule in the schedule"
+#endif
+#if !MODEL_GPU
+#undef GPU_PREFILL
+#define GPU_PREFILL 0
+#endif
+#if !GPU_HYBRID || !MODEL_GPU_HYBRID
+#undef MODEL_GPU_HYBRID
+#undef MODEL_GPU_HYBRID_RESIDUAL
+#undef MODEL_GPU_HYBRID_MESSAGE
+#undef MODEL_GPU_HYBRID_CONV
+#undef MODEL_GPU_HYBRID_EXPERT
+#undef MODEL_GPU_HYBRID_ATTENTION
+#define MODEL_GPU_HYBRID 0
+#define MODEL_GPU_HYBRID_RESIDUAL 0
+#define MODEL_GPU_HYBRID_MESSAGE 0
+#endif
+#ifndef MODEL_GPU_HYBRID_CONV
+#define MODEL_GPU_HYBRID_CONV 0
+#endif
+#ifndef MODEL_GPU_HYBRID_EXPERT
+#define MODEL_GPU_HYBRID_EXPERT 0
+#endif
+#ifndef MODEL_GPU_HYBRID_ATTENTION
+#define MODEL_GPU_HYBRID_ATTENTION 0
+#endif
+#if GPU_PREFILL || MODEL_GPU_HYBRID
+#include "metal.h"
+#endif
+#if MODEL_GPU_HYBRID
+enum {
+    HYBRID_RESIDUAL = 1, HYBRID_MESSAGE = 2, HYBRID_BF16 = 4, HYBRID_CONV = 8, HYBRID_EXPERT = 16, HYBRID_ATTENTION = 32,
+    HYBRID_MESSAGE_FULL = 64, HYBRID_ATTENTION_FULL = 128
+};
+static bool hybrid_available, hybrid_prefill;
+static unsigned hybrid_ops;
+static unsigned hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches;
+static unsigned hybrid_expert_batches, hybrid_attention_full_batches, hybrid_attention_ring_batches, hybrid_attention_fallbacks;
+#endif
+#define QUANT_GROUP 64
+#define MAX_2(a, b) ((a) > (b) ? (a) : (b))
+#define MAX_COLS MAX_2(MAX_2(MODEL_HIDDEN, MODEL_WIDTH), MODEL_Q)  // matrix inputs: width, hidden, attention (o)
+_Static_assert(MODEL_HEAD_WIDTH % 64 == 0 || (MODEL_HEAD_WIDTH < 64 && MODEL_HEAD_WIDTH % 16 == 0),
+               "attention kernels take heads in slices of 64 dimensions, or one slice of 16, 32 or 48");
+
+static void check(bool valid, const char *description)
+{
+    if (!valid) {
+        fprintf(stderr, "%s\n", description);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static unsigned number(const char *text, unsigned maximum, const char *description)
+{
+    char *end;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 10);
+    check(!errno && end != text && *end == '\0' && value > 0 && value <= maximum, description);
+    return (unsigned)value;
+}
+
+static double milliseconds(void)
+{
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+}
+
+// e^x for |x| <= 88 (Cephes expf polynomial, relative error ~1e-7).
+static inline float32x4_t exp_neon(float32x4_t x)
+{
+    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88)), vdupq_n_f32(-88));
+    float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(0.693359375f)), n, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), vdupq_n_f32(1.9875691500e-4f), r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1)), p, vmulq_f32(r, r));
+    return vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23)));
+}
+
+// silu(gate) * up, four rows at a time.
+static inline float32x4_t silu_up(float32x4_t gate, float32x4_t up)
+{
+    return vmulq_f32(vdivq_f32(gate, vaddq_f32(vdupq_n_f32(1), exp_neon(vnegq_f32(gate)))), up);
+}
+
+// The KV cache holds FP16 keys and values (half the memory and the decode attention traffic of FP32), or rows of
+// 8-bit values (int8, or e4m3 bits) with one scale per (position, KV head): KV_FORMAT, MODEL_KV=0..4 (FP16, int8,
+// e4m3, int8 keys with FP16 values, KIVI keys). Per layer: keys [context][MODEL_KV], values [context][MODEL_KV], then
+// for the 8-bit rows key and value scales [context][MODEL_KV_HEADS]. FP16 and KIVI have a Metal path.
+// KIVI (MODEL_KV=4): FP16 keys and values, and beside them each complete group of KIVI_GROUP positions' keys in int8
+// with one scale per (group, channel) (Qwen2.5's key outliers are per channel): after all layers' FP16 keys and values
+// (the FP16 layout, which Metal prefill writes as it is), per layer codes [context][MODEL_KV], then scales
+// [context / KIVI_GROUP][MODEL_KV]; none written while the context is at most KIVI_FROM positions. Decode reads the codes (SDOT, the
+// channel scales folded into the query) from KIVI_FROM positions on; the FP16 keys serve the rest, the last open
+// group and the SME prefill, so below KIVI_FROM decode equals FP16 bit for bit. The CPU fills the codes of complete
+// groups in each layer's next block_step, after a GPU pass too (all its groups at once, at the first decode token).
+// 0.5B, 11 rows of 4,096 tokens: NLL +0.0004 +- 0.0003 against FP16 (groups of 32: +0.0005 +- 0.0005), int8 rows +0.024.
+// KIVI keeps the FP16 keys (+25% cache memory). Compact KV releases completed groups of FP16 keys.
+// Compact (MODEL_KV=5): KIVI's int8 keys without the FP16 copy, and int8 values per (position, head), rotated as in
+// format 1: about half of FP16. The layout is group-major: after a ring of FP16 keys, group g holds
+// positions [g KIVI_GROUP, (g + 1) KIVI_GROUP) of every layer, per (layer, KV head) a block of KIVI_GROUP rows [key
+// codes | value codes], then the keys' scales per channel and the values' per row. A position's address is computed
+// from its group, so later tiers can page, spill and select whole groups. The ring holds each layer's FP16 keys of its
+// last two groups (position mod 2 KIVI_GROUP): the open group, which decode reads in FP16, and the one before, so that
+// a draft's rejected positions can reopen a group they completed. A group's keys go to codes when it completes (the
+// CPU, from the ring); values go to int8 as they are stored. Metal reads FP16 only: a GPU pass runs on a transient
+// FP16 copy, and the CPU packs what it wrote (shadow_open, shadow_pack); decode stays on the CPU.
+typedef float16_t kv_t;
+enum { KV_FP16, KV_INT8, KV_E4M3, KV_INT8_KEYS, KV_KIVI, KV_COMPACT };
+#ifndef KIVI_GROUP
+#define KIVI_GROUP 128
+#endif
+// The attention capability mask uses bit f for KV format f: tech/attention.c keeps all six. MODEL_KV outside them is refused
+// (said on stderr, FP16), a KV_FORMAT outside them does not compile, and info prints them for tune.c, whose KV sweep
+// takes only these.
+#ifndef MODEL_KV_FORMATS
+#define MODEL_KV_FORMATS 0x3f
+#endif
+// Default state, the one home of the policy: without a measured KV_FORMAT (a binary from link alone, for another
+// target, a tune that did not finish, or a tune whose sweep kept FP16, which then writes no KV knob) KIVI keys from
+// 8,192 positions where the target has SME (on the 0.5B +0.0005 +- 0.0002 nat on
+// 4,096-token rows for ~+20% decode at 16k); below 8,192 positions bit for bit FP16, and a cache of at most 8,192
+// positions has no codes.
+#if !defined(KV_FORMAT) && defined(__ARM_FEATURE_SME2) && (MODEL_KV_FORMATS & 0x10)
+#define KV_FORMAT KV_KIVI
+#ifndef KIVI_FROM
+#define KIVI_FROM 8192
+#endif
+#endif
+#ifndef KIVI_FROM
+#define KIVI_FROM 1024
+#endif
+static unsigned kivi_from = KIVI_FROM;  // MODEL_KIVI_FROM
+
+// The element type of the keys (side 0) or values (1) of a format: KV_FP16, KV_INT8 or KV_E4M3 (compact: FP16 keys
+// in the ring, codes beside them as in KIVI).
+static inline unsigned kv_side(unsigned format, unsigned side)
+{
+    return format == KV_INT8_KEYS ? (side ? KV_FP16 : KV_INT8) : format == KV_KIVI ? KV_FP16
+           : format == KV_COMPACT ? (side ? KV_INT8 : KV_FP16) : format;
+}
+
+static inline size_t kv_bytes(unsigned type)
+{
+    return type == KV_FP16 ? sizeof(kv_t) : 1;
+}
+#ifndef KV_FORMAT
+#define KV_FORMAT KV_FP16
+#endif
+_Static_assert(MODEL_KV_FORMATS >> KV_FORMAT & 1, "KV_FORMAT: not a format this model's attention keeps (MODEL_KV_FORMATS)");
+struct compiled_workspace {
+    float logits[MODEL_READOUT], frequency[MODEL_HEAD_WIDTH / 2];
+    void *cache;
+};
+static float rope_gain = 1;  // cos and sin times it: YaRN's attention factor at the current scale (rope_rotate)
+// context: the layout's positions per layer, KV_POSITIONS (fixed: the cache is one reservation, see kv_reserve).
+struct compiled_model { struct compiled_workspace *work; unsigned context, format; };
+
+// One position of one layer, KIVI's codes aside.
+static size_t kv_position_bytes(unsigned format)
+{
+    return MODEL_KV * (kv_bytes(kv_side(format, 0)) + kv_bytes(kv_side(format, 1)))
+           + (format == KV_FP16 || format == KV_KIVI ? 0 : 2 * MODEL_KV_HEADS * sizeof(float));
+}
+
+// One layer's KIVI codes and channel scales: none unless decode can reach kivi_from.
+static size_t kivi_bytes(unsigned format, unsigned context)
+{
+    return format == KV_KIVI && context > kivi_from
+               ? (size_t)context * MODEL_KV + (size_t)(context / KIVI_GROUP) * MODEL_KV * sizeof(float) : 0;
+}
+
+// Compact: a row of key and value codes; a block (one group, layer and KV head) of rows, the keys' channel scales and
+// the values' row scales; a group of all layers' blocks; the ring.
+#define COMPACT_ROW (2 * MODEL_HEAD_WIDTH)
+#define COMPACT_BLOCK ((size_t)KIVI_GROUP * COMPACT_ROW + (MODEL_HEAD_WIDTH + KIVI_GROUP) * sizeof(float))
+#define COMPACT_GROUP ((size_t)MODEL_KV_LAYERS * MODEL_KV_HEADS * COMPACT_BLOCK)
+#define COMPACT_RING ((size_t)MODEL_KV_LAYERS * 2 * KIVI_GROUP * MODEL_KV * sizeof(kv_t))
+
+static size_t kv_cache_bytes(unsigned format, unsigned context)
+{
+    if (format == KV_COMPACT) return COMPACT_RING + (size_t)((context + KIVI_GROUP - 1) / KIVI_GROUP) * COMPACT_GROUP;
+    return (size_t)MODEL_KV_LAYERS * ((size_t)context * kv_position_bytes(format) + kivi_bytes(format, context));
+}
+
+struct kv_layer {
+    void *keys, *values;
+    float *key_scales, *value_scales;
+    int8_t *codes;       // KIVI: the int8 keys, key_scales their channel scales; compact: the layer's block of group 0
+    unsigned quantized;  // KIVI: decode reads codes below this position; compact: at least below this one
+    unsigned *ring;      // compact: the groups the two halves of the ring (keys) hold
+};
+static unsigned compact_ring[MODEL_KV_LAYERS][2];
+
+static struct kv_layer kv_layer(void *cache, unsigned context, unsigned format, unsigned layer)
+{
+    if (format == KV_COMPACT)
+        return (struct kv_layer){.keys = (kv_t *)cache + (size_t)layer * 2 * KIVI_GROUP * MODEL_KV,
+                                 .codes = (int8_t *)cache + COMPACT_RING + (size_t)layer * MODEL_KV_HEADS * COMPACT_BLOCK,
+                                 .ring = compact_ring[layer]};
+    unsigned char *keys = (unsigned char *)cache + (size_t)layer * context * kv_position_bytes(format);
+    const size_t key_bytes = (size_t)context * MODEL_KV * kv_bytes(kv_side(format, 0));
+    const size_t value_bytes = (size_t)context * MODEL_KV * kv_bytes(kv_side(format, 1));
+    struct kv_layer l = {keys, keys + key_bytes, NULL, NULL, NULL, 0, NULL};
+    if (kivi_bytes(format, context)) {
+        l.codes = (int8_t *)cache + (size_t)MODEL_KV_LAYERS * context * kv_position_bytes(format) + layer * kivi_bytes(format, context);
+        l.key_scales = (float *)(l.codes + (size_t)context * MODEL_KV);
+    } else if (format == KV_INT8 || format == KV_E4M3 || format == KV_INT8_KEYS)
+        l.key_scales = (float *)(keys + key_bytes + value_bytes), l.value_scales = l.key_scales + (size_t)context * MODEL_KV_HEADS;
+    return l;
+}
+
+// The KV is one reservation for the binary's whole context. It grows by
+// 16 KB page as positions are written, with no copy and no up-front size, and its addresses never move. Assumptions
+// (Apple Silicon, macOS 14+, measured on the M4):
+// - Anonymous mmap memory has no page until one is touched (zero fill on first write), so the reservation is address
+//   space only and no mprotect is needed. mach_vm_allocate would give the same; mmap carries a vmmap tag.
+// - The layout's stride is KV_POSITIONS, MODEL_CONTEXT rounded up to 8,192 positions, so each layer's FP16 key and
+//   value regions (KV_POSITIONS x MODEL_KV x 2 B) start on a 16 KB page. Metal's newBufferWithBytesNoCopy needs a page
+//   aligned pointer and length, and the GPU wraps each layer's used prefix only: Metal wires the whole range a command
+//   buffer uses while it runs (a 4 GB wrap of an untouched range raised the system's wired pages by 4.1 GB), so it
+//   must never wrap the reservation.
+// - Truncation gives back the dead pages at the same virtual addresses. With a joint memory budget, remap them
+//   so their resident bytes are available to the expert cache immediately. Without it, FREE_REUSABLE keeps the
+//   address and FREE_REUSE marks the page in use again before it is written (kv_grow).
+#define KV_POSITIONS (((unsigned)MODEL_CONTEXT + 8191) / 8192 * 8192)
+static unsigned kv_valid, kv_released;  // positions below kv_valid may be written; [kv_valid, kv_released) released
+static void kv_advise(const struct compiled_model *model, unsigned from, unsigned to, int advice);
+static size_t kv_grown_bytes(const struct compiled_model *model);
+static size_t kv_resident_bytes(const struct compiled_model *model, unsigned positions);
+static void memory_fit(void);
+
+// The process shares one memory budget. Reserve the core, workspace and fixed rings first;
+// the resident KV grows out of the remaining budget for the expert prefix and slots. MODEL_BUDGET separately caps
+// the experts. Memory pressure (or MODEL_PRESSURE=warn|critical[@position] to simulate one) halves the
+// active slots on warn and takes them to that floor on critical; normal gives them back. None of this changes outputs:
+// a slot only says where an expert's bytes are, and a miss blocks.
+// Hook for 4b (ARC across the two caches, Megiddo and Modha 2003): each cache keeps ghosts of the last GHOST_BYTES it
+// evicted, and a ghost hit adds the miss's cost to ghost_ms. Each time the KV grows by a group (memory_adapt, from kv_grow) GHOST_BYTES
+// move to the cache whose ghosts were worth more. The experts' side is live; the KV's warm tier and its ghosts come with
+// 4b, which adds its ghost hits to ghost_ms[1] and keeps its warm pages within kv_warm. Until then ghost_ms[1] stays 0
+// and kv_warm 0, so every byte the resident KV leaves goes to the experts.
+#define GHOST_BYTES (64ULL << 20)
+static struct {
+    size_t total;            // MODEL_MEMORY or its default; 0: no joint budget (MODEL_BUDGET alone)
+    size_t fixed, scratch;   // loaded image and fixed rings; dynamic workspaces and transient allocations
+    size_t kv, kv_warm;      // the KV's resident bytes (kv_grow, kv_rewind); the KV warm cache's share (4b)
+    bool bounded;
+    double ghost_ms[2];      // this window's ghost hits x miss cost: experts, KV
+    _Atomic unsigned level;  // the last memory-pressure event: DISPATCH_MEMORYPRESSURE_NORMAL, _WARN or _CRITICAL
+    unsigned simulate_at, simulate_level;  // MODEL_PRESSURE
+} memory;
+
+static void memory_adapt(void)
+{
+    const double expert = memory.ghost_ms[0], kv = memory.ghost_ms[1];
+    if (kv > expert && memory.kv_warm + GHOST_BYTES <= memory.total) memory.kv_warm += GHOST_BYTES;
+    else if (expert > kv) memory.kv_warm -= memory.kv_warm < GHOST_BYTES ? memory.kv_warm : GHOST_BYTES;
+    memory.ghost_ms[0] = memory.ghost_ms[1] = 0;
+}
+
+// A size setting: a number with K, M or G (optionally followed by B or iB), powers of 1,024; a bare number counts
+// `bare` bytes each.
+static size_t size_setting(const char *name, const char *text, double bare)
+{
+    char *suffix;
+    const double value = strtod(text, &suffix);
+    const int letter = *suffix >= 'a' && *suffix <= 'z' ? *suffix - 'a' + 'A' : *suffix;
+    const char *units = "KMG", *unit = letter ? strchr(units, letter) : NULL;
+    const char *rest = unit ? suffix + 1 : suffix;
+    const double bytes = value * (unit ? (double)(1ULL << (10 * (unit - units + 1))) : bare);
+    const bool ok = bytes >= 1 && bytes < (double)SIZE_MAX && (!*suffix || unit)
+                    && (!*rest || !strcmp(rest, "B") || !strcmp(rest, "iB"));
+    if (!ok) fprintf(stderr, "%s: a number with K, M or G (KiB, MiB, GiB), or a bare number\n", name), exit(EXIT_FAILURE);
+    return (size_t)bytes;
+}
+
+static size_t page_bytes(size_t bytes)
+{
+    return (bytes + vm_page_size - 1) & ~((size_t)vm_page_size - 1);
+}
+
+static _Noreturn void memory_limit_error(const char *what, size_t minimum)
+{
+    fprintf(stderr, "MODEL_MEMORY: %s need at least %zu bytes; budget is %zu bytes\n", what, minimum, memory.total);
+    exit(75);  // the compiler's benchmark driver can retry with one native child instead of two
+}
+
+static size_t memory_room(void)
+{
+    const size_t used = memory.fixed + memory.scratch + memory.kv + memory.kv_warm;
+    if (used > memory.total) memory_limit_error("core, workspace and KV", used);
+    return memory.total - used;
+}
+
+static void memory_charge(size_t bytes)
+{
+    if (!memory.bounded || !bytes) return;
+    memory.scratch += page_bytes(bytes);
+    memory_fit();
+}
+
+static void memory_uncharge(size_t bytes)
+{
+    if (memory.bounded) memory.scratch -= page_bytes(bytes);
+}
+
+static void memory_peak(size_t *reserved, size_t bytes)
+{
+    bytes = page_bytes(bytes);
+    if (bytes <= *reserved) return;
+    memory_charge(bytes - *reserved);
+    *reserved = bytes;
+}
+
+// MODEL_MEMORY, or unset (and no MODEL_BUDGET): what the system can give now without paging (free, inactive,
+// purgeable and speculative pages) less a 1 GiB margin. The core is charged once against either budget.
+static void memory_open(void)
+{
+    vm_statistics64_data_t s;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (SETTING("MEMORY")) {
+        memory.total = size_setting("MODEL_MEMORY", SETTING("MEMORY"), 1ULL << 30);
+        memory.bounded = true;
+    }
+#ifdef MODEL_EXPERTS
+    else if (!SETTING("BUDGET") && host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s, &n) == KERN_SUCCESS) {
+        const size_t available = ((size_t)s.free_count + s.inactive_count + s.purgeable_count + s.speculative_count) * vm_kernel_page_size;
+        memory.total = available > (1ULL << 30) ? available - (1ULL << 30) : 0;
+        memory.bounded = true;
+    }
+#else
+    (void)s, (void)n;
+#endif
+    if (memory.bounded) {
+        // The image includes static activation workspaces and convolution rings, across the generated drivers.
+        const struct mach_header_64 *image = (const struct mach_header_64 *)_dyld_get_image_header(0);
+        const char *names[] = {"__MODEL", "__TEXT", "__DATA", "__DATA_CONST"};
+        memory.fixed = 4ULL << 20;  // stacks, shared libraries and allocator/dispatch bookkeeping
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+            unsigned long bytes = 0;
+            getsegmentdata(image, names[i], &bytes);
+            memory.fixed += bytes;
+        }
+        memory_room();
+    }
+    const char *pressure = SETTING("PRESSURE");  // warn|critical[@position]: a simulated event (tests)
+    if (pressure) {
+        const char *at = strchr(pressure, '@');
+        memory.simulate_level = !strncmp(pressure, "warn", 4) ? DISPATCH_MEMORYPRESSURE_WARN
+                              : !strncmp(pressure, "critical", 8) ? DISPATCH_MEMORYPRESSURE_CRITICAL : 0;
+        check(memory.simulate_level != 0, "MODEL_PRESSURE: warn or critical, optionally @position");
+        memory.simulate_at = at ? number(at + 1, MODEL_CONTEXT, "MODEL_PRESSURE: @position") : 1;
+    }
+}
+
+static void *kv_reserve(size_t bytes)
+{
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0);
+    check(p != MAP_FAILED, "KV reservation failed");
+    return p;
+}
+
+static void *temporary_workspace(size_t bytes)
+{
+    if (!bytes) return NULL;
+    memory_charge(bytes);
+    return memory.bounded ? kv_reserve(page_bytes(bytes)) : malloc(bytes);
+}
+
+static void temporary_workspace_free(void *workspace, size_t bytes)
+{
+    if (!workspace) return;
+    if (memory.bounded) {
+        check(!munmap(workspace, page_bytes(bytes)), "memory: could not release workspace");
+        memory_uncharge(bytes);
+    } else
+        free(workspace);
+}
+
+static void release_pages(void *base, size_t bytes)
+{
+    if (memory.bounded) {
+        // FREE_REUSABLE may leave pages resident until system pressure, even after their budget is reassigned.
+        check(mmap(base, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED,
+                   VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0) != MAP_FAILED, "memory: could not release pages");
+    } else
+        madvise(base, bytes, MADV_FREE_REUSABLE);
+}
+
+// One region of a reservation from base, `units` units of `unit` bytes, one unit per `per` positions (1, or
+// KIVI_GROUP for per-group data): positions [from, to) get the advice on their pages. Released inward (a page shared
+// with live bytes or the next region stays), reused outward (reuse is a no-op on pages in use).
+static void kv_region(void *base, size_t unit, unsigned per, size_t units, unsigned from, unsigned to, int advice)
+{
+    const uintptr_t page = vm_page_size, start = (uintptr_t)base, end = (start + units * unit) & ~(page - 1);
+    uintptr_t a = start + (size_t)(from / per) * unit, b = start + (size_t)((to + per - 1) / per) * unit;
+    if (advice == MADV_FREE_REUSABLE) {
+        a = (start + (size_t)((from + per - 1) / per) * unit + page - 1) & ~(page - 1);
+        b = (b + page - 1) & ~(page - 1), b = b < end ? b : end;
+    } else
+        a &= ~(page - 1), b = (b + page - 1) & ~(page - 1);
+    if (b <= a) return;
+    if (advice == MADV_FREE_REUSABLE) release_pages((void *)a, b - a);
+    else if (!memory.bounded) check(!madvise((void *)a, b - a, advice), "KV: madvise failed");
+}
+
+// Scratch that grows with the context (the SME attention's widened cache and per-thread scores, the attention
+// partials): one reservation each for the whole context, pages taken as written, so a grown buffer is never freed.
+// Growing via reallocation left the smaller buffers in libmalloc, which kept the freed large
+// blocks dirty (vmmap "Malloc Large (empty)": 361 MB in 71 blocks after a 32k serve session of the 0.5B). Their
+// contents never outlive a pass, so kv_rewind releases them as it does the KV, and scratch_get re-marks released
+// pages in use before they are written again (the same MADV_FREE_REUSABLE / MADV_FREE_REUSE protocol).
+struct scratch { char *base; size_t bytes, used, released; bool charged; };
+static struct scratch *scratches[128];
+static _Atomic unsigned scratch_count;
+
+static void *scratch_get(struct scratch *s, size_t bytes, size_t total)
+{
+    if (!s->base) {
+        s->base = kv_reserve(s->bytes = total);
+        const unsigned i = atomic_fetch_add(&scratch_count, 1);
+        check(i < sizeof(scratches) / sizeof(*scratches), "too many scratch buffers");
+        scratches[i] = s;
+    }
+    check(bytes <= s->bytes, "scratch past its reservation");
+    if (bytes > s->used) {
+        const size_t page = vm_page_size, a = s->used & ~(page - 1);
+        const size_t b = ((bytes < s->released ? bytes : s->released) + page - 1) & ~(page - 1);
+        if (b > a && !memory.bounded) check(!madvise(s->base + a, b - a, MADV_FREE_REUSE), "scratch: madvise failed");
+        s->used = bytes;
+    }
+    return s->base;
+}
+
+// Main calls this before a phase may write its scratch. Workers' per-thread scratch is charged as a group.
+static void *scratch_workspace(struct scratch *s, size_t bytes, size_t total)
+{
+    if (bytes > s->used) {
+        memory_charge(page_bytes(bytes) - page_bytes(s->used));
+        s->charged = true;
+    }
+    return scratch_get(s, bytes, total);
+}
+
+// Between passes only (no task holds a scratch).
+static void scratch_release_all(void)
+{
+    for (unsigned i = 0; i < scratch_count; ++i) {
+        struct scratch *s = scratches[i];
+        const size_t b = page_bytes(s->used);
+        if (b) release_pages(s->base, b);
+        if (s->charged) memory_uncharge(b);
+        s->released = s->released > s->used ? s->released : s->used, s->used = 0;
+    }
+}
+
+static unsigned rope_scale;  // 0: plain RoPE; k + 1: YaRN at model_yarn_scale[k] (rope_rotate)
+#ifdef MODEL_YARN_ORIGINAL
+#define YARN_FROM MODEL_YARN_ORIGINAL  // the first position with YaRN
+#else
+#define YARN_FROM UINT_MAX
+#endif
+static void rope_rotate(const struct compiled_model *model, unsigned positions, unsigned scale);
+// Positions from keep on are dead (a rewound or new context): their pages leave the footprint.
+static void kv_rewind(const struct compiled_model *model, unsigned keep)
+{
+    if (keep >= kv_valid) return;
+    scratch_release_all();
+    if (rope_scale && keep <= YARN_FROM) rope_rotate(model, keep, 0);  // the kept keys back to plain RoPE
+    kv_advise(model, keep, kv_valid, MADV_FREE_REUSABLE);
+    kv_released = kv_released > kv_valid ? kv_released : kv_valid, kv_valid = keep;
+    memory.kv = kv_resident_bytes(model, keep);
+}
+
+// Positions below end are about to be written: released pages among them are reused first, a group at a time so a
+// decode step rarely makes a call.
+static void kv_grow(const struct compiled_model *model, unsigned end)
+{
+    if (end <= kv_valid) return;
+    check(end <= model->context, "KV: position past the reservation");
+    end = (end + KIVI_GROUP - 1) / KIVI_GROUP * KIVI_GROUP, end = end < model->context ? end : model->context;
+    memory.kv = kv_resident_bytes(model, end);
+    if (memory.simulate_at && end >= memory.simulate_at) memory.level = memory.simulate_level, memory.simulate_at = 0;
+    memory_adapt();
+    memory_fit();
+    if (kv_valid < kv_released) kv_advise(model, kv_valid, end, MADV_FREE_REUSE);
+    kv_valid = end;
+}
+
+// e4m3 bits to FP16 bits: sign, then exponent and mantissa shifted into place, which is the e4m3 value / 256 for
+// normal and subnormal e4m3 alike. A row stores e4m3(256 v / scale), so this is v / scale.
+static inline float16x8_t e4m3_half(int8x8_t x)
+{
+    return vreinterpretq_f16_s16(vandq_s16(vshll_n_s8(x, 7), vdupq_n_s16((int16_t)0xBFFF)));
+}
+
+static unsigned kivi_done[MODEL_KV_LAYERS];  // KIVI: the layer's codes are current below this position
+
+// KIVI: the groups from the one holding position on are being rewritten.
+static void kivi_rewrite(unsigned layer, unsigned position)
+{
+    const unsigned g = position / KIVI_GROUP * KIVI_GROUP;
+    kivi_done[layer] = kivi_done[layer] < g ? kivi_done[layer] : g;
+}
+
+// One head's row of MODEL_HEAD_WIDTH values to int8 or e4m3 (type) codes; returns the row's scale.
+static float quantize_row(const float *v, int8_t *out, unsigned type)
+{
+    float32x4_t peak = vdupq_n_f32(0);
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 4) peak = vmaxq_f32(peak, vabsq_f32(vld1q_f32(v + j)));
+    const float top = vmaxvq_f32(peak), limit = type == KV_INT8 ? 127 : 448.0f / 256;
+    const float inverse = top > 0 ? limit / top : 0;
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8) {
+        const float32x4_t a = vmulq_n_f32(vld1q_f32(v + j), inverse), b = vmulq_n_f32(vld1q_f32(v + j + 4), inverse);
+        if (type == KV_INT8) {
+            const int16x8_t n = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(a)), vqmovn_s32(vcvtnq_s32_f32(b)));
+            vst1_s8(out + j, vqmovn_s16(n));
+            continue;
+        }
+        // e4m3 of 256 x (a value within +-1.75): its FP16 bits rounded to 3 mantissa bits, to nearest even.
+        const uint16x8_t u = vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(a), vcvt_f16_f32(b)));
+        const uint16x8_t m = vandq_u16(u, vdupq_n_u16(0x7fff));
+        const uint16x8_t odd = vandq_u16(vshrq_n_u16(m, 7), vdupq_n_u16(1));
+        const uint16x8_t e = vminq_u16(vshrq_n_u16(vaddq_u16(m, vaddq_u16(odd, vdupq_n_u16(0x3f))), 7), vdupq_n_u16(0x7e));
+        vst1_s8(out + j, vreinterpret_s8_u8(vorr_u8(vmovn_u16(e), vand_u8(vshrn_n_u16(u, 8), vdup_n_u8(0x80)))));
+    }
+    return top / limit;
+}
+
+// KIVI: eight channels of a complete group of FP16 keys (rows MODEL_KV apart) to int8 codes (rows stride apart), one
+// scale per channel.
+static void kivi_pack(const kv_t *k, int8_t *code, size_t stride, float *scale)
+{
+    float16x8_t peak = vdupq_n_f16(0);
+    for (unsigned n = 0; n < KIVI_GROUP; ++n) peak = vmaxq_f16(peak, vabsq_f16(vld1q_f16(k + (size_t)n * MODEL_KV)));
+    const float32x4_t top[2] = {vcvt_f32_f16(vget_low_f16(peak)), vcvt_high_f32_f16(peak)};
+    float32x4_t inverse[2];
+    for (unsigned h = 0; h < 2; ++h) {
+        vst1q_f32(scale + 4 * h, vdivq_f32(top[h], vdupq_n_f32(127)));
+        inverse[h] = vbslq_f32(vcgtq_f32(top[h], vdupq_n_f32(0)), vdivq_f32(vdupq_n_f32(127), top[h]), vdupq_n_f32(0));
+    }
+    for (unsigned n = 0; n < KIVI_GROUP; ++n) {
+        const float16x8_t x = vld1q_f16(k + (size_t)n * MODEL_KV);
+        const int32x4_t a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(x)), inverse[0]));
+        const int32x4_t b = vcvtnq_s32_f32(vmulq_f32(vcvt_high_f32_f16(x), inverse[1]));
+        vst1_s8(code + (size_t)n * stride, vqmovn_s16(vcombine_s16(vqmovn_s32(a), vqmovn_s32(b))));
+    }
+}
+
+// Compact: the block of group g and KV head h, its keys' channel scales and its values' row scales.
+static inline int8_t *compact_block(const struct kv_layer *l, unsigned g, unsigned h)
+{
+    return l->codes + (size_t)g * COMPACT_GROUP + (size_t)h * COMPACT_BLOCK;
+}
+static inline float *compact_key_scales(const int8_t *block)
+{
+    return (float *)(block + KIVI_GROUP * COMPACT_ROW);
+}
+static inline float *compact_value_scales(const int8_t *block)
+{
+    return compact_key_scales(block) + MODEL_HEAD_WIDTH;
+}
+
+// Compact: a layer's pass can start inside a group only while the ring holds that group's earlier keys.
+static bool compact_resumable(unsigned position, unsigned layer)
+{
+    const unsigned g = position / KIVI_GROUP;
+    return position % KIVI_GROUP == 0 || compact_ring[layer][g % 2] == g;
+}
+
+// Compact: positions [position, position + T): keys into the ring, values to int8, each group's keys to codes as it
+// completes.
+static void compact_store(const struct kv_layer *l, unsigned layer, unsigned position, unsigned T, const float *keys,
+                          const float *values)
+{
+    check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned q = position + t, g = q / KIVI_GROUP, n = q % KIVI_GROUP;
+        if (!n) l->ring[g % 2] = g;
+        kv_t *ring = (kv_t *)l->keys + (size_t)(q % (2 * KIVI_GROUP)) * MODEL_KV;
+        for (unsigned i = 0; i < MODEL_KV; i += 4) vst1_f16(ring + i, vcvt_f16_f32(vld1q_f32(keys + (size_t)t * MODEL_KV + i)));
+        for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
+            int8_t *block = compact_block(l, g, h);
+            compact_value_scales(block)[n] = quantize_row(values + (size_t)t * MODEL_KV + h * MODEL_HEAD_WIDTH,
+                                                          block + n * COMPACT_ROW + MODEL_HEAD_WIDTH, KV_INT8);
+        }
+        const kv_t *half = (const kv_t *)l->keys + (size_t)(g % 2) * KIVI_GROUP * MODEL_KV;
+        for (unsigned h = 0; n == KIVI_GROUP - 1 && h < MODEL_KV_HEADS; ++h) {
+            int8_t *block = compact_block(l, g, h);
+            for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8)
+                kivi_pack(half + h * MODEL_HEAD_WIDTH + j, block + j, COMPACT_ROW, compact_key_scales(block) + j);
+        }
+    }
+}
+
+// Compact: positions below this are read as codes by every token of a pass that stored [position, position + T),
+// since the ring holds only its last two groups; each token reads codes for its own complete groups too.
+static unsigned compact_closed(unsigned position, unsigned T)
+{
+    const unsigned last = (position + T - 1) / KIVI_GROUP;
+    return last ? (last - 1) * KIVI_GROUP : 0;
+}
+
+// Positions [position, position + T) of one layer: x[t] are MODEL_KV values each.
+static void kv_store(const struct kv_layer *l, unsigned format, unsigned layer, unsigned position, unsigned T,
+                     const float *keys, const float *values)
+{
+    if (format == KV_COMPACT) {
+        compact_store(l, layer, position, T, keys, values);
+        return;
+    }
+    for (unsigned side = 0; side < 2; ++side) {
+        const float *x = side ? values : keys;
+        void *rows = side ? l->values : l->keys;
+        const unsigned type = kv_side(format, side);
+        if (type == KV_FP16) {
+            for (size_t i = 0; i < (size_t)T * MODEL_KV; i += 4)
+                vst1_f16((kv_t *)rows + (size_t)position * MODEL_KV + i, vcvt_f16_f32(vld1q_f32(x + i)));
+            continue;
+        }
+        for (unsigned r = 0; r < T * MODEL_KV_HEADS; ++r)
+            (side ? l->value_scales : l->key_scales)[(size_t)position * MODEL_KV_HEADS + r] =
+                quantize_row(x + (size_t)r * MODEL_HEAD_WIDTH, (int8_t *)rows + (size_t)position * MODEL_KV + (size_t)r * MODEL_HEAD_WIDTH, type);
+    }
+}
+
+// KIVI: each group complete below end and not in codes yet, from the FP16 keys (a rewritten group again from them).
+// Only once decode can read codes (end past kivi_from), so a context of at most kivi_from positions has none in RAM.
+static void kivi_fill(const struct kv_layer *l, unsigned layer, unsigned end)
+{
+    for (unsigned g = kivi_done[layer] / KIVI_GROUP; l->codes && !l->ring && end > kivi_from && (g + 1) * KIVI_GROUP <= end; ++g) {
+        const kv_t *k = (const kv_t *)l->keys + (size_t)g * KIVI_GROUP * MODEL_KV;
+        int8_t *code = l->codes + (size_t)g * KIVI_GROUP * MODEL_KV;
+        float *scale = l->key_scales + (size_t)g * MODEL_KV;
+        for (unsigned c = 0; c < MODEL_KV; c += 8) kivi_pack(k + c, code + c, MODEL_KV, scale + c);
+        kivi_done[layer] = (g + 1) * KIVI_GROUP;
+    }
+}
+
+extern const unsigned char weight_start[] __asm("section$start$__MODEL$__weights");
+extern const unsigned char weight_end[] __asm("section$end$__MODEL$__weights");
+
+static const uint16_t *operand(size_t offset)
+{
+    return (const uint16_t *)(weight_start + offset);
+}
+
+// A matrix's first byte. An expert outside the payload (the expert file's mapped prefix or a slot) has the offset
+// of its address from weight_start, modulo 2^64: unsigned arithmetic, so it wraps without undefined behaviour.
+static inline const unsigned char *weight_base(struct weight w)
+{
+    return (const unsigned char *)((uintptr_t)weight_start + w.offset);
+}
+
+static float fp16(uint16_t word)
+{
+    _Float16 result;
+    memcpy(&result, &word, sizeof(result));
+    return (float)result;
+}
+
+// Same butterflies on the same pairs as the scalar loop (a + b, a + (-b)), so the result is bit-identical.
+// Strides 1 and 2 stay inside a vector: [x0 x1 x2 x3] -> [x1+x0, x0-x1, x3+x2, x2-x3] -> pairs at distance 2.
+static void hadamard(float *v, unsigned n, unsigned block)
+{
+    if (block >= 8 && block % 8 == 0) {
+        static const float odd[4] = {1, -1, 1, -1}, high[4] = {1, 1, -1, -1};
+        const float32x4_t s1 = vld1q_f32(odd), s2 = vld1q_f32(high);
+        for (unsigned i = 0; i < n; i += 4) {
+            float32x4_t x = vld1q_f32(v + i);
+            x = vaddq_f32(vrev64q_f32(x), vmulq_f32(x, s1));
+            x = vaddq_f32(vextq_f32(x, x, 2), vmulq_f32(x, s2));
+            vst1q_f32(v + i, x);
+        }
+        for (unsigned base = 0; base < n; base += block)
+            for (unsigned h = 4; h < block; h <<= 1)
+                for (unsigned i = base; i < base + block; i += 2 * h)
+                    for (unsigned j = i; j < i + h; j += 4) {
+                        float32x4_t a = vld1q_f32(v + j), b = vld1q_f32(v + j + h);
+                        vst1q_f32(v + j, vaddq_f32(a, b));
+                        vst1q_f32(v + j + h, vsubq_f32(a, b));
+                    }
+        return;
+    }
+    for (unsigned base = 0; base < n; base += block)
+        for (unsigned h = 1; h < block; h <<= 1)
+            for (unsigned i = base; i < base + block; i += 2 * h)
+                for (unsigned j = i; j < i + h; ++j) {
+                    float a = v[j], b = v[j + h];
+                    v[j] = a + b;
+                    v[j + h] = a - b;
+                }
+}
+
+static void rotation_of(unsigned n, unsigned *block, const signed char **signs)
+{
+#if MODEL_Q != MODEL_WIDTH && MODEL_Q != MODEL_HIDDEN
+    if (n == MODEL_Q) {
+        *block = MODEL_ROTATION_BLOCK_Q, *signs = rotation_q;
+        return;
+    }
+#endif
+    check(n == MODEL_WIDTH || n == MODEL_HIDDEN, "rotation needs a model dimension");
+    *block = n == MODEL_WIDTH ? MODEL_ROTATION_BLOCK_WIDTH : MODEL_ROTATION_BLOCK_HIDDEN;
+    *signs = n == MODEL_WIDTH ? rotation_width : rotation_hidden;
+}
+
+// R^T x for an input vector: block Hadamard, then the column signs.
+static void rotate_input(float *v, unsigned n)
+{
+    unsigned block;
+    const signed char *signs;
+    rotation_of(n, &block, &signs);
+    hadamard(v, n, block);
+    float scale = 1.0f / sqrtf((float)block);
+    for (unsigned i = 0; i < n; ++i) v[i] *= scale * signs[i];
+}
+
+// R q for a stored row (the embedding lookup): column signs, then block Hadamard.
+static void rotate_row(float *v, unsigned n)
+{
+    unsigned block;
+    const signed char *signs;
+    rotation_of(n, &block, &signs);
+    for (unsigned i = 0; i < n; ++i) v[i] *= signs[i];
+    hadamard(v, n, block);
+    float scale = 1.0f / sqrtf((float)block);
+    for (unsigned i = 0; i < n; ++i) v[i] *= scale;
+}
+
+// int8 KV rows: queries, keys and values are rotated per head (fixed signs, then Hadamard), which leaves q.k as it
+// is and spreads an outlier dimension (Qwen2.5's key biases) over the head; the attention output is rotated back.
+// Not for e4m3, whose error is relative to each value: spread outliers make every value's error large (0.5B, 20
+// tokens at 2k: NLL +0.15 nat unrotated, +1.1 rotated; int8 +0.06 unrotated, +0.007 rotated).
+static void rotate_kv(float *x, unsigned heads, bool back)
+{
+    const uint64_t signs = 0x9e3779b97f4a7c15ULL;
+    const unsigned n = heads * MODEL_HEAD_WIDTH;
+    for (unsigned i = 0; i < n && !back; ++i)
+        if (signs >> i % 64 & 1) x[i] = -x[i];
+    hadamard(x, n, MODEL_HEAD_WIDTH);
+    const float scale = 1 / sqrtf(MODEL_HEAD_WIDTH);
+    for (unsigned i = 0; i < n; ++i) x[i] *= back && signs >> i % 64 & 1 ? -scale : scale;
+}
+
+static size_t quant_row_bytes(unsigned bits, unsigned cols)
+{
+    if (bits & WEIGHT_TABLE) return 2 + (size_t)cols * (bits & ~WEIGHT_TABLE) / 8;  // no group headers
+    return 2 + (size_t)(cols / QUANT_GROUP) * (2 + 8 * bits);
+}
+
+// A matrix's bytes in a payload or an expert extent: its rows and, for the table format, its levels before them.
+static size_t matrix_bytes(unsigned bits, unsigned rows, unsigned cols)
+{
+    return (bits & WEIGHT_TABLE ? TABLE_PREFIX : 0) + (size_t)rows * quant_row_bytes(bits, cols);
+}
+
+// A tile's 4 FP16 row units (its first 8 bytes).
+static inline float32x4_t tile_units(const unsigned char *tile)
+{
+    return vcvt_f32_f16(vreinterpret_f16_u8(vld1_u8(tile)));
+}
+
+// A tile group's header (4 scale codes, 4 zeros in half steps) as the 4 rows' scales (code x unit) and offsets
+// (-(zero / 2) x scale), the same products the compiler evaluated.
+static inline __attribute__((always_inline)) void tile_header(const unsigned char *p, float32x4_t units, float32x4_t *lows,
+                                                              float32x4_t *scales)
+{
+    const uint8x8_t h = vld1_u8(p);
+    *scales = vmulq_f32(units, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(h)))));
+    *lows = vmulq_f32(vnegq_f32(vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(vmovl_s8(vreinterpret_s8_u8(h))))), 0.5f)),
+                      *scales);
+}
+
+// Bit planes: byte j, bit 2i + h holds code 16i + 8h + j. With the 8 bytes repeated in both halves,
+// lane l of vector i finds its bit in byte l % 8 at 2i + l / 8 and one per-lane USHL moves it to `target`.
+static inline uint8x16_t plane_bit(uint8x16_t bytes, unsigned part, int target)
+{
+    static const int8_t upper[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    int8x16_t shift = vsubq_s8(vdupq_n_s8((int8_t)(target - 2 * (int)part)), vld1q_s8(upper));
+    return vandq_u8(vshlq_u8(bytes, shift), vdupq_n_u8((uint8_t)(1u << target)));
+}
+
+static inline uint8x16_t plane_bytes(const unsigned char *p)
+{
+    return vreinterpretq_u8_u64(vld1q_dup_u64((const uint64_t *)(const void *)p));
+}
+
+static inline uint8x16_t crumbs(uint8x16_t packed, unsigned part)
+{
+    switch (part) {
+    case 0: return vandq_u8(packed, vdupq_n_u8(3));
+    case 1: return vandq_u8(vshrq_n_u8(packed, 2), vdupq_n_u8(3));
+    case 2: return vandq_u8(vshrq_n_u8(packed, 4), vdupq_n_u8(3));
+    default: return vshrq_n_u8(packed, 6);
+    }
+}
+
+// One group of 64 codes as four vectors of 16 consecutive values.
+static inline void decode_group(const unsigned char *p, unsigned bits, uint8x16_t c[4])
+{
+    if (bits == 8) {
+        for (unsigned i = 0; i < 4; ++i) c[i] = vld1q_u8(p + 16 * i);
+    } else if (bits >= 4) {
+        uint8x16_t n0 = vld1q_u8(p), n1 = vld1q_u8(p + 16), low = vdupq_n_u8(15);
+        c[0] = vandq_u8(n0, low);
+        c[1] = vandq_u8(n1, low);
+        c[2] = vshrq_n_u8(n0, 4);
+        c[3] = vshrq_n_u8(n1, 4);
+        if (bits == 5) {
+            uint8x16_t high = plane_bytes(p + 32);
+            for (unsigned i = 0; i < 4; ++i) c[i] = vorrq_u8(c[i], plane_bit(high, i, 4));
+        }
+        if (bits == 6) {
+            uint8x16_t high = vld1q_u8(p + 32);
+            for (unsigned i = 0; i < 4; ++i) c[i] = vorrq_u8(c[i], vshlq_n_u8(crumbs(high, i), 4));
+        }
+    } else {
+        uint8x16_t packed = vld1q_u8(p);
+        for (unsigned i = 0; i < 4; ++i) c[i] = crumbs(packed, i);
+        if (bits == 3) {
+            uint8x16_t high = plane_bytes(p + 16);
+            for (unsigned i = 0; i < 4; ++i) c[i] = vorrq_u8(c[i], plane_bit(high, i, 2));
+        }
+    }
+}
+
+// Activations as int8 per group of 64 (scale = peak / 127) for USDOT with the u8 codes. A second
+// int8 plane keeps the rounding residual: x = scale * (q + r / 254), about 16-bit precision for
+// four more USDOT per group. The offset term uses the exact float group sums.
+// RESIDUAL_INPUTS: inputs that keep the residual plane, one bit each (see enum input).
+enum input { INPUT_QKV = 1, INPUT_O = 2, INPUT_GATE_UP = 4, INPUT_DOWN = 8, INPUT_READOUT = 16, INPUT_OTHER = 32 };
+#ifndef RESIDUAL_INPUTS
+#define RESIDUAL_INPUTS 0  // none: with the centered correction, KL 4e-4 nat against the full plane, prefill x1.4
+#endif
+// MoE prefill: a prompt of up to 1,024 tokens runs layer by layer as one block, so each expert past the budget is read
+// once per prompt, not once per 256 tokens, and gets enough tokens for SME. 8-layer Qwen3-30B-A3B cut, 1,024 tokens:
+// prefill 355 -> 570-700 tok/s at a 0.5 GB budget (5.6 -> 1.65 GB read), 820-940 -> 900-1,050 resident (load ~10).
+#if !defined(BLOCK) && defined(MODEL_EXPERTS)
+#define BLOCK 1024
+#endif
+#ifndef BLOCK
+#define BLOCK 256  // tokens per block pass: 8 -> 16 -> 32 -> 64 gave prefill x1.15, x1.05, x1.04 (USDOT); 64 -> 256: SME x1.2
+#endif
+#define TILE_TOKENS 8  // tokens per kernel call: a block is processed in slices of up to 8 tokens
+struct activations {
+    unsigned cols, tokens;
+    bool residual;
+    int8_t q[BLOCK][MAX_COLS], r[BLOCK][MAX_COLS];
+    float scale[BLOCK][MAX_COLS / QUANT_GROUP], sums[BLOCK][MAX_COLS / QUANT_GROUP];
+    float rest[BLOCK][MAX_COLS / QUANT_GROUP];  // sum of the rounding errors x - scale * q of the group
+};
+// Without the residual plane the rounding error e enters the product as sum(c * e). With c = m + (c - m),
+// m the middle code (2^bits - 1) / 2, the part m * sum(e) is exact from the group's error sum and costs one
+// multiply-add; only sum((c - m) * e) is lost, about a quarter of the error for uniform codes.
+#ifndef CENTERED_CORRECTION
+#define CENTERED_CORRECTION 1
+#endif
+
+// Columns [c0, c1) of token t, x its whole row: c0 and c1 on rotation-block boundaries, so a pool unit can prepare
+// its own columns (the same operations as rotate_input, so the result does not depend on the split).
+static void prepare_span(struct activations *in, const float *x, unsigned t, unsigned c0, unsigned c1)
+{
+    unsigned block;
+    const signed char *signs;
+    rotation_of(in->cols, &block, &signs);
+    float rotated[MAX_COLS];
+    memcpy(rotated, x + c0, (c1 - c0) * sizeof(float));
+    hadamard(rotated, c1 - c0, block);
+    const float unit = 1.0f / sqrtf((float)block);
+    for (unsigned i = 0; i < c1 - c0; ++i) rotated[i] *= unit * signs[c0 + i];
+    const bool residual = in->residual;
+    for (unsigned g = c0 / QUANT_GROUP; g < c1 / QUANT_GROUP; ++g) {
+        const float *v = rotated + g * QUANT_GROUP - c0;
+        float32x4_t peak = vdupq_n_f32(0), sum = peak;
+        for (unsigned j = 0; j < QUANT_GROUP; j += 4) {
+            float32x4_t a = vld1q_f32(v + j);
+            peak = vmaxq_f32(peak, vabsq_f32(a));
+            sum = vaddq_f32(sum, a);
+        }
+        float top = vmaxvq_f32(peak), scale = top > 0 ? top / 127 : 1;
+        float32x4_t inverse = vdupq_n_f32(1 / scale), fine = vdupq_n_f32(254), lost = vdupq_n_f32(0);
+        for (unsigned j = 0; j < QUANT_GROUP; j += 16) {
+            int32x4_t i[4], f[4];
+            for (unsigned k = 0; k < 4; ++k) {
+                float32x4_t a = vmulq_f32(vld1q_f32(v + j + 4 * k), inverse);
+                i[k] = vcvtnq_s32_f32(a);
+                lost = vaddq_f32(lost, vsubq_f32(a, vcvtq_f32_s32(i[k])));
+                f[k] = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(a, vcvtq_f32_s32(i[k])), fine));
+            }
+            int16x8_t h0 = vcombine_s16(vqmovn_s32(i[0]), vqmovn_s32(i[1]));
+            int16x8_t h1 = vcombine_s16(vqmovn_s32(i[2]), vqmovn_s32(i[3]));
+            vst1q_s8(in->q[t] + g * QUANT_GROUP + j, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
+            if (!residual) continue;
+            h0 = vcombine_s16(vqmovn_s32(f[0]), vqmovn_s32(f[1]));
+            h1 = vcombine_s16(vqmovn_s32(f[2]), vqmovn_s32(f[3]));
+            vst1q_s8(in->r[t] + g * QUANT_GROUP + j, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
+        }
+        in->scale[t][g] = scale;
+        in->sums[t][g] = vaddvq_f32(sum);
+        in->rest[t][g] = scale * vaddvq_f32(lost);
+    }
+}
+
+static void quant_prepare(struct activations *in, const float *x, unsigned cols, unsigned tokens, bool residual)
+{
+    check(cols % QUANT_GROUP == 0 && cols <= MAX_COLS && tokens && tokens <= BLOCK, "invalid quantized input");
+    in->cols = cols;
+    in->tokens = tokens;
+    in->residual = residual;
+    for (unsigned t = 0; t < tokens; ++t) prepare_span(in, x + (size_t)t * cols, t, 0, cols);
+}
+
+// Quantized matrices are stored in tiles of 4 rows: the 4 FP16 row units, then per group of 64 columns the 4 scale
+// codes and the 4 zeros (8 bytes), then the 4 row payloads interleaved in chunks of 4 bytes (chunk k of row r at
+// 8 + 16 k + 4 r). One 16-byte load holds 4 columns of 4 rows, so block b of a group
+// (columns 4b..4b+3, lane 4r + j = row r, column 4b + j) is the operand of USDOT by element.
+static inline __attribute__((always_inline)) uint8x16_t tile_block(const unsigned char *p, unsigned bits, unsigned b)
+{
+    if (bits == 8) return vld1q_u8(p + 16 * b);
+    uint8x16_t c;
+    if (bits >= 4) {  // nibble byte k = code k | code k + 32 << 4, so chunk b % 8 holds blocks b and b + 8
+        uint8x16_t n = vld1q_u8(p + 16 * (b % 8));
+        c = b < 8 ? vandq_u8(n, vdupq_n_u8(15)) : vshrq_n_u8(n, 4);
+        if (bits == 5)  // plane byte j, bit 2i + h = code 16i + 8h + j: block b is bit b / 2 of chunk b % 2
+            c = vorrq_u8(c, vandq_u8(vshlq_u8(vld1q_u8(p + 128 + 16 * (b % 2)), vdupq_n_s8((int8_t)(4 - (int)b / 2))),
+                                     vdupq_n_u8(16)));
+        if (bits == 6)  // crumb byte k, bits 2i = code 16i + k: block b is crumb b / 4 of chunk b % 4
+            c = vorrq_u8(c, vshlq_n_u8(vandq_u8(vshlq_u8(vld1q_u8(p + 128 + 16 * (b % 4)), vdupq_n_s8((int8_t)(-2 * (int)(b / 4)))),
+                                                vdupq_n_u8(3)), 4));
+    } else {
+        c = vandq_u8(vshlq_u8(vld1q_u8(p + 16 * (b % 4)), vdupq_n_s8((int8_t)(-2 * (int)(b / 4)))), vdupq_n_u8(3));
+        if (bits == 3)
+            c = vorrq_u8(c, vandq_u8(vshlq_u8(vld1q_u8(p + 64 + 16 * (b % 2)), vdupq_n_s8((int8_t)(2 - (int)b / 2))),
+                                     vdupq_n_u8(4)));
+    }
+    return c;
+}
+
+// One tile of 4 rows against T tokens: USDOT by element multiplies block 4u + l with columns 4l..4l+3 of
+// the token's 16-column vector u, so the result is 4 rows of a token with no horizontal sum, and each
+// activation vector is loaded once per 4 rows (kernels/tilebench.c, variant L).
+static inline __attribute__((always_inline)) void quant_tile(const unsigned char *tile, unsigned bits,
+                                                             const struct activations *in, unsigned t0, unsigned T,
+                                                             bool residual, float *y, unsigned rows)
+{
+    const size_t group = 4 * (2 + 8 * bits);
+    const float middle = (float)((1u << bits) - 1) / 2;
+    const float32x4_t units = tile_units(tile);
+    tile += 8;
+    float32x4_t acc[TILE_TOKENS];
+    for (unsigned t = 0; t < T; ++t) acc[t] = vdupq_n_f32(0);
+    for (unsigned g = 0; g < in->cols / QUANT_GROUP; ++g, tile += group) {
+        int32x4_t q[TILE_TOKENS], r[TILE_TOKENS];
+        for (unsigned t = 0; t < T; ++t) q[t] = r[t] = vdupq_n_s32(0);
+#pragma clang loop unroll(full)
+        for (unsigned u = 0; u < 4; ++u) {
+            uint8x16_t k0 = tile_block(tile + 8, bits, 4 * u), k1 = tile_block(tile + 8, bits, 4 * u + 1);
+            uint8x16_t k2 = tile_block(tile + 8, bits, 4 * u + 2), k3 = tile_block(tile + 8, bits, 4 * u + 3);
+            for (unsigned t = 0; t < T; ++t) {
+                int8x16_t a = vld1q_s8(in->q[t0 + t] + g * QUANT_GROUP + 16 * u);
+                q[t] = vusdotq_laneq_s32(q[t], k0, a, 0);
+                q[t] = vusdotq_laneq_s32(q[t], k1, a, 1);
+                q[t] = vusdotq_laneq_s32(q[t], k2, a, 2);
+                q[t] = vusdotq_laneq_s32(q[t], k3, a, 3);
+                if (residual) {
+                    int8x16_t e = vld1q_s8(in->r[t0 + t] + g * QUANT_GROUP + 16 * u);
+                    r[t] = vusdotq_laneq_s32(r[t], k0, e, 0);
+                    r[t] = vusdotq_laneq_s32(r[t], k1, e, 1);
+                    r[t] = vusdotq_laneq_s32(r[t], k2, e, 2);
+                    r[t] = vusdotq_laneq_s32(r[t], k3, e, 3);
+                }
+            }
+        }
+        float32x4_t lows, scales;
+        tile_header(tile, units, &lows, &scales);
+        for (unsigned t = 0; t < T; ++t) {
+            int32x4_t s = residual ? vmlaq_n_s32(r[t], q[t], 254) : q[t];  // |q| <= 64 * 255 * 127: 254 q fits
+            float step = in->scale[t0 + t][g] * (residual ? 1.0f / 254 : 1.0f);
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(s), vmulq_n_f32(scales, step));
+            acc[t] = vfmaq_n_f32(acc[t], lows, in->sums[t0 + t][g]);
+            if (!residual && CENTERED_CORRECTION)
+                acc[t] = vfmaq_n_f32(acc[t], vmulq_n_f32(scales, middle), in->rest[t0 + t][g]);
+        }
+    }
+    for (unsigned t = 0; t < T; ++t) vst1q_f32(y + (size_t)t * rows, acc[t]);
+}
+
+#include "tech/table.c"
+
+// y[t * rows + i] for rows [begin, end) and the tokens [first, first + tokens) of in (t counted from first), in
+// slices of up to 8 tokens; width and T are constants per case. A token's sums do not depend on its slice.
+static void quant_rows_at(struct weight weight, unsigned rows, const struct activations *in, unsigned first,
+                          unsigned tokens, float *y, unsigned begin, unsigned end)
+{
+    if (weight.bits & WEIGHT_TABLE) {
+        table_rows(weight, rows, in, first, tokens, y, begin, end);
+        return;
+    }
+    const unsigned char *base = weight_base(weight);
+    const size_t stride = quant_row_bytes(weight.bits, in->cols);  // a tile of 4 rows takes 4 strides
+    check(begin % 4 == 0 && end % 4 == 0, "quantized rows come in tiles of 4");
+    for (unsigned t0 = 0; t0 < tokens; t0 += TILE_TOKENS)  // a slice's activations stay in L1
+        for (unsigned i = begin; i < end; i += 4) {
+            const unsigned char *tile = base + i * stride;
+            float *out = y + (size_t)t0 * rows + i;
+            const unsigned T = tokens - t0 < TILE_TOKENS ? tokens - t0 : TILE_TOKENS;
+#define TILE(B, T) if (in->residual) quant_tile(tile, B, in, first + t0, T, true, out, rows); \
+                   else quant_tile(tile, B, in, first + t0, T, false, out, rows); break;
+#define WIDTH(B) case B: switch (T) { case 1: TILE(B, 1) case 2: TILE(B, 2) case 3: TILE(B, 3) case 4: TILE(B, 4) \
+                                      case 5: TILE(B, 5) case 6: TILE(B, 6) case 7: TILE(B, 7) default: TILE(B, 8) } break;
+            switch (weight.bits) {
+            WIDTH(2) WIDTH(3) WIDTH(4) WIDTH(5) WIDTH(6) WIDTH(8)
+            default: check(false, "unsupported width");
+            }
+#undef WIDTH
+#undef TILE
+        }
+}
+
+static void quant_rows(struct weight weight, unsigned rows, const struct activations *in, float *y,
+                       unsigned begin, unsigned end)
+{
+    quant_rows_at(weight, rows, in, 0, in->tokens, y, begin, end);
+}
+
+// Persistent pool. A phase is a list of units: the rows of up to three matrices that share an input, in units of
+// p->unit rows, or tasks. Thread w (main is 0) owns the contiguous slice [slice[w], slice[w + 1]) sized by its
+// measured speed (P and E cores differ by a stable factor) and takes it from the front: one long stream that the
+// hardware prefetcher follows, and no shared word to claim on. A thread whose slice is empty steals single units
+// from the back of the others, so a preempted thread cannot stall a phase and the tail is one small unit. The phase
+// ends when every unit is done. Each slice is one word, tag << 44 | front << 22 | back, claimed by CAS; the tag is
+// the phase's generation (20 bits), so a claim by a thread still holding an older generation fails. Phase data
+// alternates between two slots and a slot is rewritten only after the phase that used it two generations ago ended.
+// Idle threads prefetch the head of their slice of the next phase (p->ahead) into L2, spin briefly, then sleep on
+// the ticket word. Speeds: each thread's share of the units it ran, averaged over the matrix phases.
+// The settings below are measured on the 0.5B decode (M4, 8 threads) and can be overridden as MODEL_<NAME>.
+#define POOL_MAX 64
+#ifndef SPIN_NS
+#define SPIN_NS 20000ULL  // MODEL_SPIN_US
+#endif
+#ifndef UNIT_BYTES
+#define UNIT_BYTES 16384  // MODEL_UNIT_BYTES: weight bytes per unit, the most a stolen unit adds to a tail
+#endif
+#ifndef PREFETCH_BYTES
+#define PREFETCH_BYTES (4u << 20)  // MODEL_PREFETCH_KB: lookahead of all threads; the 1.5B's gate + up (14.6 MB)
+#endif                             // would evict the 16 MB L2 still in use
+// MODEL_SMALL_KB, MODEL_ATTEND_MAIN: one-token matrix phases up to this many bytes (the 0.5B's q/k/v and o: 1024 KB),
+// and one-token attention up to this many positions, run on main alone while the workers prefetch. Off: on a loaded
+// machine (load 7-11) main alone took 25-45 us for q/k/v instead of 13 on the pool, +2.3 ms per token.
+#ifndef SMALL_BYTES
+#define SMALL_BYTES 0
+#endif
+#ifndef ATTEND_MAIN
+#define ATTEND_MAIN 0
+#endif
+static unsigned unit_bytes = UNIT_BYTES, prefetch_bytes = PREFETCH_BYTES, small_bytes = SMALL_BYTES, attend_main = ATTEND_MAIN;
+// The next pool phase's matrices, which idle threads prefetch.
+struct phase {
+    struct score_normalizer *normalizers;
+    float logit_cap;
+    unsigned count, rows[4], first[5];  // first[count] = units in the phase
+    unsigned unit;                      // matrix phases: rows per unit
+    struct weight weight[4];
+    float *y[4];
+    const struct activations *in;
+    void (*task)(const struct phase *, unsigned);  // when set, unit c runs task(phase, c) instead
+    const float *keys, *values, *query;
+    struct kv_layer kv;  // attend_group: the layer's cache, in kv_format
+    unsigned kv_format;
+    struct partial *partials;
+    unsigned position, chunks;
+    // Attention options (tech/attention.c; zero for plain causal attention): a window of positions (window), the
+    // state a ring of slots rows (row = position % slots), keys widened from position start (SME), per token and head a
+    // sink logit (sinks: T x heads) and a relative bias r . proj[:, distance] for distances below extent (relative:
+    // T x heads x d_rel, proj: d_rel x extent).
+    unsigned window, slots, start, extent, d_rel;
+    const float *sinks, *relative, *proj;
+#if MODEL_GPU_HYBRID_ATTENTION
+    struct gpu_qk_view hybrid_qk;
+#endif
+    unsigned cols, tokens;  // SME phases: activations of x into sme and matrix k into panels[k], scales[k]; acc[k] to y[k]
+    uint32_t *panels[3];
+    float *scales[3], *middles[3];
+    int32_t *acc[3];
+    const float *x;
+    struct sme_input *sme;
+    bool gated;  // weights gate and up: unit c computes the same rows of both, then gate = silu(gate) * up
+    struct activations *next;  // gated: the units also prepare silu(gate) * up as the next input, block rows at a time
+    unsigned block;
+    _Atomic unsigned *ready;   // per block, its rows done
+    struct best { float value; unsigned row; } *best;  // readout of up to TILE_TOKENS tokens: unit c keeps the
+                                                       // maximum logit of token t and its row at best[c * tokens + t]
+    bool sme_split;                    // an SME phase (fused_unit): split by sme_shares
+    struct ahead ahead;                // the next pool phase, count 0: none
+    unsigned ahead_rows[POOL_MAX + 1];  // thread w prefetches rows [ahead_rows[w], ahead_rows[w + 1]) of it
+#ifdef MODEL_EXPERTS
+    double task_bytes;  // expert phases: the weight bytes they read, for MODEL_PROFILE
+#endif
+};
+static struct phase phases[2];
+static _Atomic uint64_t ticket;
+static _Atomic unsigned completed, sleepers;
+static unsigned workers;
+static bool pool_initialized;
+static uint64_t spin_ticks;
+static uint64_t wfet_spin_ticks;
+static struct { _Alignas(128) _Atomic uint64_t word; } slices[POOL_MAX], ran[POOL_MAX];  // ran: generation << 32 | units
+// Per thread, its share of the units of decode's matrix phases and of SME phases, learned from the units it ran: SME
+// phases share each cluster's one SME unit, whose P:E ratio is not decode's bandwidth ratio.
+static float shares[POOL_MAX], sme_shares[POOL_MAX];
+#define SLICE_TAG 44
+#define SLICE_FRONT 22
+#define SLICE_FIELD ((1ULL << 22) - 1)
+
+// The first row of [begin, end) with the largest logit, per token, for best_token.
+static void unit_maximum(const struct phase *p, unsigned c, unsigned begin, unsigned end)
+{
+    for (unsigned t = 0; t < p->in->tokens; ++t) {
+        const float *y = p->y[0] + (size_t)t * p->rows[0];
+        float32x4_t top = vdupq_n_f32(-INFINITY);
+        for (unsigned i = begin; i < end; i += 4) top = vmaxq_f32(top, vld1q_f32(y + i));
+        const float best = vmaxvq_f32(top);
+        unsigned i = begin;
+        while (i + 1 < end && y[i] != best) ++i;
+        p->best[c * p->in->tokens + t] = (struct best){best, i};
+    }
+}
+
+static void run_unit(const struct phase *p, unsigned u)
+{
+    if (p->task) {
+        p->task(p, u);
+        return;
+    }
+    unsigned k = 0;
+    while (u >= p->first[k + 1]) ++k;
+    const unsigned rows = p->rows[k], begin = (u - p->first[k]) * p->unit, end = begin + p->unit < rows ? begin + p->unit : rows;
+    quant_rows(p->weight[k], rows, p->in, p->y[k], begin, end);
+    if (p->best) unit_maximum(p, u, begin, end);
+    if (!p->gated) return;
+    quant_rows(p->weight[1], rows, p->in, p->y[1], begin, end);
+    for (unsigned t = 0; t < p->in->tokens; ++t) {
+        float *gate = p->y[0] + (size_t)t * rows, *up = p->y[1] + (size_t)t * rows;
+        for (unsigned i = begin; i < end; i += 4) vst1q_f32(gate + i, silu_up(vld1q_f32(gate + i), vld1q_f32(up + i)));
+    }
+    if (!p->next) return;
+    // The thread that completes a rotation block prepares its columns of the next input (silu(gate) * up).
+    const unsigned block = p->block, first = begin / block * block;
+    if (atomic_fetch_add_explicit(p->ready + begin / block, end - begin, memory_order_acq_rel) + (end - begin) == block)
+        for (unsigned t = 0; t < p->in->tokens; ++t) prepare_span(p->next, p->y[0] + (size_t)t * rows, t, first, first + block);
+}
+
+// One unit of thread w's slice: from the front (its owner) or the back (a thief).
+static bool claim(unsigned w, uint64_t tag, bool front, unsigned *unit)
+{
+    uint64_t v = atomic_load_explicit(&slices[w].word, memory_order_acquire);
+    for (;;) {
+        const unsigned f = (unsigned)(v >> SLICE_FRONT & SLICE_FIELD), b = (unsigned)(v & SLICE_FIELD);
+        if (v >> SLICE_TAG != tag || f >= b) return false;
+        if (atomic_compare_exchange_weak_explicit(&slices[w].word, &v, front ? v + (1ULL << SLICE_FRONT) : v - 1,
+                                                  memory_order_acquire, memory_order_acquire)) {
+            *unit = front ? f : b - 1;
+            return true;
+        }
+    }
+}
+
+static void run_phase(uint64_t seen, unsigned me)
+{
+    const uint32_t generation = (uint32_t)(seen >> 32);
+    const uint64_t tag = generation & ((1u << (64 - SLICE_TAG)) - 1);
+    const struct phase *p = phases + (generation & 1);
+    unsigned unit, done = 0;
+    while (claim(me, tag, true, &unit)) run_unit(p, unit), ++done;
+    for (unsigned i = 1; i <= workers; ++i)
+        while (claim((me + i) % (workers + 1), tag, false, &unit)) run_unit(p, unit), ++done;
+    atomic_store_explicit(&ran[me].word, (uint64_t)generation << 32 | done, memory_order_relaxed);
+    if (done) atomic_fetch_add_explicit(&completed, done, memory_order_release);
+}
+
+// prfm over the head of thread me's slice of the next phase, at most its share of prefetch_bytes; stops early when a
+// new phase starts. Rows of a matrix are stride bytes apart in tiles of 4, so rows [a, b) are bytes [a, b) * stride.
+static void prefetch_ahead(const struct phase *p, unsigned me, uint64_t seen)
+{
+    const struct ahead *a = &p->ahead;
+    unsigned r0 = p->ahead_rows[me], r1 = p->ahead_rows[me + 1];
+    size_t budget = (size_t)((double)prefetch_bytes * (r1 - r0) / p->ahead_rows[workers + 1]);
+    for (unsigned k = 0, base = 0; k < a->count && budget; base += a->gated ? 0 : a->rows[k], ++k) {
+        const unsigned lo = r0 > base ? r0 - base : 0, hi = r1 - base < a->rows[k] ? r1 - base : a->rows[k];
+        if (r1 <= base || lo >= hi) continue;
+        const size_t stride = quant_row_bytes(a->weight[k].bits, a->cols);
+        size_t bytes = (hi - lo) * stride, most = a->gated ? budget / (2 - k) : budget;
+        bytes = bytes < most ? bytes : most;
+        const unsigned char *at = weight_base(a->weight[k]) + lo * stride;
+        for (size_t i = 0; i < bytes; i += 128) {
+            __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(at + i));
+            if (i % 8192 == 0 && atomic_load_explicit(&ticket, memory_order_relaxed) != seen) return;
+        }
+        budget -= bytes;
+    }
+}
+
+static void park_worker(uint64_t generation)
+{
+    atomic_fetch_add(&sleepers, 1);
+    if (atomic_load(&ticket) == generation)
+        os_sync_wait_on_address(&ticket, generation, sizeof(ticket), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    atomic_fetch_sub(&sleepers, 1);
+}
+
+static uint64_t virtual_counter(void)
+{
+    uint64_t count;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(count));
+    return count;
+}
+
+// The exclusive monitor is an early-wake hint only. WFET's virtual-counter deadline bounds a lost or spurious event.
+// The normal C atomics still publish the phase and its results. Long waits use the existing kernel wake protocol.
+__attribute__((target("wfxt"))) static void wait_wfet(uint64_t generation)
+{
+    while (atomic_load(&ticket) == generation) {
+        const uint64_t deadline = virtual_counter() + wfet_spin_ticks;
+        do {
+            uint64_t observed;
+            __asm__ volatile("ldaxr %0, [%1]\n\t"
+                             "cmp %0, %2\n\t"
+                             "b.ne 1f\n\t"
+                             "wfet %3\n"
+                             "1:\tclrex"
+                             : "=&r"(observed) : "r"(&ticket), "r"(generation), "r"(deadline) : "cc", "memory");
+            if (observed != generation) return;
+        } while (atomic_load(&ticket) == generation && virtual_counter() < deadline);
+        park_worker(generation);
+    }
+}
+
+static void *pool_worker(void *index)
+{
+    const unsigned me = (unsigned)(uintptr_t)index;
+    for (;;) {
+        uint64_t v = atomic_load(&ticket);
+        run_phase(v, me);
+        const struct phase *p = phases + ((v >> 32) & 1);
+        if (p->ahead.count && prefetch_bytes) prefetch_ahead(p, me, v);
+        if (wfet_spin_ticks) {
+            wait_wfet(v);
+            continue;
+        }
+        // The spin window bounds polling between worker phases.
+        uint64_t idle = mach_absolute_time();
+        while (atomic_load(&ticket) == v) {
+            __asm__ volatile("yield");
+            if (mach_absolute_time() - idle < spin_ticks) continue;
+            park_worker(v);
+            idle = mach_absolute_time();
+        }
+    }
+    return NULL;
+}
+
+static unsigned setting(const char *name, unsigned value, unsigned maximum)
+{
+    char key[32];
+    snprintf(key, sizeof(key), "MODEL_%s", name);
+    return getenv(key) ? (strcmp(getenv(key), "0") ? number(getenv(key), maximum, key) : 0) : value;
+}
+
+static struct phase *next_phase(void)
+{
+    if (!pool_initialized) {
+        int cores = 1;
+        size_t size = sizeof(cores);
+        sysctlbyname("hw.activecpu", &cores, &size, NULL, 0);
+        if (TUNE_THREADS) cores = TUNE_THREADS;
+        if (SETTING("THREADS")) cores = (int)number(SETTING("THREADS"), POOL_MAX, "invalid MODEL_THREADS");
+        cores = cores > POOL_MAX ? POOL_MAX : cores;
+        workers = cores > 1 ? (unsigned)cores - 1 : 0;
+        for (unsigned w = 0; w <= workers; ++w) shares[w] = sme_shares[w] = 1.0f / (workers + 1);
+        unit_bytes = setting("UNIT_BYTES", unit_bytes, 1u << 30);
+        prefetch_bytes = setting("PREFETCH_KB", prefetch_bytes >> 10, 1u << 20) << 10;
+        small_bytes = setting("SMALL_KB", small_bytes >> 10, 1u << 20) << 10;
+        attend_main = setting("ATTEND_MAIN", attend_main, MODEL_CONTEXT);
+        mach_timebase_info_data_t base;
+        mach_timebase_info(&base);
+        const unsigned spin_us = setting("SPIN_US", SPIN_NS / 1000, 1000000);
+        spin_ticks = spin_us * 1000ULL * base.denom / base.numer;
+        if (workers && spin_us && setting("POOL_WFET", 0, 1)) {
+            int supported = 0;
+            size_t supported_size = sizeof(supported);
+            check(!sysctlbyname("hw.optional.arm.FEAT_WFxT", &supported, &supported_size, NULL, 0) && supported,
+                  "MODEL_POOL_WFET=1 requires FEAT_WFxT");
+            uint64_t frequency;
+            __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+            check(frequency && frequency <= UINT32_MAX, "MODEL_POOL_WFET: invalid virtual timer frequency");
+            wfet_spin_ticks = (spin_us * frequency + 999999) / 1000000;
+        }
+        // Main runs the serial parts between phases: spinning workers must not outrank it.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        for (unsigned i = 0; i < workers; ++i) {
+            pthread_attr_t attr;
+            pthread_t thread;
+            check(pthread_attr_init(&attr) == 0 && pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0) == 0
+                  && pthread_create(&thread, &attr, pool_worker, (void *)(uintptr_t)(i + 1)) == 0 && pthread_detach(thread) == 0,
+                  "could not start the worker pool");
+        }
+        pool_initialized = true;
+    }
+    struct phase *p = phases + (((uint32_t)(atomic_load(&ticket) >> 32) + 1) & 1);
+    p->task = NULL;
+    p->sme_split = false;
+    p->ahead.count = 0;
+    return p;
+}
+
+// edge[w], w = 0..threads: n items split by the threads' speed shares, in multiples of step.
+static void split(const float *shares, unsigned n, unsigned step, unsigned *edge)
+{
+    float total = 0, sum = 0;
+    for (unsigned w = 0; w <= workers; ++w) total += shares[w];
+    edge[0] = 0;
+    for (unsigned w = 0; w <= workers; ++w) {
+        sum += shares[w];
+        unsigned e = w == workers ? n : (unsigned)(n / step * (sum / total) + 0.5f) * step;
+        edge[w + 1] = e < edge[w] ? edge[w] : e > n ? n : e;
+    }
+}
+
+// MODEL_PROFILE=1: per phase of a decoded token (one-token prefill), its wall time, the main thread's wait for the
+// last units after it ran out of units to claim (tail), the serial time on main before it, and the weight bytes it
+// reads; printed to stderr at exit. Phases are numbered in the order a token runs them; "main" ran on main alone.
+// 1024 holds a 48-layer MoE token (~6 phases per layer); a longer token's later phases are dropped, and said so.
+enum { PROFILE_PHASES = 1024 };
+static struct profile_phase {
+    uint64_t calls, wall, tail, serial, units;
+    double bytes;
+    const void *task;
+    bool gated, here, mixed;
+} profile[PROFILE_PHASES];
+static bool profiling;
+
+// MODEL_PROFILE=detail instruments short decode sections independently of phase numbers. Attention accumulates
+// task time across lanes; the other counters measure the caller's elapsed time and exclude named pool phases.
+enum detail_stage {
+    DETAIL_QUANT, DETAIL_CONV, DETAIL_RESIDUAL, DETAIL_MESSAGE, DETAIL_BF16,
+    DETAIL_ROUTE, DETAIL_EXPERT_ISSUE, DETAIL_EXPERT_WAIT, DETAIL_ATTENTION_PREPARE, DETAIL_ATTENTION_MERGE,
+    DETAIL_ATTENTION_SETUP, DETAIL_ATTENTION_QK, DETAIL_ATTENTION_BIAS, DETAIL_ATTENTION_SOFTMAX, DETAIL_ATTENTION_PV,
+    DETAIL_STAGES
+};
+static bool profile_detail;
+static _Atomic uint64_t detail_ticks[DETAIL_STAGES];
+
+static inline uint64_t detail_start(void)
+{
+    return profile_detail && profiling ? mach_absolute_time() : 0;
+}
+
+static inline void detail_end(enum detail_stage stage, uint64_t start)
+{
+    if (start) atomic_fetch_add_explicit(&detail_ticks[stage], mach_absolute_time() - start, memory_order_relaxed);
+}
+
+static inline uint64_t detail_lap(uint64_t start, uint64_t *total)
+{
+    if (!start) return 0;
+    const uint64_t now = mach_absolute_time();
+    *total += now - start;
+    return now;
+}
+// MODEL_PROFILE=1 also times the stages of SME prefill passes (more than one token), in ms over all passes.
+enum { SME_CONVERT, SME_GEMM, SME_FINISH, SME_ATTEND, SME_STAGES };
+static bool sme_profiling;
+static uint64_t sme_ticks[SME_STAGES], sme_pass_ticks, sme_passes, sme_pass_tokens;
+
+static uint64_t sme_stage(unsigned stage, uint64_t since)
+{
+    const uint64_t now = sme_profiling ? mach_absolute_time() : 0;
+    if (sme_profiling && stage < SME_STAGES) sme_ticks[stage] += now - since;
+    return now;
+}
+
+static void sme_report(void)
+{
+    if (!sme_passes) return;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const double ms = (double)base.numer / base.denom / 1e6;
+    uint64_t stages = 0;
+    for (unsigned i = 0; i < SME_STAGES; ++i) stages += sme_ticks[i];
+    fprintf(stderr, "profile: SME prefill, %llu passes, %llu tokens, ms: conversion %.1f, GEMM %.1f, finish %.1f, attention %.1f, "
+                    "other %.1f, total %.1f\n", (unsigned long long)sme_passes, (unsigned long long)sme_pass_tokens,
+            sme_ticks[SME_CONVERT] * ms, sme_ticks[SME_GEMM] * ms, sme_ticks[SME_FINISH] * ms, sme_ticks[SME_ATTEND] * ms,
+            (sme_pass_ticks - stages) * ms, sme_pass_ticks * ms);
+}
+static unsigned profile_at;
+static bool profile_truncated;
+static uint64_t profile_last, profile_tokens, profile_token_ticks, profile_end_serial;
+
+static void profile_phase(const struct phase *p, uint64_t start, uint64_t claimed, uint64_t done, bool here)
+{
+    if (profile_at >= PROFILE_PHASES) {
+        profile_truncated = true;
+        return;
+    }
+    struct profile_phase *e = profile + profile_at++;
+    const void *task = (const void *)p->task;
+    e->mixed |= e->calls && (e->task != task || e->gated != p->gated || e->here != here);
+    e->calls += 1, e->wall += done - start, e->tail += done - claimed, e->serial += start - profile_last;
+    e->units += p->first[p->count], e->task = task, e->gated = p->gated, e->here = here;
+    if (!p->task)
+        for (unsigned k = 0; k < (p->gated ? 2 : p->count); ++k)
+            e->bytes += (double)p->rows[p->gated ? 0 : k] * quant_row_bytes(p->weight[k].bits, p->in->cols);
+#ifdef MODEL_EXPERTS
+    else e->bytes += p->task_bytes;
+#endif
+    profile_last = done;
+}
+
+static void profile_report(void)
+{
+    if (!profile_tokens) return;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const double us = (double)base.numer / base.denom / 1e3 / (double)profile_tokens;
+    double wall = 0, tail = 0, serial = profile_end_serial * us, bytes = 0;
+    fprintf(stderr, "profile: %llu decoded tokens, per token (us); task: offset in the image (atos -o BINARY -l 0x100000000)\n"
+                    "phase   wall   tail serial-before  units     MB   GB/s  task\n", (unsigned long long)profile_tokens);
+    for (unsigned i = 0; i < PROFILE_PHASES && profile[i].calls; ++i) {
+        const struct profile_phase *e = profile + i;
+        Dl_info info = {0};
+        const unsigned long offset = !e->mixed && e->task && dladdr(e->task, &info)
+                                         ? (unsigned long)((const char *)e->task - (const char *)info.dli_fbase) : 0;
+        const double per_token_bytes = e->bytes / profile_tokens;
+        fprintf(stderr, "%5u %6.1f %6.1f %13.1f %6llu %6.2f %6.1f  %s%s%#lx\n", i, e->wall * us, e->tail * us, e->serial * us,
+                (unsigned long long)(e->units / e->calls), per_token_bytes / 1e6, per_token_bytes / (e->wall * us * 1e3),
+                !e->mixed && e->here ? "main " : "", e->mixed ? "mixed phases " : e->gated ? "gated " : e->task ? "" : "matrix ",
+                offset ? 0x100000000UL + offset : 0UL);
+        wall += e->wall * us, tail += e->tail * us, serial += e->serial * us, bytes += per_token_bytes;
+    }
+    fprintf(stderr, "profile: token %.1f us = phases %.1f (of which tail %.1f) + serial %.1f; %.1f MB of weights, %.1f GB/s over the "
+                    "token, %.1f GB/s inside the phases\n", profile_token_ticks * us, wall, tail, serial, bytes / 1e6,
+            bytes / (profile_token_ticks * us * 1e3), bytes / (wall * 1e3));
+    if (profile_truncated) fprintf(stderr, "profile: a token ran more than %u phases; the rest are not listed\n", PROFILE_PHASES);
+    if (profile_detail) {
+        static const char *const names[DETAIL_STAGES] = {
+            "quant_prepare", "convolution", "residual_read", "message_blend", "bf16_on_main",
+            "router_select", "expert_issue_excluding_wait", "expert_wait", "attention_prepare", "attention_merge",
+            "attention_task_setup", "attention_qk", "attention_bias_mask", "attention_softmax", "attention_pv"
+        };
+        for (unsigned i = 0; i < DETAIL_STAGES; ++i)
+            fprintf(stderr, "profile: detail %-27s %8.2f %s/token\n", names[i], (double)detail_ticks[i] * us,
+                    i >= DETAIL_ATTENTION_SETUP ? "worker-us" : "us");
+    }
+}
+
+// The pool phase after the next one to start, set by block_step: idle threads prefetch it.
+static struct ahead upcoming;
+
+static void announce(struct phase *p)
+{
+    p->ahead = upcoming;
+    upcoming.count = 0;
+    unsigned total = 0;
+    for (unsigned k = 0; k < p->ahead.count; ++k) total += p->ahead.gated && k ? 0 : p->ahead.rows[k];
+    if (total) split(shares, total, 4, p->ahead_rows);
+    else p->ahead.count = 0;
+}
+
+static void run_pool(const struct phase *p)
+{
+    const uint64_t profile_start = profiling ? mach_absolute_time() : 0;
+    const unsigned units = p->first[p->count];
+    unsigned edge[POOL_MAX + 1];
+    float *own = p->sme_split ? sme_shares : shares;
+    split(own, units, 1, edge);
+    atomic_store_explicit(&completed, 0, memory_order_relaxed);
+    uint64_t start = ((atomic_load(&ticket) >> 32) + 1) << 32;
+    check(phases + ((start >> 32) & 1) == p && units <= SLICE_FIELD, "phase slot mismatch");
+    const uint64_t tag = (start >> 32) & ((1u << (64 - SLICE_TAG)) - 1);
+    for (unsigned w = 0; w <= workers; ++w)
+        atomic_store_explicit(&slices[w].word, tag << SLICE_TAG | (uint64_t)edge[w] << SLICE_FRONT | edge[w + 1], memory_order_relaxed);
+    atomic_store(&ticket, start);
+    if (atomic_load(&sleepers)) os_sync_wake_by_address_all(&ticket, sizeof(ticket), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    run_phase(start, 0);
+    const uint64_t claimed = profiling ? mach_absolute_time() : 0;
+    while (atomic_load_explicit(&completed, memory_order_acquire) < units) __asm__ volatile("yield");
+    // Speeds from matrix and SME phases, where every thread works to the end on units of one size.
+    if ((!p->task || p->sme_split) && units >= 4 * (workers + 1))
+        for (unsigned w = 0; w <= workers; ++w) {
+            const uint64_t r = atomic_load_explicit(&ran[w].word, memory_order_relaxed);
+            const float share = (uint32_t)(r >> 32) == (uint32_t)(start >> 32) ? (float)(uint32_t)r / units : 0;
+            own[w] += (share - own[w]) / 8;
+        }
+    if (profiling) profile_phase(p, profile_start, claimed, mach_absolute_time(), false);
+}
+
+// A small phase on main alone, while the workers prefetch what the last pool phase announced.
+static void run_here(const struct phase *p)
+{
+    const uint64_t profile_start = profiling ? mach_absolute_time() : 0;
+    for (unsigned u = 0; u < p->first[p->count]; ++u) run_unit(p, u);
+    if (profiling) {
+        const uint64_t done = mach_absolute_time();
+        profile_phase(p, profile_start, done, done, true);
+    }
+}
+
+// count units of task on the pool.
+static void tasks(void (*task)(const struct phase *, unsigned), unsigned count)
+{
+    struct phase *p = next_phase();
+    *p = (struct phase){.task = task, .first = {count}};
+    run_pool(p);
+}
+
+// SME prefill (M4 and later). Per matrix phase the pool turns the codes into int16 panels with one scale and middle
+// per row and the activations into int16 with one scale per token and span; one thread then multiplies them with
+// SMOPA (int16 products, int32 sums in ZA; 2 T multiply-adds/s at the unit's peak, half the int8 rate; inputs
+// outside SME_INT16 take int8 operands at the full rate); the pool
+// applies the scales (and SiLU) afterwards. Attention uses FMOPA in FP32, one pool task per query head and
+// 32 tokens. Streaming SVE vector instructions are slow on M4 (~1 per ns), so everything but MOPA, loads and
+// ZA stores runs outside streaming mode (kernels/smebench.c measures the unit).
+#ifndef SME_PREFILL
+#ifdef __ARM_FEATURE_SME2
+#define SME_PREFILL 1
+#else
+#define SME_PREFILL 0
+#endif
+#endif
+#ifndef TUNE_SME_TOKENS
+#define TUNE_SME_TOKENS (SME_PREFILL ? 32 : 0)
+#endif
+#if SME_PREFILL
+#include <arm_sme.h>
+// Inputs wider than SME_WIDE columns (down: SiLU * up, with outliers) are cut into the fewest equal spans of whole
+// groups up to SME_WIDE, one activation scale per token and span (0.5B down: 4 x 1216). The span also bounds the
+// int16 levels (span * levels^2 < 2^31): 1,548 at 896 columns, 1,328 at 1,216. One span of 4,864 (664 levels) gave
+// twice the KL (still half NEON's); each span costs a ZA store and an int32 plane per token and row.
+#ifndef SME_WIDE
+#define SME_WIDE 2048
+#endif
+#if SME_WIDE < QUANT_GROUP
+#error "SME_WIDE must be at least one quantization group: it sets the int16 spans and levels"
+#endif
+#define SME_SPANS (MAX_COLS / QUANT_GROUP)
+// SME_INT16: the inputs (enum input bits: q/k/v 1, o 2, gate/up 4, down 8) whose phases run in int16; the others
+// run in int8 at twice the rate, around the same middles and in the same spans. tune.c measures each input in int8
+// (time and NLL) and keeps int8 where the NLL does not get worse; without it, all int16. 0.5B, 62 x 512 tokens,
+// NLL against all int16: int8 down EN -0.0002 / IT +0.0021, q/k/v +0.0001 / +0.0008, gate/up -0.0002 / +0.0007,
+// o +0.0007 / -0.0004, all four +0.0001 / +0.0041 (SE 0.0003-0.0009). int16 down only in the layers with
+// attention-sink spikes (2, 3, 21) lost IT +0.0024, and per-layer output errors in int8 are flat (within 2x):
+// the choice is per input, not per layer.
+#ifndef SME_INT16
+#define SME_INT16 15
+#endif
+static unsigned sme_wide = SME_WIDE, sme_int16 = SME_INT16;
+static bool use_sme;
+static unsigned sme_tokens = TUNE_SME_TOKENS;  // MODEL_SME_TOKENS overrides it
+struct sme_input {
+    unsigned cols, tokens, span, spans;
+    bool narrow;   // int8 operands (levels 127), 4 columns per word
+    float levels;  // int16 operands in [-levels, levels]: span * levels^2 < 2^31, so the int32 sums cannot overflow
+    float scale[(BLOCK + 31) / 32 * 32][SME_SPANS];        // per token and span: peak / levels
+    float sum[(BLOCK + 31) / 32 * 32];                     // per token: the sum of its rotated input, for the row middles
+    uint32_t words[(BLOCK + 31) / 32][MAX_COLS / 2][32];  // word 32 q + t: token t, columns 2q, 2q+1 in int16 (int8: 4q..4q+3)
+};
+
+// Panel of 32 rows in int16 around each row's middle, with one scale per row: w = middle + scale * q, |q| <= levels
+// (middle and range from the group headers). Block b of a tile's group holds 4 rows x 4 columns, lane 4r + j; the
+// SMOPA layout wants word 32 q + r = row r, columns 2q and 2q + 1. int8 here (one scale per row, no middle) gave
+// 3.5x NEON's KL to the GPU path: the requantization error alone matched NEON's whole error, and on the first
+// token of a sequence, whose down input reaches ~1,500, it decided the token (KL 0.45-0.64 nat, NEON 0.016).
+// narrow: int8 around the same middles, word 32 q + r = row r, columns 4q..4q+3, which is block b's own layout.
+// The panel's rows: units, middles and inverse scales from the group headers of all its groups (scales, middles: the
+// 32 rows' scale and middle, for the finish).
+struct panel_rows { float32x4_t units[8], middle[8], inverse[8]; };
+static inline __attribute__((always_inline)) void dequant_rows(const unsigned char *base, size_t stride, unsigned bits,
+                                                               unsigned cols, float levels, struct panel_rows *r,
+                                                               float *scales, float *middles)
+{
+    const size_t group = 4 * (2 + 8 * bits);
+    const float top = (float)((1u << bits) - 1);
+    float32x4_t low[8], high[8];
+    for (unsigned tile = 0; tile < 8; ++tile) {
+        r->units[tile] = tile_units(base + 4 * tile * stride);
+        low[tile] = vdupq_n_f32(INFINITY), high[tile] = vdupq_n_f32(-INFINITY);
+    }
+    for (unsigned g = 0; g < cols / QUANT_GROUP; ++g)
+        for (unsigned tile = 0; tile < 8; ++tile) {
+            float32x4_t lo, scale;
+            tile_header(base + 4 * tile * stride + 8 + g * group, r->units[tile], &lo, &scale);
+            const float32x4_t hi = vfmaq_n_f32(lo, scale, top);
+            low[tile] = vminq_f32(low[tile], vminq_f32(lo, hi)), high[tile] = vmaxq_f32(high[tile], vmaxq_f32(lo, hi));
+        }
+    for (unsigned tile = 0; tile < 8; ++tile) {
+        const float32x4_t half = vmulq_n_f32(vsubq_f32(high[tile], low[tile]), 0.5f);
+        const float32x4_t scale = vbslq_f32(vceqzq_f32(half), vdupq_n_f32(1), vdivq_f32(half, vdupq_n_f32(levels)));
+        r->middle[tile] = vmulq_n_f32(vaddq_f32(low[tile], high[tile]), 0.5f);
+        r->inverse[tile] = vdivq_f32(vdupq_n_f32(1), scale);
+        vst1q_f32(scales + 4 * tile, scale);
+        vst1q_f32(middles + 4 * tile, r->middle[tile]);
+    }
+}
+
+// Groups [g0, g1) of the panel into out, group g at its offset from g0.
+static inline __attribute__((always_inline)) void dequant_groups(const unsigned char *base, size_t stride, unsigned bits,
+                                                                 bool narrow, unsigned g0, unsigned g1,
+                                                                 const struct panel_rows *r, uint32_t *out)
+{
+    const size_t group = 4 * (2 + 8 * bits);
+    for (unsigned g = g0; g < g1; ++g)
+        for (unsigned tile = 0; tile < 8; ++tile) {
+            const unsigned char *t = base + 4 * tile * stride + 8 + g * group;
+            float32x4_t lows, scales;
+            tile_header(t, r->units[tile], &lows, &scales);
+            const float32x4_t lo = vmulq_f32(vsubq_f32(lows, r->middle[tile]), r->inverse[tile]), step = vmulq_f32(scales, r->inverse[tile]);
+            const float32x4_t lo0 = vdupq_laneq_f32(lo, 0), lo1 = vdupq_laneq_f32(lo, 1), lo2 = vdupq_laneq_f32(lo, 2), lo3 = vdupq_laneq_f32(lo, 3);
+            const float32x4_t s0 = vdupq_laneq_f32(step, 0), s1 = vdupq_laneq_f32(step, 1), s2 = vdupq_laneq_f32(step, 2), s3 = vdupq_laneq_f32(step, 3);
+#pragma clang loop unroll(full)
+            for (unsigned b = 0; b < 16; ++b) {
+                const uint8x16_t c = tile_block(t + 8, bits, b);
+                const uint16x8_t c01 = vmovl_u8(vget_low_u8(c)), c23 = vmovl_high_u8(c);
+                const int32x4_t q0 = vcvtnq_s32_f32(vfmaq_f32(lo0, s0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c01)))));
+                const int32x4_t q1 = vcvtnq_s32_f32(vfmaq_f32(lo1, s1, vcvtq_f32_u32(vmovl_high_u16(c01))));
+                const int32x4_t q2 = vcvtnq_s32_f32(vfmaq_f32(lo2, s2, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c23)))));
+                const int32x4_t q3 = vcvtnq_s32_f32(vfmaq_f32(lo3, s3, vcvtq_f32_u32(vmovl_high_u16(c23))));
+                const int16x8_t h01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1)), h23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+                if (narrow) {
+                    vst1q_s8((int8_t *)(out + (size_t)(16 * (g - g0) + b) * 32 + 4 * tile), vcombine_s8(vqmovn_s16(h01), vqmovn_s16(h23)));
+                    continue;
+                }
+                // words: row r, columns (0, 1) then (2, 3)
+                const uint32x4_t w01 = vreinterpretq_u32_s16(h01), w23 = vreinterpretq_u32_s16(h23);
+                uint32_t *o = out + (size_t)(32 * (g - g0) + 2 * b) * 32 + 4 * tile;
+                vst1q_u32(o, vuzp1q_u32(w01, w23));
+                vst1q_u32(o + 32, vuzp2q_u32(w01, w23));
+            }
+        }
+}
+
+static inline __attribute__((always_inline)) void dequant_panel(const unsigned char *base, size_t stride, unsigned bits,
+                                                                bool narrow, unsigned cols, float levels, uint32_t *out,
+                                                                float *scales, float *middles)
+{
+    struct panel_rows r;
+    dequant_rows(base, stride, bits, cols, levels, &r, scales, middles);
+    dequant_groups(base, stride, bits, narrow, 0, cols / QUANT_GROUP, &r, out);
+}
+
+// Rotated int16 (narrow: int8) activations of tokens t0..t0+3, one scale per token and span, transposed 4 tokens
+// x 4 words at a time; tokens past the block are zero.
+static void sme_prepare(struct sme_input *in, const float *x, unsigned t0)
+{
+    const unsigned cols = in->cols, words = in->narrow ? cols / 4 : cols / 2;
+    float rotated[MAX_COLS];
+    uint32_t pairs[4][MAX_COLS / 2];
+    for (unsigned u = 0; u < 4; ++u) {
+        if (t0 + u >= in->tokens) {
+            memset(pairs[u], 0, words * sizeof(uint32_t));
+            for (unsigned c = 0; c < in->spans; ++c) in->scale[t0 + u][c] = 0;
+            in->sum[t0 + u] = 0;
+            continue;
+        }
+        memcpy(rotated, x + (size_t)(t0 + u) * cols, cols * sizeof(float));
+        rotate_input(rotated, cols);
+        float32x4_t sum = vdupq_n_f32(0);
+        for (unsigned c = 0; c < in->spans; ++c) {
+            const float *v = rotated + c * in->span;
+            float32x4_t peak = vdupq_n_f32(0);
+            for (unsigned j = 0; j < in->span; j += 4) {
+                const float32x4_t a = vld1q_f32(v + j);
+                peak = vmaxq_f32(peak, vabsq_f32(a)), sum = vaddq_f32(sum, a);
+            }
+            float top = vmaxvq_f32(peak), scale = top > 0 ? top / in->levels : 1, inverse = 1 / scale;
+            in->scale[t0 + u][c] = scale;
+            for (unsigned j = 0; j < in->span; j += 8) {
+                int32x4_t i0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j), inverse));
+                int32x4_t i1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j + 4), inverse));
+                const int16x8_t h = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+                if (in->narrow) vst1_s8((int8_t *)pairs[u] + c * in->span + j, vqmovn_s16(h));
+                else vst1q_s16((int16_t *)pairs[u] + c * in->span + j, h);
+            }
+        }
+        in->sum[t0 + u] = vaddvq_f32(sum);
+    }
+    uint32_t (*out)[32] = in->words[t0 / 32];
+    for (unsigned q = 0; q < words; q += 4) {
+        uint32x4_t a = vld1q_u32(pairs[0] + q), b = vld1q_u32(pairs[1] + q);
+        uint32x4_t c = vld1q_u32(pairs[2] + q), d = vld1q_u32(pairs[3] + q);
+        uint64x2_t ab0 = vreinterpretq_u64_u32(vtrn1q_u32(a, b)), ab1 = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
+        uint64x2_t cd0 = vreinterpretq_u64_u32(vtrn1q_u32(c, d)), cd1 = vreinterpretq_u64_u32(vtrn2q_u32(c, d));
+        vst1q_u32(out[q] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab0, cd0)));
+        vst1q_u32(out[q + 1] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab1, cd1)));
+        vst1q_u32(out[q + 2] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab0, cd0)));
+        vst1q_u32(out[q + 3] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab1, cd1)));
+    }
+}
+
+// Chunks [0, first[0]): activations of 4 tokens each; then panels of 32 rows, matrix k from first[k].
+static void sme_dequant(const struct phase *p, unsigned c)
+{
+    if (c < p->first[0]) {
+        sme_prepare(p->sme, p->x, 4 * c);
+        return;
+    }
+    unsigned k = 0;
+    while (c >= p->first[k + 1]) ++k;
+    const unsigned panel = c - p->first[k], bits = p->weight[k].bits, cols = p->cols;
+    const size_t stride = quant_row_bytes(bits, cols);
+    const float levels = p->sme->levels;
+    const unsigned char *base = weight_base(p->weight[k]) + (size_t)32 * panel * stride;
+    const bool narrow = p->sme->narrow;
+    uint32_t *out = p->panels[k] + (size_t)panel * (narrow ? 8 : 16) * cols;
+    float *scales = p->scales[k] + 32 * panel, *middles = p->middles[k] + 32 * panel;
+    if (bits & WEIGHT_TABLE) {  // the levels are the operands: row scale = unit, middle 0
+        table_units(base, scales, middles);
+        const int8x16_t table = table_levels(p->weight[k]);
+        if (bits == (WEIGHT_TABLE | 4)) narrow ? table_span(base, 4, true, cols, 0, cols / QUANT_GROUP, table, out)
+                                               : table_span(base, 4, false, cols, 0, cols / QUANT_GROUP, table, out);
+        else narrow ? table_span(base, 3, true, cols, 0, cols / QUANT_GROUP, table, out)
+                    : table_span(base, 3, false, cols, 0, cols / QUANT_GROUP, table, out);
+        return;
+    }
+#define DEQUANT(b) narrow ? dequant_panel(base, stride, b, true, cols, levels, out, scales, middles) \
+                          : dequant_panel(base, stride, b, false, cols, levels, out, scales, middles)
+    switch (bits) {
+    case 2: DEQUANT(2); break;
+    case 3: DEQUANT(3); break;
+    case 4: DEQUANT(4); break;
+    case 5: DEQUANT(5); break;
+    case 6: DEQUANT(6); break;
+    default: DEQUANT(8); break;
+    }
+#undef DEQUANT
+}
+
+// The int32 sums of 32 rows (chunk c) to y = (sum over spans of sum * token scale) * row scale + row middle * token
+// sum; gated: y[0] = silu(gate) * up. Span s of the sums of matrix k is at acc[k] + s * tokens * rows.
+static inline float32x4_t sme_rows(const struct phase *p, unsigned k, unsigned t, unsigned i)
+{
+    const unsigned rows = p->rows[k], spans = p->sme->spans;
+    const size_t at = (size_t)t * rows + i, span = (size_t)p->tokens * rows;
+    const float *token = p->sme->scale[t];
+    float32x4_t v = vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(p->acc[k] + at)), token[0]);
+    for (unsigned s = 1; s < spans; ++s) v = vfmaq_n_f32(v, vcvtq_f32_s32(vld1q_s32(p->acc[k] + s * span + at)), token[s]);
+    return vfmaq_n_f32(vmulq_f32(v, vld1q_f32(p->scales[k] + i)), vld1q_f32(p->middles[k] + i), p->sme->sum[t]);
+}
+
+static void sme_finish(const struct phase *p, unsigned c)
+{
+    unsigned k = 0;
+    while (c >= p->first[k + 1]) ++k;
+    const unsigned rows = p->rows[k], begin = 32 * (c - p->first[k]);
+    for (unsigned t = 0; t < p->tokens; ++t)
+        for (unsigned i = begin; i < begin + 32; i += 4) {
+            float32x4_t v = sme_rows(p, k, t, i);
+            if (p->gated) v = silu_up(v, sme_rows(p, 1, t, i));  // up has the same spans as gate
+            vst1q_f32(p->y[k] + (size_t)t * rows + i, v);
+        }
+}
+
+// GEMM jobs: one per matrix phase, its panels claimed one at a time by the main thread (the P cluster's unit) and
+// a helper thread at background QoS, which macOS keeps on the E cores (the E cluster's unit, ~1/6 of the P one).
+// Integer sums are exact, so the split never changes the result. sme_ticket = generation << 32 | next panel, as for
+// the pool; the job slot alternates with the generation, so a stale claim fails before it reads the slot.
+struct sme_job {
+    const struct sme_input *in;
+    unsigned count, first[4], rows[3];
+    const uint32_t *panels[3];
+    int32_t *acc[3];
+};
+static struct sme_job sme_jobs[2];
+static _Atomic uint64_t sme_ticket;
+static _Atomic unsigned sme_completed;
+
+// acc[s * tokens * rows + t * rows + i] for all spans, rows and tokens: per panel, tile of 32 tokens and span,
+// ZA tiles 0..3 hold (rows 0-15, 16-31) x (tokens 0-15, 16-31); a vertical slice is 16 rows of one token.
+__arm_locally_streaming __arm_new("za") static void sme_claim(uint32_t generation)
+{
+    const svbool_t bytes = svptrue_b8(), halves = svptrue_b16(), words = svptrue_b32();
+    const struct sme_job *job = sme_jobs + (generation & 1);
+    for (;;) {
+        uint64_t v = atomic_load_explicit(&sme_ticket, memory_order_acquire);
+        const unsigned c = (unsigned)v;
+        if ((uint32_t)(v >> 32) != generation || c >= job->first[job->count]) return;
+        if (!atomic_compare_exchange_weak_explicit(&sme_ticket, &v, v + 1, memory_order_acquire, memory_order_relaxed))
+            continue;
+        unsigned k = 0;
+        while (c >= job->first[k + 1]) ++k;
+        const struct sme_input *in = job->in;
+        const unsigned cols = in->cols, rows = job->rows[k], row0 = 32 * (c - job->first[k]);
+        const unsigned per = in->narrow ? 4 : 2;  // columns per word
+        const uint32_t *w = job->panels[k] + (size_t)row0 * cols / per;
+        for (unsigned tile = 0; tile < (in->tokens + 31) / 32; ++tile)
+        for (unsigned s = 0; s < in->spans; ++s) {
+            const uint32_t (*x)[32] = in->words[tile];
+            int32_t *sums = job->acc[k] + (size_t)s * in->tokens * rows;
+            svzero_za();
+            if (in->narrow)
+                for (unsigned q = s * in->span / 4; q < (s + 1) * in->span / 4; ++q) {
+                    svint8_t w0 = svreinterpret_s8_u32(svld1_u32(words, w + 32 * q));
+                    svint8_t w1 = svreinterpret_s8_u32(svld1_u32(words, w + 32 * q + 16));
+                    svint8_t x0 = svreinterpret_s8_u32(svld1_u32(words, x[q]));
+                    svint8_t x1 = svreinterpret_s8_u32(svld1_u32(words, x[q] + 16));
+                    svmopa_za32_s8_m(0, bytes, bytes, w0, x0);
+                    svmopa_za32_s8_m(1, bytes, bytes, w1, x0);
+                    svmopa_za32_s8_m(2, bytes, bytes, w0, x1);
+                    svmopa_za32_s8_m(3, bytes, bytes, w1, x1);
+                }
+            else
+            for (unsigned q = s * in->span / 2; q < (s + 1) * in->span / 2; ++q) {
+                svint16_t w0 = svreinterpret_s16_u32(svld1_u32(words, w + 32 * q));
+                svint16_t w1 = svreinterpret_s16_u32(svld1_u32(words, w + 32 * q + 16));
+                svint16_t x0 = svreinterpret_s16_u32(svld1_u32(words, x[q]));
+                svint16_t x1 = svreinterpret_s16_u32(svld1_u32(words, x[q] + 16));
+                svmopa_za32_s16_m(0, halves, halves, w0, x0);
+                svmopa_za32_s16_m(1, halves, halves, w1, x0);
+                svmopa_za32_s16_m(2, halves, halves, w0, x1);
+                svmopa_za32_s16_m(3, halves, halves, w1, x1);
+            }
+            const unsigned left = in->tokens - 32 * tile;
+            for (unsigned j = 0; j < 16 && j < left; ++j) {
+                int32_t *o = sums + (size_t)(32 * tile + j) * rows + row0;
+                svst1_ver_za32(0, j, words, o);
+                svst1_ver_za32(1, j, words, o + 16);
+            }
+            for (unsigned j = 0; j < 16 && 16 + j < left; ++j) {
+                int32_t *o = sums + (size_t)(32 * tile + 16 + j) * rows + row0;
+                svst1_ver_za32(2, j, words, o);
+                svst1_ver_za32(3, j, words, o + 16);
+            }
+        }
+        atomic_fetch_add_explicit(&sme_completed, 1, memory_order_release);
+    }
+}
+
+static void *sme_helper(void *unused)
+{
+    (void)unused;
+    uint64_t seen = 0;
+    for (;;) {
+        uint64_t v;
+        while (((v = atomic_load(&sme_ticket)) >> 32) == seen >> 32)
+            os_sync_wait_on_address(&sme_ticket, v, sizeof(sme_ticket), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        seen = v;
+        sme_claim((uint32_t)(v >> 32));
+    }
+    return NULL;
+}
+
+static bool sme_second_unit;  // MODEL_SME_UNITS=1: the P cluster's unit only
+
+static void sme_gemm(const struct sme_job *job)
+{
+    static bool started;
+    if (!started && sme_second_unit) {
+        pthread_attr_t attr;
+        pthread_t thread;
+        check(pthread_attr_init(&attr) == 0 && pthread_attr_set_qos_class_np(&attr, QOS_CLASS_BACKGROUND, 0) == 0
+              && pthread_create(&thread, &attr, sme_helper, NULL) == 0 && pthread_detach(thread) == 0,
+              "could not start the SME helper");
+        started = true;
+    }
+    const uint32_t generation = (uint32_t)(atomic_load(&sme_ticket) >> 32) + 1;
+    sme_jobs[generation & 1] = *job;
+    atomic_store_explicit(&sme_completed, 0, memory_order_relaxed);
+    atomic_store(&sme_ticket, (uint64_t)generation << 32);
+    if (sme_second_unit) os_sync_wake_by_address_any(&sme_ticket, sizeof(sme_ticket), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    sme_claim(generation);
+    while (atomic_load_explicit(&sme_completed, memory_order_acquire) < job->first[job->count]) __asm__ volatile("yield");
+}
+
+static unsigned sme_input_spans(unsigned cols)
+{
+    unsigned spans = (cols + sme_wide - 1) / sme_wide;
+    while (cols % (spans * QUANT_GROUP)) ++spans;
+    return spans;
+}
+
+// An input's spans and levels.
+static void sme_shape(struct sme_input *in, unsigned cols, unsigned tokens, bool narrow)
+{
+    in->cols = cols;
+    in->tokens = tokens;
+    in->spans = sme_input_spans(cols);
+    in->span = cols / in->spans;
+    in->narrow = narrow;
+    in->levels = narrow ? 127 : fminf(floorf(sqrtf(2147483647.0f / in->span)), 32767);
+}
+
+#include "tech/sme_fused.c"
+
+static uint32_t *sme_panels;
+static float *sme_scales, *sme_middles;
+static int32_t *sme_acc;
+static size_t sme_panel_capacity, sme_row_capacity;
+
+static void sme_panel_reserve(unsigned rows, unsigned cols, unsigned spans)
+{
+    const size_t panels = (size_t)rows * cols * 2, data = (size_t)rows * spans;
+    if (panels > sme_panel_capacity) {
+        if (sme_panels) munmap(sme_panels, page_bytes(sme_panel_capacity));
+        memory_uncharge(sme_panel_capacity);
+        memory_charge(panels);
+        sme_panels = kv_reserve(page_bytes(panels));
+        sme_panel_capacity = panels;
+    }
+    if (data > sme_row_capacity) {
+        const size_t stride = sizeof(*sme_acc) * BLOCK + 2 * sizeof(*sme_scales);
+        if (sme_acc) munmap(sme_acc, page_bytes(sme_row_capacity * stride));
+        memory_uncharge(sme_row_capacity * stride);
+        memory_charge(data * stride);
+        sme_acc = kv_reserve(page_bytes(data * stride));
+        sme_scales = (float *)(sme_acc + data * BLOCK);
+        sme_middles = sme_scales + data;
+        sme_row_capacity = data;
+    }
+}
+
+static void sme_multiply_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
+                              const float *x, unsigned cols, unsigned tokens, bool gated, bool narrow)
+{
+    static struct sme_input input;
+    unsigned total = 0;
+    for (unsigned k = 0; k < count; ++k) {
+        check(weight[k].bits && rows[k] % 32 == 0, "SME phases take quantized matrices of 32-row panels");
+        total += rows[k];
+    }
+    check(cols % QUANT_GROUP == 0 && cols <= MAX_COLS && tokens && tokens <= BLOCK, "invalid SME input");
+    if (sme_fused) {
+        sme_fused_many(count, weight, y, rows, x, cols, tokens, gated, narrow);
+        return;
+    }
+    sme_shape(&input, cols, tokens, narrow);
+    sme_panel_reserve(total, cols, input.spans);
+    struct phase *p = next_phase();
+    p->task = sme_dequant;
+    p->count = count;
+    p->cols = cols;
+    p->tokens = tokens;
+    p->x = x;
+    p->sme = &input;
+    p->gated = false;
+    p->first[0] = (tokens + 31) / 32 * 8;  // groups of 4 tokens, whole tiles of 32
+    for (unsigned k = 0, row = 0; k < count; row += rows[k], ++k) {
+        p->weight[k] = weight[k];
+        p->rows[k] = rows[k];
+        p->y[k] = y[k];
+        p->panels[k] = sme_panels + (size_t)row * cols / 2;
+        p->scales[k] = sme_scales + row;
+        p->middles[k] = sme_middles + row;
+        p->acc[k] = sme_acc + (size_t)row * input.spans * BLOCK;
+        p->first[k + 1] = p->first[k] + rows[k] / 32;
+    }
+    uint64_t at = sme_stage(SME_STAGES, 0);
+    run_pool(p);
+    at = sme_stage(SME_CONVERT, at);
+    struct sme_job job = {.in = &input, .count = count};
+    for (unsigned k = 0; k < count; ++k) {
+        job.rows[k] = rows[k], job.panels[k] = p->panels[k], job.acc[k] = p->acc[k];
+        job.first[k + 1] = job.first[k] + rows[k] / 32;
+    }
+    sme_gemm(&job);
+    at = sme_stage(SME_GEMM, at);
+    struct phase *f = next_phase();
+    *f = *p;
+    f->task = sme_finish;
+    f->gated = gated;
+    f->count = gated ? 1 : count;
+    check(!gated || (count == 2 && rows[0] == rows[1]), "a gated phase takes gate and up");
+    f->first[0] = 0;
+    for (unsigned k = 0; k < f->count; ++k) f->first[k + 1] = f->first[k] + rows[k] / 32;
+    run_pool(f);
+    sme_stage(SME_FINISH, at);
+}
+#endif
+
+static size_t phase_bytes(const struct ahead *a)
+{
+    size_t bytes = 0;
+    for (unsigned k = 0; k < a->count; ++k) bytes += (size_t)a->rows[a->gated ? 0 : k] * quant_row_bytes(a->weight[k].bits, a->cols);
+    return bytes;
+}
+
+// One-token matrix phases up to small_bytes run on main: a pool round costs about as much as one P core's stream.
+// gate/up (whose units prepare the next input in the other slot) and the readout always use the pool.
+static bool on_main(const struct ahead *a, unsigned tokens)
+{
+    return tokens == 1 && !a->gated && a->rows[0] != MODEL_READOUT && phase_bytes(a) <= small_bytes;
+}
+
+// The first matrix phase on the pool after entry `at` of the plan (model_plan): the prefetch plan of a token, which
+// wraps from the readout to the next token's first phase. An entry of unknown matrices (count 0) ends the walk:
+// nothing to prefetch for experts the router has not chosen yet. The walk ends: gate/up (gated) and the readout never
+// run on main.
+static struct ahead pool_after(unsigned at, unsigned tokens)
+{
+    for (;;) {
+        at = at + 1 < MODEL_PLAN ? at + 1 : 0;
+        const struct ahead a = model_plan[at];
+        if (!a.count || !on_main(&a, tokens)) return a;
+    }
+}
+
+// The unit maxima of the last readout, for best_token; logits is NULL when there are none.
+static struct argmax { const float *logits; unsigned tokens, chunks; const struct best *best; } argmax;
+
+static void quant_multiply_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
+                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
+{
+#if SME_PREFILL
+    bool panels = count <= 3;  // the SME path holds three matrices of 32-row panels
+    for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
+    if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && panels) {
+        sme_multiply_many(count, weight, y, rows, x, cols, tokens, gated, !(sme_int16 & kind));
+        return;
+    }
+#endif
+    static struct activations in[2];
+    static struct activations *prepared;  // the input a gated phase's units already prepared, for the next phase
+    static const float *prepared_x;
+    static _Atomic unsigned ready[2][MAX_COLS / 4];
+    struct phase *p = next_phase();
+    struct activations *input = in + (p - phases);
+    if (x != prepared_x || input != prepared || input->cols != cols || input->tokens != tokens) {
+        const uint64_t at = detail_start();
+        quant_prepare(input, x, cols, tokens, (RESIDUAL_INPUTS & kind) != 0);
+        detail_end(DETAIL_QUANT, at);
+    }
+    prepared = NULL, prepared_x = NULL;
+    p->count = count;
+    p->in = input;
+    p->first[0] = 0;
+    // Units of about unit_bytes of weights, whole tiles of 4 rows; whole panels of 32 with a table-format matrix, so one-
+    // token decode streams them through table_panel4.
+    size_t row_bytes = 0;
+    bool table = false;
+    for (unsigned k = 0; k < count; ++k) {
+        const size_t b = quant_row_bytes(weight[k].bits, cols);
+        row_bytes = gated ? row_bytes + b : b > row_bytes ? b : row_bytes;
+        table |= (weight[k].bits & WEIGHT_TABLE) != 0;
+    }
+    const unsigned tile = table ? TABLE_PANEL : 4;
+    p->unit = (unsigned)(unit_bytes / row_bytes) / tile * tile;
+    p->unit = p->unit < tile ? tile : p->unit;
+    p->next = NULL;
+    struct ahead self = {.count = count, .cols = cols, .gated = gated};
+    for (unsigned k = 0; k < count; ++k) self.rows[k] = rows[k], self.weight[k] = weight[k];
+    const bool here = kind != INPUT_READOUT && on_main(&self, tokens);
+    if (gated && rows[0] <= MAX_COLS) {
+        // gate/up: units inside rotation blocks; the last unit of a block prepares the down input (silu(gate) * up).
+        const signed char *signs;
+        rotation_of(rows[0], &p->block, &signs);
+        if (rows[0] % p->block == 0 && p->block % 4 == 0 && p->block / 4 <= MAX_COLS / 4) {
+            unsigned unit = 4;
+            while (unit * 2 <= p->unit && p->block % (unit * 2) == 0) unit *= 2;
+            p->unit = unit;
+            p->next = in + (1 - (p - phases));
+            p->next->cols = rows[0], p->next->tokens = tokens, p->next->residual = (RESIDUAL_INPUTS & INPUT_DOWN) != 0;
+            p->ready = ready[p - phases];
+            for (unsigned b = 0; b < rows[0] / p->block; ++b) atomic_store_explicit(p->ready + b, 0, memory_order_relaxed);
+            prepared = p->next, prepared_x = y[0];
+        }
+    }
+    for (unsigned k = 0; k < count; ++k) {
+        check(weight[k].bits, "pool phases take quantized operands");
+        p->weight[k] = weight[k];
+        p->y[k] = y[k];
+        p->rows[k] = rows[k];
+        p->first[k + 1] = p->first[k] + (rows[k] + p->unit - 1) / p->unit;
+    }
+    p->gated = gated;
+    if (gated) {
+        check(count == 2 && rows[0] == rows[1], "a gated phase takes gate and up");
+        p->count = 1;
+    }
+    // Readout of a few tokens: every unit keeps its maximum per token, so best_token needs no pass over the logits.
+    static struct best *best;
+    static unsigned best_capacity;
+    static size_t best_charge;
+    p->best = NULL;
+    argmax.logits = NULL;
+    if (kind == INPUT_READOUT && count == 1 && tokens <= TILE_TOKENS) {
+        if (p->first[1] * tokens > best_capacity) {
+            free(best);
+            best_capacity = p->first[1] * tokens;
+            memory_peak(&best_charge, best_capacity * sizeof(*best));
+            best = malloc(best_capacity * sizeof(*best));
+            check(best != NULL, "readout allocation failed");
+        }
+        p->best = best;
+    }
+    if (here) run_here(p);
+    else {
+        announce(p);
+        run_pool(p);
+    }
+    if (p->best) argmax = (struct argmax){y[0], tokens, p->first[1], best};
+}
+
+static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned cols)
+{
+    if (weight.bits & WEIGHT_TABLE) {
+        table_lookup(weight, id, x, cols);
+        return;
+    }
+    const unsigned char *tile = weight_start + weight.offset + (size_t)(id / 4) * 4 * quant_row_bytes(weight.bits, cols);
+    const unsigned r = id % 4, chunks = 2 * weight.bits;
+    uint16_t bits16;
+    memcpy(&bits16, tile + 2 * r, 2);
+    const float unit = fp16(bits16);
+    tile += 8;
+    for (unsigned g = 0; g < cols / QUANT_GROUP; ++g, tile += 4 * (2 + 8 * weight.bits)) {
+        const float scale = unit * (float)tile[r], offset = -((float)(int8_t)tile[4 + r] * 0.5f) * scale;
+        unsigned char row[8 * 8];  // the row's payload, gathered from the tile
+        for (unsigned k = 0; k < chunks; ++k) memcpy(row + 4 * k, tile + 8 + 16 * k + 4 * r, 4);
+        uint8x16_t c[4];
+        decode_group(row, weight.bits, c);
+        uint8_t codes[QUANT_GROUP];
+        for (unsigned i = 0; i < 4; ++i) vst1q_u8(codes + 16 * i, c[i]);
+        for (unsigned j = 0; j < QUANT_GROUP; ++j) x[g * QUANT_GROUP + j] = codes[j] * scale + offset;
+    }
+    rotate_row(x, cols);
+}
+
+#include "tech/bf16.c"
+
+#ifdef MODEL_EXPERTS
+// The expert-tier service reads each expert into a slot on demand or maps it in place. It knows extents and widths only; the router and
+// the expert FFN are the MoE technology's (tech/moe.c). Expert e of a collection's layer is one extent at its table
+// entry: gate, up (hidden rows each), down (MODEL_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
+// can be 0, a pruned expert (no extent: the router masks it), or 1, a ternary expert stored base-3 (T1, below).
+#define MOE_K MODEL_EXPERTS_PER_TOKEN  // the most experts a token takes in any MoE op (lower: the largest top-k)
+static size_t expert_entry(const struct expert_collection *c, unsigned layer, unsigned e) { return c->base + (size_t)layer * c->count + e; }
+static struct weight expert_extent(const struct expert_collection *c, unsigned layer, unsigned e)
+{
+    return c->table[(size_t)layer * c->count + e];
+}
+
+static unsigned expert_layout(unsigned bits) { return bits == 1 ? 2 : bits; }  // a ternary expert runs as 2-bit codes
+
+static struct weight expert_matrix(const struct expert_collection *c, struct weight gate, unsigned which)  // 0 gate, 1 up, 2 down
+{
+    const size_t levels = gate.bits & WEIGHT_TABLE ? TABLE_PREFIX : 0;  // each matrix's table before its rows
+    return (struct weight){gate.offset + which * matrix_bytes(gate.bits, c->hidden, MODEL_WIDTH) + levels, gate.bits};
+}
+
+// The expert file groups extents by per-layer routing rank. The expert budget is split between a clean mapped prefix
+// and slots for on-demand pread with F_NOCACHE. MODEL_BUDGET accepts bytes or K, M or G suffixes (powers of 1,024).
+// Misses can be read in parallel. The kernels wait for the bytes they use to give identical output across budgets
+// with all selected experts enabled. MODEL_EXPERT_FILE overrides the file path.
+// MODEL_SLOTS overrides the slot count. Without tuning it uses half the budget, with at least one token's experts
+// when slots are needed. Replacement uses decayed routing counts and recency, excluding slots held by the current
+// batch. MODEL_DECAY=0 selects LRU. The LRU scan took about 10 us at 6,000 slots on the measured full model.
+// On an 8-layer Qwen3-30B-A3B cut (EN, 256 decode tokens), at 0.48 / 0.8 / 1.2 GB the hit rate was 51 / 76 / 91%
+// with one tenth in slots and 61 / 79 / 93% with half. At 0.8 GB and 94% in slots it was still 79% (IT: equal or
+// one point higher). Those measurements describe the tested split and token sequence.
+// At open, msync with MS_INVALIDATE evicts the nonresident tail from the page cache. F_NOCACHE still serves pages
+// already resident, which would otherwise mask reads and hold memory outside the budget.
+static size_t expert_size(const struct expert_collection *c, unsigned bits)
+{
+    const size_t bytes = 2 * matrix_bytes(bits, c->hidden, MODEL_WIDTH) + matrix_bytes(bits, MODEL_WIDTH, c->hidden);
+    return (bytes + 16383) / 16384 * 16384;  // extents are 16 KB-aligned in the file
+}
+
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+// T1 (quant.c t1_pack, the format there): per tile the 4 units, per group the 4 scale codes and 52 bytes of trits
+// (bytes 16m + l: trit vectors 5m + d, digit d of 5; the 4 tail bytes i: trit vector 15 at lanes 4d + i); digit d of a
+// byte q is (uint8_t)(q 3^d) x 3 >> 8; trit vector p lane l is the 2-bit code at crumb byte 16 (p / 4) + l, crumb p % 4.
+// The 2-bit group is 16 bytes longer (the 4 zeros, all 2, and 64 crumb bytes for 52 trit bytes). Unpacked forward in
+// place: the extent sits at the end of the slot, at least 16 bytes per group past the output's start (lower sizes the
+// slots so), so a group's stores never reach input not yet loaded. Unsafe by design: in and out alias; each group is
+// loaded whole before it is stored, and the pointers carry no restrict so the compiler keeps that order. Assumes
+// rows % 4 == 0 and cols % QUANT_GROUP == 0, as every quantized matrix.
+static size_t t1_size(unsigned rows, unsigned cols) { return (size_t)rows / 4 * (8 + cols / QUANT_GROUP * 56); }
+static size_t t1_extent(const struct expert_collection *c)
+{
+    return (2 * t1_size(c->hidden, MODEL_WIDTH) + t1_size(MODEL_WIDTH, c->hidden) + 16383) / 16384 * 16384;
+}
+
+static inline uint8x16_t trit_digits(uint8x16_t q, uint8x16_t power)
+{
+    const uint8x16_t t = vmulq_u8(q, power), three = vdupq_n_u8(3);
+    return vuzp2q_u8(vreinterpretq_u8_u16(vmull_u8(vget_low_u8(t), vget_low_u8(three))), vreinterpretq_u8_u16(vmull_high_u8(t, three)));
+}
+
+static const unsigned char *t1_unpack(const unsigned char *in, unsigned rows, unsigned cols, unsigned char **out)
+{
+    static const uint8_t tail_powers[16] = {1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27};
+    const uint8x16_t tails = vld1q_u8(tail_powers);
+    unsigned char *o = *out;
+    for (unsigned tile = 0; tile < rows / 4; ++tile) {
+        uint64_t units;
+        memcpy(&units, in, 8), memcpy(o, &units, 8), in += 8, o += 8;
+        for (unsigned g = 0; g < cols / QUANT_GROUP; ++g, in += 56, o += 72) {
+            uint32_t scales, tail;
+            memcpy(&scales, in, 4), memcpy(&tail, in + 52, 4);
+            const uint8x16_t q[3] = {vld1q_u8(in + 4), vld1q_u8(in + 20), vld1q_u8(in + 36)};
+            uint8x16_t crumbs[4] = {vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0)};
+#pragma clang loop unroll(full)
+            for (unsigned p = 0, power = 1; p < 15; ++p, power = p % 5 ? power * 3 : 1) {
+                const uint8x16_t d = trit_digits(q[p / 5], vdupq_n_u8((uint8_t)power));
+                switch (p % 4) {  // shifts take constants
+                case 0: crumbs[p / 4] = vorrq_u8(crumbs[p / 4], d); break;
+                case 1: crumbs[p / 4] = vorrq_u8(crumbs[p / 4], vshlq_n_u8(d, 2)); break;
+                case 2: crumbs[p / 4] = vorrq_u8(crumbs[p / 4], vshlq_n_u8(d, 4)); break;
+                default: crumbs[p / 4] = vorrq_u8(crumbs[p / 4], vshlq_n_u8(d, 6)); break;
+                }
+            }
+            crumbs[3] = vorrq_u8(crumbs[3], vshlq_n_u8(trit_digits(vreinterpretq_u8_u32(vdupq_n_u32(tail)), tails), 6));
+            const uint32_t zeros = 0x02020202;
+            memcpy(o, &scales, 4), memcpy(o + 4, &zeros, 4);
+            for (unsigned j = 0; j < 4; ++j) vst1q_u8(o + 8 + 16 * j, crumbs[j]);
+        }
+    }
+    *out = o;
+    return in;
+}
+#endif
+
+// The service's state, one for all collections: the file, the mapped prefix, the slot pool and the per-entry state.
+static struct {
+    int fd;  // F_NOCACHE
+    const unsigned char *prefix;
+    size_t prefix_bytes, budget;
+    unsigned char *slots;
+    unsigned count, active;                    // slots allocated; slots in use now (expert_fit), the rest released
+    bool locked;                               // serve wired the slots (keep_weights)
+    uint64_t evicted, *ghost;                  // bytes evicted so far; per entry: evicted at its eviction + 1, 0: none
+    int slot_of[MODEL_EXPERT_ENTRIES];         // per entry: its slot, -1: in no slot
+    long *owner;                               // per slot: its entry, -1: empty
+    uint64_t *used, stamp;                     // per slot: stamp of the last batch that used it
+    double score[MODEL_EXPERT_ENTRIES], gain, decay;  // per entry: uses, older ones fading by decay per token (MODEL_DECAY)
+    _Atomic uint32_t *ready;                   // per slot: 0 while a read into it is in flight
+    bool *fetched;                             // per slot: prefetched and not used yet
+    double calibration_hit;                    // share of the calibration's routing events in the prefix
+    pthread_mutex_t lock;                      // reads in flight and the time the SSD had one
+    unsigned inflight, prefetch;               // prefetch: MODEL_PREFETCH, predicted experts read ahead per layer
+    uint64_t busy_since;
+    float skip;                                // MODEL_SKIP
+} tier = {.lock = PTHREAD_MUTEX_INITIALIZER};
+// Per expert use: in the prefix (hits), in a slot (slot_hits), read on demand (misses); prefetches: reads of predicted
+// experts, prefetch_hits: those used by the next layer; skipped: cold uses dropped (MODEL_SKIP); bytes: all reads;
+// read_ms: wall time with at least one read in flight; wait_ms: main's wait for reads.
+static struct expert_stats {
+    uint64_t hits, slot_hits, misses, rounds, bytes, prefetches, prefetch_hits, skipped;
+    double read_ms, wait_ms;
+} expert_stats;
+
+static bool in_prefix(const struct expert_collection *c, unsigned layer, unsigned e)
+{
+    const struct weight w = expert_extent(c, layer, e);
+    return w.bits >= 2 && w.offset + expert_size(c, w.bits) <= tier.prefix_bytes;  // pruned and ternary ones never
+}
+
+// In memory now: mapped in the prefix or held by a slot (MODEL_SKIP keeps those, prefetch skips them).
+static bool expert_resident(const struct expert_collection *c, unsigned layer, unsigned e)
+{
+    return in_prefix(c, layer, e) || tier.slot_of[expert_entry(c, layer, e)] >= 0;
+}
+
+
+static void expert_calibration(void)
+{
+    double inside = 0, total = 0;
+    for (unsigned k = 0; k < MODEL_EXPERT_COLLECTIONS; ++k) {
+        const struct expert_collection *c = model_collections + k;
+        for (unsigned l = 0; l < c->layers; ++l)
+            for (unsigned e = 0; e < c->count; ++e) {
+                const unsigned uses = c->uses[(size_t)l * c->count + e];
+                total += uses, inside += in_prefix(c, l, e) ? uses : 0;
+            }
+    }
+    tier.calibration_hit = total ? inside / total : 0;
+}
+
+static void open_experts(const struct compiled_model *model)
+{
+    char path[PATH_MAX + 16];
+    uint32_t size = PATH_MAX;
+    if (SETTING("EXPERT_FILE")) snprintf(path, sizeof(path), "%s", SETTING("EXPERT_FILE"));
+    else check(_NSGetExecutablePath(path, &size) == 0 && strlen(path) + 9 <= sizeof(path), "cannot find the executable's path");
+    if (!SETTING("EXPERT_FILE")) strcat(path, ".experts");
+    tier.fd = open(path, O_RDONLY);
+    const int mapped = open(path, O_RDONLY);
+    off_t end = tier.fd >= 0 ? lseek(tier.fd, 0, SEEK_END) : -1;
+    if (end != (off_t)MODEL_EXPERT_FILE_BYTES || mapped < 0 || fcntl(tier.fd, F_NOCACHE, 1)) {
+        fprintf(stderr, "%s: missing, or not this model's expert file (%lld bytes, expected %zu)\n", path, (long long)end,
+                (size_t)MODEL_EXPERT_FILE_BYTES);
+        exit(EXIT_FAILURE);
+    }
+    // Leave room for the first 4,096 positions where possible, with the selected KV layout.
+    const size_t slot = MODEL_EXPERT_SLOT_BYTES, floor = MOE_K * slot;
+    size_t budget = 0;
+    if (memory.bounded) {
+        // Per-entry state in the image is already charged. These are the dynamic slot tables and eviction ghosts.
+        const size_t entries = MODEL_EXPERT_ENTRIES;
+        const size_t tables = page_bytes(entries * sizeof(*tier.owner)) + page_bytes(entries * sizeof(*tier.used)) +
+                              page_bytes(entries * sizeof(*tier.ready)) + page_bytes(entries * sizeof(*tier.fetched)) +
+                              page_bytes(entries * sizeof(*tier.ghost));
+        memory_charge(tables);
+        const size_t room = memory_room();
+        const size_t kv = kv_resident_bytes(model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096) - memory.kv;
+        if (room >= floor) budget = room - (kv < room - floor ? kv : room - floor);
+        else {
+            if (room < MODEL_EXPERT_FILE_BYTES)
+                memory_limit_error("core and one token's expert slots", memory.total - room +
+                                   (floor < MODEL_EXPERT_FILE_BYTES ? floor : MODEL_EXPERT_FILE_BYTES));
+            budget = MODEL_EXPERT_FILE_BYTES;
+        }
+    }
+    if (SETTING("BUDGET")) {
+        const size_t cap = size_setting("MODEL_BUDGET", SETTING("BUDGET"), 1);
+        budget = memory.bounded && budget < cap ? budget : cap;
+    }
+    tier.budget = budget;
+    tier.skip = SETTING("SKIP") ? strtof(SETTING("SKIP"), NULL) : 0;
+    unsigned prefetch = MOE_K, slots_default = 0;
+#ifdef TUNE_EXPERT_BUDGET
+    // The sweep used this cap with all experts eligible. An approximate skip policy depends on residency.
+    if (!tier.skip && budget >= TUNE_EXPERT_BUDGET && budget < TUNE_EXPERT_BUDGET_LIMIT && budget < MODEL_EXPERT_FILE_BYTES)
+        prefetch = TUNE_EXPERT_PREFETCH, slots_default = TUNE_EXPERT_SLOTS;
+#endif
+    tier.prefetch = setting("PREFETCH", prefetch, MOE_K);
+    tier.decay = SETTING("DECAY") ? strtod(SETTING("DECAY"), NULL) : 0.95, tier.gain = 1;
+    check(tier.decay >= 0 && tier.decay <= 1, "MODEL_DECAY: 0 (LRU) or a fraction up to 1");
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+    const bool slotless = false;  // ternary experts are always read into slots
+#else
+    const bool slotless = budget >= MODEL_EXPERT_FILE_BYTES;
+#endif
+    if (slotless) tier.prefix_bytes = MODEL_EXPERT_FILE_BYTES;
+    if (!slotless || (memory.bounded && memory_room() >= floor)) {
+        tier.count = SETTING("SLOTS") ? number(SETTING("SLOTS"), MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: 1 to every expert")
+                                      : slots_default ? slots_default : (unsigned)(budget / 2 / slot);
+        tier.count = tier.count < MOE_K ? MOE_K : tier.count > MODEL_EXPERT_ENTRIES ? MODEL_EXPERT_ENTRIES : tier.count;
+        if (slotless) tier.count = MOE_K;  // dormant until the growing KV needs the prefix's space
+        else {
+            if (memory.bounded) {
+                const size_t room = memory_room();
+                if (room < floor) memory_limit_error("core and one token's expert slots", memory.total - room + floor);
+            }
+            if (memory.bounded && tier.count > budget / slot) tier.count = budget / slot < MOE_K ? MOE_K : (unsigned)(budget / slot);
+            tier.prefix_bytes = budget > tier.count * slot ? (budget - tier.count * slot) / 16384 * 16384 : 0;
+            if (tier.prefix_bytes > MODEL_EXPERT_FILE_BYTES) tier.prefix_bytes = MODEL_EXPERT_FILE_BYTES;
+        }
+        void *slots = mmap(NULL, tier.count * slot, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        tier.owner = malloc(tier.count * sizeof(*tier.owner)), tier.used = calloc(tier.count, sizeof(*tier.used));
+        tier.ready = malloc(tier.count * sizeof(*tier.ready)), tier.fetched = calloc(tier.count, sizeof(*tier.fetched));
+        check(slots != MAP_FAILED && tier.owner && tier.used && tier.ready && tier.fetched, "expert slot allocation failed");
+        tier.slots = slots;
+        for (unsigned s = 0; s < tier.count; ++s) tier.owner[s] = -1, atomic_init(tier.ready + s, 1);
+        tier.active = slotless ? 0 : tier.count;
+        check((tier.ghost = calloc(MODEL_EXPERT_ENTRIES, sizeof(*tier.ghost))) != NULL, "expert ghost allocation failed");
+        // The system's memory-pressure events, on a queue of their own; expert_fit reads the level at the next batch.
+        static dispatch_source_t source;
+        source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_event_handler(source, ^{ memory.level = (unsigned)dispatch_source_get_data(source); });
+        dispatch_activate(source);
+    }
+    // One shared mapping of the whole file: the tail is evicted through it, the prefix stays mapped for the kernels.
+    unsigned char *map = mmap(NULL, MODEL_EXPERT_FILE_BYTES, PROT_READ, MAP_SHARED, mapped, 0);
+    check(map != MAP_FAILED, "cannot map the expert file");
+    close(mapped);
+    if (tier.prefix_bytes < MODEL_EXPERT_FILE_BYTES) {
+        msync(map + tier.prefix_bytes, MODEL_EXPERT_FILE_BYTES - tier.prefix_bytes, MS_INVALIDATE);
+        munmap(map + tier.prefix_bytes, MODEL_EXPERT_FILE_BYTES - tier.prefix_bytes);
+    }
+    if (tier.prefix_bytes) madvise(map, tier.prefix_bytes, MADV_WILLNEED);
+    tier.prefix = map;
+    for (size_t i = 0; i < MODEL_EXPERT_ENTRIES; ++i) tier.slot_of[i] = -1;
+    expert_calibration();
+}
+
+static struct weight at_address(const unsigned char *address, unsigned bits)
+{
+    return (struct weight){(size_t)((uintptr_t)address - (uintptr_t)weight_start), bits};  // weight_base undoes it
+}
+
+// Reads run on the global queue, many at a time (the SSD probe reached 3.4 GB/s at queue depth 4 or higher); a slot's ready word
+// turns 1 when its read is in, and its waiters wake.
+// A ternary expert's extent is read into the slot's end and unpacked forward in place (t1_unpack).
+static void read_slot(unsigned s, const struct expert_collection *c, struct weight w)
+{
+    unsigned char *slot = tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES;
+    const off_t offset = (off_t)w.offset;
+    const unsigned F = c->hidden;
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+    const bool ternary = w.bits == 1;
+    const size_t bytes = ternary ? t1_extent(c) : expert_size(c, w.bits), at = ternary ? MODEL_EXPERT_SLOT_BYTES - bytes : 0;
+    const size_t growth = 2 * F * quant_row_bytes(2, MODEL_WIDTH) + MODEL_WIDTH * quant_row_bytes(2, F) -
+                          2 * t1_size(F, MODEL_WIDTH) - t1_size(MODEL_WIDTH, F);
+    check(!ternary || (MODEL_EXPERT_SLOT_BYTES >= bytes && at >= growth), "expert slots too small to unpack T1 in place");
+#else
+    const size_t bytes = expert_size(c, w.bits), at = 0;
+    (void)F;
+#endif
+    atomic_store_explicit(tier.ready + s, 0, memory_order_relaxed);
+    expert_stats.bytes += bytes;
+    pthread_mutex_lock(&tier.lock);
+    if (tier.inflight++ == 0) tier.busy_since = mach_absolute_time();
+    pthread_mutex_unlock(&tier.lock);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        check(pread(tier.fd, slot + at, bytes, offset) == (ssize_t)bytes, "expert read failed");
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+        if (ternary) {
+            unsigned char *out = slot;
+            const unsigned char *in = t1_unpack(slot + at, F, MODEL_WIDTH, &out);
+            in = t1_unpack(in, F, MODEL_WIDTH, &out);
+            t1_unpack(in, MODEL_WIDTH, F, &out);
+        }
+#endif
+        atomic_store_explicit(tier.ready + s, 1, memory_order_release);
+        os_sync_wake_by_address_all(tier.ready + s, sizeof(*tier.ready), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        pthread_mutex_lock(&tier.lock);
+        if (--tier.inflight == 0) {
+            mach_timebase_info_data_t base;
+            mach_timebase_info(&base);
+            expert_stats.read_ms += (double)(mach_absolute_time() - tier.busy_since) * base.numer / base.denom / 1e6;
+        }
+        pthread_mutex_unlock(&tier.lock);
+    });
+}
+
+static void expert_wait(_Atomic uint32_t *ready)  // NULL: in the prefix
+{
+    if (!ready || atomic_load_explicit(ready, memory_order_acquire)) return;
+    const uint64_t mark = detail_start();
+    const double start = milliseconds();
+    while (!atomic_load_explicit(ready, memory_order_acquire))
+        os_sync_wait_on_address(ready, 0, sizeof(*ready), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    expert_stats.wait_ms += milliseconds() - start;
+    detail_end(DETAIL_EXPERT_WAIT, mark);
+}
+
+// Slot replacement (12): the least frequently used slot that the current batch does not hold and no read is filling,
+// the least recently used among equals; -1 when there is none. Frequency: uses per entry, a prompt's routing counts
+// included (the seed), older uses fading by MODEL_DECAY per token (default 0.95; 0: plain LRU). Replayed on 8,192
+// tokens per language (tools/simulate_tiers.py --policy lfu), it reads 3 / 7 / 25% fewer bytes per EN token than LRU at
+// 4.7 / 6 / 8 GiB, 12 / 17 / 52% fewer IT (decay 0.9-0.99 within 1-2 points of each other).
+static int free_slot(void)
+{
+    int s = -1;
+    for (unsigned i = 0; i < tier.active; ++i) {
+        if (tier.used[i] == tier.stamp || !atomic_load_explicit(tier.ready + i, memory_order_relaxed)) continue;
+        if (s < 0) { s = (int)i; continue; }
+        const double a = tier.owner[i] < 0 ? -1 : tier.score[tier.owner[i]];
+        const double b = tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
+        if (a < b || (a == b && tier.used[i] < tier.used[s])) s = (int)i;
+    }
+    return s;
+}
+
+// tokens[e]: uses of the collection's expert e in layer. The decay advances once per token, at the first layer of the
+// first collection (the trunk's, which every token runs first).
+static void count_uses(const struct expert_collection *c, unsigned layer, const unsigned *tokens, unsigned T)
+{
+    if (!tier.decay) return;
+    if (!layer && !c->base) {
+        if (tier.gain > 1e20) {
+            for (size_t i = 0; i < MODEL_EXPERT_ENTRIES; ++i) tier.score[i] /= tier.gain;
+            tier.gain = 1;
+        }
+        tier.gain /= pow(tier.decay, T);
+    }
+    for (unsigned e = 0; e < c->count; ++e) tier.score[expert_entry(c, layer, e)] += tokens[e] * tier.gain;
+}
+
+// Slot s forgets its expert, which becomes a ghost (memory_adapt).
+static void evict_slot(unsigned s)
+{
+    if (tier.owner[s] < 0) return;
+    tier.slot_of[tier.owner[s]] = -1;
+    tier.evicted += MODEL_EXPERT_SLOT_BYTES, tier.ghost[tier.owner[s]] = tier.evicted + 1;
+    tier.owner[s] = -1, tier.fetched[s] = false;
+}
+
+static void assign_slot(unsigned s, const struct expert_collection *c, unsigned layer, unsigned e)
+{
+    evict_slot(s);
+    tier.owner[s] = (long)expert_entry(c, layer, e), tier.slot_of[tier.owner[s]] = (int)s;
+    tier.used[s] = tier.stamp, tier.fetched[s] = false;
+}
+
+// The active slots for the budget and the pressure now (see memory above), at the start of a batch, when no kernel uses
+// a slot. Dropped slots wait for their reads, give their experts up as ghosts and their pages back.
+// The prefix only shrinks when even the slot floor no longer fits; its remaining extents stay in place.
+// Drop the highest-numbered slots so the remaining slots keep their addresses. Explicit page release under memory
+// pressure avoids toggling purgeable state on each slot for each layer and checking for asynchronous purges.
+static void expert_fit(void)
+{
+    unsigned want = tier.count;
+    if (memory.bounded) {
+        const size_t room = memory_room(), floor = (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES;
+        if (!tier.active && tier.prefix_bytes == MODEL_EXPERT_FILE_BYTES && tier.prefix_bytes <= room) return;
+        if (!tier.count || room < floor)
+            memory_limit_error("core, workspace, KV and one token's experts", memory.total - room +
+                               (tier.count ? floor : MODEL_EXPERT_FILE_BYTES));
+        if (tier.prefix_bytes > room - floor) {
+            const size_t prefix = (room - floor) / 16384 * 16384, bytes = tier.prefix_bytes - prefix;
+            const unsigned char *tail = tier.prefix + prefix;
+            if (tier.locked) munlock(tail, bytes);
+            msync((void *)tail, bytes, MS_INVALIDATE);
+            check(!munmap((void *)tail, bytes), "expert prefix release failed");
+            tier.prefix_bytes = prefix;
+            expert_calibration();
+        }
+        const size_t slots = (room - tier.prefix_bytes) / MODEL_EXPERT_SLOT_BYTES;
+        want = slots < want ? (unsigned)slots : want;
+    }
+    const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    want = level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 0 : level & DISPATCH_MEMORYPRESSURE_WARN ? want / 2 : want;
+    want = want < MOE_K ? MOE_K : want;
+    want = want < tier.count ? want : tier.count;
+    if (want == tier.active) return;
+    const bool shrink = want < tier.active;
+    const unsigned from = shrink ? want : tier.active, to = shrink ? tier.active : want;
+    unsigned char *const at = tier.slots + (size_t)from * MODEL_EXPERT_SLOT_BYTES;
+    const size_t bytes = (size_t)(to - from) * MODEL_EXPERT_SLOT_BYTES;
+    for (unsigned s = from; shrink && s < to; ++s) expert_wait(tier.ready + s), evict_slot(s);
+    if (shrink && tier.locked) munlock(at, bytes);  // wired pages (serve) are not released otherwise
+    if (shrink) release_pages(at, bytes);
+    else if (!memory.bounded) madvise(at, bytes, MADV_FREE_REUSE);
+    if (!shrink && tier.locked) mlock(at, bytes);
+    tier.active = want;
+}
+
+// Where the experts list[0..n) of a collection's layer are, into where[], and their slots' ready words into pending[]
+// (NULL: in the prefix): the longest head of the list whose experts outside the prefix fit the slots at once, with its
+// misses' reads started. Returns that head's length (n when the slots allow: decode). Wait with expert_wait before
+// using an expert.
+static unsigned issue_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
+                              struct weight *where, _Atomic uint32_t **pending)
+{
+    const uint64_t mark = detail_start();
+    const uint64_t waited = mark ? atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) : 0;
+    expert_fit();
+    ++tier.stamp;
+    unsigned taken = 0, held = 0, missed = 0;
+    unsigned cold = 0;
+    for (unsigned i = 0; i < n && cold < tier.active; ++i) {
+        if (in_prefix(c, layer, list[i])) continue;
+        ++cold;  // protect only cached experts in the batch that fits the active slots
+        const int s = tier.slot_of[expert_entry(c, layer, list[i])];
+        if (s >= 0) tier.used[s] = tier.stamp;
+    }
+    for (; taken < n; ++taken) {
+        const unsigned e = list[taken];
+        const struct weight w = expert_extent(c, layer, e);
+        pending[taken] = NULL;
+        if (in_prefix(c, layer, e)) {
+            where[taken] = at_address(tier.prefix + w.offset, w.bits), ++expert_stats.hits;
+            continue;
+        }
+        if (held == tier.active) break;
+        int s = tier.slot_of[expert_entry(c, layer, e)];
+        if (s >= 0) {
+            ++expert_stats.slot_hits;
+            if (tier.fetched[s]) ++expert_stats.prefetch_hits, tier.fetched[s] = false;
+            tier.used[s] = tier.stamp;
+        } else {
+            while ((s = free_slot()) < 0)  // every free slot is being filled by a prefetch
+                for (unsigned i = 0; i < tier.active; ++i) expert_wait(tier.ready + i);
+            const uint64_t ghost = tier.ghost[expert_entry(c, layer, e)];  // a miss GHOST_BYTES more slots would have saved
+            if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
+                memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
+            assign_slot((unsigned)s, c, layer, e);
+            read_slot((unsigned)s, c, w);
+            ++expert_stats.misses, ++missed;
+        }
+        ++held;
+        pending[taken] = tier.ready + s;
+        where[taken] = at_address(tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES, expert_layout(w.bits));
+    }
+    expert_stats.rounds += missed > 0;
+    if (mark) {
+        const uint64_t blocked = atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) - waited;
+        atomic_fetch_add_explicit(&detail_ticks[DETAIL_EXPERT_ISSUE], mach_absolute_time() - mark - blocked, memory_order_relaxed);
+    }
+    return taken;
+}
+
+static unsigned load_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n,
+                             struct weight *where)  // blocking
+{
+    _Atomic uint32_t *pending[MODEL_EXPERTS];
+    const unsigned taken = issue_experts(c, layer, list, n, where, pending);
+    for (unsigned i = 0; i < taken; ++i) expert_wait(pending[i]);
+    return taken;
+}
+
+// Reads the cold ones of the predicted experts list[0..n) of a collection's layer into free slots now, behind the
+// reads already issued (next-layer prefetch: tech/moe.c predicts them), so that they overlap the current layer's
+// experts and the next layer's attention. Stops when no slot is free.
+static void prefetch_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n)
+{
+    for (unsigned k = 0; k < n; ++k) {
+        const unsigned e = list[k];
+        if (expert_resident(c, layer, e)) continue;
+        const int s = free_slot();
+        if (s < 0) return;
+        assign_slot((unsigned)s, c, layer, e);
+        tier.fetched[s] = true;
+        read_slot((unsigned)s, c, expert_extent(c, layer, e));
+        ++expert_stats.prefetches;
+    }
+}
+
+#include "tech/moe.c"
+#endif
+
+static void memory_fit(void)
+{
+    if (!memory.bounded) return;
+    memory_room();
+#ifdef MODEL_EXPERTS
+    if (tier.prefix || tier.slots) expert_fit();
+#endif
+}
+
+#if GPU_PREFILL
+static bool split_waiting;  // a split pass: each layer's attention waits for the GPU's earlier tokens (split_layers)
+static double split_wait_ms;
+
+// Compact: Metal reads and writes FP16 keys and values, so a GPU pass runs on a transient FP16 cache, the shadow
+// (shadow_open: the earlier positions dequantized into it); the CPU then packs the pass's positions [shadow_from,
+// shadow_from + shadow_tokens) of each layer into the compact cache, after the pass or, in a split pass, as the CPU's
+// part reaches the layer. The shadow costs FP16's memory for the pass's context while it runs.
+static void *shadow;
+static unsigned shadow_context, shadow_from, shadow_tokens;
+
+static void shadow_pack(struct compiled_model *model, unsigned layer)
+{
+    static float keys[BLOCK][MODEL_KV], values[BLOCK][MODEL_KV];
+    const struct kv_layer from = kv_layer(shadow, shadow_context, KV_FP16, layer);
+    const struct kv_layer to = kv_layer(model->work->cache, model->context, KV_COMPACT, layer);
+    for (unsigned i = 0; i < shadow_tokens; i += BLOCK) {
+        const unsigned T = shadow_tokens - i < BLOCK ? shadow_tokens - i : BLOCK;
+        for (unsigned t = 0; t < T; ++t) {
+            const size_t at = (size_t)(shadow_from + i + t) * MODEL_KV;
+            for (unsigned c = 0; c < MODEL_KV; c += 4) {
+                vst1q_f32(keys[t] + c, vcvt_f32_f16(vld1_f16((const kv_t *)from.keys + at + c)));
+                vst1q_f32(values[t] + c, vcvt_f32_f16(vld1_f16((const kv_t *)from.values + at + c)));
+            }
+            rotate_kv(values[t], MODEL_KV_HEADS, false);
+        }
+        compact_store(&to, layer, shadow_from + i, T, keys[0], values[0]);
+    }
+}
+#endif
+
+// The block's buffers, which the driver (forward.h's block_step) declares, and the per-token work between its matrix
+// phases: one pool unit per token from SPREAD_TOKENS tokens on (fewer:
+// on main, where a pool round costs more than the loop). Every token's operations are unchanged, so either way is
+// bit-identical.
+#define SPREAD_TOKENS 16
+static struct {
+    const struct attention_w *attention;  // step_qkv's weights
+    const unsigned *ids;
+    unsigned position, format;
+    size_t norm;  // pre-/post-norm of step_norm, SIZE_MAX: none
+    bool add;     // step_norm: x += residual first
+    const float *frequency;
+    float (*x)[MODEL_WIDTH], (*normalized)[MODEL_WIDTH], (*residual)[MODEL_WIDTH], (*query)[MODEL_Q], (*mixed)[MODEL_Q];
+    float (*key)[MODEL_KV], (*value)[MODEL_KV], (*cosine)[MODEL_HEAD_WIDTH / 2], (*sine)[MODEL_HEAD_WIDTH / 2];
+    float (*hidden)[MODEL_HIDDEN], (*up)[MODEL_HIDDEN];
+} step;
+
+static void per_token(void (*task)(const struct phase *, unsigned), unsigned T)
+{
+    if (T >= SPREAD_TOKENS) tasks(task, T);
+    else
+        for (unsigned t = 0; t < T; ++t) task(NULL, t);
+}
+
+#include "tech/norm.c"
+#include "tech/residual.c"
+#include "tech/embed.c"
+#include "tech/conv.c"
+
+// Score profiling uses the attention driver's timers without enabling the other decode timers or pool phase report.
+static bool profile_score_attention;
+
+static inline uint64_t attention_detail_start(void)
+{
+    return profile_score_attention ? mach_absolute_time() : detail_start();
+}
+
+#include "tech/attention.c"
+#include "tech/sme_attention.c"
+#include "tech/ffn.c"
+#include "tech/loop.c"
+
+// Dynamic YaRN uses the composition’s rotary tables: plain RoPE below
+// MODEL_YARN_ORIGINAL positions, so a context that never reaches it runs bit for bit as without YaRN. A pass never
+// straddles it (rope_pass splits it). Before the first pass past it the stored keys are re-rotated in place, once, to
+// the smallest scale that covers the request's end (rope_end), and again if a session outgrows that scale; a rewind
+// to MODEL_YARN_ORIGINAL or below rotates the kept keys back to plain. Positions never move, so a key is unrotated
+// with its old angles and gain and rotated with the new ones (cos and sin times the gain, as transformers does), its
+// 8-bit row or group requantized; KIVI's codes are refilled from the rotated FP16 keys by the next pass.
+// MODEL_YARN=0: plain RoPE past it too (the model's native behavior, for comparison).
+static unsigned rope_end;       // the current request's last position (a score row's length, prompt + limit)
+static bool yarn_on __attribute__((unused)) = true;  // unused by a looped model (no score variants, no YaRN)
+#if GPU_PREFILL
+static bool gpu_opened;
+#endif
+#ifdef MODEL_YARN_ORIGINAL
+static struct {
+    const struct compiled_model *model;
+    unsigned positions;
+    const float *from, *to;  // frequencies
+    float from_gain, to_gain;
+} rerope;
+
+// Pair j of every head of one position's keys (MODEL_KV values): from rerope.from's angles to rerope.to's.
+static void rerope_row(float *key, const float *c0, const float *s0, const float *c1, const float *s1, float ratio)
+{
+    for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
+        float *head = key + h * MODEL_HEAD_WIDTH;
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
+            const float a = head[j], b = head[j + MODEL_HEAD_WIDTH / 2];
+            const float x = a * c0[j] + b * s0[j], y = b * c0[j] - a * s0[j];  // the inverse rotation
+            head[j] = (x * c1[j] - y * s1[j]) * ratio, head[j + MODEL_HEAD_WIDTH / 2] = (y * c1[j] + x * s1[j]) * ratio;
+        }
+    }
+}
+
+static void rerope_angles(unsigned n, const float *f, float *c, float *s)
+{
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
+        const float angle = n * f[j];  // step_embed's expression
+        c[j] = cosf(angle), s[j] = sinf(angle);
+    }
+}
+
+// Unit u: positions [u KIVI_GROUP, (u + 1) KIVI_GROUP) below rerope.positions, every layer.
+static void rerope_task(const struct phase *p, unsigned u)
+{
+    (void)p;
+    const struct compiled_model *model = rerope.model;
+    const unsigned format = model->format, n0 = u * KIVI_GROUP, N = rerope.positions;
+    const unsigned n1 = n0 + KIVI_GROUP < N ? n0 + KIVI_GROUP : N;
+    const float ratio = rerope.to_gain / rerope.from_gain;
+    static __thread float c0[KIVI_GROUP][MODEL_HEAD_WIDTH / 2], s0[KIVI_GROUP][MODEL_HEAD_WIDTH / 2];
+    static __thread float c1[KIVI_GROUP][MODEL_HEAD_WIDTH / 2], s1[KIVI_GROUP][MODEL_HEAD_WIDTH / 2];
+    for (unsigned n = n0; n < n1; ++n)
+        rerope_angles(n, rerope.from, c0[n - n0], s0[n - n0]), rerope_angles(n, rerope.to, c1[n - n0], s1[n - n0]);
+    float key[MODEL_KV];
+    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
+        const struct kv_layer l = kv_layer(model->work->cache, model->context, format, layer);
+        if (format == KV_COMPACT) {
+            // A complete group's codes: dequantized, rotated, packed again from FP16 as at its close (kivi_pack).
+            if (n1 - n0 == KIVI_GROUP)
+                for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
+                    int8_t *block = compact_block(&l, u, h);
+                    const float *scale = compact_key_scales(block);
+                    static __thread kv_t group[KIVI_GROUP][MODEL_KV];  // one head's channels, at kivi_pack's stride
+                    for (unsigned n = 0; n < KIVI_GROUP; ++n) {
+                        for (unsigned c = 0; c < MODEL_KV; ++c) key[c] = 0;
+                        for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j)
+                            key[h * MODEL_HEAD_WIDTH + j] = block[n * COMPACT_ROW + j] * scale[j];
+                        rerope_row(key, c0[n], s0[n], c1[n], s1[n], ratio);
+                        for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) group[n][j] = (kv_t)key[h * MODEL_HEAD_WIDTH + j];
+                    }
+                    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8) kivi_pack(group[0] + j, block + j, COMPACT_ROW, (float *)scale + j);
+                }
+            // The ring's FP16 rows of this group, if it still holds them.
+            if (l.ring[u % 2] == u)
+                for (unsigned n = n0; n < n1; ++n) {
+                    kv_t *row = (kv_t *)l.keys + (size_t)(n % (2 * KIVI_GROUP)) * MODEL_KV;
+                    for (unsigned c = 0; c < MODEL_KV; ++c) key[c] = row[c];
+                    rerope_row(key, c0[n - n0], s0[n - n0], c1[n - n0], s1[n - n0], ratio);
+                    for (unsigned c = 0; c < MODEL_KV; ++c) row[c] = (kv_t)key[c];
+                }
+            continue;
+        }
+        const unsigned type = kv_side(format, 0);
+        for (unsigned n = n0; n < n1; ++n) {
+            if (type == KV_FP16) {
+                kv_t *row = (kv_t *)l.keys + (size_t)n * MODEL_KV;
+                for (unsigned c = 0; c < MODEL_KV; ++c) key[c] = row[c];
+                rerope_row(key, c0[n - n0], s0[n - n0], c1[n - n0], s1[n - n0], ratio);
+                for (unsigned c = 0; c < MODEL_KV; ++c) row[c] = (kv_t)key[c];
+                continue;
+            }
+            int8_t *codes = (int8_t *)l.keys + (size_t)n * MODEL_KV;
+            float *scales = l.key_scales + (size_t)n * MODEL_KV_HEADS;
+            for (unsigned c = 0; c < MODEL_KV; c += 8) {
+                float32x4_t v[2];
+                value_row(type, codes, c, v);
+                const float scale = scales[c / MODEL_HEAD_WIDTH];
+                vst1q_f32(key + c, vmulq_n_f32(v[0], scale)), vst1q_f32(key + c + 4, vmulq_n_f32(v[1], scale));
+            }
+            if (type == KV_INT8) rotate_kv(key, MODEL_KV_HEADS, true);  // step_qkv's rotation of int8 keys
+            rerope_row(key, c0[n - n0], s0[n - n0], c1[n - n0], s1[n - n0], ratio);
+            if (type == KV_INT8) rotate_kv(key, MODEL_KV_HEADS, false);
+            for (unsigned h = 0; h < MODEL_KV_HEADS; ++h)
+                scales[h] = quantize_row(key + h * MODEL_HEAD_WIDTH, codes + h * MODEL_HEAD_WIDTH, type);
+        }
+    }
+}
+#endif
+
+// The stored positions [0, positions) of model's cache go from the current RoPE (rope_scale) to scale (0: plain).
+static void rope_rotate(const struct compiled_model *model, unsigned positions, unsigned scale)
+{
+#ifdef MODEL_YARN_ORIGINAL
+    if (scale == rope_scale) return;
+    const float *to = scale ? model_yarn_frequency[scale - 1] : model_frequency;
+    const float to_gain = scale ? model_yarn_gain[scale - 1] : 1;
+    float from[MODEL_HEAD_WIDTH / 2];
+    memcpy(from, model->work->frequency, sizeof(from));
+    rerope = (typeof(rerope)){model, positions, from, to, rope_gain, to_gain};
+    if (positions) tasks(rerope_task, (positions + KIVI_GROUP - 1) / KIVI_GROUP);
+    for (unsigned l = 0; l < MODEL_LAYERS && model->format == KV_KIVI; ++l) kivi_rewrite(l, 0);  // refilled from FP16
+    memcpy(model->work->frequency, to, sizeof(from));
+    rope_gain = to_gain, rope_scale = scale;
+#if GPU_PREFILL
+    if (gpu_opened) gpu_rope(model->work->frequency, rope_gain);
+#endif
+#else
+    (void)model, (void)positions, (void)scale;
+#endif
+}
+
+// How many of the T tokens from position one pass may take, and the RoPE they need (rope_rotate first if the
+// stored keys must change scale). Every pass goes through it: prefill, score, decode and verification steps.
+static unsigned rope_pass(const struct compiled_model *model, unsigned position, unsigned T)
+{
+#ifdef MODEL_YARN_ORIGINAL
+    if (!yarn_on) return T;
+    if (position < MODEL_YARN_ORIGINAL) return position + T > MODEL_YARN_ORIGINAL ? MODEL_YARN_ORIGINAL - position : T;
+    const unsigned end = rope_end > position + T ? rope_end : position + T;
+    unsigned k = 0;
+    while (k + 1 < MODEL_YARN_SCALES && end > model_yarn_scale[k] * MODEL_YARN_ORIGINAL) ++k;
+    if (k + 1 > rope_scale) rope_rotate(model, position, k + 1);
+#else
+    (void)model, (void)position;
+#endif
+    return T;
+}
+
+// Restart at a position during serve's prompt reuse: every state class says whether it can. Positional
+// KV truncates (compact: at its group, below); a ring of either kind holds its last positions, so it restarts only
+// within MODEL_RESTART_MARGIN of the furthest position written since the sequence began (rows of earlier positions
+// are overwritten past that).
+static unsigned state_written;
+#ifndef MODEL_RESTART_MARGIN
+#define MODEL_RESTART_MARGIN UINT_MAX  // no ring
+#endif
+#ifndef MODEL_PREFIX_RESTART_MARGIN
+#define MODEL_PREFIX_RESTART_MARGIN MODEL_RESTART_MARGIN
+#endif
+static unsigned restart_position(unsigned position, unsigned format, unsigned margin)
+{
+    // A compact group boundary works for every layer, even after the layer's earlier FP16 keys were overwritten.
+    for (unsigned l = 0; l < MODEL_KV_LAYERS && format == KV_COMPACT; ++l)
+        if (!compact_resumable(position, l)) {
+            position = position / KIVI_GROUP * KIVI_GROUP;
+            break;
+        }
+    // The compact adjustment can move the restart outside a convolution or sliding-attention ring.
+    if (position < state_written && state_written - position > margin) return 0;
+    return position;
+}
+static void state_wrote(unsigned position, unsigned T)
+{
+    if (!position) state_written = 0;
+    state_written = position + T > state_written ? position + T : state_written;
+}
+
+#include "tech/mtp.c"
+struct score_pass;
+static void score_readout(float (*x)[MODEL_WIDTH], unsigned T, float cap, struct score_pass *score);
+#include "forward.h"  // lower's driver: block_step for the model's composition, the Metal layer table
+#ifndef MODEL_SCORE_READOUT
+#define MODEL_SCORE_READOUT 0
+#endif
+
+static unsigned read_ids(unsigned *ids)
+{
+    unsigned count;
+    int status = scanf("%u", &count);
+    if (status == EOF) return 0;
+    check(status == 1 && count && count <= MODEL_CONTEXT, "expected a valid token count");
+    for (unsigned i = 0; i < count; ++i)
+        check(scanf("%u", ids + i) == 1 && ids[i] < MODEL_VOCAB, "invalid token ID");
+    return count;
+}
+
+#define CACHE_PAGE 16384
+static size_t cache_bytes(unsigned context, unsigned format)
+{
+    return (kv_cache_bytes(format, context) + CACHE_PAGE - 1) & ~(size_t)(CACHE_PAGE - 1);
+}
+
+// The positional states, then the rings (pages as written; never released: bounded and rewritten).
+#define RING_BYTES ((size_t)MODEL_RING_STATES * 2 * MODEL_RING_SLOTS * MODEL_KV * sizeof(kv_t))
+static void kv_open(struct compiled_model *model)
+{
+    model->context = KV_POSITIONS;
+    memory.fixed += page_bytes(RING_BYTES);
+    memory.kv = kv_resident_bytes(model, 0);
+    memory_fit();
+    model->work->cache = kv_reserve(cache_bytes(model->context, model->format));
+    if (MODEL_RING_STATES) ring_base = kv_reserve(RING_BYTES);
+}
+
+static size_t kv_resident_bytes(const struct compiled_model *model, unsigned positions)
+{
+    const unsigned f = model->format;
+    if (f == KV_COMPACT) return page_bytes(kv_cache_bytes(f, positions));
+    const size_t n = positions;
+    size_t layer = page_bytes(n * MODEL_KV * kv_bytes(kv_side(f, 0))) + page_bytes(n * MODEL_KV * kv_bytes(kv_side(f, 1)));
+    if (f > KV_FP16 && f < KV_KIVI) layer += 2 * page_bytes(n * MODEL_KV_HEADS * sizeof(float));
+    if (f == KV_KIVI && positions > kivi_from)
+        layer += page_bytes(n * MODEL_KV) + page_bytes(n / KIVI_GROUP * MODEL_KV * sizeof(float));
+    return MODEL_KV_LAYERS * layer;
+}
+
+// The bytes of the positions grown to (METRICS' kv_capacity_bytes); the reservation holds KV_POSITIONS.
+static size_t kv_grown_bytes(const struct compiled_model *model)
+{
+    const size_t rows = kv_valid < MODEL_RING_SLOTS ? kv_valid : MODEL_RING_SLOTS;
+    return kv_cache_bytes(model->format, kv_valid) + (size_t)MODEL_RING_STATES * 2 * rows * MODEL_KV * sizeof(kv_t);
+}
+
+// Positions [from, to) of every region of the cache: per layer its keys, values and 8-bit rows' scales, KIVI's codes
+// and their group scales; compact's groups (its ring is never released).
+static void kv_advise(const struct compiled_model *model, unsigned from, unsigned to, int advice)
+{
+    const unsigned C = model->context, f = model->format;
+    if (f == KV_COMPACT) {
+        kv_region((char *)model->work->cache + COMPACT_RING, COMPACT_GROUP, KIVI_GROUP, (C + KIVI_GROUP - 1) / KIVI_GROUP, from,
+                  to, advice);
+        return;
+    }
+    for (unsigned layer = 0; layer < MODEL_KV_LAYERS; ++layer) {
+        const struct kv_layer l = kv_layer(model->work->cache, C, f, layer);
+        kv_region(l.keys, MODEL_KV * kv_bytes(kv_side(f, 0)), 1, C, from, to, advice);
+        kv_region(l.values, MODEL_KV * kv_bytes(kv_side(f, 1)), 1, C, from, to, advice);
+        if (l.codes) {
+            // Below the threshold the keys are available in FP16. Recreate the codes if a later request needs them.
+            const bool drop_codes = memory.bounded && advice == MADV_FREE_REUSABLE && from <= kivi_from;
+            const unsigned start = drop_codes ? 0 : from;
+            kv_region(l.codes, MODEL_KV, 1, C, start, to, advice);
+            kv_region(l.key_scales, MODEL_KV * sizeof(float), KIVI_GROUP, C / KIVI_GROUP, start, to, advice);
+            if (drop_codes) kivi_done[layer] = 0;
+        } else if (l.key_scales) {
+            kv_region(l.key_scales, MODEL_KV_HEADS * sizeof(float), 1, C, from, to, advice);
+            kv_region(l.value_scales, MODEL_KV_HEADS * sizeof(float), 1, C, from, to, advice);
+        }
+    }
+}
+
+static unsigned best_token(const float *logits)
+{
+    const uintptr_t at = (uintptr_t)logits - (uintptr_t)argmax.logits, row = at / (MODEL_READOUT * sizeof(float));
+    if (argmax.logits && at % (MODEL_READOUT * sizeof(float)) == 0 && row < argmax.tokens) {
+        // Chunks in row order, each with its first maximum: the same row as the scan below.
+        const struct best *b = argmax.best + row;
+        unsigned best = 0;
+        for (unsigned c = 1; c < argmax.chunks; ++c)
+            if (b[c * argmax.tokens].value > b[best * argmax.tokens].value) best = c;
+        return token_of(b[best * argmax.tokens].row);
+    }
+    unsigned best = 0;
+    for (unsigned j = 1; j < MODEL_READOUT; ++j)
+        if (logits[j] > logits[best]) best = j;
+    return token_of(best);
+}
+
+struct sampler { float temperature, top_p; unsigned top_k; uint64_t state; };
+
+static float uniform(struct sampler *s)
+{
+    s->state ^= s->state >> 12;
+    s->state ^= s->state << 25;
+    s->state ^= s->state >> 27;
+    return (float)((s->state * 2685821657736338717ULL) >> 40) / (float)(1 << 24);
+}
+
+// The sampling distribution: top-k, then top-p, at the given temperature. Fills the kept ids with their weights and
+// returns the kept mass.
+enum { SAMPLE_LIMIT = 64, DRAFT_MAX = 7 };
+static float distribution(const float *logits, const struct sampler *s, unsigned *ids, float *weights, unsigned *keep)
+{
+    unsigned k = s->top_k && s->top_k < SAMPLE_LIMIT ? s->top_k : SAMPLE_LIMIT, n = 0;
+    float values[SAMPLE_LIMIT];
+    for (unsigned j = 0; j < MODEL_READOUT; ++j) {
+        if (n == k && logits[j] <= values[n - 1]) continue;
+        unsigned i = n < k ? n++ : n - 1;
+        while (i && values[i - 1] < logits[j]) {
+            values[i] = values[i - 1];
+            ids[i] = ids[i - 1];
+            --i;
+        }
+        values[i] = logits[j];
+        ids[i] = token_of(j);
+    }
+    float total = 0;
+    for (unsigned i = 0; i < n; ++i) total += weights[i] = expf((values[i] - values[0]) / s->temperature);
+    float kept = 0;
+    *keep = 0;
+    while (*keep < n) {
+        kept += weights[(*keep)++];
+        if (kept >= s->top_p * total) break;
+    }
+    return kept;
+}
+
+// A draw from the kept ids without `skip` (mass: their weights without skip's).
+static unsigned draw(struct sampler *s, const unsigned *ids, const float *weights, unsigned keep, float mass,
+                     unsigned skip)
+{
+    float r = uniform(s) * mass;
+    unsigned last = skip;
+    for (unsigned i = 0; i < keep; ++i) {
+        if (ids[i] == skip) continue;
+        last = ids[i];
+        if ((r -= weights[i]) <= 0) return ids[i];
+    }
+    return last;
+}
+
+// Greedy at temperature 0; otherwise a draw from the distribution.
+static unsigned next_token(const float *logits, struct sampler *s)
+{
+    if (s->temperature <= 0) return best_token(logits);
+    unsigned ids[SAMPLE_LIMIT], keep;
+    float weights[SAMPLE_LIMIT], mass = distribution(logits, s, ids, weights, &keep);
+    return draw(s, ids, weights, keep, mass, UINT_MAX);
+}
+
+// Speculative check of a drafted token against the model's logits at its position. The draft is a point mass, so
+// it is kept with probability p(draft) and otherwise replaced by a draw from p without it: the output follows p
+// exactly (greedy: kept when it is the argmax).
+static unsigned check_draft(const float *logits, struct sampler *s, unsigned draft)
+{
+    if (s->temperature <= 0) return best_token(logits);
+    unsigned ids[SAMPLE_LIMIT], keep;
+    float weights[SAMPLE_LIMIT], mass = distribution(logits, s, ids, weights, &keep), own = 0;
+    for (unsigned i = 0; i < keep; ++i)
+        if (ids[i] == draft) own = weights[i];
+    if (uniform(s) * mass < own) return draft;
+    return draw(s, ids, weights, keep, mass - own, draft);
+}
+
+// Prompt lookup: the tokens that followed the latest earlier occurrence of the context's last n tokens, n = 4..2
+// (*match = n).
+static unsigned lookup_draft(const unsigned *context, unsigned length, unsigned *draft, unsigned most, unsigned *match)
+{
+    for (unsigned n = 4; n >= 2; --n) {
+        if (length <= n) continue;
+        const unsigned *tail = context + length - n;
+        for (unsigned j = length - n; j-- > 0;)
+            if (!memcmp(context + j, tail, n * sizeof(*context))) {
+                unsigned k = 0;
+                for (; k < most && j + n + k < length; ++k) draft[k] = context[j + n + k];
+                *match = n;
+                return k;
+            }
+    }
+    return 0;
+}
+
+// Draft depth per step (ds4 and colibri's gate): per match length, a running estimate of the chance that draft i is
+// kept given that drafts 1..i-1 were (prior 1/2, weight 1/16); the depth k maximizes the pass's expected tokens,
+// 1 + a1 + a1 a2 + ... + a1..ak, over its cost verify_costs(position)[k] (a pass of k + 1 tokens over one decode
+// token, measured by tune.c after 256 and after TUNE_VERIFY_LONG tokens, linear in between: at long context a pass
+// adds attention for k + 1 tokens to one read of the weights, so the costs move with the position). Every pass also shows the token after the kept drafts, so the draft after the chosen depth is
+// always observed and the depth can grow one draft at a time. The estimates live as long as the process (a serve
+// session learns across requests). tools/replay.py runs the same rule on greedy answers.
+#ifndef TUNE_VERIFY_COST
+#define TUNE_VERIFY_COST 1.000, 1.104, 1.195, 1.381, 1.540, 1.802, 1.960, 2.187  // 0.5B, M4, load 8-10
+#endif
+#ifndef TUNE_VERIFY_COST_LONG  // unmeasured: the short costs at every position
+#define TUNE_VERIFY_COST_LONG TUNE_VERIFY_COST
+#define TUNE_VERIFY_LONG 4096
+#endif
+static const double verify_cost[2][DRAFT_MAX + 1] = {{TUNE_VERIFY_COST}, {TUNE_VERIFY_COST_LONG}};
+
+// MoE: a pass of k + 1 tokens reads the union of their experts (at small budgets several times a token's misses), so
+// the compiled costs are only the prior: once a pass of a size has run, its cost is the mean wall time of such passes
+// over that of a one-token step (the first ones averaged, then weight 1/16). A depth whose reads cost more than its
+// tokens gain is then no longer chosen.
+static double pass_ms[DRAFT_MAX + 2];
+static unsigned pass_seen[DRAFT_MAX + 2];
+#if MODEL_DSPARK
+static double mtp_step_ms;
+#endif
+
+static void learn_pass(unsigned tokens, double ms)
+{
+    const unsigned n = pass_seen[tokens] < 16 ? ++pass_seen[tokens] : 16;
+    pass_ms[tokens] += (ms - pass_ms[tokens]) / n;
+}
+
+static void verify_costs(unsigned position, double cost[DRAFT_MAX + 1])
+{
+    const double f = position <= 256 ? 0 : position >= TUNE_VERIFY_LONG ? 1 : (position - 256.0) / (TUNE_VERIFY_LONG - 256);
+    for (unsigned k = 0; k <= DRAFT_MAX; ++k) cost[k] = verify_cost[0][k] + f * (verify_cost[1][k] - verify_cost[0][k]);
+#ifdef MODEL_EXPERTS
+    for (unsigned k = 1; k <= DRAFT_MAX && pass_seen[1]; ++k)
+        if (pass_seen[k + 1]) cost[k] = pass_ms[k + 1] / pass_ms[1];
+#endif
+}
+#define HALVES {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}
+static double keep_rate[5][DRAFT_MAX] = {HALVES, HALVES, HALVES, HALVES, HALVES};  // [match length][draft]
+#undef HALVES
+
+static unsigned choose_depth(unsigned match, unsigned available, unsigned position)
+{
+    unsigned best = 0;
+    double value = 1, expected = 1, chain = 1, cost[DRAFT_MAX + 1];
+    verify_costs(position, cost);
+    for (unsigned k = 1; k <= available; ++k) {
+        chain *= keep_rate[match][k - 1];
+        expected += chain;
+#if MODEL_DSPARK
+        if (!match && pass_seen[1]) cost[k] += mtp_step_ms / pass_ms[1];  // DSpark has its own acceptance and proposal cost
+#endif
+        if (expected / cost[k] > value) best = k, value = expected / cost[k];
+    }
+    return best;
+}
+
+// The first `known` drafts have an outcome now, and the first `kept` of them were right.
+static void learn_depth(unsigned match, unsigned known, unsigned kept)
+{
+    for (unsigned i = 0; i < known && i <= kept; ++i) keep_rate[match][i] += ((i < kept) - keep_rate[match][i]) / 16;
+}
+
+// auto by preference (MODEL_PREFER=eco|speed, default TUNE_PREFER: 0 eco, 1 speed): the fewest prompt tokens for a GPU
+// pass (0: never) and for the SME path, per preference, as tune.c measured them. Without them, eco is the old rule:
+// with SME never the GPU (~40% less energy), without SME the speed thresholds.
+#ifndef TUNE_PREFER
+#define TUNE_PREFER 0
+#endif
+#ifndef TUNE_SME_TOKENS_ECO
+#define TUNE_SME_TOKENS_ECO TUNE_SME_TOKENS
+#endif
+#ifndef TUNE_GPU_TOKENS_ECO
+#define TUNE_GPU_TOKENS_ECO (SME_PREFILL ? 0 : TUNE_GPU_TOKENS)
+#endif
+#ifndef TUNE_GPU_TOKENS_ECO_SERVE
+#define TUNE_GPU_TOKENS_ECO_SERVE (SME_PREFILL ? 0 : TUNE_GPU_TOKENS_SERVE)
+#endif
+
+// Split prefill across SME and Metal: from TUNE_SPLIT_TOKENS prompt tokens (per preference and for serve, as for
+// the GPU; 0: never) the GPU takes the first TUNE_SPLIT_SHARE of them, the CPU the rest, as tune.c measured them.
+#ifndef TUNE_SPLIT_TOKENS
+#define TUNE_SPLIT_TOKENS 0
+#endif
+#ifndef TUNE_SPLIT_TOKENS_SERVE
+#define TUNE_SPLIT_TOKENS_SERVE 0
+#endif
+#ifndef TUNE_SPLIT_TOKENS_ECO
+#define TUNE_SPLIT_TOKENS_ECO 0
+#endif
+#ifndef TUNE_SPLIT_TOKENS_ECO_SERVE
+#define TUNE_SPLIT_TOKENS_ECO_SERVE 0
+#endif
+#ifndef TUNE_SPLIT_SHARE
+#define TUNE_SPLIT_SHARE 0.6
+#endif
+
+#if GPU_PREFILL
+// MODEL_PREFILL=auto (default) | cpu | neon | gpu | split, MODEL_DECODE=cpu (default) | gpu. auto: by preference (above).
+// gpu_threshold: fewest prompt tokens for a GPU pass, 0: none. In auto without SME, 96 for one request (it pays the ~30 ms that
+// map the weights for the GPU), 48 in serve mode (a pass costs ~30 ms up to 64 tokens: ~300 dispatches, 64-token
+// matmul tiles); MODEL_GPU_TOKENS overrides it. GPU decode runs ~140 tok/s against ~230 on the CPU.
+static unsigned gpu_threshold;
+static bool gpu_decode;
+// split_threshold: fewest prompt tokens for a split pass, 0: none (MODEL_PREFILL=split: up to 512, MODEL_SPLIT_TOKENS
+// overrides it). gpu_share follows the two units' measured token rates pass by pass; MODEL_GPU_SHARE fixes it.
+static unsigned split_threshold;
+static double gpu_share = TUNE_SPLIT_SHARE;
+static bool share_fixed;
+
+static bool open_gpu(const struct compiled_model *model)
+{
+    static struct gpu_layer layers[MODEL_LAYERS];
+    gpu_weights(layers);  // forward.h: the composition's weights as metal.m's layer table
+    const struct gpu_model m = {weight_start, OPERAND_BYTES, MODEL_LAYERS, MODEL_WIDTH, MODEL_HIDDEN, MODEL_HEADS, MODEL_KV,
+                                MODEL_ROTATION_BLOCK_WIDTH, MODEL_ROTATION_BLOCK_HIDDEN, rotation_width, rotation_hidden,
+                                model->work->frequency, layers, TUNE_GPU_GROUPS, TUNE_GPU_SHORT, TUNE_GPU_SPLIT, TUNE_GPU_STAGING};
+    return gpu_open(&m, memory_charge);
+}
+
+// Compact: the shadow of a GPU pass of T tokens from position, the earlier positions dequantized into it. Its stride
+// is rounded as KV_POSITIONS is, so its layers start on pages for the GPU's wrap; the untouched tails take no RAM.
+static void *shadow_open(struct compiled_model *model, unsigned position, unsigned T)
+{
+    memory_charge((size_t)MODEL_LAYERS * 2 * page_bytes((size_t)(position + T) * MODEL_KV * sizeof(kv_t)));
+    shadow_context = (position + T + 8191) / 8192 * 8192, shadow_from = position, shadow_tokens = T;
+    shadow = kv_reserve(cache_bytes(shadow_context, KV_FP16));
+    const unsigned closed = position / KIVI_GROUP * KIVI_GROUP;
+    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
+        check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
+        const struct kv_layer from = kv_layer(model->work->cache, model->context, KV_COMPACT, layer);
+        const struct kv_layer to = kv_layer(shadow, shadow_context, KV_FP16, layer);
+        for (unsigned n = 0; n < position; ++n) {
+            float key[MODEL_KV], value[MODEL_KV];
+            for (unsigned c = 0; c < MODEL_KV; ++c) {
+                const unsigned h = c / MODEL_HEAD_WIDTH, j = c % MODEL_HEAD_WIDTH;
+                const int8_t *block = compact_block(&from, n / KIVI_GROUP, h), *row = block + n % KIVI_GROUP * COMPACT_ROW;
+                key[c] = n < closed ? row[j] * compact_key_scales(block)[j]
+                                    : ((const kv_t *)from.keys)[(size_t)(n % (2 * KIVI_GROUP)) * MODEL_KV + c];
+                value[c] = row[MODEL_HEAD_WIDTH + j] * compact_value_scales(block)[n % KIVI_GROUP];
+            }
+            rotate_kv(value, MODEL_KV_HEADS, true);
+            for (unsigned c = 0; c < MODEL_KV; c += 4) {
+                vst1_f16((kv_t *)to.keys + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(key + c)));
+                vst1_f16((kv_t *)to.values + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(value + c)));
+            }
+        }
+    }
+    return shadow;
+}
+
+static void shadow_close(void)
+{
+    check(!munmap(shadow, cache_bytes(shadow_context, KV_FP16)), "KV: could not release the GPU shadow");
+    memory_uncharge((size_t)MODEL_LAYERS * 2 * page_bytes((size_t)(shadow_from + shadow_tokens) * MODEL_KV * sizeof(kv_t)));
+    shadow = NULL;
+}
+
+// The GPU's view of a pass ending at position end: each layer's FP16 keys and values (KIVI's FP16 part has FP16's
+// layout), wrapped for the pages of end positions only (metal.h). The returned bytes are a page multiple and stay
+// inside each region: the stride is a multiple of 8,192 positions.
+static size_t gpu_spans(void *cache, unsigned context, unsigned format, unsigned end, void **keys, void **values)
+{
+    for (unsigned l = 0; l < MODEL_LAYERS; ++l) {
+        const struct kv_layer kv = kv_layer(cache, context, format, l);
+        keys[l] = kv.keys, values[l] = kv.values;
+        check(((uintptr_t)kv.keys | (uintptr_t)kv.values) % CACHE_PAGE == 0, "KV: a GPU region is not page aligned");
+    }
+    return ((size_t)end * MODEL_KV * sizeof(kv_t) + CACHE_PAGE - 1) & ~(size_t)(CACHE_PAGE - 1);
+}
+
+// The decoder layers on the GPU for ids[0..T) from position: x gets the T hidden states before the output norm.
+static float (*gpu_layers(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position))[MODEL_WIDTH]
+{
+    float (*x)[MODEL_WIDTH] = temporary_workspace((size_t)T * sizeof(*x));
+    check(x != NULL, "GPU allocation failed");
+    for (unsigned t = 0; t < T; ++t) embed(ids[t], x[t]);
+    for (unsigned l = 0; l < MODEL_LAYERS; ++l) kivi_rewrite(l, position);  // codes again in the next block_step
+    kv_grow(model, position + T);
+    const bool compact = model->format == KV_COMPACT;
+    void *cache = compact ? shadow_open(model, position, T) : model->work->cache, *keys[MODEL_LAYERS], *values[MODEL_LAYERS];
+    const size_t bytes = compact ? gpu_spans(cache, shadow_context, KV_FP16, position + T, keys, values)
+                                 : gpu_spans(cache, model->context, model->format, position + T, keys, values);
+    gpu_forward(x[0], T, position, keys, values, bytes);
+    for (unsigned l = 0; l < MODEL_LAYERS && compact; ++l) shadow_pack(model, l);
+    if (compact) shadow_close();
+    return x;
+}
+
+// The GPU's tokens of a split pass of count, 0: no split. Passes up to SPLIT_MOST tokens, one GPU pass (metal.m's
+// CAPACITY). Longer prompts use a single backend.
+#define SPLIT_MOST 512
+static unsigned split_count(unsigned count)
+{
+    if (!split_threshold || count < split_threshold || count > SPLIT_MOST) return 0;
+    const unsigned g = (unsigned)(gpu_share * count + 0.5);
+    return g < count ? g : 0;
+}
+
+// One split pass: the GPU runs ids[0..g) through all layers while the CPU runs ids[g..count) in blocks, each CPU layer
+// waiting for the GPU's keys and values of that layer (block_step). Only the last token's logits land in w->logits.
+// Then the share moves a quarter of the way to the one that would have balanced the two units' token rates; the
+// CPU's rate leaves out its waits, so a slow GPU moves tokens to the CPU and a busy CPU moves them to the GPU.
+static void split_layers(struct compiled_model *model, const unsigned *ids, unsigned count, unsigned g, unsigned position)
+{
+    float (*x)[MODEL_WIDTH] = temporary_workspace((size_t)g * sizeof(*x));
+    check(x != NULL, "GPU allocation failed");
+    for (unsigned t = 0; t < g; ++t) embed(ids[t], x[t]);
+    for (unsigned l = 0; l < MODEL_LAYERS; ++l) kivi_rewrite(l, position);
+    kv_grow(model, position + count);
+    const bool compact = model->format == KV_COMPACT;
+    void *cache = compact ? shadow_open(model, position, g) : model->work->cache;  // packed by block_step
+    void *keys[MODEL_LAYERS], *values[MODEL_LAYERS];
+    const size_t bytes = compact ? gpu_spans(cache, shadow_context, KV_FP16, position + g, keys, values)
+                                 : gpu_spans(cache, model->context, model->format, position + g, keys, values);
+    const double start = milliseconds();
+    check(gpu_begin(x[0], g, position, keys, values, bytes), "split pass too long for the GPU");
+    split_waiting = true, split_wait_ms = 0;
+    for (unsigned i = g; i < count;) {
+        const unsigned T = count - i < BLOCK ? count - i : BLOCK;
+        block_step(model, ids + i, T, position + i, i + T == count ? model->work->logits : NULL, false);
+        i += T;
+    }
+    split_waiting = false;
+    const double cpu = milliseconds() - start - split_wait_ms, gpu = gpu_end(x[0], g);
+    temporary_workspace_free(x, (size_t)g * sizeof(*x));
+    if (compact) shadow_close();
+    if (share_fixed || !(cpu > 0 && gpu > 0)) return;
+    const double gpu_rate = g / gpu, cpu_rate = (count - g) / cpu;
+    gpu_share += (gpu_rate / (gpu_rate + cpu_rate) - gpu_share) / 4;
+    gpu_share = gpu_share < 0.1 ? 0.1 : gpu_share > 0.95 ? 0.95 : gpu_share;  // both units keep a slice to be measured
+}
+#endif
+
+// Logits after ids[0..count) starting at position; only the last token's logits land in w->logits.
+static void prefill(struct compiled_model *model, const unsigned *ids, unsigned count, unsigned position)
+{
+    const unsigned first = rope_pass(model, position, count);  // YaRN's crossing: two passes
+    if (first < count) {
+        prefill(model, ids, first, position);
+        prefill(model, ids + first, count - first, position + first);
+        return;
+    }
+#if GPU_PREFILL
+    const unsigned split = count > 1 ? split_count(count) : 0;
+    if (split) {
+        split_layers(model, ids, count, split, position);
+        return;
+    }
+    if (count == 1 ? gpu_decode : gpu_threshold && count >= gpu_threshold) {
+        float (*x)[MODEL_WIDTH] = gpu_layers(model, ids, count, position);
+        readout_rows(x + count - 1, 1, model->work->logits);
+        temporary_workspace_free(x, (size_t)count * sizeof(*x));
+        return;
+    }
+#endif
+    static int wanted = -1;
+    if (wanted < 0) {
+        const char *profile_on = SETTING("PROFILE");
+        wanted = profile_on && strcmp(profile_on, "score-attention");
+        profile_detail = profile_on && !strcmp(profile_on, "detail");
+    }
+    const bool profile_token = count == 1 && wanted;
+    const uint64_t start = profile_token ? mach_absolute_time() : 0;
+    if (profile_token) {
+        if (!profile_tokens) atexit(profile_report);
+        profiling = true, profile_at = 0, profile_last = start;
+    }
+#if SME_PREFILL
+    sme_profiling = wanted && use_sme && count > 1 && count >= sme_tokens;
+    if (sme_profiling && !sme_passes) atexit(sme_report);
+    const uint64_t pass_start = sme_stage(SME_STAGES, 0);
+#endif
+    for (unsigned i = 0; i < count;) {
+        unsigned T = count - i < BLOCK ? count - i : BLOCK;
+        block_step(model, ids + i, T, position + i, i + T == count ? model->work->logits : NULL, false);
+        i += T;
+    }
+#if SME_PREFILL
+    if (sme_profiling) sme_pass_ticks += sme_stage(SME_STAGES, 0) - pass_start, sme_passes += 1, sme_pass_tokens += count;
+    sme_profiling = false;
+#endif
+    if (profile_token) {
+        const uint64_t end = mach_absolute_time();
+        profiling = false, profile_tokens += 1, profile_token_ticks += end - start, profile_end_serial += end - profile_last;
+    }
+}
+
+struct score_normalizer { unsigned best; double log_mass; };
+
+// Each worker owns a complete vocabulary row. The FP64 sum retains vocabulary order.
+static void normalize_score_row(const float *logits, struct score_normalizer *out)
+{
+    out->best = best_token(logits);
+    const double maximum = logits[row_of(out->best)];
+    double mass = 0;
+    for (unsigned j = 0; j < MODEL_READOUT; ++j) mass += exp((double)logits[j] - maximum);
+    out->log_mass = log(mass);
+}
+
+static void score_normalizer_task(const struct phase *p, unsigned t)
+{
+    normalize_score_row(p->x + (size_t)t * MODEL_READOUT, p->normalizers + t);
+}
+
+static void score_total(double loss, unsigned tokens, unsigned hits, unsigned dropped)
+{
+    check(tokens && isfinite(loss), "empty or nonfinite score");
+    printf("SCORE %.12f %u %u", loss / tokens, tokens, hits);
+    if (MODEL_READOUT < MODEL_VOCAB) printf(" %u dropped", dropped);
+    putchar('\n');
+}
+
+struct score_pass {
+    float *block;
+    const unsigned *next;
+    FILE *top;
+    unsigned top_count, hits, tokens, agree, dropped;
+    double loss, kl;
+};
+
+static void score_logits(struct score_pass *s, const float *block, unsigned T)
+{
+    struct score_normalizer normalizers[BLOCK];
+    if (T > 1 && (size_t)T * MODEL_READOUT >= 32768 && workers) {
+        struct phase *phase = next_phase();
+        phase->count = 0, phase->first[0] = T, phase->x = block;
+        phase->task = score_normalizer_task, phase->normalizers = normalizers;
+        run_pool(phase);
+    } else {
+        for (unsigned t = 0; t < T; ++t) normalize_score_row(block + (size_t)t * MODEL_READOUT, normalizers + t);
+    }
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned id = *s->next++;
+        const float *logits = block + (size_t)t * MODEL_READOUT;
+        const unsigned best = normalizers[t].best, target = row_of(id);
+        const double maximum = logits[row_of(best)], log_mass = normalizers[t].log_mass;
+        // A token the readout dropped (pruned vocabulary) cannot be generated: scored as a uniform guess.
+        if (target < MODEL_READOUT) s->loss += maximum + log_mass - logits[target];
+        else s->loss += log(MODEL_VOCAB), ++s->dropped;
+        s->hits += best == id;
+        ++s->tokens;
+        if (!s->top) continue;
+        uint32_t top_ids[64];
+        float top_logp[64];
+        check(fread(top_ids, sizeof(*top_ids), s->top_count, s->top) == s->top_count
+              && fread(top_logp, sizeof(*top_logp), s->top_count, s->top) == s->top_count, "MODEL_SCORE_TOP too short");
+        double p_in = 0, q_in = 0;
+        for (unsigned k = 0; k < s->top_count; ++k) {
+            check(top_ids[k] < MODEL_VOCAB, "invalid token ID in MODEL_SCORE_TOP");
+            if (k && top_ids[k] == top_ids[0] && top_logp[k] == -INFINITY) continue;  // short-vocabulary padding
+            if (row_of(top_ids[k]) >= MODEL_READOUT) continue;  // dropped: its mass goes to the rest bin
+            const double p = exp((double)top_logp[k]), log_q = logits[row_of(top_ids[k])] - maximum - log_mass;
+            s->kl += p * (top_logp[k] - log_q), p_in += p, q_in += exp(log_q);
+        }
+        if (p_in < 1) s->kl += (1 - p_in) * log((1 - p_in) / fmax(1 - q_in, 1e-12));
+        s->agree += best == top_ids[0];
+    }
+}
+
+// The general readout already projects these chunks. Only its last chunk can be small enough for cached argmax.
+_Static_assert(READOUT_CHUNK > TILE_TOKENS, "score readout must preserve the bulk readout's argmax path");
+static void score_readout(float (*x)[MODEL_WIDTH], unsigned T, float cap, struct score_pass *s)
+{
+    for (unsigned first = 0; first < T; first += READOUT_CHUNK) {
+        const unsigned n = T - first < READOUT_CHUNK ? T - first : READOUT_CHUNK;
+        readout_capped(x + first, n, s->block, cap);
+        score_logits(s, s->block, n);
+    }
+}
+
+static void score_plan(struct compiled_model *model, unsigned *ids)
+{
+    // MODEL_SCORE_STEP=1: one token at a time through the decode path (MODEL_DECODE applies), as generation runs.
+    const bool stepwise = SETTING("SCORE_STEP") != NULL;
+#if MODEL_GPU_HYBRID
+    hybrid_prefill = hybrid_available && !stepwise;
+#endif
+    // MODEL_SCORE_TOP=FILE: the reference's most likely tokens per position (their count, then per token the ids and
+    // log-probabilities), from the compiler's gate. Each ROW line then adds the KL from the reference on those tokens
+    // plus one bin for the rest, and how many argmaxes agree.
+    struct score_pass s = {.top = SETTING("SCORE_TOP") ? fopen(SETTING("SCORE_TOP"), "rb") : NULL};
+    uint32_t top_count = 0;
+    check(!SETTING("SCORE_TOP") || (s.top && fread(&top_count, sizeof(top_count), 1, s.top) == 1 && top_count && top_count <= 64),
+          "cannot read MODEL_SCORE_TOP");
+    s.top_count = top_count;
+    unsigned count;
+    const char *group_size = getenv("MODELC_SCORE_GROUP_ROWS");
+    const unsigned group = group_size ? number(group_size, UINT_MAX, "MODELC_SCORE_GROUP_ROWS") : 0;
+    unsigned rows = 0;
+    // Keep the full buffer available for same-binary parity and memory comparisons.
+    bool streamed = MODEL_SCORE_READOUT && !GPU_PREFILL && !stepwise && !setting("SCORE_FULL_READOUT", 0, 1);
+#ifdef MODEL_EXPERTS
+    // A one-token tail may skip experts based on which slots the score workspace left resident.
+    if (tier.skip > 0) streamed = false;
+#endif
+    const unsigned block_rows = streamed && BLOCK > READOUT_CHUNK ? READOUT_CHUNK : BLOCK;
+    const size_t block_bytes = stepwise ? 0 : sizeof(float) * block_rows * MODEL_READOUT;
+    s.block = stepwise ? model->work->logits : temporary_workspace(block_bytes);
+    check(s.block, "score allocation failed");
+    const char *profile = SETTING("PROFILE");
+    const bool attention_profile = profile && !strcmp(profile, "score-attention");
+    unsigned long long attention_rows = 0, scored_positions = 0, bulk_positions = 0, bulk_blocks = 0;
+    unsigned max_context = 0;
+    if (profile && !strcmp(profile, "score-workspace"))
+        fprintf(stderr, "score: logits workspace %u rows (%zu bytes)\n", stepwise ? 1 : block_rows, block_bytes);
+    while ((count = read_ids(ids))) {
+        const double before = s.loss, kl_before = s.kl;
+        const unsigned row_start = s.tokens, agree_before = s.agree;
+        s.next = ids + 1;
+        kv_rewind(model, 0);  // a new row: the last one's positions are dead
+        rope_end = count - 1;
+        if (attention_profile) {
+            ++attention_rows;
+            scored_positions += count - 1;
+            if (count - 1 > max_context) max_context = count - 1;
+        }
+        float (*hidden)[MODEL_WIDTH] = NULL;
+        unsigned hidden_rows = 0;  // GPU rows: all, or a split pass's first ones (run before the CPU's: same numbers)
+#if GPU_PREFILL
+        // Use CPU for a row past the YaRN boundary, since a single GPU pass would straddle it.
+        const bool gpu_row = !stepwise && rope_pass(model, 0, count - 1) == count - 1;
+        if (gpu_row && (hidden_rows = split_count(count - 1))) hidden = gpu_layers(model, ids, hidden_rows, 0);
+        else if (gpu_row && gpu_threshold && count - 1 >= gpu_threshold)
+            hidden = gpu_layers(model, ids, count - 1, 0), hidden_rows = count - 1;
+#endif
+        for (unsigned i = 0, T; i + 1 < count; i += T) {
+            T = stepwise ? 1 : count - 1 - i < BLOCK ? count - 1 - i : BLOCK;
+            if (i < hidden_rows && i + T > hidden_rows) T = hidden_rows - i;
+            if (!stepwise && i >= hidden_rows) T = rope_pass(model, i, T);
+            if (attention_profile) {
+                profile_score_attention = T > 1 && i >= hidden_rows;
+                if (profile_score_attention) ++bulk_blocks, bulk_positions += T;
+            }
+#if MODEL_SCORE_READOUT
+            if (streamed) {
+                block_run(model, ids + i, T, i, NULL, true, &s);
+                continue;
+            }
+#endif
+            if (stepwise) prefill(model, ids + i, 1, i);
+            else if (i < hidden_rows) readout_rows(hidden + i, T, s.block);
+            else block_step(model, ids + i, T, i, s.block, true);
+            score_logits(&s, s.block, T);
+        }
+        if (attention_profile) profile_score_attention = false;
+        temporary_workspace_free(hidden, (size_t)hidden_rows * MODEL_WIDTH * sizeof(float));
+        if (s.top) printf("ROW %.12f %u %.12f %u\n", s.loss - before, s.tokens - row_start, s.kl - kl_before, s.agree - agree_before);
+        else printf("ROW %.12f %u\n", s.loss - before, s.tokens - row_start);  // per row, for the gate's paired error
+        if (group && ++rows % group == 0) {
+            score_total(s.loss, s.tokens, s.hits, s.dropped);
+            s.loss = s.kl = 0, s.tokens = s.hits = s.agree = s.dropped = 0;
+        }
+    }
+    if (s.top) fclose(s.top);
+#if MODEL_GPU_HYBRID
+    hybrid_prefill = false;
+    if (hybrid_available) {
+        const struct gpu_hybrid_metrics metal = gpu_hybrid_take_metrics();
+        fprintf(stderr, "metal: hybrid score ran %u residual reads, %u message gates, %u BF16 projection batches,"
+                        " %u convolutions, %u experts and %u positional/%u window attention batches in %u commands (%.3f ms device);"
+                        " %u attention fallbacks\n", hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches,
+                hybrid_conv_batches, hybrid_expert_batches, hybrid_attention_full_batches, hybrid_attention_ring_batches,
+                metal.commands, metal.device_ms, hybrid_attention_fallbacks);
+    }
+#endif
+    if (!stepwise) temporary_workspace_free(s.block, block_bytes);
+    if (group) check(rows && rows % group == 0, "incomplete score group");
+    else score_total(s.loss, s.tokens, s.hits, s.dropped);
+    if (attention_profile) {
+        mach_timebase_info_data_t base;
+        mach_timebase_info(&base);
+        const double ms = (double)base.numer / base.denom / 1e6;
+        fprintf(stderr, "profile: score-attention %llu rows, %llu scored positions, max context %u, "
+                        "%llu CPU bulk blocks (%llu positions)\n"
+                        "profile: score-attention worker-ms: prepare %.3f, task setup %.3f, QK %.3f, bias/mask %.3f, "
+                        "softmax %.3f, PV %.3f; merge %.3f elapsed ms\n",
+                attention_rows, scored_positions, max_context, bulk_blocks, bulk_positions,
+                detail_ticks[DETAIL_ATTENTION_PREPARE] * ms, detail_ticks[DETAIL_ATTENTION_SETUP] * ms,
+                detail_ticks[DETAIL_ATTENTION_QK] * ms, detail_ticks[DETAIL_ATTENTION_BIAS] * ms,
+                detail_ticks[DETAIL_ATTENTION_SOFTMAX] * ms, detail_ticks[DETAIL_ATTENTION_PV] * ms,
+                detail_ticks[DETAIL_ATTENTION_MERGE] * ms);
+    }
+}
+
+#if MODEL_RESTART_MARGIN == UINT_MAX  // a model with rings (a stored prefix it cannot restart from) refuses it
+// Multi-variant score, MODEL_SCORE_VARIANTS=V,V,...: each row is "COUNT TARGET ID ...",
+// its last TARGET tokens the target span. One prefill of the prefix per row, in FP16 (dense, uncompressed); then per
+// variant the target span is scored from that stored prefix: the prefix's keys and values copied into a cache of the
+// variant's KV format (kvN, made from the FP16 rows as a pass stores them) and re-rotated to its RoPE (yarn0: plain
+// past the crossing, yarn1: dynamic YaRN), then the span's passes run under the variant. A variant is settings joined
+// by '+' ("kv5+yarn0"); "dense" is the prefix's own. Approximations: the prefix's hidden states are the dense ones
+// (formats then differ only from the span on; a YaRN variant of a prefix past the crossing also keeps the hidden states
+// the prefill computed). MODEL_SCORE_STEP=1 scores the span one token at a time, the decode path generation runs (the
+// only one that reads KIVI's codes). Prints "ROW VARIANT NLL TOKENS HITS" per row and variant (hits == tokens: the greedy answer
+// is the target), then "SCORE VARIANT NLL/TOKEN TOKENS HITS" per variant.
+struct variant { char name[32]; unsigned format; bool yarn; double loss; unsigned tokens, hits; };
+
+// The FP16 positions [0, N) of base into the empty cache of v, stored as a pass stores them (kv_store).
+static void kv_convert(const struct compiled_model *base, const struct compiled_model *v, unsigned N)
+{
+    static float keys[BLOCK][MODEL_KV], values[BLOCK][MODEL_KV];
+    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
+        const struct kv_layer from = kv_layer(base->work->cache, base->context, KV_FP16, layer);
+        const struct kv_layer to = kv_layer(v->work->cache, v->context, v->format, layer);
+        for (unsigned n0 = 0; n0 < N; n0 += BLOCK) {
+            const unsigned T = N - n0 < BLOCK ? N - n0 : BLOCK;
+            for (unsigned t = 0; t < T; ++t) {
+                const size_t at = (size_t)(n0 + t) * MODEL_KV;
+                for (unsigned c = 0; c < MODEL_KV; c += 4) {
+                    vst1q_f32(keys[t] + c, vcvt_f32_f16(vld1_f16((const kv_t *)from.keys + at + c)));
+                    vst1q_f32(values[t] + c, vcvt_f32_f16(vld1_f16((const kv_t *)from.values + at + c)));
+                }
+                if (kv_side(v->format, 0) == KV_INT8) rotate_kv(keys[t], MODEL_KV_HEADS, false);  // as step_qkv
+                if (kv_side(v->format, 1) == KV_INT8) rotate_kv(values[t], MODEL_KV_HEADS, false);
+            }
+            kv_store(&to, v->format, layer, n0, T, keys[0], values[0]);
+        }
+        kivi_done[layer] = 0;  // KIVI: codes from the FP16 keys in the span's first pass
+    }
+}
+
+static void score_variants(struct compiled_model *model, unsigned *ids, const char *spec)
+{
+    check(model->format == KV_FP16, "score variants: the prefix is stored in FP16");
+    const bool stepwise = SETTING("SCORE_STEP") != NULL;  // the span one token at a time: the decode path (KIVI's codes)
+    struct variant variants[16];
+    unsigned count = 0;
+    for (const char *at = spec; *at && count < 16; ++count) {
+        const size_t length = strcspn(at, ",");
+        struct variant *v = variants + count;
+        *v = (struct variant){.format = KV_FP16, .yarn = yarn_on};
+        snprintf(v->name, sizeof(v->name), "%.*s", (int)length, at);
+        for (char *setting = v->name; *setting;) {
+            const size_t n = strcspn(setting, "+");
+            if (!strncmp(setting, "kv", 2) && n == 3 && setting[2] >= '0' && setting[2] <= '5') v->format = setting[2] - '0';
+            else if (!strncmp(setting, "yarn", 4) && n == 5 && (setting[4] == '0' || setting[4] == '1')) v->yarn = setting[4] == '1';
+            else check(n == 5 && !strncmp(setting, "dense", 5), "MODEL_SCORE_VARIANTS: dense, kv0..kv5, yarn0|yarn1 joined by '+'");
+            setting += n + (setting[n] == '+');
+        }
+        check(MODEL_KV_FORMATS >> v->format & 1, "MODEL_SCORE_VARIANTS: a KV format this model's attention does not keep");
+#ifndef MODEL_YARN_ORIGINAL
+        check(v->yarn == yarn_on, "MODEL_SCORE_VARIANTS: this model has no dynamic YaRN (no RoPE, or RoPE scaled otherwise)");
+#endif
+        at += length + (at[length] == ',');
+    }
+    check(count, "MODEL_SCORE_VARIANTS: no variant");
+    const size_t block_bytes = sizeof(float) * BLOCK * MODEL_READOUT;
+    float *block = temporary_workspace(block_bytes);
+    struct compiled_workspace *work = temporary_workspace(sizeof(*work));
+    check(block && work, "score allocation failed");
+    unsigned total, target;
+    while (scanf("%u", &total) == 1) {
+        check(scanf("%u", &target) == 1 && total <= MODEL_CONTEXT && target && target < total, "expected COUNT TARGET IDS");
+        for (unsigned i = 0; i < total; ++i) check(scanf("%u", ids + i) == 1 && ids[i] < MODEL_VOCAB, "invalid token ID");
+        const unsigned prefix = total - target - 1;  // positions stored once; the span's passes run from there
+        kv_rewind(model, 0);
+        rope_end = total - 1;
+        if (prefix) prefill(model, ids, prefix, 0);
+        const bool saved_yarn = yarn_on;
+        const size_t saved_kv = memory.kv;
+        const unsigned saved_scale = rope_scale, saved_valid = kv_valid, saved_released = kv_released;
+        const float saved_gain = rope_gain;
+        unsigned saved_done[MODEL_LAYERS], saved_ring[MODEL_LAYERS][2];
+        memcpy(saved_done, kivi_done, sizeof(saved_done)), memcpy(saved_ring, compact_ring, sizeof(saved_ring));
+        for (struct variant *v = variants; v < variants + count; ++v) {
+            // The prefix's own cache only when nothing would change it: same format, and no pass can cross YaRN.
+            const bool copy = v->format != model->format || total - 1 > YARN_FROM;
+            struct compiled_model run = *model;
+            if (copy) {
+                memcpy(work, model->work, sizeof(*work));
+                work->cache = kv_reserve(cache_bytes(model->context, v->format));
+                run = (struct compiled_model){work, model->context, v->format};
+                kv_valid = kv_released = 0;
+                memory.kv = kv_resident_bytes(&run, 0);
+                memory_charge(saved_kv);  // the original prefix is still live while scoring the copy
+                memset(compact_ring, 0, sizeof(compact_ring));
+                kv_grow(&run, prefix);
+                kv_convert(model, &run, prefix);
+            }
+            yarn_on = v->yarn;
+#ifdef MODEL_YARN_ORIGINAL
+            if (copy && v->yarn != saved_yarn && prefix > MODEL_YARN_ORIGINAL) {
+                unsigned k = 0;  // the scale rope_pass would take for the row
+                while (v->yarn && k + 1 < MODEL_YARN_SCALES && total - 1 > model_yarn_scale[k] * MODEL_YARN_ORIGINAL) ++k;
+                rope_rotate(&run, prefix, v->yarn ? k + 1 : 0);
+            }
+#endif
+            const double loss_before = v->loss;
+            const unsigned tokens_before = v->tokens, hits_before = v->hits;
+            for (unsigned i = prefix; i + 1 < total;) {
+                unsigned T = stepwise ? 1 : total - 1 - i < BLOCK ? total - 1 - i : BLOCK;
+                T = rope_pass(&run, i, T);
+                block_step(&run, ids + i, T, i, block, true);
+                for (unsigned t = 0; t < T; ++t, ++i) {
+                    const float *logits = block + (size_t)t * MODEL_READOUT;
+                    const unsigned best = best_token(logits), next = row_of(ids[i + 1]);
+                    double maximum = logits[row_of(best)], mass = 0;
+                    for (unsigned j = 0; j < MODEL_READOUT; ++j) mass += exp((double)logits[j] - maximum);
+                    v->loss += next < MODEL_READOUT ? maximum + log(mass) - logits[next] : log(MODEL_VOCAB);
+                    v->tokens += 1, v->hits += best == ids[i + 1];
+                }
+            }
+            printf("ROW %s %.12f %u %u\n", v->name, v->loss - loss_before, v->tokens - tokens_before, v->hits - hits_before);
+            fflush(stdout);
+            if (copy) {
+                check(!munmap(work->cache, cache_bytes(model->context, v->format)), "KV: could not release the score variant");
+                memory_uncharge(saved_kv);
+            } else if (memory.bounded && kv_valid > saved_valid)
+                kv_advise(&run, saved_valid, kv_valid, MADV_FREE_REUSABLE);
+            yarn_on = saved_yarn, kv_valid = saved_valid, kv_released = saved_released, memory.kv = saved_kv;
+            memcpy(kivi_done, saved_done, sizeof(saved_done)), memcpy(compact_ring, saved_ring, sizeof(saved_ring));
+            if (rope_scale != saved_scale || rope_gain != saved_gain) {
+                rope_scale = saved_scale, rope_gain = saved_gain;
+#if GPU_PREFILL
+                if (gpu_opened) gpu_rope(model->work->frequency, rope_gain);
+#endif
+            }
+        }
+    }
+    temporary_workspace_free(block, block_bytes);
+    temporary_workspace_free(work, sizeof(*work));
+    for (const struct variant *v = variants; v < variants + count; ++v) {
+        check(v->tokens && isfinite(v->loss), "empty or nonfinite score");
+        printf("SCORE %s %.12f %u %u\n", v->name, v->loss / v->tokens, v->tokens, v->hits);
+    }
+}
+#endif
+
+static bool end_token(unsigned id)
+{
+    for (size_t i = 0; i < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++i)
+        if (id == model_stop_ids[i]) return true;
+    return false;
+}
+
+static void trace_logits(struct compiled_model *model, unsigned *ids, unsigned prefix)
+{
+    unsigned count = read_ids(ids);
+    check(prefix && prefix <= count, "invalid trace prefix");
+    rope_end = count;
+    for (unsigned i = 0; i < count; ++i) {
+        bool output = i + 1 >= prefix;
+        rope_pass(model, i, 1);
+        block_step(model, ids + i, 1, i, output ? model->work->logits : NULL, false);
+        static float all[MODEL_VOCAB];  // the whole vocabulary, dropped tokens at -inf
+        for (unsigned id = 0; output && id < MODEL_VOCAB; ++id)
+            all[id] = row_of(id) < MODEL_READOUT ? model->work->logits[row_of(id)] : -INFINITY;
+        if (output)
+            check(fwrite(all, sizeof(float), MODEL_VOCAB, stdout) == MODEL_VOCAB, "could not write logits");
+    }
+    check(fflush(stdout) == 0, "could not flush logits");
+}
+
+// serve keeps the weights resident: the pool reads one byte of every page (parallel faults, so the first request
+// does not take them one by one), then mlock wires them, so an idle server under memory pressure keeps its pages
+// (MODEL_LOCK=0: no mlock). A refused mlock is reported and serve runs on.
+// Keep a MoE model's expert prefix and slots resident the same way.
+#define TOUCH_BYTES (4u << 20)
+static const unsigned char *touch_start, *touch_end;
+static void touch_weights(const struct phase *p, unsigned c)
+{
+    (void)p;
+    const unsigned char *at = touch_start + (size_t)c * TOUCH_BYTES;
+    const unsigned char *end = touch_end - at < TOUCH_BYTES ? touch_end : at + TOUCH_BYTES;
+    unsigned sum = 0;
+    for (; at < end; at += 16384) sum += *(const volatile unsigned char *)at;
+    (void)sum;
+}
+
+static void keep_range(const unsigned char *begin, const unsigned char *end, const char *what)
+{
+    if (begin == end) return;
+    touch_start = begin, touch_end = end;
+    struct phase *p = next_phase();
+    *p = (struct phase){.task = touch_weights, .first = {(unsigned)((end - begin + TOUCH_BYTES - 1) / TOUCH_BYTES)}};
+    run_pool(p);
+    if (SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0")) return;
+    const uintptr_t page = 16384, start = (uintptr_t)begin & ~(page - 1);
+    if (mlock((const void *)start, (uintptr_t)end - start))
+        fprintf(stderr, "serve: could not lock the %s in memory (%s); idle, they may be paged out\n", what, strerror(errno));
+}
+
+static void keep_weights(void)
+{
+    keep_range(weight_start, weight_end, "weights");
+#ifdef MODEL_EXPERTS
+    if (tier.prefix_bytes) keep_range(tier.prefix, tier.prefix + tier.prefix_bytes, "resident experts");
+    if (tier.active) keep_range(tier.slots, tier.slots + (size_t)tier.active * MODEL_EXPERT_SLOT_BYTES, "expert slots");
+    tier.locked = !(SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0"));
+#endif
+}
+
+// serve: the tokens of the previous generate request whose keys and values are still in the cache.
+static unsigned *history, cached;
+static struct { unsigned prompt, limit, first; bool exact; } last_request;
+static struct { unsigned prompt, count; } verify_prefix;
+
+static void ensure_history(void)
+{
+    if (!history) {
+        memory_charge(MODEL_CONTEXT * sizeof(*history));
+        history = malloc(MODEL_CONTEXT * sizeof(*history));
+    }
+    check(history, "history allocation failed");
+}
+
+static bool verify_prefix_safe(const struct compiled_model *model, unsigned prompt, unsigned count)
+{
+    // Keep only immutable positional rows. A KIVI group must already be complete, and changing YaRN can
+    // rotate retained keys in place. Compact also has a two-group FP16 working ring.
+    if (model->format == KV_COMPACT || (model->format == KV_KIVI && prompt % KIVI_GROUP)
+        || (yarn_on && count > YARN_FROM) || restart_position(prompt, model->format, MODEL_PREFIX_RESTART_MARGIN) != prompt)
+        return false;
+#if GPU_PREFILL
+    if (split_threshold && prompt >= split_threshold) return false;  // split share can adapt after a prefill
+#endif
+#ifdef MODEL_EXPERTS
+    // Each depth has its own warmup. A mapped full file leaves no depth-dependent expert slots to carry over.
+    if (tier.prefix_bytes != MODEL_EXPERT_FILE_BYTES || tier.active || tier.skip > 0 || SETTING("PRESSURE")
+        || (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) return false;
+#endif
+    return true;
+}
+
+// Exact repeat keeps the prompt's committed KV/convolution boundary and its original greedy decision. A suffix
+// prefill can see different key precision (KIVI selects it by pass start), or run with a different batch shape.
+static bool exact_prompt_replay(const char *drafts, const struct sampler *sampler)
+{
+    const char *prefill_on = SETTING("PREFILL");
+    if (MODEL_PREFIX_RESTART_MARGIN == MODEL_RESTART_MARGIN || sampler->temperature > 0
+        || !prefill_on || strcmp(prefill_on, "neon") || !drafts || strcmp(drafts, "0"))
+        return false;
+#ifdef MODEL_YARN_ORIGINAL
+    if (yarn_on) return false;
+#endif
+#if GPU_PREFILL
+    if (gpu_decode) return false;
+#endif
+#ifdef MODEL_EXPERTS
+    if (tier.skip > 0) return false;
+#endif
+    return true;
+}
+
+// The medium KV trial is a complete first prefill block of the long one. Extend only while the prompt's committed
+// state is intact and bypassing that block cannot skip a change in expert residency.
+static bool exact_block_extension(const struct compiled_model *model, unsigned prefix, unsigned end)
+{
+    if (prefix % BLOCK || (model->format >= KV_KIVI && prefix % KIVI_GROUP)
+        || restart_position(prefix, model->format, MODEL_RESTART_MARGIN) != prefix) return false;
+#ifdef MODEL_EXPERTS
+    if (tier.prefix_bytes != MODEL_EXPERT_FILE_BYTES || tier.active || SETTING("PRESSURE")
+        || (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) return false;
+    if (memory.bounded) {
+        end = (end + KIVI_GROUP - 1) / KIVI_GROUP * KIVI_GROUP;
+        const size_t kv = kv_resident_bytes(model, end < model->context ? end : model->context);
+        const size_t extra = kv > memory.kv ? kv - memory.kv : 0, room = memory_room();
+        if (tier.prefix_bytes > room || extra > room - tier.prefix_bytes) return false;
+    }
+#else
+    (void)end;
+#endif
+    return true;
+}
+
+// XNU's getrusage reports Mach pageins as ru_majflt, and its other faults as ru_minflt. These are process events,
+// separate from resident/compressed memory and the expert service's explicit reads. Mach's counters saturate at INT32_MAX.
+static void profile_vm(const char *phase, unsigned tokens, const struct rusage *from, const struct rusage *to)
+{
+    const long minor = to->ru_minflt - from->ru_minflt, pageins = to->ru_majflt - from->ru_majflt;
+    printf(",\"%s_vm\":", phase);
+    if (minor < 0 || pageins < 0 || to->ru_minflt + to->ru_majflt >= INT32_MAX || to->ru_majflt >= INT32_MAX) {
+        fputs("null", stdout);
+        return;
+    }
+    const long faults = minor + pageins;
+    const double system_ms = 1000.0 * (to->ru_stime.tv_sec - from->ru_stime.tv_sec)
+                             + 0.001 * (to->ru_stime.tv_usec - from->ru_stime.tv_usec);
+    printf("{\"tokens\":%u,\"faults\":%ld,\"minor_faults\":%ld,\"pageins\":%ld,\"system_cpu_ms\":%.3f",
+           tokens, faults, minor, pageins, system_ms);
+    if (tokens)
+        printf(",\"faults_per_token\":%.6f,\"pageins_per_token\":%.6f", (double)faults / tokens, (double)pageins / tokens);
+    else
+        fputs(",\"faults_per_token\":null,\"pageins_per_token\":null", stdout);
+    putchar('}');
+}
+
+static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned limit, bool bench, unsigned verify_step,
+                       struct sampler *sampler)
+{
+    unsigned count = read_ids(ids);
+    check(count && limit && (bench ? limit < count : limit <= MODEL_CONTEXT - count), "invalid context");
+    const unsigned prompt = bench ? limit : count;
+    // A chat's next turn skips its shared prefix and prefills at least its final token. Identical requests with an
+    // exact boundary can skip the whole prompt. bench never reuses or keeps prompt state.
+    const char *drafts = !bench ? SETTING("DRAFT") : NULL;
+    const char *mtp_dir = !bench && limit > 1 && (!drafts || strcmp(drafts, "0")) ? SETTING("MTP_DIR") : NULL;
+    bool using_mtp = false;
+    if (mtp_dir && *mtp_dir) {
+#if MODEL_DSPARK
+        const unsigned initial = mtp_depth(count, limit - 1 < DRAFT_MAX ? limit - 1 : DRAFT_MAX);
+        const bool eligible = initial && (drafts || ((limit > 2 || pass_seen[1]) && choose_depth(0, initial, count)));
+        using_mtp = eligible && mtp_wanted(mtp_dir);
+        if (!using_mtp && !drafts) mtp_close();
+#else
+        check(false, "MODEL_MTP_DIR: this binary has no compatible DSpark target configuration");
+#endif
+    }
+    const char *reuse = SETTING("REUSE");
+    const bool may_reuse = !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
+    const bool exact_block = reuse && !strcmp(reuse, "exact-block");
+    const bool exact_only = exact_block || (reuse && !strcmp(reuse, "exact"));
+    const bool exact = may_reuse && exact_prompt_replay(drafts, sampler);
+    unsigned reused = 0;
+    if (may_reuse)
+        while (reused < cached && reused < count && ids[reused] == history[reused]) ++reused;
+    const unsigned previous = last_request.prompt;
+    const bool extended = exact_block && exact && last_request.exact && last_request.limit == limit
+                       && previous && previous < count && reused >= previous && exact_block_extension(model, previous, count + limit);
+    if (extended) reused = previous;
+    else if (exact_only || (reused == count && previous == count && MODEL_PREFIX_RESTART_MARGIN < MODEL_RESTART_MARGIN)) {
+        if (!exact || reused != count || previous != count || !last_request.exact || last_request.limit != limit
+            || restart_position(count, model->format, MODEL_RESTART_MARGIN) != count)
+            reused = 0;
+    } else {
+        if (reused == count) --reused;
+        reused = restart_position(reused, model->format, MODEL_PREFIX_RESTART_MARGIN);
+    }
+    if (verify_step && verify_prefix.prompt == prompt && verify_prefix.count == count
+        && !memcmp(history, ids, (size_t)prompt * sizeof(*ids)) && verify_prefix_safe(model, prompt, count)) reused = prompt;
+    verify_prefix.prompt = 0;
+    const bool replay = reused == prompt;
+    kv_rewind(model, reused);
+    cached = 0;
+    unsigned steps = 0, drafted = 0;
+#if MODEL_DSPARK
+    unsigned mtp_proposed = 0;
+    double mtp_proposal_ms = 0;
+    if (using_mtp) mtp_request_begin(mtp_dir, model->format, count + limit);
+    const size_t mtp_weight_bytes = using_mtp ? mtp.weight_bytes : 0;
+#endif
+    rope_end = bench ? count : count + limit;
+    const bool page_profile = SETTING("PROFILE") != NULL;
+    struct rusage before_prefill, after_prefill;
+    unsigned decode_tokens = count - prompt;
+    if (page_profile) check(getrusage(RUSAGE_SELF, &before_prefill) == 0, "could not measure prefill start faults");
+    double start = milliseconds();
+#if MODEL_GPU_HYBRID
+    hybrid_residual_batches = hybrid_message_batches = hybrid_bf16_batches = hybrid_conv_batches = 0;
+    hybrid_expert_batches = hybrid_attention_full_batches = hybrid_attention_ring_batches = hybrid_attention_fallbacks = 0;
+    hybrid_prefill = hybrid_available;
+#endif
+    if (!replay) prefill(model, ids + reused, prompt - reused, reused);
+#if MODEL_GPU_HYBRID
+    hybrid_prefill = false;
+#endif
+    double prefill_ms = milliseconds() - start;
+    if (page_profile) check(getrusage(RUSAGE_SELF, &after_prefill) == 0, "could not measure prefill end faults");
+#ifdef MODEL_EXPERTS
+    const struct expert_stats prefill_experts = expert_stats;
+#endif
+    start = milliseconds();
+    const bool check_bench = bench && SETTING("BENCH_VERIFY_CHECK");
+    uint64_t bench_checksum = 14695981039346656037ULL;
+    if (bench) {
+        // MODEL_BENCH_STEP=K: decode as speculative verification steps of K tokens, logits for each of them.
+        const unsigned step = verify_step ? verify_step : SETTING("BENCH_STEP") ? number(SETTING("BENCH_STEP"), BLOCK, "MODEL_BENCH_STEP") : 1;
+        const size_t bytes = step > 1 ? sizeof(float) * step * MODEL_READOUT : 0;
+        float *rows = temporary_workspace(bytes);
+        check(step == 1 || rows, "bench allocation failed");
+        for (unsigned i = prompt, T; i < count; i += T, ++steps) {
+            if ((T = step) == 1) prefill(model, ids + i, 1, i);
+            else block_step(model, ids + i, T = rope_pass(model, i, count - i < step ? count - i : step), i, rows, true);
+            if (check_bench) {
+                const unsigned char *logits = (const unsigned char *)(step == 1 ? model->work->logits : rows);
+                for (size_t b = 0; b < (size_t)T * MODEL_READOUT * sizeof(float); ++b)
+                    bench_checksum = (bench_checksum ^ logits[b]) * 1099511628211ULL;
+            }
+        }
+        temporary_workspace_free(rows, bytes);
+    } else {
+        // Speculative decoding with prompt lookup: when the last tokens occurred before, the tokens that followed are
+        // verified in one pass of draft + 1 tokens (~1.4x a token at 4 drafts). Their number is chosen per step
+        // (choose_depth); MODEL_DRAFT=N takes N whenever the lookup finds them, 0: off.
+        unsigned most = !drafts ? DRAFT_MAX : !strcmp(drafts, "0") ? 0 : number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7");
+#if GPU_PREFILL
+        if (gpu_decode) most = 0;
+#endif
+        const size_t bytes = most ? sizeof(float) * (most + 1) * MODEL_READOUT : 0;
+        float *rows = temporary_workspace(bytes);
+        check(!most || rows, "draft allocation failed");
+        const unsigned first = replay ? last_request.first : next_token(model->work->logits, sampler);
+        unsigned produced = 0, draft[DRAFT_MAX], next = first;
+        last_request = (typeof(last_request)){prompt, limit, first, exact && (!reused || replay || extended)};
+        for (bool done = false; !done;) {
+            const unsigned at = prompt + produced;  // next goes here
+            ids[at] = next;
+            printf("TOKEN %u\n", next);
+            fflush(stdout);
+            if (end_token(next) || ++produced == limit) break;
+            ++steps;
+            unsigned match = 0;
+            const unsigned room = most < limit - produced ? most : limit - produced;
+            unsigned available = 0;
+#if MODEL_DSPARK
+            if (using_mtp) available = mtp_capture_active() ? mtp_depth(at, room) : 0;
+            else
+#endif
+            if (room) available = lookup_draft(ids, at + 1, draft, room, &match);
+            unsigned k = drafts ? available : choose_depth(match, available, at);
+#if MODEL_DSPARK
+            const bool mtp_declined = using_mtp && available && !drafts && !k && pass_seen[1] && mtp_step_ms > 0;
+            if (using_mtp && !drafts && !pass_seen[1]) k = 0;  // measure a one-token step before timing its alternative
+            if (mtp_declined) {
+                mtp_request_end();
+                mtp_close();
+            } else if (using_mtp && !available && mtp_capture_active()) mtp_request_end();
+#endif
+            if (k) k = rope_pass(model, at, k + 1) - 1;  // a verification pass never straddles YaRN's crossing
+#if MODEL_DSPARK
+            double proposal_cost = 0;
+            if (using_mtp && k) {
+                const double started = milliseconds();
+                mtp_propose(next, at, k, draft);
+                proposal_cost = milliseconds() - started;
+                mtp_proposal_ms += proposal_cost;
+                mtp_proposed += k;
+            }
+#endif
+            const double pass_start = milliseconds();
+            if (!k) {
+                prefill(model, &next, 1, at);
+                learn_pass(1, milliseconds() - pass_start);
+                next = next_token(model->work->logits, sampler);
+                if (!using_mtp && available && !drafts) learn_depth(match, 1, next == draft[0]);
+                continue;
+            }
+            memcpy(ids + at + 1, draft, k * sizeof(*ids));
+#if MODEL_DSPARK
+            if (using_mtp) mtp.trial = true;
+#endif
+            block_step(model, ids + at, k + 1, at, rows, true);  // rejected positions are rewritten later
+            learn_pass(k + 1, milliseconds() - pass_start);
+            unsigned j = 0;
+            for (; j < k && !done; ++j) {
+                next = check_draft(rows + (size_t)j * MODEL_READOUT, sampler, draft[j]);
+                if (next != draft[j]) break;
+                printf("TOKEN %u\n", next);
+                drafted += 1;
+                done = end_token(next) || ++produced == limit;
+            }
+            fflush(stdout);
+            if (j == k && !done) next = next_token(rows + (size_t)k * MODEL_READOUT, sampler);
+#if MODEL_DSPARK
+            if (using_mtp) {
+                mtp.trial = false;
+                const double started = milliseconds();
+                mtp_commit(at, j + 1);
+                if (j < k) {
+                    const unsigned committed = at + j + 1;
+                    check(restart_position(committed, model->format, MODEL_RESTART_MARGIN) == committed,
+                          "DSpark: rejected tokens exceeded the target rollback margin");
+                    kv_rewind(model, committed);
+                }
+                const double extra = proposal_cost + (milliseconds() - started);
+                mtp_step_ms = mtp_step_ms > 0 ? mtp_step_ms + (extra - mtp_step_ms) / 16 : extra;
+            }
+#endif
+            const unsigned observed = using_mtp ? k : available;
+            if (!done && !drafts) learn_depth(match, j < observed ? j + 1 : observed, j + (j < observed && next == draft[j]));
+        }
+        temporary_workspace_free(rows, bytes);
+#if MODEL_DSPARK
+        if (using_mtp) mtp_request_end();
+#endif
+        // Every token but the last one emitted went through a pass (produced does not count an end token): their keys
+        // and values stay for the next request.
+        decode_tokens = produced - (produced == limit);  // emitted tokens after the prefill's first token
+        ensure_history();
+        cached = prompt + produced - (produced == limit);
+        memcpy(history, ids, cached * sizeof(*ids));
+    }
+    double decode = milliseconds() - start;
+    if (verify_step && verify_prefix_safe(model, prompt, count)) {
+        ensure_history();
+        if (reused != prompt) memcpy(history, ids, (size_t)prompt * sizeof(*ids));
+        if (verify_prefix_safe(model, prompt, count)) verify_prefix = (typeof(verify_prefix)){prompt, count};
+    }
+    struct rusage u;
+    check(getrusage(RUSAGE_SELF, &u) == 0, "could not measure memory");
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t vm_n = TASK_VM_INFO_COUNT;
+    check(task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vm_n) == KERN_SUCCESS, "could not measure current memory");
+    printf("METRICS {\"prompt_tokens\":%u,\"reused_tokens\":%u,\"decode_steps\":%u,\"accepted_drafts\":%u,\"prefill_ms\":%.6f,"
+           "\"decode_ms\":%.6f,\"peak_rss_bytes\":%ld,\"footprint_bytes\":%zu,\"kv_capacity_bytes\":%zu,\"weights_bytes\":%zu",
+           prompt, reused, steps, drafted, prefill_ms, decode, u.ru_maxrss, (size_t)vm.phys_footprint,
+           kv_grown_bytes(model), (size_t)OPERAND_BYTES);
+    if (verify_step) printf(",\"verify_reusable\":%s", verify_prefix.prompt ? "true" : "false");
+    if (check_bench) printf(",\"bench_checksum\":\"%016llx\"", (unsigned long long)bench_checksum);
+#if MODEL_DSPARK
+    if (using_mtp) printf(",\"mtp_proposed\":%u,\"mtp_proposal_ms\":%.6f,\"mtp_weight_bytes\":%zu",
+                          mtp_proposed, mtp_proposal_ms, mtp_weight_bytes);
+#endif
+#if MODEL_GPU_HYBRID
+    const struct gpu_hybrid_metrics metal = gpu_hybrid_take_metrics();
+    printf(",\"hybrid_residual_batches\":%u,\"hybrid_message_batches\":%u,\"hybrid_bf16_batches\":%u,\"hybrid_conv_batches\":%u"
+           ",\"hybrid_expert_batches\":%u,\"hybrid_attention_full_batches\":%u,\"hybrid_attention_ring_batches\":%u,"
+           "\"hybrid_attention_fallbacks\":%u,\"hybrid_metal_commands\":%u,\"hybrid_metal_ms\":%.6f",
+           hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches, hybrid_expert_batches,
+           hybrid_attention_full_batches, hybrid_attention_ring_batches, hybrid_attention_fallbacks, metal.commands, metal.device_ms);
+#endif
+    // Process memory accounting: resident (the mapped core and prefix included) plus
+    // compressed. Assumption (XNU): a task's compressed ledger keeps counting its pages while their compressor segments
+    // sit in swap, so compressed_bytes includes the swapped ones and memory_bytes is RSS + compressed + swapped.
+    printf(",\"rss_bytes\":%llu,\"compressed_bytes\":%llu,\"memory_bytes\":%llu,\"memory_budget_bytes\":%zu,\"memory_pressure\":%u",
+           (unsigned long long)vm.resident_size, (unsigned long long)vm.compressed,
+           (unsigned long long)(vm.resident_size + vm.compressed), memory.total, (unsigned)memory.level);
+    if (page_profile) {
+        profile_vm("prefill", prompt - reused, &before_prefill, &after_prefill);
+        profile_vm("decode", decode_tokens, &after_prefill, &u);
+    }
+#ifdef MODEL_EXPERTS
+    // Expert uses of the prefill (one per expert, layer and block) and of the decode (one per expert, layer and token).
+    // rounds: batches of parallel reads (a decode layer with at least one miss is one).
+    const struct expert_stats *a = &prefill_experts, *b = &expert_stats;
+    const struct expert_stats d[2] = {*a, {b->hits - a->hits, b->slot_hits - a->slot_hits, b->misses - a->misses,
+                                           b->rounds - a->rounds, b->bytes - a->bytes, b->prefetches - a->prefetches,
+                                           b->prefetch_hits - a->prefetch_hits, b->skipped - a->skipped, b->read_ms - a->read_ms,
+                                           b->wait_ms - a->wait_ms}};
+    printf(",\"expert_budget_bytes\":%zu,\"expert_prefix_bytes\":%zu,\"expert_slots\":%u,\"expert_slots_active\":%u,"
+           "\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes, tier.count, tier.active, tier.calibration_hit);
+    for (unsigned i = 0; i < 2; ++i)
+        printf(",\"%s_experts\":{\"hits\":%llu,\"slot_hits\":%llu,\"misses\":%llu,\"rounds\":%llu,\"read_bytes\":%llu,"
+               "\"prefetches\":%llu,\"prefetch_hits\":%llu,\"skipped\":%llu,\"read_ms\":%.3f,\"wait_ms\":%.3f}", i ? "decode" : "prefill",
+               (unsigned long long)d[i].hits, (unsigned long long)d[i].slot_hits, (unsigned long long)d[i].misses,
+               (unsigned long long)d[i].rounds, (unsigned long long)d[i].bytes, (unsigned long long)d[i].prefetches,
+               (unsigned long long)d[i].prefetch_hits, (unsigned long long)d[i].skipped, d[i].read_ms, d[i].wait_ms);
+    memset(&expert_stats, 0, sizeof(expert_stats));
+#endif
+    puts("}");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--help"))) {
+        puts("qwen score | generate MAX_TOKENS [TEMPERATURE TOP_K TOP_P SEED] | bench PREFILL_TOKENS"
+             " | logits PREFIX_TOKENS | serve | info\n"
+             "stdin: token count followed by token IDs. score accepts multiple sequences.\n"
+             "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
+             "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
+             "\"generate MAX_TOKENS\" or \"bench PREFILL_TOKENS\" followed by its token count and IDs; every\n"
+             "answer ends with its METRICS line. Greedy. A generate request reuses the keys and values of the previous one\n"
+             "up to their longest common token prefix (a chat's earlier turns are not prefilled again); MODEL_REUSE=0: off.\n"
+             "MODEL_REUSE=exact only replays identical eligible greedy requests.\n"
+             "serve faults the weights in with all threads at start and locks them in memory (MODEL_LOCK=0: no lock).\n"
+             "MODEL_VERBOSE prints the prompt reuse limit for models with rings at serve startup.\n"
+             "MoE: experts in BINARY.experts (MODEL_EXPERT_FILE); MODEL_BUDGET=BYTES|NK|NM|NG keeps that much of them in\n"
+             "memory (the most used ones mapped, MODEL_SLOTS slots for the rest, read from the SSD on a miss).\n"
+             "MODEL_MEMORY=N|NK|NM|NG (bare N: GiB) budgets total process memory: core, workspace, rings, KV and experts.\n"
+             "MoE default: available memory less 1 GiB, unless MODEL_BUDGET is set alone. Expert caches shrink to make room.\n"
+             "METRICS reports memory_bytes (resident plus compressed, including swapped) and memory_budget_bytes.\n"
+             "MODEL_KV=0..5: the KV cache in FP16, int8 rows, e4m3 rows, int8 keys with FP16 values (1-3: no Metal path),\n"
+             "KIVI (FP16 plus int8 keys per 128-position group, read by decode from MODEL_KIVI_FROM positions on), or compact\n"
+             "(5: KIVI's int8 keys without the FP16 copy and int8 values, about half of FP16; Metal prefill runs on a\n"
+             "transient FP16 copy of the pass's context, decode stays on the CPU).\n"
+             "Where it runs: MODEL_PREFILL=auto|cpu|neon|gpu. cpu: the SME matrix unit from MODEL_SME_TOKENS prompt\n"
+             "tokens where present (M4), else NEON; neon: NEON only; gpu: Metal. auto: cpu with SME (~40% less energy than\n"
+             "the GPU), otherwise GPU from a prompt length measured at compile time; MODEL_GPU_TOKENS sets a GPU threshold.\n"
+             "MODEL_PREFILL=hybrid offloads residual reads, message gates and BF16 projections where available.\n"
+             "MODEL_HYBRID_OPS selects residual reads (1), message projections (2), BF16 projections (4),\n"
+             "convolutions (8), expert projections (16), and FP16 query-key dots (32). Default 0 keeps the CPU path.\n"
+             "Entire message gates (64) and FP16 attention (128) use experimental Metal nonlinear arithmetic.\n"
+             "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
+             "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
+             "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
+             "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
+             "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
+             "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
+             "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
+             "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
+             "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
+             "MODEL_DRAFT=0..7: speculative decoding on the CPU with drafts from the context (prompt lookup), as many per\n"
+             "pass as the lookup finds up to this number; unset: chosen per step from their acceptance and the measured cost\n"
+             "of a pass (info's verify); 0: off.\n"
+             "Exact for greedy and sampling; ~1.5x decode on average, ~2-2.5x when the answer quotes the prompt.\n"
+             "MODEL_MTP_DIR=DIR uses DSpark on compatible builds (info's dspark). DIR contains config.json,\n"
+             "mtp.safetensors, and the original BF16 model readout. Requires MODEL_KV=0. Requests start with a new\n"
+             "draft context. MODEL_DRAFT=0 disables it. Without the sidecar, generation uses prompt lookup.\n"
+             "MODEL_YARN=0: plain RoPE past the model's native context (default: dynamic YaRN from there, info's yarn_original).\n"
+             "score with MODEL_SCORE_VARIANTS=dense,kv5,yarn0,...: rows \"COUNT TARGET IDS\"; the last TARGET tokens scored under\n"
+             "each variant from one FP16 prefill of the rest (ROW/SCORE lines name the variant).\n"
+             "The defaults were measured on the target at compile time (info prints them). QWEN_* names are still accepted.");
+        return argc == 1;
+    }
+    check((uintptr_t)weight_end - (uintptr_t)weight_start == OPERAND_BYTES, "invalid embedded operand size");
+    int i8mm = 0;
+    size_t i8mm_size = sizeof(i8mm);
+    check(!sysctlbyname("hw.optional.arm.FEAT_I8MM", &i8mm, &i8mm_size, NULL, 0) && i8mm,
+          "this binary needs FEAT_I8MM (USDOT): Apple M2 or later");
+    if (argc == 2 && !strcmp(argv[1], "info")) {
+        const bool fast = SETTING("PREFER") ? !strcmp(SETTING("PREFER"), "speed") : TUNE_PREFER;
+        printf("{\"weights_bytes\":%zu,\"vocab_size\":%u,\"readout_rows\":%u,\"layers\":%u,\"context_limit\":%u,\"sme\":%s,\"sme_tokens\":%u,\"sme_units\":%u,"
+               "\"threads\":%u,\"gpu_tokens\":%u,\"gpu_tokens_serve\":%u,\"gpu\":%s,\"gpu_hybrid\":%s,"
+               "\"gpu_hybrid_residual\":%s,\"gpu_hybrid_message\":%s,\"gpu_hybrid_conv\":%s,"
+               "\"gpu_hybrid_expert\":%s,\"gpu_hybrid_attention\":%s,\"prefer\":\"%s\",\"sme_tokens_eco\":%u,"
+               "\"gpu_tokens_eco\":%u,\"gpu_tokens_eco_serve\":%u,\"kv\":%u,\"verify\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
+               "\"verify_long\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"verify_at\":%u,\"gpu_lacks\":\"%s\",\"kv_formats\":%u,"
+               "\"expert_file_bytes\":%zu,\"expert_collections\":%u,\"dspark\":%s,\"yarn_original\":%u}\n",
+               (size_t)OPERAND_BYTES, (unsigned)MODEL_VOCAB, (unsigned)MODEL_READOUT, MODEL_LAYERS, MODEL_CONTEXT,
+               SME_PREFILL ? "true" : "false", (unsigned)TUNE_SME_TOKENS, (unsigned)TUNE_SME_UNITS,
+               (unsigned)TUNE_THREADS, (unsigned)TUNE_GPU_TOKENS, (unsigned)TUNE_GPU_TOKENS_SERVE,
+               GPU_PREFILL && (KV_FORMAT == KV_FP16 || KV_FORMAT >= KV_KIVI) ? "true" : "false",
+               MODEL_GPU_HYBRID ? "true" : "false", MODEL_GPU_HYBRID_RESIDUAL ? "true" : "false", MODEL_GPU_HYBRID_MESSAGE ? "true" : "false",
+               MODEL_GPU_HYBRID_CONV ? "true" : "false", MODEL_GPU_HYBRID_EXPERT ? "true" : "false",
+               MODEL_GPU_HYBRID_ATTENTION ? "true" : "false",
+               fast ? "speed" : "eco", (unsigned)TUNE_SME_TOKENS_ECO,
+               (unsigned)TUNE_GPU_TOKENS_ECO, (unsigned)TUNE_GPU_TOKENS_ECO_SERVE, (unsigned)KV_FORMAT, verify_cost[0][0], verify_cost[0][1],
+               verify_cost[0][2], verify_cost[0][3], verify_cost[0][4], verify_cost[0][5], verify_cost[0][6], verify_cost[0][7],
+               verify_cost[1][0], verify_cost[1][1], verify_cost[1][2], verify_cost[1][3], verify_cost[1][4], verify_cost[1][5],
+               verify_cost[1][6], verify_cost[1][7], (unsigned)TUNE_VERIFY_LONG, MODEL_GPU_LACKS, (unsigned)MODEL_KV_FORMATS,
+#ifdef MODEL_EXPERTS  // the MoE technology's record: the expert tiers serve these collections, their settings apply
+               (size_t)MODEL_EXPERT_FILE_BYTES, (unsigned)MODEL_EXPERT_COLLECTIONS,
+#else
+               (size_t)0, 0u,
+#endif
+               MODEL_DSPARK ? "true" : "false",
+#ifdef MODEL_YARN_ORIGINAL
+               (unsigned)MODEL_YARN_ORIGINAL);
+#else
+               0u);
+#endif
+        return 0;
+    }
+    memory_open();
+    bool bench = !strcmp(argv[1], "bench");
+    bool generate = !strcmp(argv[1], "generate");
+    bool score = !strcmp(argv[1], "score");
+    bool logits = !strcmp(argv[1], "logits");
+    bool serve = !strcmp(argv[1], "serve");
+    check(((score || serve) && argc == 2) || ((bench || generate || logits) && argc == 3) || (generate && argc == 7),
+          "see qwen --help");
+    struct sampler sampler = {0, 1, 0, 0x9e3779b97f4a7c15ULL};
+    if (argc == 7) {
+        sampler.temperature = strtof(argv[3], NULL);
+        sampler.top_k = number(argv[4], 1000000, "invalid top-k");
+        sampler.top_p = strtof(argv[5], NULL);
+        sampler.state ^= strtoull(argv[6], NULL, 10) * 0xbf58476d1ce4e5b9ULL;
+        check(sampler.temperature >= 0 && sampler.top_p > 0 && sampler.top_p <= 1 && sampler.state,
+              "invalid sampling parameters");
+    }
+    memory_charge(sizeof(struct compiled_workspace));
+    memory_charge((size_t)MODEL_CONTEXT * sizeof(unsigned));
+    struct compiled_model model = {.work = calloc(1, sizeof(struct compiled_workspace))};
+    unsigned *ids = malloc(MODEL_CONTEXT * sizeof(*ids));
+    check(model.work && ids, "workspace allocation failed");
+    for (unsigned i = 0; i < MODEL_HEAD_WIDTH / 2; ++i)
+        model.work->frequency[i] = model_frequency[i];
+    model.format = setting("KV", KV_FORMAT, KV_COMPACT);  // MODEL_KV
+    if (score && SETTING("SCORE_VARIANTS")) {  // the prefix in FP16; the variants name their formats
+        if (SETTING("KV")) fputs("MODEL_KV: score variants store the prefix in FP16 (name formats as variants: kvN)\n", stderr);
+        model.format = KV_FP16;
+    }
+    if (!(MODEL_KV_FORMATS >> model.format & 1)) {
+        fprintf(stderr, "MODEL_KV=%u: this model's attention keeps only the KV formats of mask 0x%x; it runs in FP16\n",
+                model.format, MODEL_KV_FORMATS);
+        model.format = KV_FP16;
+    }
+#ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
+    static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH",
+                                                  "MODEL_EXPERT_FILE"};
+    for (size_t i = 0; i < sizeof(EXPERT_SETTINGS) / sizeof(*EXPERT_SETTINGS); ++i)
+        if (getenv(EXPERT_SETTINGS[i])) fprintf(stderr, "%s: this model has no experts; ignored\n", EXPERT_SETTINGS[i]);
+#endif
+    kivi_from = setting("KIVI_FROM", kivi_from, MODEL_CONTEXT);
+#ifdef MODEL_YARN_ORIGINAL
+    yarn_on = setting("YARN", 1, 1);  // MODEL_YARN=0: plain RoPE past MODEL_YARN_ORIGINAL too
+#else
+    if (SETTING("YARN")) fputs("MODEL_YARN: this model has no dynamic YaRN (no RoPE, or RoPE scaled otherwise); ignored\n", stderr);
+#endif
+    kv_open(&model);  // after kivi_from: KIVI's layout depends on it
+#ifdef MODEL_EXPERTS
+    open_experts(&model);
+#endif
+    const char *prefill_on = SETTING("PREFILL") ? SETTING("PREFILL") : "auto";
+    check(!strcmp(prefill_on, "auto") || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon")
+          || !strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(prefill_on, "hybrid"),
+          "MODEL_PREFILL: auto, cpu, neon, gpu, split or hybrid");
+    const bool hybrid_requested = !strcmp(prefill_on, "hybrid");
+    bool on_cpu = !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon") || hybrid_requested;
+    const char *prefer = SETTING("PREFER") ? SETTING("PREFER") : TUNE_PREFER ? "speed" : "eco";
+    check(!strcmp(prefer, "eco") || !strcmp(prefer, "speed"), "MODEL_PREFER: eco or speed");
+    const bool speed = !strcmp(prefer, "speed");
+    const unsigned gpu_auto = speed ? (serve ? TUNE_GPU_TOKENS_SERVE : TUNE_GPU_TOKENS)
+                                    : (serve ? TUNE_GPU_TOKENS_ECO_SERVE : TUNE_GPU_TOKENS_ECO);
+    const unsigned split_auto = speed ? (serve ? TUNE_SPLIT_TOKENS_SERVE : TUNE_SPLIT_TOKENS)
+                                      : (serve ? TUNE_SPLIT_TOKENS_ECO_SERVE : TUNE_SPLIT_TOKENS_ECO);
+    (void)gpu_auto, (void)split_auto;
+#if SME_PREFILL
+    int sme = 0;
+    size_t sme_size = sizeof(sme);
+    use_sme = strcmp(prefill_on, "neon") && !sysctlbyname("hw.optional.arm.FEAT_SME2", &sme, &sme_size, NULL, 0) && sme;
+    // auto with SME: the CPU, ~40% less energy than the GPU and 85-115% of its speed; MODEL_GPU_TOKENS brings the GPU back.
+    on_cpu |= use_sme && !strcmp(prefill_on, "auto") && !SETTING("GPU_TOKENS") && !gpu_auto && !SETTING("SPLIT_TOKENS")
+              && !split_auto;
+    sme_second_unit = (SETTING("SME_UNITS") ? number(SETTING("SME_UNITS"), 2, "MODEL_SME_UNITS: 1 or 2") : TUNE_SME_UNITS) == 2;
+    sme_wide = setting("SME_WIDE", SME_WIDE, MAX_2(SME_WIDE, 4096));
+    check(sme_wide >= QUANT_GROUP, "MODEL_SME_WIDE must fit at least one quantization group");
+    sme_int16 = setting("SME_INT16", SME_INT16, 15);
+    sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
+    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
+    sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
+    if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
+    else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
+#endif
+    if (hybrid_requested) {
+#if MODEL_GPU_HYBRID
+        const unsigned supported = (MODEL_GPU_HYBRID_RESIDUAL ? HYBRID_RESIDUAL : 0)
+                                 | (MODEL_GPU_HYBRID_MESSAGE ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
+                                 | (MODEL_GPU_HYBRID_CONV ? HYBRID_CONV : 0)
+                                 | (MODEL_GPU_HYBRID_EXPERT ? HYBRID_EXPERT : 0)
+                                 | (MODEL_GPU_HYBRID_ATTENTION ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0)
+                                 | (MODEL_GPU_HYBRID_ATTENTION || MODEL_GPU_HYBRID_MESSAGE ? HYBRID_BF16 : 0);
+        hybrid_ops = setting("HYBRID_OPS", 0, 255) & supported;
+        size_t budget = memory.bounded ? memory_room() : SIZE_MAX, expert_headroom = 0;
+        unsigned expert_capacity = BLOCK < MODEL_CONTEXT ? BLOCK : MODEL_CONTEXT;
+#if SME_PREFILL
+        if (use_sme && sme_tokens <= expert_capacity) expert_capacity = sme_tokens ? sme_tokens - 1 : 0;
+#endif
+#ifdef MODEL_EXPERTS
+        if (memory.bounded) {
+            const size_t floor = tier.count ? (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES : tier.prefix_bytes;
+            budget = budget > floor ? budget - floor : 0;
+            const size_t prefill = kv_resident_bytes(&model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096);
+            expert_headroom = prefill > memory.kv ? prefill - memory.kv : 0;
+        }
+        if (tier.skip > 0) budget = 0;
+#endif
+        const struct gpu_hybrid_config config = {
+            .weights = weight_start, .weight_bytes = OPERAND_BYTES, .budget = budget, .expert_headroom = expert_headroom,
+            .width = MODEL_WIDTH, .hidden = MODEL_HIDDEN, .capacity = BLOCK, .expert_capacity = expert_capacity,
+            .residual = hybrid_ops & HYBRID_RESIDUAL, .message = hybrid_ops & HYBRID_MESSAGE,
+            .message_full = hybrid_ops & HYBRID_MESSAGE_FULL,
+            .bf16 = hybrid_ops & HYBRID_BF16, .convolution = hybrid_ops & HYBRID_CONV,
+            .attention = hybrid_ops & HYBRID_ATTENTION, .attention_full = hybrid_ops & HYBRID_ATTENTION_FULL,
+            .experts = hybrid_ops & HYBRID_EXPERT,
+        };
+        const size_t reserved = hybrid_ops ? gpu_hybrid_open(&config) : 0;
+        hybrid_available = reserved != 0;
+        memory_charge(reserved);
+        if (!hybrid_available)
+            fputs(hybrid_ops ? "metal: hybrid prefill unavailable for this device or memory budget; using the CPU\n"
+                             : "metal: no supported hybrid ops selected; using the CPU\n", stderr);
+#else
+        fputs("metal: this schedule has no hybrid prefill path; using the CPU\n", stderr);
+#endif
+    }
+    (void)on_cpu;
+#if GPU_PREFILL
+    const char *decode_on = SETTING("DECODE") ? SETTING("DECODE") : "cpu";
+    check(!strcmp(decode_on, "cpu") || !strcmp(decode_on, "gpu"), "MODEL_DECODE: cpu or gpu");
+    if ((model.format == KV_FP16 || model.format >= KV_KIVI) && (!on_cpu || !strcmp(decode_on, "gpu")) && open_gpu(&model)) {
+        gpu_opened = true;
+        if (!strcmp(prefill_on, "gpu")) gpu_threshold = 2;
+        else if (!strcmp(prefill_on, "auto"))
+            gpu_threshold = SETTING("GPU_TOKENS") ? number(SETTING("GPU_TOKENS"), MODEL_CONTEXT, "invalid MODEL_GPU_TOKENS")
+                            : gpu_auto;
+        if (!strcmp(prefill_on, "split")) split_threshold = 2;
+        else if (!strcmp(prefill_on, "auto"))
+            split_threshold = SETTING("SPLIT_TOKENS") ? number(SETTING("SPLIT_TOKENS"), MODEL_CONTEXT, "invalid MODEL_SPLIT_TOKENS")
+                              : split_auto;
+        if ((share_fixed = SETTING("GPU_SHARE") != NULL)) gpu_share = atof(SETTING("GPU_SHARE"));
+        check(gpu_share > 0 && gpu_share < 1, "MODEL_GPU_SHARE: between 0 and 1");
+        gpu_decode = !strcmp(decode_on, "gpu") && model.format != KV_COMPACT;
+        if (!strcmp(decode_on, "gpu") && !gpu_decode) fputs("metal: MODEL_KV=5 decodes on the CPU\n", stderr);
+    } else if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
+        fputs("metal: no GPU path for this model; it runs on the CPU\n", stderr);
+#else
+    const char *decode_on = SETTING("DECODE") ? SETTING("DECODE") : "cpu";
+    if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
+        fprintf(stderr, "metal: no GPU path for this model (%s); it runs on the CPU\n", MODEL_GPU_LACKS);
+#endif
+#if MODEL_RESTART_MARGIN == UINT_MAX
+    if (score && SETTING("SCORE_VARIANTS")) score_variants(&model, ids, SETTING("SCORE_VARIANTS"));
+    else
+#else
+    check(!SETTING("SCORE_VARIANTS"), "MODEL_SCORE_VARIANTS: not for a model with rings (its state cannot restart from "
+                                      "a stored prefix)");
+#endif
+    if (score) score_plan(&model, ids);
+    else if (serve) {
+        keep_weights();
+        if (MODEL_RESTART_MARGIN != UINT_MAX && SETTING("VERBOSE"))
+            fprintf(stderr, "serve: prompt reuse within %u positions of the last turn's end (rings of the last positions)\n",
+                    (unsigned)MODEL_RESTART_MARGIN);
+        char word[16];
+        unsigned limit;
+        while (scanf("%15s %u", word, &limit) == 2) {
+            const bool verify = !strcmp(word, "verify");
+            unsigned step = 0;
+            if (verify) check(scanf("%u", &step) == 1 && step && step <= DRAFT_MAX + 1, "serve: invalid verify step");
+            else check(!strcmp(word, "generate") || !strcmp(word, "bench"), "serve: expected generate, bench or verify");
+            run_tokens(&model, ids, limit, verify || word[0] == 'b', step, &sampler);
+            fflush(stdout);
+        }
+    } else if (logits) trace_logits(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid prefix length"));
+    else run_tokens(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid length"), bench, 0, &sampler);
+#if MODEL_DSPARK
+    mtp_close();
+#endif
+    free(model.work);
+    free(ids);
+    return 0;
+}

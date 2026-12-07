@@ -1,0 +1,442 @@
+// Mixture of experts: the router and the experts it
+// chose, run as groups on USDOT or one by one on SME, summed in id order. Every op instance's parameters (router kind,
+// top-k, expert FFN, collection) come as a static const struct moe_c (forward.h). Included by native.c, one translation
+// unit, after the expert-tier service (where the experts are; native.c).
+
+struct route { unsigned expert[MOE_K]; float weight[MOE_K]; };  // most weight first
+static struct {
+    const struct moe_c *c;
+    const struct moe_w *w;
+    unsigned layer;
+    const float *x;
+    struct route *routes;
+} moe;
+
+// The route from one token's router logits p (overwritten): softmax over all experts or sigmoid scores (c->sigmoid),
+// the top_k largest (ties: the lower id), weights as the C model computes them (src/reference/tech_moe.c). Softmax:
+// libm's expf four at a time, the sum in double, renormalized when c->renormalize. Sigmoid: libm's expf, the top_k of
+// score + bias (bias: the router's selection bias, FP32 per expert; it only selects), weights renormalized with 1e-20
+// and times c->scale. With MODEL_EXPERT_LOW_WIDTHS the pruned experts are never chosen (the softmax still runs over
+// all of them, as the C model's moe_route_softmax).
+static void moe_select(const struct moe_c *c, unsigned layer, float *p, const float *bias, struct route *r)
+{
+    const struct expert_collection *experts = c->experts;
+    const unsigned E = experts->count, K = c->top_k;
+    float sum = 0;
+    (void)layer, (void)experts;
+    if (c->sigmoid) {
+        float biased[MODEL_EXPERTS];
+        const float32x4_t one = vdupq_n_f32(1);
+        unsigned e = 0;
+        for (; e + 4 <= E; e += 4) {
+            const float32x4_t exp = expf_libm(vnegq_f32(vld1q_f32(p + e)));
+            const float32x4_t score = vdivq_f32(one, vaddq_f32(one, exp));
+            vst1q_f32(p + e, score);
+            vst1q_f32(biased + e, vaddq_f32(score, vld1q_f32(bias + e)));
+        }
+        for (; e < E; ++e) p[e] = 1 / (1 + expf(-p[e])), biased[e] = p[e] + bias[e];
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+        for (unsigned e = 0; e < E; ++e) if (!expert_extent(experts, layer, e).bits) biased[e] = -INFINITY;  // pruned
+#endif
+        for (unsigned k = 0; k < K; ++k) {
+            unsigned best = 0;
+            for (unsigned e = 1; e < E; ++e) if (biased[e] > biased[best]) best = e;
+            r->expert[k] = best, biased[best] = -INFINITY;
+            sum += r->weight[k] = p[best];
+        }
+        for (unsigned k = 0; k < K; ++k) r->weight[k] = r->weight[k] / (sum + 1e-20f) * c->scale;
+        return;
+    }
+    float peak = -INFINITY;
+    for (unsigned e = 0; e < E; ++e) peak = fmaxf(peak, p[e]);
+    double total = 0;
+    expf_rows(p, E, peak);  // libm's expf, four at a time
+    for (unsigned e = 0; e < E; ++e) total += p[e];
+    for (unsigned e = 0; e < E; ++e) p[e] = (float)(p[e] / total);
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+    for (unsigned e = 0; e < E; ++e) if (!expert_extent(experts, layer, e).bits) p[e] = -1;  // pruned
+#endif
+    for (unsigned k = 0; k < K; ++k) {  // the largest not yet taken (taken ones are set to -1)
+        unsigned best = 0;
+        for (unsigned e = 1; e < E; ++e) if (p[e] > p[best]) best = e;
+        r->expert[k] = best, sum += r->weight[k] = p[best], p[best] = -1;
+    }
+    for (unsigned k = 0; c->renormalize && k < K; ++k) r->weight[k] /= sum;
+}
+
+// Every output row keeps its original accumulation and reduction order.
+static void router_rows(const uint16_t *weights, const float *x, unsigned count, bool bf16, float *p)
+{
+    if (bf16) {
+        dot_bf16_rows(weights, x, MODEL_WIDTH, count, p);
+    } else {
+        const float16_t *router = (const float16_t *)weights;
+        for (unsigned e = 0; e < count; ++e, router += MODEL_WIDTH) {
+            float32x4_t s[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
+            for (unsigned i = 0; i < MODEL_WIDTH; i += 16)
+                for (unsigned k = 0; k < 4; ++k) s[k] = vfmaq_f32(s[k], vld1q_f32(x + i + 4 * k), vcvt_f32_f16(vld1_f16(router + i + 4 * k)));
+            p[e] = vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
+        }
+    }
+}
+
+static struct {
+    const uint16_t *weights;
+    const float *x;
+    float *scores;
+    unsigned rows, unit;
+    bool bf16;
+} router_decode;
+
+static void router_rows_task(const struct phase *p, unsigned u)
+{
+    (void)p;
+    const unsigned start = u * router_decode.unit, left = router_decode.rows - start;
+    router_rows(router_decode.weights + (size_t)start * MODEL_WIDTH, router_decode.x,
+                left < router_decode.unit ? left : router_decode.unit, router_decode.bf16, router_decode.scores + start);
+}
+
+static void router_logits(const uint16_t *weights, const float *x, unsigned rows, bool bf16, bool decode, float *p)
+{
+    const size_t bytes = (size_t)rows * MODEL_WIDTH * sizeof(*weights);
+    // At the audit's half-MiB router size the row slices can repay the dispatch. Prefill already parallelizes tokens.
+    if (!decode || !workers || rows < 8 || bytes < (512u << 10)) {
+        router_rows(weights, x, rows, bf16, p);
+        return;
+    }
+    const unsigned lanes = workers < 3 ? workers + 1 : 4;
+    const unsigned unit = (rows + 4 * lanes - 1) / (4 * lanes) * 4;  // leave the BF16 four-row groups intact
+    router_decode = (typeof(router_decode)){weights, x, p, rows, unit, bf16};
+    struct phase *phase = next_phase();
+    *phase = (struct phase){.task = router_rows_task, .first = {(rows + unit - 1) / unit}, .task_bytes = (double)bytes};
+    run_pool(phase);
+}
+
+// Selection stays on the caller, in expert-id order, after the disjoint row slices finish.
+static void route_token(const struct moe_c *c, const struct moe_w *w, unsigned layer, const float *x, bool decode, struct route *r)
+{
+    float p[MODEL_EXPERTS];
+    router_logits(operand(w->router), x, c->experts->count, c->bf16_router, decode, p);
+    const uint64_t mark = detail_start();
+    moe_select(c, layer, p, w->bias == SIZE_MAX ? NULL : vector_f32(w->bias), r);
+    detail_end(DETAIL_ROUTE, mark);
+}
+
+static void route_task(const struct phase *p, unsigned t)
+{
+    (void)p;
+    route_token(moe.c, moe.w, moe.layer, moe.x + (size_t)t * MODEL_WIDTH, false, moe.routes + t);
+}
+
+// The expert FFN's activation on n inner values (n % 4 == 0, whole tiles of rows): g = SiLU(g) u, or the softcapped
+// SwiGLU when c->gate_cap is set, tanh(g / cap) cap sigmoid(g) tanh(u / cap') cap', its sigmoid's expf four at a time
+// (expf_libm, bit for bit libm's), the rest in the same order (the C model's arithmetic).
+static void moe_activate(const struct moe_c *c, float *g, const float *u, unsigned n)
+{
+    if (!c->gate_cap) {
+        for (unsigned i = 0; i < n; i += 4) vst1q_f32(g + i, silu_up(vld1q_f32(g + i), vld1q_f32(u + i)));
+        return;
+    }
+    for (unsigned i = 0; i < n; i += 4) {
+        float e[4];
+        vst1q_f32(e, expf_libm(vnegq_f32(vld1q_f32(g + i))));
+        for (unsigned j = 0; j < 4; ++j)
+            g[i + j] = tanhf(g[i + j] / c->gate_cap) * c->gate_cap * (1 / (1 + e[j])) * (tanhf(u[i + j] / c->up_cap) * c->up_cap);
+    }
+}
+
+// acc += weight x down: the C model's sum, expert by expert in id order.
+static void expert_add(float *acc, const float *down, float weight)
+{
+    for (unsigned i = 0; i < MODEL_WIDTH; ++i) acc[i] += down[i] * weight;
+}
+
+// Rows per unit: about unit_bytes of weights in whole tiles, a divisor of `block` when it is set. bits: the group's
+// widest; a table width (tech/table.c) takes whole 32-row panels, so one-token units run its panel kernel.
+static unsigned expert_unit(size_t row_bytes, unsigned rows, unsigned block, unsigned bits)
+{
+    unsigned tile = bits & WEIGHT_TABLE && (!block || block % TABLE_PANEL == 0) ? TABLE_PANEL : 4;
+    unsigned unit = (unsigned)(unit_bytes / row_bytes) / tile * tile, most = unit < tile ? tile : unit;
+    if (!block) return most;
+    for (unit = tile; unit * 2 <= most && block % (unit * 2) == 0;) unit *= 2;
+    return unit < rows ? unit : rows;
+}
+
+// A group of experts on USDOT in two pool phases, whatever their number: gate and up
+// of all of them as one row space, unit u = (expert, rows) over all of the expert's tokens, the activation in the unit,
+// and the unit that completes a rotation block prepares its columns of the expert's down input; then all the downs.
+// Expert j's tokens are the group's rows [first[j], first[j + 1]); its gate/up input rows start at in_row[j] of `in`.
+// With reads in flight, the experts already in memory run first (both phases), then the rest once read (9).
+static struct {
+    const struct moe_c *c;
+    unsigned count, rows, expert[MODEL_EXPERTS], first[MODEL_EXPERTS + 1], in_row[MODEL_EXPERTS], token[BLOCK];
+    float weight[BLOCK];
+    struct weight where[MODEL_EXPERTS];
+    _Atomic uint32_t *pending[MODEL_EXPERTS];
+    const struct activations *in;
+    unsigned run[MODEL_EXPERTS], unit, units, block;  // the experts of the current phases
+} group;
+static struct activations group_x, group_in, group_down_in;  // the block's inputs, gathered inputs, down inputs
+static float group_hidden[BLOCK][MODEL_HIDDEN], group_up[BLOCK][MODEL_HIDDEN], group_down[BLOCK][MODEL_WIDTH];
+static _Atomic unsigned group_ready[MODEL_EXPERTS][MODEL_HIDDEN / 4];
+
+static void group_gate_up(const struct phase *p, unsigned u)
+{
+    (void)p;
+    const struct expert_collection *experts = group.c->experts;
+    const unsigned F = experts->hidden, j = group.run[u / group.units], begin = u % group.units * group.unit;
+    const unsigned end = begin + group.unit < F ? begin + group.unit : F;
+    const unsigned r0 = group.first[j], n = group.first[j + 1] - r0;
+    quant_rows_at(expert_matrix(experts, group.where[j], 0), F, group.in, group.in_row[j], n, group_hidden[r0], begin, end);
+    quant_rows_at(expert_matrix(experts, group.where[j], 1), F, group.in, group.in_row[j], n, group_up[r0], begin, end);
+    for (unsigned t = r0; t < r0 + n; ++t) moe_activate(group.c, group_hidden[t] + begin, group_up[t] + begin, end - begin);
+    const unsigned block = group.block, first = begin / block * block;
+    if (atomic_fetch_add_explicit(group_ready[j] + begin / block, end - begin, memory_order_acq_rel) + (end - begin) == block)
+        for (unsigned t = r0; t < r0 + n; ++t) prepare_span(&group_down_in, group_hidden[t], t, first, first + block);
+}
+
+static void group_down_task(const struct phase *p, unsigned u)
+{
+    (void)p;
+    const unsigned j = group.run[u / group.units], begin = u % group.units * group.unit;
+    const unsigned end = begin + group.unit < MODEL_WIDTH ? begin + group.unit : MODEL_WIDTH;
+    const unsigned r0 = group.first[j];
+    quant_rows_at(expert_matrix(group.c->experts, group.where[j], 2), MODEL_WIDTH, &group_down_in, r0, group.first[j + 1] - r0,
+                  group_down[r0], begin, end);
+}
+
+// plan: the layer's experts entry in the prefetch plan (model_plan); the last down phase announces what follows it.
+static void group_phases(unsigned plan, unsigned m, bool last)  // the experts group.run[0..m)
+{
+    if (!m) return;
+    const unsigned F = group.c->experts->hidden;
+    unsigned bits = 0;
+    double bytes[2] = {0, 0};
+    for (unsigned i = 0; i < m; ++i) {
+        const unsigned j = group.run[i], b = group.where[j].bits;
+        bits = b > bits ? b : bits;
+        for (unsigned k = 0; k < F / group.block; ++k) atomic_store_explicit(group_ready[j] + k, 0, memory_order_relaxed);
+        bytes[0] += 2.0 * F * quant_row_bytes(b, MODEL_WIDTH), bytes[1] += (double)MODEL_WIDTH * quant_row_bytes(b, F);
+    }
+    group.unit = expert_unit(2 * quant_row_bytes(bits, MODEL_WIDTH), F, group.block, bits);
+    group.units = (F + group.unit - 1) / group.unit;
+    struct phase *p = next_phase();
+    *p = (struct phase){.task = group_gate_up, .first = {m * group.units}, .task_bytes = bytes[0]};
+    run_pool(p);
+    group.unit = expert_unit(quant_row_bytes(bits, F), MODEL_WIDTH, 0, bits);
+    group.units = (MODEL_WIDTH + group.unit - 1) / group.unit;
+    p = next_phase();
+    *p = (struct phase){.task = group_down_task, .first = {m * group.units}, .task_bytes = bytes[1]};
+    if (last) {
+        upcoming = pool_after(plan, 1);
+        announce(p);
+    }
+    run_pool(p);
+}
+
+// Runs the group and adds its experts' outputs into out, expert by expert in id order (the C model's sums).
+static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
+{
+    if (!group.count) return;
+    const signed char *signs;
+    rotation_of(group.c->experts->hidden, &group.block, &signs);
+    group_down_in.cols = group.c->experts->hidden, group_down_in.tokens = group.rows;
+    group_down_in.residual = (RESIDUAL_INPUTS & INPUT_DOWN) != 0;
+    unsigned m = 0, later[MODEL_EXPERTS], waiting = 0;
+    for (unsigned j = 0; j < group.count; ++j)
+        if (!group.pending[j] || atomic_load_explicit(group.pending[j], memory_order_acquire)) group.run[m++] = j;
+        else later[waiting++] = j;
+    group_phases(plan, m, last && !waiting);
+    for (unsigned i = 0; i < waiting; ++i) expert_wait(group.pending[later[i]]), group.run[i] = later[i];
+    group_phases(plan, waiting, last);
+    for (unsigned j = 0; j < group.count; ++j)
+        for (unsigned r = group.first[j]; r < group.first[j + 1]; ++r) expert_add(out[group.token[r]], group_down[r], group.weight[r]);
+    group.count = group.rows = 0;
+}
+
+// Next-application prefetch (decode): the next MoE application's router (next: its weights, NULL when there is
+// none; next_layer: its stored layer, which a loop takes back to its start) on this layer's FFN input predicts its
+// experts; the service reads the cold ones of the first MODEL_PREFETCH of them into free slots now, behind this layer's
+// own reads, so that they overlap this layer's experts and the next attention.
+static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsigned next_layer, const float *x)
+{
+    if (!tier.prefetch || !tier.count || !next) return;
+    struct route r;
+    route_token(c, next, next_layer, x, true, &r);
+    prefetch_experts(c->experts, next_layer, r.expert, tier.prefetch < c->top_k ? tier.prefetch : c->top_k);
+}
+
+#if MODEL_GPU_HYBRID
+static struct gpu_expert_input expert_gpu_input(const struct activations *in, unsigned tokens, const unsigned *select)
+{
+    return (struct gpu_expert_input){in->q[0], in->r[0], in->scale[0], in->sums[0], in->rest[0], select,
+                                    in->tokens, tokens, in->cols, MAX_COLS, MAX_COLS / QUANT_GROUP,
+                                    in->residual, CENTERED_CORRECTION};
+}
+
+// The expert has an acquired slot (or a live mapped extent) before staging. Keep the CPU nonlinear activation and
+// quantized down preparation. No contributions enter the residual until all slices have completed successfully.
+static bool expert_gpu(const struct moe_c *c, struct weight gate, const unsigned *token, unsigned n, unsigned capacity,
+                       float *hidden, float *up, float *down)
+{
+    const unsigned F = c->experts->hidden;
+    const struct weight gate_w = expert_matrix(c->experts, gate, 0), up_w = expert_matrix(c->experts, gate, 1),
+                        down_w = expert_matrix(c->experts, gate, 2);
+    for (unsigned first = 0; first < n; first += capacity) {
+        const unsigned T = n - first < capacity ? n - first : capacity;
+        const struct gpu_expert_input input = expert_gpu_input(&group_x, T, token + first);
+        const struct gpu_expert_matrix gate_up[] = {{weight_base(gate_w), hidden, F, gate_w.bits},
+                                                    {weight_base(up_w), up, F, up_w.bits}};
+        if (!gpu_hybrid_expert_project(&input, gate_up, 2)) return false;
+        for (unsigned t = 0; t < T; ++t) moe_activate(c, hidden + (size_t)t * F, up + (size_t)t * F, F);
+        quant_prepare(&group_down_in, hidden, F, T, (RESIDUAL_INPUTS & INPUT_DOWN) != 0);
+        const struct gpu_expert_input next = expert_gpu_input(&group_down_in, T, NULL);
+        const struct gpu_expert_matrix projection = {weight_base(down_w), down + (size_t)first * MODEL_WIDTH, MODEL_WIDTH, down_w.bits};
+        if (!gpu_hybrid_expert_project(&next, &projection, 1)) return false;
+    }
+    return true;
+}
+#endif
+
+// The expert layer of T tokens: the router (by rows in large decode routers, by tokens or BF16 panels in prefill),
+// then the chosen experts in id
+// order, read as the slots allow (issue_experts). Experts with TUNE_SME_TOKENS or more tokens run one by one on SME
+// (gate/up and down as a dense FFN's phases); the others gather into groups of up to BLOCK rows (group_flush).
+// Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
+// changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
+// others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
+static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct moe_w *next, unsigned next_layer, unsigned layer,
+                      float (*x)[MODEL_WIDTH], unsigned T, float (*out)[MODEL_WIDTH], float (*hidden)[MODEL_HIDDEN],
+                      float (*up)[MODEL_HIDDEN], unsigned plan)
+{
+    static struct route routes[BLOCK];
+    static float gathered[BLOCK][MODEL_WIDTH], down[BLOCK][MODEL_WIDTH];
+    static unsigned token[BLOCK];
+    static float weight[BLOCK];
+    const struct expert_collection *experts = c->experts;
+    const unsigned E = experts->count, F = experts->hidden;
+    if (T == 1) route_token(c, w, layer, x[0], true, routes);
+    else if (c->bf16_router) {  // a BF16 router: one product for the block (SME from sme_tokens), then each token's choice
+        static float logits[BLOCK][MODEL_EXPERTS];
+        const unsigned rows = E;
+        float *y = logits[0];
+        bf16_multiply(1, &w->router, &rows, &y, x[0], MODEL_WIDTH, T);
+        for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, w->bias == SIZE_MAX ? NULL : vector_f32(w->bias), routes + t);
+    } else {
+        moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
+        struct phase *p = next_phase();
+        *p = (struct phase){.task = route_task, .first = {T}};
+        run_pool(p);
+    }
+    unsigned K = c->top_k;
+    if (T == 1 && tier.skip > 0) {  // drop cold low-weight experts; the first (largest weight) always stays
+        struct route *r = routes;
+        float kept = 0;
+        K = 0;
+        for (unsigned k = 0; k < c->top_k; ++k)
+            if (!k || r->weight[k] >= tier.skip || expert_resident(experts, layer, r->expert[k]))
+                r->expert[K] = r->expert[k], kept += r->weight[K++] = r->weight[k];
+            else ++expert_stats.skipped;
+        for (unsigned k = 0; K < c->top_k && k < K; ++k) r->weight[k] /= kept;
+    }
+    memset(out, 0, (size_t)T * MODEL_WIDTH * sizeof(float));
+    unsigned tokens[MODEL_EXPERTS] = {0}, used[MODEL_EXPERTS], count = 0, loaded = 0;
+    struct weight where[MODEL_EXPERTS];
+    _Atomic uint32_t *pending[MODEL_EXPERTS];
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned k = 0; k < K; ++k) ++tokens[routes[t].expert[k]];
+    for (unsigned e = 0; e < E; ++e)
+        if (tokens[e]) used[count++] = e;
+#if SME_PREFILL
+    // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
+    if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
+        for (unsigned i = 0; i < count; ++i)
+            if (tokens[used[i]] >= sme_tokens) {
+                sme_panel_reserve(2 * F, MODEL_WIDTH, sme_input_spans(MODEL_WIDTH));
+                sme_panel_reserve(MODEL_WIDTH, F, sme_input_spans(F));
+                break;
+            }
+#endif
+    count_uses(experts, layer, tokens, T);
+    const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;
+    const uint64_t mark = detail_start();
+    quant_prepare(&group_x, x[0], MODEL_WIDTH, T, residual);
+    detail_end(DETAIL_QUANT, mark);
+    group.c = c;
+    group.in = T == 1 ? &group_x : &group_in;
+    group_in.cols = MODEL_WIDTH, group_in.residual = residual;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned e = used[i];
+        if (i == loaded) {
+            group_flush(plan, out, false);  // the next batch may take its slots
+            loaded += issue_experts(experts, layer, used + i, count - i, where + i, pending + i);
+            if (T == 1 && !i) prefetch_next(c, next, next_layer, x[0]);
+        }
+#if SME_PREFILL
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
+#elif MODEL_GPU_HYBRID
+        const bool expert_sme = false;
+#endif
+#if MODEL_GPU_HYBRID
+        // The Metal epilogue implements the CPU's USDOT form. Expert token groups using SME keep that arithmetic.
+        const unsigned capacity = hybrid_prefill && (hybrid_ops & HYBRID_EXPERT) ? gpu_hybrid_expert_capacity() : 0;
+        if (capacity && !expert_sme && T > 1 && tokens[e] >= 2
+            && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0
+            && where[i].bits >= 2 && where[i].bits <= 4) {
+            group_flush(plan, out, false);
+            unsigned n = 0;
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned k = 0; k < K; ++k)
+                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
+            expert_wait(pending[i]);
+            if (expert_gpu(c, where[i], token, n, capacity, hidden[0], up[0], down[0])) {
+                ++hybrid_expert_batches;
+                for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
+                continue;
+            }
+        }
+#endif
+#if SME_PREFILL
+        if (expert_sme) {
+            group_flush(plan, out, false);
+            unsigned n = 0;
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned k = 0; k < K; ++k)
+                    if (routes[t].expert[k] == e) token[n] = t, weight[n] = routes[t].weight[k], memcpy(gathered[n++], x[t], sizeof(x[t]));
+            expert_wait(pending[i]);
+            const struct weight gate = where[i];
+            struct weight gate_up[2] = {expert_matrix(experts, gate, 0), expert_matrix(experts, gate, 1)};
+            struct weight own = expert_matrix(experts, gate, 2);
+            float *gate_up_out[2] = {hidden[0], up[0]}, *down_out = down[0];
+            unsigned rows[2] = {F, F}, width = MODEL_WIDTH;
+            // SiLU(gate) up in the SME epilogue; the softcapped activation after the products, row by row
+            quant_multiply_many(2, gate_up, gate_up_out, rows, gathered[0], MODEL_WIDTH, n, !c->gate_cap, INPUT_GATE_UP);
+            for (unsigned j = 0; c->gate_cap && j < n; ++j) moe_activate(c, hidden[0] + (size_t)j * F, up[0] + (size_t)j * F, F);
+            quant_multiply_many(1, &own, &down_out, &width, hidden[0], F, n, false, INPUT_DOWN);
+            for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
+            continue;
+        }
+#endif
+        (void)hidden, (void)up, (void)gathered, (void)down, (void)token, (void)weight, (void)F;
+        if (group.rows + tokens[e] > BLOCK) group_flush(plan, out, false);
+        const unsigned j = group.count++;
+        group.expert[j] = e, group.where[j] = where[i], group.pending[j] = pending[i], group.first[j] = group.rows;
+        group.in_row[j] = T == 1 ? 0 : group.rows;
+        for (unsigned t = 0; t < T; ++t)
+            for (unsigned k = 0; k < K; ++k)
+                if (routes[t].expert[k] == e) {
+                    const unsigned r = group.rows++;
+                    group.token[r] = t, group.weight[r] = routes[t].weight[k];
+                    if (T == 1) continue;
+                    const size_t groups = MODEL_WIDTH / QUANT_GROUP;
+                    memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);
+                    if (residual) memcpy(group_in.r[r], group_x.r[t], MODEL_WIDTH);
+                    memcpy(group_in.scale[r], group_x.scale[t], groups * sizeof(float));
+                    memcpy(group_in.sums[r], group_x.sums[t], groups * sizeof(float));
+                    memcpy(group_in.rest[r], group_x.rest[t], groups * sizeof(float));
+                }
+        group.first[j + 1] = group.rows;
+        group_in.tokens = group.rows;
+    }
+    group_flush(plan, out, true);
+}
