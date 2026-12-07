@@ -138,9 +138,30 @@ static id<MTLLibrary> open_library(void)
     return library;
 }
 
-bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t))
+static size_t metal_pages(size_t bytes)
+{
+    return (bytes + vm_page_size - 1) & ~((size_t)vm_page_size - 1);
+}
+
+bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
 {
     @autoreleasepool {
+        const unsigned largest = m->hidden > m->width ? m->hidden : m->width, head_width = m->width / m->heads;
+        const size_t rope_bytes = head_width / 2 * sizeof(float), half_rows = CAPACITY * largest * 2;
+        const size_t width_rows = CAPACITY * m->width * sizeof(float), kv_rows = CAPACITY * m->kv * sizeof(float);
+        const size_t hidden_rows = CAPACITY * m->hidden * sizeof(float), split_rows = SPLITS * SPLIT_TOKENS * largest * sizeof(float);
+        if (budget != SIZE_MAX) {
+            const size_t allocations[] = {m->width, m->hidden, rope_bytes, width_rows, half_rows, width_rows, kv_rows, kv_rows,
+                                          width_rows, width_rows, width_rows, hidden_rows, hidden_rows, split_rows};
+            for (unsigned i = 0; i < sizeof(allocations) / sizeof(*allocations); ++i) {
+                const size_t bytes = metal_pages(allocations[i]);
+                if (bytes > budget) {
+                    fputs("adaptive prefill: Metal buffers exceed the available memory budget\n", stderr);
+                    return false;
+                }
+                budget -= bytes;
+            }
+        }
         model = *m;
         id<MTLLibrary> library = open_library();
         if (!library) return false;
@@ -172,28 +193,31 @@ bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t))
         weights = [device newBufferWithBytesNoCopy:(void *)base length:(delta + m->bytes + vm_page_size - 1) & ~(vm_page_size - 1)
                                            options:MTLResourceStorageModeShared deallocator:nil];
         if (!weights) {  // not mappable: one copy
+            if (metal_pages(m->bytes) > budget) {
+                fputs("adaptive prefill: a Metal weight copy would exceed the available memory budget\n", stderr);
+                return false;
+            }
             reserve(m->bytes);
             delta = 0;
             weights = [device newBufferWithBytes:m->weights length:m->bytes options:MTLResourceStorageModeShared];
         }
-        const unsigned largest = m->hidden > m->width ? m->hidden : m->width, head_width = m->width / m->heads;
-        reserve(m->width), reserve(m->hidden), reserve(head_width / 2 * sizeof(float));
+        reserve(m->width), reserve(m->hidden), reserve(rope_bytes);
         signs_width = [device newBufferWithBytes:m->signs_width length:m->width options:MTLResourceStorageModeShared];
         signs_hidden = [device newBufferWithBytes:m->signs_hidden length:m->hidden options:MTLResourceStorageModeShared];
-        frequency = [device newBufferWithBytes:m->frequency length:head_width / 2 * sizeof(float)
+        frequency = [device newBufferWithBytes:m->frequency length:rope_bytes
                                        options:MTLResourceStorageModeShared];
-        reserve(CAPACITY * m->width * sizeof(float));
-        x = [device newBufferWithLength:CAPACITY * m->width * sizeof(float) options:MTLResourceStorageModeShared];
-        xh = private_buffer(CAPACITY * largest * 2, reserve);
-        qf = private_buffer(CAPACITY * m->width * sizeof(float), reserve);
-        kf = private_buffer(CAPACITY * m->kv * sizeof(float), reserve);
-        vf = private_buffer(CAPACITY * m->kv * sizeof(float), reserve);
-        q = private_buffer(CAPACITY * m->width * sizeof(float), reserve);
-        mixed = private_buffer(CAPACITY * m->width * sizeof(float), reserve);
-        y = private_buffer(CAPACITY * m->width * sizeof(float), reserve);
-        gate = private_buffer(CAPACITY * m->hidden * sizeof(float), reserve);
-        up = private_buffer(CAPACITY * m->hidden * sizeof(float), reserve);
-        parts = private_buffer(SPLITS * SPLIT_TOKENS * largest * sizeof(float), reserve);
+        reserve(width_rows);
+        x = [device newBufferWithLength:width_rows options:MTLResourceStorageModeShared];
+        xh = private_buffer(half_rows, reserve);
+        qf = private_buffer(width_rows, reserve);
+        kf = private_buffer(kv_rows, reserve);
+        vf = private_buffer(kv_rows, reserve);
+        q = private_buffer(width_rows, reserve);
+        mixed = private_buffer(width_rows, reserve);
+        y = private_buffer(width_rows, reserve);
+        gate = private_buffer(hidden_rows, reserve);
+        up = private_buffer(hidden_rows, reserve);
+        parts = private_buffer(split_rows, reserve);
         if (!(parts && weights && x && xh && qf && kf && vf && q && mixed && y && gate && up)) return false;
         profile_open(m->layers);
         // Mapping the weights for the GPU takes ~30 ms: start it now, without waiting, ahead of the first prefill.

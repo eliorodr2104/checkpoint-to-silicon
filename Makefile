@@ -69,7 +69,8 @@ build/test_tune_cache: tests/test_tune_cache.c src/lower/tune.c $(OBJECTS) $(HEA
 build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
-build/test_sme_ring: tests/test_sme_ring.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
+build/test_sme_ring build/test_adaptive_prefill: build/test_%: tests/test_%.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
 build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
@@ -78,12 +79,13 @@ build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime
 build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
-test: runtime-check build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: runtime-check build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
 	build/test_tune_cache
 	build/test_score_rows
+	build/test_adaptive_prefill
 	build/test_gate
 	build/test_dspark_block
 	python3 -I tests/test_dspark_schema.py build/test_inkling

@@ -44,7 +44,7 @@
 
 —
 
-## Experiments · Esperimenti · Experimentos (10)
+## Experiments · Esperimenti · Experimentos (11)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc) · P1 · Allocate expert widths against the worst calibration domain
@@ -54,13 +54,13 @@
 - [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline) · P2 · Make graph rewrites explicit and test their legality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 - [INK-REFIT](inkling.md#ink-refit) · P1 · Router refit experiment
+- [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-PERSISTENT-SCHED](runtime.md#run-persistent-sched) · P1 · Reduce synchronization in one measured decode region
 
-## Conditional · Condizionale · Condicional (3)
+## Conditional · Condizionale · Condicional (2)
 
 - [CTX-SPILL](models.md#ctx-spill) · P3 · Conditional KV cold tier
-- [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
 
 ## Deferred · Rinviato · Aplazado (4)

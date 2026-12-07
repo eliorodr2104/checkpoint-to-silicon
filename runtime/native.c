@@ -391,6 +391,20 @@ static struct {
     unsigned simulate_at, simulate_level;  // MODEL_PRESSURE
 } memory;
 
+#if defined(MODEL_EXPERTS) || GPU_PREFILL
+static void memory_watch_pressure(void)
+{
+    static dispatch_source_t source;
+    if (source) return;
+    source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                    DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (!source) return;
+    dispatch_source_set_event_handler(source, ^{ memory.level = (unsigned)dispatch_source_get_data(source); });
+    dispatch_activate(source);
+}
+#endif
+
 static void memory_adapt(void)
 {
     const double expert = memory.ghost_ms[0], kv = memory.ghost_ms[1];
@@ -621,11 +635,17 @@ static void kv_rewind(const struct compiled_model *model, unsigned keep)
 
 // Positions below end are about to be written: released pages among them are reused first, a group at a time so a
 // decode step rarely makes a call.
+static unsigned kv_round_end(const struct compiled_model *model, unsigned end)
+{
+    end = (end + KIVI_GROUP - 1) / KIVI_GROUP * KIVI_GROUP;
+    return end < model->context ? end : model->context;
+}
+
 static void kv_grow(const struct compiled_model *model, unsigned end)
 {
     if (end <= kv_valid) return;
     check(end <= model->context, "KV: position past the reservation");
-    end = (end + KIVI_GROUP - 1) / KIVI_GROUP * KIVI_GROUP, end = end < model->context ? end : model->context;
+    end = kv_round_end(model, end);
     memory.kv = kv_resident_bytes(model, end);
     if (memory.simulate_at && end >= memory.simulate_at) memory.level = memory.simulate_level, memory.simulate_at = 0;
     memory_adapt();
@@ -2501,12 +2521,7 @@ static void open_experts(const struct compiled_model *model)
         tier.active = slotless ? 0 : tier.count;
         check((tier.ghost = calloc(MODEL_EXPERT_ENTRIES, sizeof(*tier.ghost))) != NULL, "expert ghost allocation failed");
         // The system's memory-pressure events, on a queue of their own; expert_fit reads the level at the next batch.
-        static dispatch_source_t source;
-        source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-                                        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-        dispatch_source_set_event_handler(source, ^{ memory.level = (unsigned)dispatch_source_get_data(source); });
-        dispatch_activate(source);
+        memory_watch_pressure();
     }
     // One shared mapping of the whole file: the tail is evicted through it, the prefix stays mapped for the kernels.
     unsigned char *map = mmap(NULL, MODEL_EXPERT_FILE_BYTES, PROT_READ, MAP_SHARED, mapped, 0);
@@ -3221,6 +3236,11 @@ static unsigned lookup_draft(const unsigned *context, unsigned length, unsigned 
 // adds attention for k + 1 tokens to one read of the weights, so the costs move with the position). Every pass also shows the token after the kept drafts, so the draft after the chosen depth is
 // always observed and the depth can grow one draft at a time. The estimates live as long as the process (a serve
 // session learns across requests). tools/replay.py runs the same rule on greedy answers.
+#if defined(TUNE_VERIFY_COST) && defined(TUNE_VERIFY_LONG)
+#define HOST_TUNED_PREFILL 1  // these results are emitted only after host measurement
+#else
+#define HOST_TUNED_PREFILL 0
+#endif
 #ifndef TUNE_VERIFY_COST
 #define TUNE_VERIFY_COST 1.000, 1.104, 1.195, 1.381, 1.540, 1.802, 1.960, 2.187  // 0.5B, M4, load 8-10
 #endif
@@ -3316,6 +3336,7 @@ static void learn_depth(unsigned match, unsigned known, unsigned kept)
 #endif
 
 #if GPU_PREFILL
+#include "tech/adaptive_prefill.h"
 // MODEL_PREFILL=auto (default) | cpu | neon | gpu | split, MODEL_DECODE=cpu (default) | gpu. auto: by preference (above).
 // gpu_threshold: fewest prompt tokens for a GPU pass, 0: none. In auto without SME, 96 for one request (it pays the ~30 ms that
 // map the weights for the GPU), 48 in serve mode (a pass costs ~30 ms up to 64 tokens: ~300 dispatches, 64-token
@@ -3327,22 +3348,52 @@ static bool gpu_decode;
 static unsigned split_threshold;
 static double gpu_share = TUNE_SPLIT_SHARE;
 static bool share_fixed;
+static bool adaptive_prefill_enabled, adaptive_cpu_prefill;
+static struct adaptive_prefill adaptive_state;
 
-static bool open_gpu(const struct compiled_model *model)
+static bool gpu_bulk(unsigned count)
+{
+    return count > 1 && gpu_threshold && count >= gpu_threshold;
+}
+
+static bool adaptive_prefill_auto(const char *prefill_on, const char *decode_on, unsigned gpu, unsigned split)
+{
+    // Split would also need room for the CPU's concurrent scratch, while holding the Metal buffers.
+    return HOST_TUNED_PREFILL && !strcmp(prefill_on, "auto") && !strcmp(decode_on, "cpu") && gpu && !split
+        && !SETTING("GPU_TOKENS") && !SETTING("SPLIT_TOKENS") && !SETTING("GPU_SHARE") && !SETTING("GPU_TILE")
+        && !SETTING("GPU_GROUPS") && !SETTING("GPU_SHORT") && !SETTING("GPU_SPLIT") && !SETTING("GPU_STAGING");
+}
+
+static bool open_gpu(const struct compiled_model *model, bool bounded_setup)
 {
     static struct gpu_layer layers[MODEL_LAYERS];
     gpu_weights(layers);  // forward.h: the composition's weights as metal.m's layer table
     const struct gpu_model m = {weight_start, OPERAND_BYTES, MODEL_LAYERS, MODEL_WIDTH, MODEL_HIDDEN, MODEL_HEADS, MODEL_KV,
                                 MODEL_ROTATION_BLOCK_WIDTH, MODEL_ROTATION_BLOCK_HIDDEN, rotation_width, rotation_hidden,
                                 model->work->frequency, layers, TUNE_GPU_GROUPS, TUNE_GPU_SHORT, TUNE_GPU_SPLIT, TUNE_GPU_STAGING};
-    return gpu_open(&m, memory_charge);
+    size_t budget = SIZE_MAX;
+    if (bounded_setup && memory.bounded) {
+        const size_t room = memory_room(), first = kv_resident_bytes(model, kv_round_end(model, 1));
+        const size_t extra = first > memory.kv ? first - memory.kv : 0;
+        if (extra >= room) {
+            fputs("adaptive prefill: memory budget cannot cover Metal setup and initial KV\n", stderr);
+            return false;
+        }
+        budget = room - extra;
+    }
+    return gpu_open(&m, memory_charge, budget);
 }
 
 // Compact: the shadow of a GPU pass of T tokens from position, the earlier positions dequantized into it. Its stride
 // is rounded as KV_POSITIONS is, so its layers start on pages for the GPU's wrap; the untouched tails take no RAM.
+static size_t shadow_bytes(unsigned end)
+{
+    return (size_t)MODEL_LAYERS * 2 * page_bytes((size_t)end * MODEL_KV * sizeof(kv_t));
+}
+
 static void *shadow_open(struct compiled_model *model, unsigned position, unsigned T)
 {
-    memory_charge((size_t)MODEL_LAYERS * 2 * page_bytes((size_t)(position + T) * MODEL_KV * sizeof(kv_t)));
+    memory_charge(shadow_bytes(position + T));
     shadow_context = (position + T + 8191) / 8192 * 8192, shadow_from = position, shadow_tokens = T;
     shadow = kv_reserve(cache_bytes(shadow_context, KV_FP16));
     const unsigned closed = position / KIVI_GROUP * KIVI_GROUP;
@@ -3372,7 +3423,7 @@ static void *shadow_open(struct compiled_model *model, unsigned position, unsign
 static void shadow_close(void)
 {
     check(!munmap(shadow, cache_bytes(shadow_context, KV_FP16)), "KV: could not release the GPU shadow");
-    memory_uncharge((size_t)MODEL_LAYERS * 2 * page_bytes((size_t)(shadow_from + shadow_tokens) * MODEL_KV * sizeof(kv_t)));
+    memory_uncharge(shadow_bytes(shadow_from + shadow_tokens));
     shadow = NULL;
 }
 
@@ -3415,6 +3466,40 @@ static unsigned split_count(unsigned count)
     if (!split_threshold || count < split_threshold || count > SPLIT_MOST) return 0;
     const unsigned g = (unsigned)(gpu_share * count + 0.5);
     return g < count ? g : 0;
+}
+
+static size_t adaptive_gpu_scratch(const struct compiled_model *model, unsigned position, unsigned end)
+{
+    size_t peak = 0;
+    while (position < end) {
+        unsigned count = end - position;
+        if (yarn_on && position < YARN_FROM && end > YARN_FROM) count = YARN_FROM - position;
+        if (gpu_bulk(count)) {
+            const size_t hidden = page_bytes((size_t)count * MODEL_WIDTH * sizeof(float));
+            const size_t scratch = hidden + (model->format == KV_COMPACT ? shadow_bytes(position + count) : 0);
+            if (scratch > peak) peak = scratch;
+        }
+        position += count;
+    }
+    return peak;
+}
+
+static struct adaptive_prefill_choice adaptive_request(const struct compiled_model *model, unsigned prompt, unsigned reused)
+{
+    size_t scratch = adaptive_gpu_scratch(model, reused, prompt);
+    if (!scratch) return adaptive_choose(&adaptive_state, 0, 0, false, reused);
+    if (reused && adaptive_state.cached_cpu) {
+        // A return to the tuned route will discard this prefix. Reserve enough to prefill the whole prompt.
+        const size_t cold = adaptive_gpu_scratch(model, 0, prompt);
+        if (cold > scratch) scratch = cold;
+    }
+    const unsigned end = kv_round_end(model, prompt);
+    const unsigned pressure = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    const bool constrained = (pressure & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))
+                             || (memory.simulate_at && end >= memory.simulate_at);
+    const size_t room = memory.bounded ? memory_room() + memory.kv : SIZE_MAX;
+    const size_t kv = memory.bounded ? kv_resident_bytes(model, end) : 0;
+    return adaptive_choose(&adaptive_state, scratch + kv, room, constrained, reused);
 }
 
 // One split pass: the GPU runs ids[0..g) through all layers while the CPU runs ids[g..count) in blocks, each CPU layer
@@ -3467,7 +3552,7 @@ static void prefill(struct compiled_model *model, const unsigned *ids, unsigned 
         split_layers(model, ids, count, split, position);
         return;
     }
-    if (count == 1 ? gpu_decode : gpu_threshold && count >= gpu_threshold) {
+    if (count == 1 ? gpu_decode : !adaptive_cpu_prefill && gpu_bulk(count)) {
         float (*x)[MODEL_WIDTH] = gpu_layers(model, ids, count, position);
         readout_rows(x + count - 1, 1, model->work->logits);
         temporary_workspace_free(x, (size_t)count * sizeof(*x));
@@ -4049,6 +4134,13 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     }
     if (verify_step && verify_prefix.prompt == prompt && verify_prefix.count == count
         && !memcmp(history, ids, (size_t)prompt * sizeof(*ids)) && verify_prefix_safe(model, prompt, count)) reused = prompt;
+#if GPU_PREFILL
+    struct adaptive_prefill_choice choice = {ADAPTIVE_SHAPE, false, reused};
+    if (adaptive_prefill_enabled) {
+        choice = adaptive_request(model, prompt, reused);
+        reused = choice.reused;
+    }
+#endif
     verify_prefix.prompt = 0;
     const bool replay = reused == prompt;
     kv_rewind(model, reused);
@@ -4071,7 +4163,13 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     hybrid_expert_batches = hybrid_attention_full_batches = hybrid_attention_ring_batches = hybrid_attention_fallbacks = 0;
     hybrid_prefill = hybrid_available;
 #endif
+#if GPU_PREFILL
+    adaptive_cpu_prefill = choice.cpu;
+#endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
+#if GPU_PREFILL
+    adaptive_cpu_prefill = false;
+#endif
 #if MODEL_GPU_HYBRID
     hybrid_prefill = false;
 #endif
@@ -4218,6 +4316,13 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
            kv_grown_bytes(model), (size_t)OPERAND_BYTES);
     if (verify_step) printf(",\"verify_reusable\":%s", verify_prefix.prompt ? "true" : "false");
     if (check_bench) printf(",\"bench_checksum\":\"%016llx\"", (unsigned long long)bench_checksum);
+#if GPU_PREFILL
+    if (adaptive_prefill_enabled) {
+        static const char *const reasons[] = {"tuned-shape", "tuned-backend", "memory-pressure", "memory-budget", "recovery"};
+        printf(",\"adaptive_prefill\":\"%s\",\"adaptive_prefill_reason\":\"%s\"", choice.cpu ? "cpu" : "tuned",
+               reasons[choice.reason]);
+    }
+#endif
 #if MODEL_DSPARK
     if (using_mtp) printf(",\"mtp_proposed\":%u,\"mtp_proposal_ms\":%.6f,\"mtp_weight_bytes\":%zu",
                           mtp_proposed, mtp_proposal_ms, mtp_weight_bytes);
@@ -4298,6 +4403,7 @@ int main(int argc, char **argv)
              "Entire message gates (64) and FP16 attention (128) use experimental Metal nonlinear arithmetic.\n"
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
+             "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
@@ -4484,7 +4590,10 @@ int main(int argc, char **argv)
 #if GPU_PREFILL
     const char *decode_on = SETTING("DECODE") ? SETTING("DECODE") : "cpu";
     check(!strcmp(decode_on, "cpu") || !strcmp(decode_on, "gpu"), "MODEL_DECODE: cpu or gpu");
-    if ((model.format == KV_FP16 || model.format >= KV_KIVI) && (!on_cpu || !strcmp(decode_on, "gpu")) && open_gpu(&model)) {
+    const bool adaptive = setting("ADAPTIVE_PLAN", 0, 1) != 0;
+    const bool adaptive_auto = adaptive && !score && !logits && adaptive_prefill_auto(prefill_on, decode_on, gpu_auto, split_auto);
+    if ((model.format == KV_FP16 || model.format >= KV_KIVI) && (!on_cpu || !strcmp(decode_on, "gpu"))
+        && open_gpu(&model, adaptive_auto)) {
         gpu_opened = true;
         if (!strcmp(prefill_on, "gpu")) gpu_threshold = 2;
         else if (!strcmp(prefill_on, "auto"))
@@ -4498,12 +4607,19 @@ int main(int argc, char **argv)
         check(gpu_share > 0 && gpu_share < 1, "MODEL_GPU_SHARE: between 0 and 1");
         gpu_decode = !strcmp(decode_on, "gpu") && model.format != KV_COMPACT;
         if (!strcmp(decode_on, "gpu") && !gpu_decode) fputs("metal: MODEL_KV=5 decodes on the CPU\n", stderr);
+        adaptive_prefill_enabled = adaptive_auto;
+        if (adaptive_prefill_enabled) memory_watch_pressure();
     } else if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
         fputs("metal: no GPU path for this model; it runs on the CPU\n", stderr);
+    if (adaptive && !adaptive_prefill_enabled)
+        fputs(adaptive_auto ? "adaptive prefill: Metal initialization unavailable; using CPU\n"
+                           : "adaptive prefill: requires measured auto Metal prefill without split or Metal overrides\n", stderr);
 #else
     const char *decode_on = SETTING("DECODE") ? SETTING("DECODE") : "cpu";
     if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
         fprintf(stderr, "metal: no GPU path for this model (%s); it runs on the CPU\n", MODEL_GPU_LACKS);
+    if (setting("ADAPTIVE_PLAN", 0, 1))
+        fputs("adaptive prefill: this binary has no full Metal prefill path\n", stderr);
 #endif
 #if MODEL_RESTART_MARGIN == UINT_MAX
     if (score && SETTING("SCORE_VARIANTS")) score_variants(&model, ids, SETTING("SCORE_VARIANTS"));

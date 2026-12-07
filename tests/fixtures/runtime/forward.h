@@ -5,3 +5,11 @@ static void block_step(struct compiled_model *model, const unsigned *ids, unsign
     (void)model, (void)ids, (void)T, (void)position, (void)logits, (void)all;
     abort();
 }
+
+#if GPU_PREFILL
+static void gpu_weights(struct gpu_layer *layers)
+{
+    (void)layers;
+    abort();
+}
+#endif

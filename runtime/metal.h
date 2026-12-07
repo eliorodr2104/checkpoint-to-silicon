@@ -21,8 +21,8 @@ struct gpu_model {
     unsigned staging;       // matmul staging: 0 64-column steps, 1 32-column steps in 8x8 blocks, 2 the same double-buffered  // longest pass whose token tile (16, 32, 64) is chosen by padding; longer ones take 64
 };
 
-// Loads the embedded metallib and charges new buffers through reserve; false if no GPU path.
-bool gpu_open(const struct gpu_model *model, void (*reserve)(size_t));
+// Loads the embedded metallib and charges new buffers through reserve. A finite budget is checked before charging.
+bool gpu_open(const struct gpu_model *model, void (*reserve)(size_t), size_t budget);
 // The rotary frequencies and their cos/sin gain from the next pass on (dynamic YaRN, native.c's rope_rotate).
 void gpu_rope(const float *frequency, float gain);
 // x: T rows of `width` floats, the embeddings in, the last hidden states (before the output norm) out.
