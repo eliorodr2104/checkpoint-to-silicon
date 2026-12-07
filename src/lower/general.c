@@ -1,0 +1,626 @@
+// General driver lowering: compositions with block attention
+// residuals or a loop. Read from the composition only, never a model_type. The payload holds every binding the ops
+// read: the quantized matrices of the matrix list (pack_matrix layout, in list order of the layer), the product matrices
+// that are not in it as the checkpoint stores them (STORE_BF16: sinks, relative bias, dynamic convolutions, routers,
+// message gates), every other tensor widened to F32 (STORE_F32: norms, queries, scales, convolution weights); experts
+// go to the expert file (write_experts). schedule.h gets the dimensions, the state classes' sizes, per block kind a
+// struct of its ops' rows and a table of one row per application, the prefetch plan; forward.h the op constants, one
+// function per block kind (the ops as calls, buffers by the composition's ids), the run list and block_step.
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../common/util.h"
+#include "../frontend/dspark.h"
+#include "../quant/quant.h"
+#include "lower.h"
+
+enum { CONV_RESTART = 17, LEGACY_CONV_RING = 16 };  // keep a prompt boundary through a 16-step decode
+enum { RING_MARGIN = 32 };  // runtime/tech/attention.c: a window ring's rows past the window
+
+struct placed { const struct binding *binding; size_t offset; unsigned bits; };
+static struct placed *place;
+static size_t places;
+
+static const struct placed *placed_of(const struct binding *b)
+{
+    for (size_t i = 0; b && b->tensor && i < places; ++i)
+        if (place[i].binding == b) return place + i;
+    return NULL;
+}
+
+static size_t offset_of(const struct binding *b)
+{
+    const struct placed *p = placed_of(b);
+    return p ? p->offset : SIZE_MAX;
+}
+
+// The slots read as matrix products outside the matrix list: stored as the checkpoint has them, BF16.
+static bool product_slot(enum slot s)
+{
+    return s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
+           || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN;
+}
+
+static float element(const struct tensor *t, uint64_t i)
+{
+    if (t->dtype == DTYPE_F32) {
+        float f;
+        memcpy(&f, t->data + 4 * i, 4);
+        return f;
+    }
+    uint16_t h;
+    memcpy(&h, t->data + 2 * i, 2);
+    if (t->dtype == DTYPE_F16) {
+        _Float16 x;
+        memcpy(&x, &h, 2);
+        return (float)x;
+    }
+    check(t->dtype == DTYPE_BF16, "lower: %s: a vector of type %s", t->name, dtype_name(t->dtype));
+    const uint32_t bits = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// One binding into the payload, once.
+static void put(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct binding *b,
+                enum slot slot, int layer, const struct readout_order *words)
+{
+    if (!b || !b->tensor || placed_of(b) || slot == SLOT_EXPERT_GATE || slot == SLOT_EXPERT_UP || slot == SLOT_EXPERT_DOWN
+        || slot == SLOT_EXPERT_GATE_UP)
+        return;
+    struct placed x = {b, 0, 0};
+    if (slot == SLOT_UNEMBED_WEIGHT && c->tied) {
+        const struct placed *embed = placed_of(op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT));
+        check(embed && embed->bits, "lower: missing tied embedding");
+        x.offset = embed->offset, x.bits = embed->bits;
+    }
+    for (size_t i = 0; !x.bits && i < c->matrix_count; ++i)
+        if (c->matrices[i].binding == b || (!i && c->tied && slot == SLOT_EMBED_WEIGHT)) {
+            x.offset = i ? append(p, q->packed[i], q->packed_bytes[i]) + pack_prefix(q->bits[i]) : append_readout(p, q, words);
+            x.bits = q->bits[i];
+            quantized_release(q, i);
+            break;
+        }
+    if (!x.bits) {
+        const struct tensor *t = b->tensor;
+        check(b->stride <= 1 && b->source == SRC_PLAIN && (b->row0 == 0 || !product_slot(slot)),
+              "lower: %s: rows of a tensor outside the matrix list", t->name);
+        if (product_slot(slot)) {
+            check(t->dtype == DTYPE_BF16, "lower: %s: a product matrix stored as %s, not BF16", t->name, dtype_name(t->dtype));
+            const float *router = slot == SLOT_ROUTER && q->routers && layer >= 0 ? q->routers[layer] : NULL;
+            if (router) {
+                const size_t count = (size_t)q->values.model->experts * c->width;
+                check(t->rank == 2 && t->shape[0] == q->values.model->experts && t->shape[1] == c->width
+                          && t->bytes == count * sizeof(uint16_t), "lower: %s: invalid refit router shape", t->name);
+                uint16_t *stored = checked_malloc(t->bytes);
+                for (size_t i = 0; i < count; ++i) stored[i] = bfloat16_bits(router[i]);
+                x.offset = append(p, stored, t->bytes);
+                free(stored);
+            } else x.offset = append(p, t->data, t->bytes);
+        } else {
+            // A row of a model-level tensor (a loop layer's row, row0 > 0): that row; else the whole tensor (row 0 first).
+            const uint64_t row = t->rank > 1 ? tensor_elements(t) / t->shape[0] : 1;
+            const uint64_t n = b->row0 ? row : tensor_elements(t), first = (uint64_t)b->row0 * row;
+            float *v = checked_malloc(n * sizeof(float));
+            for (uint64_t i = 0; i < n; ++i) v[i] = element(t, first + i);
+            x.offset = append(p, v, n * sizeof(float));
+            free(v);
+        }
+    }
+    place = realloc(place, (places + 1) * sizeof(*place));
+    check(place != NULL, "out of memory");
+    place[places++] = x;
+}
+
+static void put_op(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct op *o, int layer,
+                   const struct readout_order *words)
+{
+    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) put(p, q, c, op_binding(c, o, layer, s), s, layer, words);
+}
+
+static const struct binding *bound(const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const struct binding *b = op_binding(c, o, layer, s);
+    return b && b->tensor ? b : NULL;
+}
+
+static void weight_of(FILE *f, const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const struct placed *x = placed_of(bound(c, o, layer, s));
+    fprintf(f, "{%zu, %u}", x ? x->offset : 0, x ? x->bits : 0);
+}
+
+static void vector_of(FILE *f, const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const size_t at = offset_of(bound(c, o, layer, s));
+    at == SIZE_MAX ? fputs("SIZE_MAX", f) : fprintf(f, "%zu", at);
+}
+
+// Plan entries an op adds: attention q (+ gate), k/v, o; moe one of unknown matrices.
+static unsigned plan_entries(const struct op *o) { return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_MOE; }
+
+static bool has_state(const struct op *o) { return o->tech == TECH_ATTENTION; }
+
+static bool message_triplet(const struct block *block, unsigned first)
+{
+    if (block->count - first < 3) return false;
+    const struct op *ops = block->ops + first;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (ops[i].tech != TECH_MESSAGE || ops[i].p.message.rank != ops[0].p.message.rank
+            || ops[i].p.message.eps != ops[0].p.message.eps)
+            return false;
+        for (unsigned j = 0; j < i; ++j)
+            if (ops[i].out[0] == ops[j].out[0] || ops[i].in[0] == ops[j].out[0] || ops[i].out[0] == ops[j].in[0])
+                return false;
+    }
+    return true;
+}
+
+// Conv ring channels an op keeps per application: an attention's k and v (narrow), a conv's channels.
+static unsigned ring_channels(const struct op *o)
+{
+    if (o->tech == TECH_ATTENTION) return o->p.attention.taps ? 2 * o->p.attention.kv_heads * o->p.attention.head_dim : 0;
+    return o->tech == TECH_CONV ? o->p.conv.channels : 0;
+}
+
+static void check_general(const struct composition *c)
+{
+    check(c->prologue_count >= 1 && c->prologue[0].tech == TECH_EMBED && (c->prologue_count == 1 || c->prologue[1].tech == TECH_NORM),
+          "lower: the general driver takes an embedding and an optional norm before the first layer");
+    const unsigned e = c->epilogue_count;
+    check(e >= 2 && c->epilogue[e - 1].tech == TECH_UNEMBED && c->epilogue[e - 2].tech == TECH_NORM
+              && (e == 2 || (e == 3 && c->epilogue[0].tech == TECH_READ)),
+          "lower: the general driver takes an optional read, a norm and the readout after the last layer");
+    unsigned window = 0;
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        unsigned attentions = 0;
+        for (unsigned i = 0; i < c->blocks[b].count; ++i) {
+            const struct op *o = c->blocks[b].ops + i;
+            check(o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_MESSAGE || o->tech == TECH_ATTENTION
+                      || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE,
+                  "lower: technology %s (op %s) is not in the general driver yet", tech_name(o->tech), o->label);
+            check(o->tech != TECH_CONV || o->p.conv.channels == c->width, "lower: conv %s: not over the width", o->label);
+            check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
+                  "block attention residuals");
+            if (o->tech != TECH_ATTENTION) continue;
+            const struct attention_p *a = &o->p.attention;
+            ++attentions;
+            check(a->rope == ROPE_NONE, "lower: attention %s: RoPE is in the dense driver only yet", o->label);
+            check(!a->window || !window || a->window == window, "lower: attention windows of two sizes");
+            if (a->window) window = a->window;
+        }
+        check(attentions <= 1, "lower: block %s: more than one attention (one state per application)", c->blocks[b].name);
+    }
+}
+
+// put()'s sizes without writing: what a binding outside the matrix list and the experts adds to the payload, once.
+static double fixed_op(const struct composition *c, const struct op *o, int layer, const struct binding ***seen, size_t *count)
+{
+    double bytes = 0;
+    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
+        const struct binding *b = op_binding(c, o, layer, s);
+        if (!b || !b->tensor || s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN || s == SLOT_EXPERT_GATE_UP
+            || (c->tied && s == SLOT_EMBED_WEIGHT))
+            continue;
+        bool known = false;
+        for (size_t i = 0; i < *count && !known; ++i) known = (*seen)[i] == b;
+        for (size_t i = 0; i < c->matrix_count && !known; ++i) known = c->matrices[i].binding == b;
+        if (known) continue;
+        *seen = realloc(*seen, (*count + 1) * sizeof(**seen));
+        check(*seen != NULL, "out of memory");
+        (*seen)[(*count)++] = b;
+        const struct tensor *t = b->tensor;
+        const uint64_t row = t->rank > 1 ? tensor_elements(t) / t->shape[0] : 1;
+        bytes += 3 + (product_slot(s) ? (double)t->bytes : 4.0 * (b->row0 ? row : tensor_elements(t)));
+    }
+    return bytes;
+}
+
+double general_fixed_bytes(const struct model *m)
+{
+    const struct composition *c = m->composition;
+    const struct binding **seen = NULL;
+    size_t count = 0;
+    double bytes = 0;
+    for (unsigned i = 0; i < c->prologue_count; ++i) bytes += fixed_op(c, c->prologue + i, -1, &seen, &count);
+    for (unsigned i = 0; i < c->epilogue_count; ++i) bytes += fixed_op(c, c->epilogue + i, -1, &seen, &count);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        for (unsigned i = 0; i < k->count; ++i) bytes += fixed_op(c, k->ops + i, (int)c->run[a].layer, &seen, &count);
+    }
+    free(seen);
+    return bytes;
+}
+
+static void emit_dspark(FILE *out, const struct model *m)
+{
+    struct dspark_checkpoint d;
+    if (!dspark_config_open(&d, m->directory)) return;
+    const struct composition *c = m->composition;
+    const struct binding *head = bound(c, c->epilogue + c->epilogue_count - 1, -1, SLOT_UNEMBED_WEIGHT);
+    if (head && head->tensor->dtype == DTYPE_BF16 && d.width == c->width && d.vocab == c->readout && d.padded_vocab == m->vocab
+        && d.visit[d.taps - 1] == c->run_count && d.cap == c->logit_cap) {
+        const char *name = head->tensor->name;
+        check(strlen(name) == strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"),
+              "lower: invalid DSpark readout binding name");
+        fprintf(out, "#define MODEL_DSPARK 1\n#define MODEL_DSPARK_HEAD \"%s\"\n#define MODEL_DSPARK_TAPS %u\n"
+                     "#define MODEL_DSPARK_PADDED %u\n#define MODEL_DSPARK_CAP %.9ef\n"
+                     "#define MODEL_DSPARK_CONTEXT %u\n#define MODEL_DSPARK_BLOCK %u\n"
+                     "static const unsigned model_dspark_visits[MODEL_DSPARK_TAPS] = {",
+                name, d.taps, d.padded_vocab, d.cap, d.context, d.block);
+        for (unsigned tap = 0; tap < d.taps; ++tap) fprintf(out, "%s%u", tap ? ", " : "", d.visit[tap]);
+        fputs("};\n", out);
+    }
+    dspark_checkpoint_close(&d);
+}
+
+size_t lower_general(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
+                     const struct readout_order *words)
+{
+    const struct model *m = q->values.model;
+    const struct composition *c = m->composition;
+    check_general(c);
+    check(m->stop_count, "lower: no end-of-sequence token in the model's configuration");
+    // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
+    unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
+    for (unsigned b = 0; b < c->block_count; ++b)
+        for (unsigned i = 0; i < c->blocks[b].count; ++i) {
+            const struct op *o = c->blocks[b].ops + i;
+            if (o->tech == TECH_CONV) taps = o->p.conv.taps > taps ? o->p.conv.taps : taps;
+            if (o->tech == TECH_MOE) hidden = (o->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+            if (o->tech == TECH_MESSAGE) rank = o->p.message.rank;
+            if (o->tech != TECH_ATTENTION) continue;
+            const struct attention_p *a = &o->p.attention;
+            check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
+            heads = a->heads, head = a->head_dim, window = a->window ? a->window : window;
+            kv_heads = a->kv_heads > kv_heads ? a->kv_heads : kv_heads;
+            relative = a->heads * a->d_rel > relative ? a->heads * a->d_rel : relative;
+            dynamic = a->kv_heads * a->taps > dynamic ? a->kv_heads * a->taps : dynamic;
+            taps = a->taps > taps ? a->taps : taps;
+        }
+    check(heads && hidden, "lower: the general driver needs an attention and a MoE op (dense FFN layers: not yet)");
+    check(head % 64 == 0 || (head < 64 && head % 16 == 0), "lower: a head of %u dimensions (64k, or 16, 32, 48)", head);
+    check(rank % 8 == 0, "lower: message gate rank %u (a multiple of 8)", rank);
+    for (unsigned b = 0; b < c->block_count; ++b)
+        for (unsigned i = 0; i < c->blocks[b].count; ++i)
+            if (c->blocks[b].ops[i].tech == TECH_ATTENTION)
+                check(kv_heads % c->blocks[b].ops[i].p.attention.kv_heads == 0 && heads % kv_heads == 0, "lower: KV heads that do not divide");
+
+    // The payload: model-level bindings, then each stored layer's (every block it runs in).
+    struct payload p = {fopen(weights_path, "wb"), 0};
+    check(p.file, "lower: cannot write %s", weights_path);
+    places = 0, place = NULL;
+    for (unsigned i = 0; i < c->prologue_count; ++i) put_op(&p, q, c, c->prologue + i, -1, words);
+    for (unsigned i = 0; i < c->epilogue_count; ++i) put_op(&p, q, c, c->epilogue + i, -1, words);
+    for (unsigned l = 0; l < c->layers; ++l) {
+        for (unsigned a = 0; a < c->run_count; ++a) {
+            if (c->run[a].layer != l) continue;
+            const struct block *k = c->blocks + c->run[a].block;
+            for (unsigned i = 0; i < k->count; ++i) put_op(&p, q, c, k->ops + i, (int)l, words);
+        }
+        model_drop_pages(m);
+    }
+    check(fclose(p.file) == 0, "lower: cannot write %s", weights_path);
+
+    // State classes per application: its attention's positional or ring state, its convolution rings.
+    unsigned positional = 0, rings = 0, *state = checked_malloc(c->run_count * sizeof(unsigned));
+    size_t conv = 0, *conv_at = checked_malloc(c->run_count * sizeof(size_t));
+    unsigned plan = 1, *plan_at = checked_malloc(c->run_count * sizeof(unsigned));
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        state[a] = 0, conv_at[a] = conv, plan_at[a] = plan - 1;
+        for (unsigned i = 0; i < k->count; ++i) {
+            const struct op *o = k->ops + i;
+            if (has_state(o)) state[a] = o->p.attention.window ? rings++ : positional++;
+            conv += ring_channels(o), plan += plan_entries(o);
+        }
+    }
+    const unsigned slots = window ? (window + RING_MARGIN + 15) / 16 * 16 : 0;
+    const unsigned conv_slots = taps ? (taps - 1 + CONV_RESTART + 15) / 16 * 16 : LEGACY_CONV_RING;
+    unsigned margin = slots ? slots - window : UINT_MAX, prefix_margin = margin;
+    if (taps) {
+        const unsigned prior = taps - 1;
+        const unsigned legacy = prior < LEGACY_CONV_RING ? LEGACY_CONV_RING - prior : 0;
+        if (conv_slots - prior < margin) margin = conv_slots - prior;
+        if (legacy < prefix_margin) prefix_margin = legacy;
+    }
+
+    FILE *out = fopen(schedule_path, "w");
+    check(out, "lower: cannot write %s", schedule_path);
+    const unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
+    const struct op *final_norm = c->epilogue + c->epilogue_count - 2;
+    fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
+                 "#define MODEL_HEAD_WIDTH %u\n#define MODEL_Q %u\n#define MODEL_KV %u\n#define MODEL_LAYERS %u\n"
+                 "#define MODEL_VOCAB %u\n#define MODEL_CONTEXT %u\n#define MODEL_NORM_EPS %.9ef\n#define MODEL_ATTENTION_SCALE %.9ef\n"
+                 "#define OPERAND_BYTES %zu\n",
+            c->width, hidden, heads, kv_heads, head, heads * head, kv_heads * head, c->layers, c->readout, context,
+            final_norm->p.norm.eps, 1 / sqrt((double)head), p.position);
+    fprintf(out, "#define MODEL_KV_LAYERS %u\n#define MODEL_RING_STATES %u\n#define MODEL_RING_SLOTS %u\n"
+                 "#define MODEL_CONV_RING_SLOTS %u\n#define MODEL_CONV_FLOATS %zu\n"
+                 "#define MODEL_RELATIVE_MAX %u\n#define MODEL_DYNAMIC_MAX %u\n",
+            positional ? positional : 1, rings, slots, conv_slots, conv * conv_slots + 1, relative, dynamic);
+    emit_dspark(out, m);
+    if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
+    if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
+    signs(out, "WIDTH", "width", c->width);
+    signs(out, "HIDDEN", "hidden", hidden);
+    if (heads * head != c->width && heads * head != hidden) signs(out, "Q", "q", heads * head);
+    fputs("static const float model_frequency[MODEL_HEAD_WIDTH / 2] = {0};\nstatic const unsigned model_stop_ids[] = {", out);
+    for (unsigned i = 0; i < m->stop_count; ++i) fprintf(out, "%s%u", i ? ", " : "", m->stop_ids[i]);
+    fputs("};\n", out);
+    emit_readout(out, words, c->tied);
+    const struct placed *head_at = placed_of(op_binding(c, c->epilogue + c->epilogue_count - 1, -1, SLOT_UNEMBED_WEIGHT));
+    const struct placed *embed_at = placed_of(op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT));
+    check(head_at && head_at->bits && embed_at && embed_at->bits, "lower: the head and the embedding are quantized matrices");
+    fprintf(out, "static const struct weight embedding = {%zu, %u}, head = {%zu, %u};\nstatic const size_t output_norm = SIZE_MAX;\n",
+            embed_at->offset, embed_at->bits, head_at->offset, head_at->bits);
+
+    // Per block kind its struct (field o<i>_<label> per op that reads weights) and one row per application.
+    char name[96], field[96];
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        const struct block *k = c->blocks + b;
+        unsigned rows = 0;
+        for (unsigned a = 0; a < c->run_count; ++a) rows += c->run[a].block == b;
+        if (!rows) continue;
+        c_name(name, sizeof(name), k->name, NULL);
+        fprintf(out, "struct block_%s {", name);
+        for (unsigned i = 0; i < k->count; ++i) {
+            const struct op *o = k->ops + i;
+            snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
+            if (o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_CONV) fprintf(out, " size_t %s;", field);
+            else if (o->tech == TECH_ATTENTION) fprintf(out, " struct attention_w %s;", field);
+            else if (o->tech == TECH_MESSAGE) fprintf(out, " struct message_w %s;", field);
+            else if (o->tech == TECH_MOE) fprintf(out, " struct moe_w %s;", field);
+        }
+        fprintf(out, " };\nstatic const struct block_%s blocks_%s[%u] = {\n", name, name, rows);
+        for (unsigned a = 0; a < c->run_count; ++a) {
+            if (c->run[a].block != b) continue;
+            const int l = c->run[a].layer;
+            fputs("    {", out);
+            const char *comma = "";
+            for (unsigned i = 0; i < k->count; ++i) {
+                const struct op *o = k->ops + i;
+                if (o->tech == TECH_WRITE) continue;
+                fputs(comma, out), comma = ", ";
+                switch (o->tech) {
+                case TECH_READ: vector_of(out, c, o, l, SLOT_READ_QUERIES); break;
+                case TECH_NORM: vector_of(out, c, o, l, SLOT_NORM_WEIGHT); break;
+                case TECH_CONV: vector_of(out, c, o, l, SLOT_CONV_WEIGHT); break;
+                case TECH_MESSAGE: {
+                    static const enum slot s[] = {SLOT_MESSAGE_DOWN, SLOT_MESSAGE_FORGET, SLOT_MESSAGE_GAIN, SLOT_MESSAGE_QUERY};
+                    for (int j = 0; j < 4; ++j) fputs(j ? ", " : "{", out), vector_of(out, c, o, l, s[j]);
+                    fputs("}", out);
+                    break;
+                }
+                case TECH_MOE:
+                    fputs("{", out), vector_of(out, c, o, l, SLOT_ROUTER), fputs(", ", out), vector_of(out, c, o, l, SLOT_ROUTER_BIAS);
+                    fputs("}", out);
+                    break;
+                case TECH_ATTENTION: {
+                    static const enum slot w[] = {SLOT_Q, SLOT_K, SLOT_V, SLOT_O};
+                    static const enum slot v[] = {SLOT_SINK, SLOT_RELATIVE, SLOT_Q_SCALE, SLOT_RELATIVE_SCALE, SLOT_RELATIVE_PROJ,
+                                                  SLOT_K_CONV, SLOT_V_CONV, SLOT_K_DYNAMIC, SLOT_V_DYNAMIC};
+                    check(!bound(c, o, l, SLOT_Q_BIAS) && !bound(c, o, l, SLOT_K_BIAS) && !bound(c, o, l, SLOT_V_BIAS)
+                              && !bound(c, o, l, SLOT_Q_NORM) && !bound(c, o, l, SLOT_K_NORM) && !bound(c, o, l, SLOT_O_BIAS),
+                          "lower: attention %s: biases or q/k norms are in the dense driver only yet", o->label);
+                    fputs("{", out);
+                    for (int j = 0; j < 4; ++j) fputs(j ? ", " : "", out), weight_of(out, c, o, l, w[j]);
+                    fputs(", SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, ", out);
+                    weight_of(out, c, o, l, SLOT_GATE);
+                    for (int j = 0; j < 9; ++j) fputs(", ", out), vector_of(out, c, o, l, v[j]);
+                    fputs("}", out);
+                    break;
+                }
+                default: break;
+                }
+            }
+            fputs("},\n", out);
+        }
+        fputs("};\n", out);
+    }
+    // The prefetch plan: per application its ops' matrix phases, then the readout.
+    fprintf(out, "#define MODEL_PLAN %u\nstatic const struct ahead model_plan[MODEL_PLAN] = {\n", plan);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        const int l = c->run[a].layer;
+        for (unsigned i = 0; i < k->count; ++i) {
+            const struct op *o = k->ops + i;
+            if (o->tech == TECH_MOE) fputs("    {0},\n", out);
+            if (o->tech != TECH_ATTENTION) continue;
+            const unsigned Q = heads * head, C = o->p.attention.kv_heads * head, gate = bound(c, o, l, SLOT_GATE) != NULL;
+            fprintf(out, "    {%u, {%u, %u}, %u, {", 1 + gate, Q, gate ? Q : 0, c->width);
+            weight_of(out, c, o, l, SLOT_Q);
+            if (gate) fputs(", ", out), weight_of(out, c, o, l, SLOT_GATE);
+            fprintf(out, "}, false},\n    {2, {%u, %u}, %u, {", C, C, c->width);
+            weight_of(out, c, o, l, SLOT_K), fputs(", ", out), weight_of(out, c, o, l, SLOT_V);
+            fprintf(out, "}, false},\n    {1, {%u}, %u, {", c->width, Q);
+            weight_of(out, c, o, l, SLOT_O);
+            fputs("}, false},\n", out);
+        }
+    }
+    fprintf(out, "    {1, {%u}, %u, {{%zu, %u}}, false},\n};\n", words->padded, c->width, head_at->offset, head_at->bits);
+    emit_gpu_rule(out, c, q->bits, q->count);
+    char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
+    strcat(strcpy(experts_path, weights_path), ".experts");
+    write_experts(q, out, experts_path);
+    free(experts_path);
+    check(fclose(out) == 0, "lower: cannot write %s", schedule_path);
+
+    // forward.h: op constants, block functions, the run list, block_step.
+    char *forward = path_sibling(schedule_path, "forward.h");
+    FILE *f = fopen(forward, "w");
+    check(f, "lower: cannot write %s", forward);
+    fputs("// forward.h, written by modelc lower from the model's composition (src/lower/general.c): the general driver. Op\n"
+          "// constants, one function per block kind (its ops as calls into runtime/tech, buffers by the composition's ids),\n"
+          "// the run list (block, table row, stored layer, loop control, state, convolution rings, plan entry, next MoE\n"
+          "// application) and block_step; no arithmetic.\n", f);
+    for (unsigned b = 0; b < c->block_count; ++b)
+        for (unsigned i = 0; i < c->blocks[b].count; ++i) {
+            const struct op *o = c->blocks[b].ops + i;
+            snprintf(field, sizeof(field), "%s_o%u", c->blocks[b].name, i), c_name(name, sizeof(name), field, NULL);
+            int l = -1;  // a layer the block runs (for which optional bindings it has)
+            for (unsigned a = 0; a < c->run_count && l < 0; ++a)
+                if (c->run[a].block == b) l = c->run[a].layer;
+            if (o->tech == TECH_ATTENTION) {
+                const struct attention_p *a = &o->p.attention;
+                fprintf(f, "static const struct attention_c %s = {%u, %u, %u, %u, %u, %u, %u, %.9ef, %.9ef, %.9ef, %.9ef, %.9ef, %s, %s, %s, %s};\n",
+                        name, a->heads, a->kv_heads, a->head_dim, a->window, a->d_rel, a->extent, a->taps, a->qk_clip,
+                        a->relative_clip, a->log_floor, a->log_alpha, a->eps, a->value_norm ? "true" : "false",
+                        bound(c, o, l, SLOT_GATE) ? "true" : "false", bound(c, o, l, SLOT_SINK) ? "true" : "false",
+                        bound(c, o, l, SLOT_K_DYNAMIC) ? "true" : "false");
+            } else if (o->tech == TECH_MOE) {
+                const struct binding *router = bound(c, o, l, SLOT_ROUTER);
+                emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits);
+                fprintf(f, "_Static_assert(%u <= MODEL_EXPERTS_PER_TOKEN, \"%s: the routes' bound\");\n", o->p.moe.top_k, name);
+            }
+        }
+    fputs("struct run_entry { unsigned block, row, layer, control, state, plan; size_t conv; const struct moe_w *next; unsigned next_layer; };\n"
+          "static float conv_state[MODEL_CONV_FLOATS], moe_hidden[BLOCK][MODEL_HIDDEN], moe_up[BLOCK][MODEL_HIDDEN];\n", f);
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        const struct block *k = c->blocks + b;
+        c_name(name, sizeof(name), k->name, NULL);
+        fprintf(f, "\nstatic void block_%s(struct carry *s, const struct run_entry *r, struct compiled_model *model, unsigned T,\n"
+                   "                     unsigned position)\n{\n    const struct block_%s *w = blocks_%s + r->row;\n"
+                   "    row_t *b[%d] = {s->h};\n    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n",
+                name, name, name, BUFFERS);
+        unsigned plan_in = 0;
+        size_t ring = 0;
+        for (unsigned i = 0; i < k->count; ++i) {
+            const struct op *o = k->ops + i;
+            snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
+            char constant[96];
+            snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);
+            for (int j = 0; j < 3 && o->tech != TECH_WRITE; ++j)
+                if (o->out[j] && (j == 0 || o->tech == TECH_READ) && !(o->tech == TECH_CONV && o->in[0] == o->out[0])) fprintf(f, "    if (!b[%u]) b[%u] = take();\n", o->out[j], o->out[j]);
+            switch (o->tech) {
+            case TECH_READ:
+                fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
+                        field, o->p.read.queries, o->out[0], o->out[1], o->out[2], o->label);
+                break;
+            case TECH_NORM:
+                fprintf(f, "    norm_rows(b[%u], w->%s, %.9ef, T, b[%u]);\n", o->in[0], field, o->p.norm.eps, o->out[0]);
+                break;
+            case TECH_MESSAGE:
+                if (message_triplet(k, i)) {
+                    char fields[3][96];
+                    for (unsigned j = 0; j < 3; ++j) {
+                        snprintf(field, sizeof(field), "o%u_%s", i + j, o[j].label);
+                        c_name(fields[j], sizeof(fields[j]), field, NULL);
+                        if (j && o[j].out[0]) fprintf(f, "    if (!b[%u]) b[%u] = take();\n", o[j].out[0], o[j].out[0]);
+                    }
+                    fprintf(f, "    message_gate_triplet(s, (const struct message_w *const[]){&w->%s, &w->%s, &w->%s}, %u, %.9ef,\n"
+                               "                         (row_t *const[]){b[%u], b[%u], b[%u]}, T, (row_t *const[]){b[%u], b[%u], b[%u]});\n",
+                            fields[0], fields[1], fields[2], o->p.message.rank, o->p.message.eps,
+                            o[0].in[0], o[1].in[0], o[2].in[0], o[0].out[0], o[1].out[0], o[2].out[0]);
+                    i += 2;  // message ops have no plan entries or rings
+                } else
+                    fprintf(f, "    message_gate(s, &w->%s, %u, %.9ef, b[%u], T, b[%u]);\n", field, o->p.message.rank, o->p.message.eps,
+                            o->in[0], o->out[0]);
+                break;
+            case TECH_CONV:  // in place: into a new buffer that takes the id
+                if (o->in[0] == o->out[0])
+                    fprintf(f, "    {\n        row_t *y = take();\n        conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, y);\n"
+                               "        give(b[%u]), b[%u] = y;\n    }\n", o->in[0], ring, field, o->p.conv.taps, o->in[0], o->in[0]);
+                else fprintf(f, "    conv_rows(b[%u], conv + %zu * CONV_RING, w->%s, %u, T, position, b[%u]);\n", o->in[0], ring, field,
+                             o->p.conv.taps, o->out[0]);
+                break;
+            case TECH_ATTENTION: {
+                const bool three = o->p.attention.inputs == 3;
+                const size_t C = (size_t)o->p.attention.kv_heads * o->p.attention.head_dim;
+                if (o->p.attention.taps)
+                    fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, conv + %zu * CONV_RING, conv + %zu * CONV_RING, ",
+                            constant, field, ring, ring + C);
+                else fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, NULL, NULL, ", constant, field);
+                fprintf(f, "b[%u], b[%u], b[%u], T, position, b[%u], r->plan + %u);\n", o->in[0], o->in[three], o->in[2 * three],
+                        o->out[0], plan_in);
+                break;
+            }
+            case TECH_WRITE:
+                fprintf(f, "    residual_write(s, b, %u, %u, %u, %s, r->layer %% %u == 0, T);\n", o->in[0], o->in[1], o->out[0],
+                        o->p.write.partial ? "true" : "false", c->residual.block);
+                break;
+            case TECH_MOE:
+                fprintf(f, "    moe_block(&%s, &w->%s, r->next, r->next_layer, r->layer, b[%u], T, b[%u], moe_hidden, moe_up, r->plan + %u);\n",
+                        constant, field, o->in[0], o->out[0], plan_in);
+                break;
+            default: break;
+            }
+            ring += ring_channels(o), plan_in += plan_entries(o);
+        }
+        fprintf(f, "    s->h = b[0];\n    for (int i = 1; i < %d; ++i) give(b[i]);\n}\n", BUFFERS);
+    }
+    fprintf(f, "\n#define MODEL_RUN %u\nstatic const struct run_entry model_run[MODEL_RUN] = {\n", c->run_count);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        unsigned row = 0, next = a + 1;
+        for (unsigned j = 0; j < a; ++j) row += c->run[j].block == c->run[a].block;
+        const struct op *moe = NULL;
+        for (; next < c->run_count && !moe; ++next)
+            for (unsigned i = 0; i < c->blocks[c->run[next].block].count; ++i)
+                if (c->blocks[c->run[next].block].ops[i].tech == TECH_MOE) moe = c->blocks[c->run[next].block].ops + i;
+        char after[192] = "NULL";
+        unsigned next_layer = 0;
+        if (moe) {
+            const unsigned n = next - 1, b = c->run[n].block;
+            unsigned next_row = 0;
+            for (unsigned j = 0; j < n; ++j) next_row += c->run[j].block == b;
+            c_name(name, sizeof(name), c->blocks[b].name, NULL);
+            snprintf(field, sizeof(field), "o%u_%s", (unsigned)(moe - c->blocks[b].ops), moe->label), c_name(field, sizeof(field), field, NULL);
+            snprintf(after, sizeof(after), "&blocks_%s[%u].%s", name, next_row, field);
+            next_layer = c->run[n].layer;
+        }
+        fprintf(f, "    {%u, %u, %u, %u, %u, %u, %zu, %s, %u},\n", c->run[a].block, row, c->run[a].layer, c->run[a].control, state[a],
+                plan_at[a], conv_at[a], after, next_layer);
+    }
+    fputs("};\n\n#if MODEL_DSPARK\nstatic void dspark_anchor(unsigned id, row_t *x)\n{\n    embed(id, *x);\n", f);
+    if (c->prologue_count == 2) {
+        fputs("    norm_rows(x, ", f), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
+        fprintf(f, ", %.9ef, 1, x);\n", c->prologue[1].p.norm.eps);
+    }
+    fputs("}\n#endif\n\n#define MODEL_SCORE_READOUT 1\n"
+          "// T <= BLOCK consecutive tokens. Emit the requested logits or hand them to the scorer in readout chunks.\n"
+          "static void block_run(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
+          "                      float *logits, bool all, struct score_pass *score)\n{\n"
+          "    check(T && T <= BLOCK, \"invalid block\");\n    kv_grow(model, position + T);\n    state_wrote(position, T);\n"
+          "    struct carry s = {0};\n    s.h = take();\n    for (unsigned t = 0; t < T; ++t) embed(ids[t], s.h[t]);\n", f);
+    if (c->prologue_count == 2) {
+        fputs("    norm_rows(s.h, ", f), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
+        fprintf(f, ", %.9ef, T, s.h);\n", c->prologue[1].p.norm.eps);
+    }
+    fputs("    const bool capture = mtp_capture_active();\n"
+          "    for (unsigned a = 0; a < MODEL_RUN; ++a) {\n        const struct run_entry *r = model_run + a;\n"
+          "        carry_control(&s, r->control, T);\n"
+          "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n"
+          "        switch (r->block) {\n", f);
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        c_name(name, sizeof(name), c->blocks[b].name, NULL);
+        unsigned used = 0;
+        for (unsigned a = 0; a < c->run_count; ++a) used += c->run[a].block == b;
+        if (used) fprintf(f, "        case %u: block_%s(&s, r, model, T, position); break;\n", b, name);
+    }
+    fputs("        }\n    }\n    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"
+          "        const unsigned first = capture ? 0 : read_first;\n        row_t *x = take();\n", f);
+    if (c->epilogue_count == 3) {
+        fputs("        residual_read(&s, s.h, ", f), vector_of(f, c, c->epilogue, -1, SLOT_READ_QUERIES);
+        fputs(", 1, first, T - first, &x);\n", f);
+    } else fputs("        memcpy(x, s.h + first, (T - first) * sizeof(row_t));\n", f);
+    fputs("        norm_rows(x, ", f), vector_of(f, c, final_norm, -1, SLOT_NORM_WEIGHT);
+    fprintf(f, ", %.9ef, T - first, x);\n"
+               "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(MODEL_RUN, x, T);\n#endif\n"
+               "        if (logits || score) {\n            upcoming = pool_after(MODEL_PLAN - 1, 1);\n"
+               "            if (score) score_readout(x + read_first - first, T - read_first, %.9ef, score);\n"
+               "            else readout_capped(x + read_first - first, T - read_first, logits, %.9ef);\n        }\n"
+               "        give(x);\n#if MODEL_DSPARK\n        if (capture) mtp_capture_finish(position, T);\n#endif\n"
+               "    }\n    carry_free(&s);\n}\n\n"
+               "static void block_step(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
+               "                       float *logits, bool all)\n{\n"
+               "    block_run(model, ids, T, position, logits, all, NULL);\n}\n",
+            final_norm->p.norm.eps, c->logit_cap, c->logit_cap);
+    check(fclose(f) == 0, "lower: cannot write %s", forward);
+    free(forward), free(state), free(conv_at), free(plan_at), free(place);
+    place = NULL, places = 0;
+    return p.position;
+}

@@ -1,0 +1,701 @@
+#include "eval.h"
+#include "bench.h"
+
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include "../common/util.h"
+#include "../frontend/corpus.h"
+
+const char *const panel_names[PANELS] = {"heldout", "second_test", "audit"};
+const char *const language_names[LANGUAGES] = {"en", "it", "code", "math", "reasoning"};
+static const char *const gate_splits[LANGUAGES] = {"test", "train", "test", "test", "test"};
+static const size_t gate_from[LANGUAGES] = {32768, 0, 16384, 16384, 16384};  // past the search panels
+
+unsigned languages_default(const struct model *m)
+{
+    return m->experts ? (1u << LANGUAGES) - 1 : (1u << LANGUAGES_PROSE) - 1;
+}
+
+unsigned languages_served(const struct model *m, unsigned selected)
+{
+    const unsigned defaults = languages_default(m), prose = (1u << LANGUAGES_PROSE) - 1;
+    return selected ? selected | (defaults & ~prose) : defaults;
+}
+
+const char *gaps_text(const double *gap, unsigned mask)
+{
+    static char text[256];
+    size_t n = 0;
+    text[0] = 0;
+    for (int lang = 0; lang < LANGUAGES; ++lang)
+        if (mask >> lang & 1)
+            n += (size_t)snprintf(text + n, sizeof(text) - n, "%s%s %+.2f%%", n ? ", " : "", lang < LANGUAGES_PROSE ?
+                                  (lang ? "IT" : "EN") : language_names[lang], 100 * expm1(gap[lang]));
+    return text;
+}
+
+// The search panels' rows: PANELS x PANEL_ROWS rows of PANEL_LENGTH spread evenly over the first SEARCH_SPAN tokens of
+// the test split (English: below the gate rows; Italian: its whole test split, 15,506 tokens; the gate's Italian rows
+// come from train), panel by panel. With 2 rows per panel (3,072 tokens per language) the search panels read Italian
+// 0.8-1.6% under the gate panel on the 0.5B, and the size loop settled on widths the native gate failed. Code, math and
+// reasoning: the first 16,384 tokens of their test splits, the gate rows after them.
+static const size_t search_span[LANGUAGES] = {32768, 15506, 16384, 16384, 16384};
+
+// count: the split's tokens; a tokenizer that packs the split into fewer tokens than the span spreads the rows over them.
+static size_t start(int panel, int lang, int k, size_t count)
+{
+    const size_t span = count < search_span[lang] ? count : search_span[lang];
+    const size_t rows = PANELS * PANEL_ROWS, step = (span - PANEL_LENGTH) / (rows - 1);
+    return ((size_t)panel * PANEL_ROWS + k) * step;
+}
+
+// Gate rows spread evenly over the rest of the split, so they come from many documents.
+static size_t gate_step(int lang, size_t count)
+{
+    return (count - gate_from[lang] - PANEL_LENGTH) / (GATE_ROWS - 1);
+}
+
+bool gate_near(int lang, const char *split, size_t count, size_t first, size_t length, size_t margin)
+{
+    if (strcmp(split, gate_splits[lang])) return false;
+    for (size_t k = 0; k < GATE_ROWS; ++k) {
+        const size_t start = gate_from[lang] + k * gate_step(lang, count);
+        if (first < start + PANEL_LENGTH + margin && start < first + length + margin) return true;
+    }
+    return false;
+}
+
+void panels_open(struct panels *p, const char *directory, const char *corpora, unsigned mask)
+{
+    memset(p, 0, sizeof(*p));
+    p->mask = mask;
+    struct tokenizer *t = tokenizer_open(directory);
+    for (int lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(mask >> lang & 1)) continue;
+        p->ids[lang] = corpus_tokens(t, corpora, language_names[lang], "test", p->count + lang);
+        for (int panel = 0; panel < PANELS; ++panel)
+            for (int k = 0; k < PANEL_ROWS; ++k)
+                check(start(panel, lang, k, p->count[lang]) + PANEL_LENGTH <= p->count[lang], "eval: %s test corpus too short",
+                      language_names[lang]);
+        size_t count = p->count[lang];
+        uint32_t *ids = strcmp(gate_splits[lang], "test") ? corpus_tokens(t, corpora, language_names[lang], gate_splits[lang], &count)
+                                                          : p->ids[lang];
+        check(gate_from[lang] + GATE_ROWS * PANEL_LENGTH <= count, "eval: %s %s corpus too short for the gate panel",
+              language_names[lang], gate_splits[lang]);
+        const size_t step = gate_step(lang, count);
+        p->gate[lang] = checked_malloc(GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (size_t k = 0; k < GATE_ROWS; ++k)
+            memcpy(p->gate[lang] + k * PANEL_LENGTH, ids + gate_from[lang] + k * step, PANEL_LENGTH * sizeof(uint32_t));
+        if (ids != p->ids[lang]) free(ids);
+    }
+    tokenizer_close(t);
+}
+
+void panels_close(struct panels *p)
+{
+    for (int lang = 0; lang < LANGUAGES; ++lang) free(p->ids[lang]), free(p->gate[lang]);
+    free(p->top), free(p->logp);
+    memset(p, 0, sizeof(*p));
+}
+
+static const uint32_t *row(const struct panels *p, int panel, int lang, int k)
+{
+    return p->ids[lang] + start(panel, lang, k, p->count[lang]);
+}
+
+static uint32_t *panel_ids(const struct panels *p, size_t *rows)
+{
+    *rows = PANELS * PANEL_ROWS * (size_t)__builtin_popcount(p->mask);
+    uint32_t *ids = checked_malloc(*rows * PANEL_LENGTH * sizeof(uint32_t));
+    for (int panel = 0, i = 0; panel < PANELS; ++panel)
+        for (int lang = 0; lang < LANGUAGES; ++lang)
+            for (int k = 0; p->mask >> lang & 1 && k < PANEL_ROWS; ++k, ++i)
+                memcpy(ids + i * PANEL_LENGTH, row(p, panel, lang, k), PANEL_LENGTH * sizeof(uint32_t));
+    return ids;
+}
+
+static size_t search_top_count(size_t rows) { return rows * (PANEL_LENGTH - 1) * REFERENCE_TOP; }
+
+static void quality_rows(struct quality *q, struct panels *p, const struct reference *reference, const struct reference *model,
+                         const uint32_t *ids, size_t rows)
+{
+    const size_t top = search_top_count(rows);
+    q->mask = p->mask;
+    struct score *a = reference ? checked_malloc(rows * sizeof(*a)) : NULL;
+    struct score *b = model ? checked_malloc(rows * sizeof(*b)) : NULL;
+    if (reference) {
+        if (!p->top) p->top = checked_malloc(top * sizeof(uint32_t)), p->logp = checked_malloc(top * sizeof(float));
+        reference_score_rows(reference, ids, rows, PANEL_LENGTH, a, p->top, p->logp);
+    }
+    if (model) reference_score_kept(model, ids, rows, PANEL_LENGTH, b, p->top, p->logp, p->keep);
+    for (int panel = 0, i = 0; panel < PANELS; ++panel)
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            if (!(p->mask >> lang & 1)) continue;
+            if (reference) q->nll[panel][lang][0] = q->tokens[panel][lang] = 0;
+            if (model) q->nll[panel][lang][1] = q->kl[panel][lang] = 0;
+            for (int k = 0; k < PANEL_ROWS; ++k, ++i) {
+                if (reference) q->nll[panel][lang][0] += a[i].nll, q->tokens[panel][lang] += a[i].tokens;
+                if (model) q->nll[panel][lang][1] += b[i].nll, q->kl[panel][lang] += b[i].kl;
+            }
+        }
+    free(a), free(b);
+    timers_report("panels");
+}
+
+// Every search-panel row, layer-major (reference_score_rows), then the totals added row by row in panel order.
+void quality_score(struct quality *q, struct panels *p, const struct reference *reference, const struct reference *model)
+{
+    size_t rows;
+    uint32_t *ids = panel_ids(p, &rows);
+    quality_rows(q, p, reference, model, ids, rows);
+    free(ids);
+}
+
+extern const char modelc_reference_id[65] __attribute__((weak_import));
+
+static bool fits(size_t size, uint64_t offset, uint64_t length)
+{
+    return offset <= size && length <= size - offset;
+}
+
+// Read the producer's exact compiled reference ID from the authenticated file image, without loading its code.
+static void producer_reference_id(const char *pinned, char id[65])
+{
+    static const char hex[] = "0123456789abcdef", name[] = "_modelc_reference_id";
+    check(strspn(pinned, hex) == 64 && pinned[64] == ':' && pinned[65] == '/',
+          "MODELC_REFERENCE_CACHE_FROM: expected SHA256:/absolute/path/to/producer");
+    const char *path = pinned + 65;
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    struct stat status;
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode) && status.st_size >= (off_t)sizeof(struct mach_header_64),
+          "reference cache producer: expected a regular Mach-O executable at %s", path);
+    FILE *f = fdopen(fd, "rb");
+    check(f, "reference cache producer: cannot open %s", path);
+    const size_t size = (size_t)status.st_size;
+    uint8_t *image = checked_malloc(size);
+    check(fread(image, 1, size, f) == size && fgetc(f) == EOF && !ferror(f) && !fclose(f),
+          "reference cache producer: cannot read %s", path);
+    char digest[65];
+    sha256_bytes(image, size, digest);
+    check(!memcmp(pinned, digest, 64), "reference cache producer: SHA-256 mismatch for %s", path);
+
+    struct mach_header_64 header;
+    memcpy(&header, image, sizeof(header));
+    check(header.magic == MH_MAGIC_64 && header.cputype == CPU_TYPE_ARM64 && header.filetype == MH_EXECUTE
+          && fits(size, sizeof(header), header.sizeofcmds), "reference cache producer: invalid arm64 Mach-O at %s", path);
+    struct symtab_command symbols = {0};
+    struct section_64 constants = {0};
+    size_t sections = 0, constant_section = 0, at = sizeof(header), end = sizeof(header) + (size_t)header.sizeofcmds;
+    for (unsigned i = 0; i < header.ncmds; ++i) {
+        struct load_command c;
+        check(fits(end, at, sizeof(c)), "reference cache producer: truncated load command in %s", path);
+        memcpy(&c, image + at, sizeof(c));
+        check(c.cmdsize >= sizeof(c) && fits(end, at, c.cmdsize), "reference cache producer: invalid load command in %s", path);
+        if (c.cmd == LC_SYMTAB) {
+            check(!symbols.cmd && c.cmdsize >= sizeof(symbols), "reference cache producer: invalid symbol table in %s", path);
+            memcpy(&symbols, image + at, sizeof(symbols));
+        } else if (c.cmd == LC_SEGMENT_64) {
+            struct segment_command_64 s;
+            check(c.cmdsize >= sizeof(s), "reference cache producer: invalid segment in %s", path);
+            memcpy(&s, image + at, sizeof(s));
+            check(s.nsects <= (c.cmdsize - sizeof(s)) / sizeof(struct section_64),
+                  "reference cache producer: invalid section table in %s", path);
+            if (!strncmp(s.segname, "__TEXT", sizeof(s.segname)))
+                for (unsigned j = 0; j < s.nsects; ++j) {
+                    struct section_64 section;
+                    memcpy(&section, image + at + sizeof(s) + j * sizeof(section), sizeof(section));
+                    if (strncmp(section.sectname, "__const", sizeof(section.sectname))) continue;
+                    check(!constant_section && fits(size, section.offset, section.size),
+                          "reference cache producer: invalid constant section in %s", path);
+                    constants = section, constant_section = sections + j + 1;
+                }
+            sections += s.nsects;
+        }
+        at += c.cmdsize;
+    }
+    check(at == end && constant_section && symbols.cmd && fits(size, symbols.stroff, symbols.strsize)
+          && fits(size, symbols.symoff, (uint64_t)symbols.nsyms * sizeof(struct nlist_64)),
+          "reference cache producer: missing or invalid symbol data in %s", path);
+    bool found = false;
+    for (unsigned i = 0; i < symbols.nsyms; ++i) {
+        struct nlist_64 symbol;
+        memcpy(&symbol, image + symbols.symoff + (size_t)i * sizeof(symbol), sizeof(symbol));
+        const uint32_t index = symbol.n_un.n_strx;
+        if ((symbol.n_type & (N_STAB | N_TYPE | N_EXT)) != (N_SECT | N_EXT) || symbol.n_sect != constant_section
+            || !fits(symbols.strsize, index, sizeof(name)) || memcmp(image + symbols.stroff + index, name, sizeof(name))) continue;
+        check(!found && symbol.n_value >= constants.addr && fits(constants.size, symbol.n_value - constants.addr, 65),
+              "reference cache producer: invalid %s in %s", name, path);
+        memcpy(id, image + constants.offset + (symbol.n_value - constants.addr), 65);
+        check(id[64] == '\0' && strspn(id, hex) == 64, "reference cache producer: invalid reference ID in %s", path);
+        found = true;
+    }
+    check(found, "reference cache producer: %s has no compiled reference ID", path);
+    free(image);
+}
+
+static bool reference_key(const struct reference *r, const struct panels *p, const char (*checkpoint)[65], const uint32_t *ids,
+                          size_t rows, const char *producer, char key[65])
+{
+    char executable[PATH_MAX];
+    uint32_t size = sizeof(executable);
+    struct utsname host = {0};
+    if (uname(&host)) return false;
+    const struct model *m = r->model;
+    const unsigned metadata[] = {1, PANELS, LANGUAGES, PANEL_LENGTH, PANEL_ROWS, REFERENCE_TOP, p->mask, m->layers, m->vocab,
+                                 m->composition->loop.passes, r->mapped, sizeof(struct quality)};
+    const char *variables[] = {"MODELC_ROPE_SCALING", "MODELC_THREADS", "VECLIB_MAXIMUM_THREADS", "VECLIB_NUM_THREADS"};
+    char inputs[4 + sizeof(variables) / sizeof(*variables)][65];
+    char *config = path_join(m->directory, "config.json");
+    sha256_file(config, inputs[0]);
+    free(config);
+    if (producer) producer_reference_id(producer, inputs[1]);
+    else if (modelc_reference_id) memcpy(inputs[1], modelc_reference_id, sizeof(inputs[1]));
+    else {
+        if (_NSGetExecutablePath(executable, &size)) return false;
+        sha256_file(executable, inputs[1]);
+    }
+    sha256_bytes((const uint8_t *)ids, rows * PANEL_LENGTH * sizeof(*ids), inputs[2]);
+    if (r->folds) sha256_bytes((const uint8_t *)r->folds, m->layers * 2 * sizeof(*r->folds), inputs[3]);
+    else memset(inputs[3], 0, sizeof(inputs[3]));
+    for (size_t i = 0; i < sizeof(variables) / sizeof(*variables); ++i) {
+        const char *value = getenv(variables[i]);
+        sha256_bytes((const uint8_t *)(value ? value : ""), value ? strlen(value) + 1 : 0, inputs[4 + i]);
+    }
+    const size_t fixed = sizeof(metadata) + sizeof(host) + sizeof(inputs), files = m->file_count * sizeof(*checkpoint);
+    uint8_t *bytes = checked_malloc(fixed + files);
+    memcpy(bytes, metadata, sizeof(metadata));
+    memcpy(bytes + sizeof(metadata), &host, sizeof(host));
+    memcpy(bytes + sizeof(metadata) + sizeof(host), inputs, sizeof(inputs));
+    memcpy(bytes + fixed, checkpoint, files);
+    sha256_bytes(bytes, fixed + files, key);
+    free(bytes);
+    return true;
+}
+
+struct search_record { char key[65], quality[65], top[65], logp[65]; };
+struct search_scores { double nll[PANELS][LANGUAGES], tokens[PANELS][LANGUAGES]; };
+
+static void search_checksums(struct search_record *record, const struct search_scores *scores, const struct panels *p, size_t count)
+{
+    sha256_bytes((const uint8_t *)scores, sizeof(*scores), record->quality);
+    sha256_bytes((const uint8_t *)p->top, count * sizeof(*p->top), record->top);
+    sha256_bytes((const uint8_t *)p->logp, count * sizeof(*p->logp), record->logp);
+}
+
+void quality_reference_cached(struct quality *q, struct panels *p, const struct reference *r, const char (*checkpoint)[65],
+                              const char *directory)
+{
+    size_t rows;
+    uint32_t *ids = panel_ids(p, &rows);
+    const size_t count = search_top_count(rows);
+    struct search_record expected, stored;
+    const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
+    if (!reference_key(r, p, checkpoint, ids, rows, producer, expected.key)) {
+        check(!producer, "reference cache: cannot identify the original search rows");
+        quality_rows(q, p, r, NULL, ids, rows);
+        free(ids);
+        return;
+    }
+    char *path = checked_malloc(strlen(directory) + sizeof("/search-.bin.XXXXXX") + 64);
+    sprintf(path, "%s/search-%s.bin", directory, expected.key);
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
+    bool cached = false;
+    struct search_scores scores = {0};
+    if (f) {
+        struct stat st;
+        const size_t bytes = sizeof(stored) + sizeof(scores) + count * (sizeof(*p->top) + sizeof(*p->logp));
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)bytes && fread(&stored, sizeof(stored), 1, f) == 1 &&
+            !memcmp(stored.key, expected.key, sizeof(stored.key))) {
+            if (!p->top) p->top = checked_malloc(count * sizeof(*p->top)), p->logp = checked_malloc(count * sizeof(*p->logp));
+            if (fread(&scores, sizeof(scores), 1, f) == 1 &&
+                fread(p->top, sizeof(*p->top), count, f) == count && fread(p->logp, sizeof(*p->logp), count, f) == count) {
+                search_checksums(&expected, &scores, p, count);
+                cached = !memcmp(&stored, &expected, sizeof(stored));
+            }
+        }
+        fclose(f);
+    } else if (fd >= 0) close(fd);
+    check(!producer || cached, "reference cache: pinned search record missing or invalid: %s", path);
+    if (cached) {
+        q->mask = p->mask;
+        for (int panel = 0; panel < PANELS; ++panel)
+            for (int lang = 0; lang < LANGUAGES; ++lang)
+                if (p->mask >> lang & 1)
+                    q->nll[panel][lang][0] = scores.nll[panel][lang], q->tokens[panel][lang] = scores.tokens[panel][lang];
+        if (producer) fprintf(stderr, "compile: reused reference search panels from producer %.64s\n", producer);
+        else fprintf(stderr, "compile: reused reference search panels\n");
+    } else {
+        quality_rows(q, p, r, NULL, ids, rows);
+        for (int panel = 0; panel < PANELS; ++panel)
+            for (int lang = 0; lang < LANGUAGES; ++lang)
+                if (p->mask >> lang & 1)
+                    scores.nll[panel][lang] = q->nll[panel][lang][0], scores.tokens[panel][lang] = q->tokens[panel][lang];
+                else scores.nll[panel][lang] = scores.tokens[panel][lang] = 0;
+        search_checksums(&expected, &scores, p, count);
+        const size_t end = strlen(path);
+        strcat(path, ".XXXXXX");
+        const int output = mkstemp(path);
+        f = output >= 0 ? fdopen(output, "wb") : NULL;
+        if (f) {
+            const bool written = fwrite(&expected, sizeof(expected), 1, f) == 1 && fwrite(&scores, sizeof(scores), 1, f) == 1 &&
+                                 fwrite(p->top, sizeof(*p->top), count, f) == count && fwrite(p->logp, sizeof(*p->logp), count, f) == count &&
+                                 fflush(f) == 0 && fsync(output) == 0;
+            if (!fclose(f) && written) {
+                char *destination = checked_strdup(path);
+                destination[end] = '\0';
+                rename(path, destination);
+                free(destination);
+            }
+        } else if (output >= 0) close(output);
+        if (output >= 0) unlink(path);
+    }
+    free(ids), free(path);
+}
+
+double quality_gap(const struct quality *q, int lang)
+{
+    double gap = 0, tokens = 0;
+    for (int panel = 0; panel < PANELS; ++panel) gap += q->nll[panel][lang][1] - q->nll[panel][lang][0], tokens += q->tokens[panel][lang];
+    return gap / tokens;
+}
+
+double quality_kl(const struct quality *q, int lang)
+{
+    double kl = 0, tokens = 0;
+    for (int panel = 0; panel < PANELS; ++panel) kl += q->kl[panel][lang], tokens += q->tokens[panel][lang];
+    return kl / tokens;
+}
+
+static void write_rows_to(FILE *f, const uint32_t *rows, size_t count)
+{
+    for (size_t k = 0; k < count; ++k) {
+        fprintf(f, "%d", PANEL_LENGTH);
+        for (int i = 0; i < PANEL_LENGTH; ++i) fprintf(f, " %u", rows[k * PANEL_LENGTH + i]);
+        fputc('\n', f);
+    }
+}
+
+static void write_rows(const char *work, const uint32_t *rows, size_t count)
+{
+    FILE *f = fopen(work, "w");
+    check(f, "eval: cannot write %s", work);
+    write_rows_to(f, rows, count);
+    check(fclose(f) == 0, "eval: cannot write %s", work);
+}
+
+static void entry(FILE *out, int lang, bool first, double reference, double model, double tokens, double kl)
+{
+    fprintf(out, "%s\"%s\": {\"nll_reference\": %.6f, \"nll\": %.6f, \"tokens\": %.0f, \"delta_perplexity_pct\": %.3f",
+            first ? "" : ", ", language_names[lang], reference / tokens, model / tokens, tokens,
+            100 * expm1((model - reference) / tokens));
+    if (kl > 0) fprintf(out, ", \"kl_nat\": %.6f", kl / tokens);
+    fputc('}', out);
+}
+
+void quality_json(FILE *out, const struct quality *q)
+{
+    fputs("\"panels\": {", out);
+    for (int panel = 0; panel < PANELS; ++panel) {
+        fprintf(out, "%s\"%s\": {", panel ? ", " : "", panel_names[panel]);
+        for (int lang = 0, first = 1; lang < LANGUAGES; ++lang)
+            if (q->mask >> lang & 1)
+                entry(out, lang, first, q->nll[panel][lang][0], q->nll[panel][lang][1], q->tokens[panel][lang], 0), first = 0;
+        fputs("}", out);
+    }
+    fputs("},\n \"quality\": {", out);
+    for (int lang = 0, first = 1; lang < LANGUAGES; ++lang) {
+        if (!(q->mask >> lang & 1)) continue;
+        double totals[4] = {0, 0, 0, 0};
+        for (int panel = 0; panel < PANELS; ++panel)
+            totals[0] += q->nll[panel][lang][0], totals[1] += q->nll[panel][lang][1], totals[2] += q->tokens[panel][lang],
+            totals[3] += q->kl[panel][lang];
+        entry(out, lang, first, totals[0], totals[1], totals[2], totals[3]), first = 0;
+    }
+    fputs("}", out);
+}
+
+static bool score_groups_independent(void)
+{
+    // Approximate expert skipping uses residency from earlier rows. Give each group fresh slots in that mode.
+    const char *skip = getenv("MODEL_SKIP");
+    if (!skip) skip = getenv("QWEN_SKIP");
+    return !skip || !(strtof(skip, NULL) > 0);
+}
+
+static void run_native_score(const char *binary, const char *work, size_t group, const char *top,
+                             bool decode, char **output)
+{
+    const char *args[16] = {"/usr/bin/env", "-u", "MODELC_SCORE_GROUP_ROWS"};
+    size_t i = 3;
+    char top_setting[sizeof("MODEL_SCORE_TOP=") + (top ? strlen(top) : 0)], group_setting[48], memory[48];
+    if (top) {
+        args[i++] = "-u", args[i++] = "MODEL_SCORE_STEP";
+        args[i++] = "-u", args[i++] = "QWEN_SCORE_STEP";
+        snprintf(top_setting, sizeof(top_setting), "MODEL_SCORE_TOP=%s", top);
+        args[i++] = top_setting;
+    }
+    if (group) {
+        snprintf(group_setting, sizeof(group_setting), "MODELC_SCORE_GROUP_ROWS=%zu", group);
+        args[i++] = group_setting;
+    }
+    if (decode) args[i++] = "MODEL_SCORE_STEP=1";
+    if (native_memory_setting(memory)) args[i++] = memory;
+    args[i++] = binary;
+    args[i] = "score";
+    run_program(args, work, output);
+}
+
+void native_quality(struct quality *native, const struct quality *quality, const struct panels *p, const char *binary,
+                    const char *work)
+{
+    *native = *quality;
+    size_t rows;
+    uint32_t *ids = panel_ids(p, &rows);
+    const bool grouped = score_groups_independent();
+    char *output = NULL;
+    const char *line = NULL;
+    if (grouped) {
+        write_rows(work, ids, rows);
+        run_native_score(binary, work, PANEL_ROWS, NULL, false, &output);
+        line = output;
+    }
+    size_t first = 0;
+    for (int panel = 0; panel < PANELS; ++panel)
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            if (!(p->mask >> lang & 1)) continue;
+            if (!grouped) {
+                free(output);
+                write_rows(work, ids + first * PANEL_LENGTH, PANEL_ROWS);
+                run_native_score(binary, work, 0, NULL, false, &output);
+                line = output;
+            }
+            first += PANEL_ROWS;
+            line = strstr(line, "SCORE ");
+            double nll, tokens;
+            check(line && sscanf(line, "SCORE %lf %lf", &nll, &tokens) == 2 && tokens == quality->tokens[panel][lang],
+                  "eval: incomplete native scores for panel %d, %s", panel, language_names[lang]);
+            native->nll[panel][lang][1] = nll * tokens;
+            ++line;
+        }
+    free(ids);
+    free(output);
+    remove(work);
+}
+
+void gate_reference(struct gate *g, const struct panels *p, const struct reference *reference,
+                    const char (*checkpoint)[65], const char *directory)
+{
+    // The languages of the mask in order, packed at the front of the arrays (each language's rows contiguous), then
+    // moved to their own slots from the last.
+    int order[LANGUAGES], n = 0;
+    for (int lang = 0; lang < LANGUAGES; ++lang)
+        if (p->mask >> lang & 1) order[n++] = lang;
+    uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+    for (int i = 0; i < n; ++i)
+        memcpy(ids + (size_t)i * GATE_ROWS * PANEL_LENGTH, p->gate[order[i]], GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+    const size_t cache_bytes = offsetof(struct gate, decode_rows);
+    char key[65], digest[65], stored[65], *cache = NULL;
+    const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
+    if (directory && reference_key(reference, p, checkpoint, ids, (size_t)n * GATE_ROWS, producer, key)) {
+        if (!producer) mkdir(directory, 0755);
+        char name[sizeof("gate-.bin") + 64];
+        snprintf(name, sizeof(name), "gate-%s.bin", key);
+        cache = path_join(directory, name);
+        const int fd = open(cache, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
+        if (f) {
+            struct stat st;
+            bool hit = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)(cache_bytes + sizeof(stored)) &&
+                       fread(g, cache_bytes, 1, f) == 1 && fread(stored, sizeof(stored), 1, f) == 1 && g->mask == p->mask;
+            fclose(f);
+            if (hit) {
+                sha256_bytes((const uint8_t *)g, cache_bytes, digest);
+                hit = !memcmp(stored, digest, sizeof(digest));
+            }
+            if (hit) {
+                g->decode_rows = 0;
+                if (producer) fprintf(stderr, "compile: reused gate reference from producer %.64s\n", producer);
+                else fprintf(stderr, "compile: reused gate reference\n");
+                free(ids), free(cache);
+                return;
+            }
+        } else if (fd >= 0) close(fd);
+    }
+    check(!producer || !cache, "reference cache: pinned gate record missing or invalid: %s", cache);
+    check(!producer, "reference cache: cannot identify the original gate rows");
+    memset(g, 0, sizeof(*g));
+    g->mask = p->mask;
+    struct score *a = checked_malloc((size_t)n * GATE_ROWS * sizeof(*a));
+    reference_score_rows(reference, ids, (size_t)n * GATE_ROWS, PANEL_LENGTH, a, g->top[0][0][0], g->logp[0][0][0]);  // contiguous
+    for (int i = n - 1; i >= 0; --i) {
+        const int lang = order[i];
+        if (lang != i) memmove(g->top[lang], g->top[i], sizeof(g->top[0])), memmove(g->logp[lang], g->logp[i], sizeof(g->logp[0]));
+        for (size_t k = 0; k < GATE_ROWS; ++k) g->nll[lang][k][0] = a[i * GATE_ROWS + k].nll, g->tokens[lang][k] = a[i * GATE_ROWS + k].tokens;
+    }
+    free(ids), free(a);
+    if (cache) {
+        char *temp = checked_malloc(strlen(cache) + sizeof(".XXXXXX"));
+        sprintf(temp, "%s.XXXXXX", cache);
+        const int fd = mkstemp(temp);
+        FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        if (f) {
+            sha256_bytes((const uint8_t *)g, cache_bytes, digest);
+            const bool written = fwrite(g, cache_bytes, 1, f) == 1 && fwrite(digest, sizeof(digest), 1, f) == 1;
+            if (!fclose(f) && written) rename(temp, cache);
+        } else if (fd >= 0) close(fd);
+        if (fd >= 0) unlink(temp);
+        free(temp), free(cache);
+    }
+}
+
+static size_t side_rows(const struct gate *g, int side)
+{
+    return side == GATE_DECODE ? g->decode_rows : GATE_ROWS;
+}
+
+// Match the input's language and row order in MODEL_SCORE_TOP. Its per-token ids and log-probabilities follow one header.
+static void write_gate_inputs(const char *work, const char *top, const struct gate *g, const struct panels *p,
+                              const int *languages, unsigned count, size_t first, size_t end)
+{
+    FILE *ids = fopen(work, "w"), *ref = fopen(top, "wb");
+    check(ids && ref, "eval: cannot write gate inputs %s and %s", work, top);
+    const uint32_t entries = REFERENCE_TOP;
+    bool written = fwrite(&entries, sizeof(entries), 1, ref) == 1;
+    for (unsigned l = 0; l < count; ++l) {
+        const int lang = languages[l];
+        write_rows_to(ids, p->gate[lang] + first * PANEL_LENGTH, end - first);
+        for (size_t k = first; k < end; ++k)
+            for (size_t t = 0; t < PANEL_LENGTH - 1; ++t)
+                written = written && fwrite(g->top[lang][k][t], sizeof(uint32_t), REFERENCE_TOP, ref) == REFERENCE_TOP
+                          && fwrite(g->logp[lang][k][t], sizeof(float), REFERENCE_TOP, ref) == REFERENCE_TOP;
+    }
+    check(fclose(ids) == 0, "eval: cannot write %s", work);
+    check(fclose(ref) == 0 && written, "eval: cannot write %s", top);
+}
+
+static bool gate_process(struct gate *g, const struct panels *p, const char *binary, const char *work, const char *top,
+                         int side, size_t first, size_t end, const int *languages, unsigned count, bool grouped)
+{
+    write_gate_inputs(work, top, g, p, languages, count, first, end);
+    char *output;
+    run_native_score(binary, work, grouped ? end - first : 0, top, side == GATE_DECODE, &output);
+    const char *line = output;
+    bool same = true;
+    for (unsigned l = 0; l < count; ++l) {
+        const int lang = languages[l];
+        double group_tokens = 0;
+        for (size_t k = first; k < end; ++k) {
+            double nll, tokens, kl, agree;
+            check(sscanf(line, "ROW %lf %lf %lf %lf", &nll, &tokens, &kl, &agree) == 4 && tokens == g->tokens[lang][k],
+                  "eval: %s score printed \"%.60s\" for %s gate row %zu", binary, line, language_names[lang], k);
+            g->nll[lang][k][side] = nll, g->kl[lang][k][side] = kl, g->agree[lang][k][side] = agree;
+            group_tokens += tokens;
+            if (side == GATE_DECODE)
+                same = same && nll == g->nll[lang][k][GATE_PREFILL] && kl == g->kl[lang][k][GATE_PREFILL]
+                            && agree == g->agree[lang][k][GATE_PREFILL];
+            const char *newline = strchr(line, '\n');
+            check(newline, "eval: truncated gate row %zu", k);
+            line = newline + 1;
+        }
+        if (grouped) {
+            double nll, tokens;
+            unsigned hits;
+            const char *newline = strchr(line, '\n');
+            check(newline && sscanf(line, "SCORE %lf %lf %u", &nll, &tokens, &hits) == 3 && tokens == group_tokens,
+                  "eval: %s score printed \"%.60s\" for %s gate group", binary, line, language_names[lang]);
+            line = newline + 1;
+        }
+    }
+    check(!grouped || !*line, "eval: %s printed extra grouped gate scores", binary);
+    free(output);
+    return same;
+}
+
+static bool gate_batch(struct gate *g, const struct panels *p, const char *binary, const char *work, const char *top,
+                       int side, size_t first, size_t end, bool grouped)
+{
+    int languages[LANGUAGES];
+    unsigned count = 0;
+    for (int lang = 0; lang < LANGUAGES; ++lang)
+        if (g->mask >> lang & 1) languages[count++] = lang;
+    const unsigned per_process = grouped ? count : 1;
+    bool same = true;
+    for (unsigned l = 0; l < count; l += per_process)
+        same = gate_process(g, p, binary, work, top, side, first, end, languages + l, per_process, grouped) && same;
+    return same;
+}
+
+void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped)
+{
+    grouped = grouped && score_groups_independent();
+    char *top = checked_malloc(strlen(work) + 5);
+    sprintf(top, "%s.top", work);
+    const char *mode = getenv("MODELC_GATE_PARITY");
+    const bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
+    size_t rows = side == GATE_PREFILL ? GATE_ROWS : sample ? 2 : DECODE_ROWS;
+    const bool same = gate_batch(g, p, binary, work, top, side, 0, rows, grouped);
+    if (sample && !same) {
+        fprintf(stderr, "gate: sampled decode differs from prefill; scoring all %u decode rows per panel\n", DECODE_ROWS);
+        gate_batch(g, p, binary, work, top, side, rows, DECODE_ROWS, grouped);
+        rows = DECODE_ROWS;
+    }
+    if (side == GATE_DECODE) g->decode_rows = rows;
+    remove(work), remove(top);
+    free(top);
+}
+
+double gate_gap(const struct gate *g, int lang, int side, double *error)
+{
+    const size_t rows = side_rows(g, side);
+    double gap = 0, tokens = 0, squares = 0;
+    for (size_t k = 0; k < rows; ++k) gap += g->nll[lang][k][side] - g->nll[lang][k][0], tokens += g->tokens[lang][k];
+    const double mean = gap / tokens;
+    for (size_t k = 0; k < rows; ++k) {
+        const double d = (g->nll[lang][k][side] - g->nll[lang][k][0]) / g->tokens[lang][k] - mean;
+        squares += d * d;
+    }
+    if (error) *error = sqrt(squares / (rows - 1) / rows);
+    return mean;
+}
+
+double gate_kl(const struct gate *g, int lang, int side, double *agreement)
+{
+    double kl = 0, agree = 0, tokens = 0;
+    for (size_t k = 0; k < side_rows(g, side); ++k)
+        kl += g->kl[lang][k][side], agree += g->agree[lang][k][side], tokens += g->tokens[lang][k];
+    if (agreement) *agreement = agree / tokens;
+    return kl / tokens;
+}
+
+void gate_json(FILE *out, const struct gate *g, double z)
+{
+    fprintf(out, "\"gate\": {\"z\": %g", z);
+    for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
+        fprintf(out, ", \"%s\": {\"rows\": %zu", side == GATE_PREFILL ? "prefill" : "decode", side_rows(g, side));
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            if (!(g->mask >> lang & 1)) continue;
+            double reference = 0, tokens = 0, error, agreement;
+            for (size_t k = 0; k < side_rows(g, side); ++k) reference += g->nll[lang][k][0], tokens += g->tokens[lang][k];
+            const double gap = gate_gap(g, lang, side, &error), kl = gate_kl(g, lang, side, &agreement);
+            fprintf(out, ", \"%s\": {\"nll_reference\": %.6f, \"nll\": %.6f, \"tokens\": %.0f, \"delta_perplexity_pct\": %.3f,"
+                         " \"standard_error_nat\": %.6f, \"bound_pct\": %.3f, \"kl_nat\": %.6f, \"top1_agreement_pct\": %.3f}",
+                    language_names[lang], reference / tokens, reference / tokens + gap, tokens, 100 * expm1(gap), error,
+                    100 * expm1(gap + z * error), kl, 100 * agreement);
+        }
+        fputc('}', out);
+    }
+    fputc('}', out);
+}

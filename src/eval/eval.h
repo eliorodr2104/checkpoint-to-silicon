@@ -1,0 +1,93 @@
+// Evaluation: perplexity of a model against the reference on three search panels (heldout, second_test,
+// audit: 6 rows of 512 tokens per language each, from the test split), in C or through a compiled binary; and the
+// gate panel, GATE_ROWS rows per language that no choice of the compiler has seen, scored on the binary with a
+// paired standard error over rows.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "../reference/reference.h"
+
+// "Languages" are the panels' text kinds: English, Italian, code (the CPython standard library), math (GSM8K) and
+// reasoning (QASC). See corpus.h for the input files. Dense defaults to English and Italian. MoE defaults to all
+// five and keeps code, math and reasoning when prose languages are selected. LANGUAGES_PROSE counts the first two.
+enum { PANELS = 3, LANGUAGES = 5, LANGUAGES_PROSE = 2, PANEL_ROWS = 6, PANEL_LENGTH = 512, GATE_ROWS = 64, DECODE_ROWS = 16 };
+#define NATIVE_NLL_TOLERANCE 0.025  // maximum absolute NLL disagreement per token, applied per language
+extern const char *const panel_names[PANELS], *const language_names[LANGUAGES];
+// The default language mask of a model: all five for MoE, English and Italian otherwise.
+unsigned languages_default(const struct model *model);
+unsigned languages_served(const struct model *model, unsigned selected);
+
+// ids: the test split; gate: GATE_ROWS x PANEL_LENGTH, English from the test split after the search panels, Italian
+// from the train split (the Italian test split is too short; GPTQ calibrates on the valid split, block reconstruction on
+// the train splits away from the gate rows: gate_near).
+// mask: the languages opened (bit l: language_names[l]); the others' ids are NULL and every function here skips them.
+// top, logp: the reference's REFERENCE_TOP most likely tokens per search-panel position (quality_score's reference
+// side fills them), for the C model's KL.
+struct panels {
+    unsigned mask;
+    uint32_t *ids[LANGUAGES];
+    size_t count[LANGUAGES];
+    uint32_t *gate[LANGUAGES];
+    uint32_t *top;
+    float *logp;
+    const bool *keep;  // borrowed readout mask for the quantized C model's scores
+};
+void panels_open(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
+void panels_close(struct panels *panels);
+// Whether tokens [first, first + length) of a language's split (count tokens long) come within margin tokens of a gate
+// row: calibration that reads a gate split must skip them.
+bool gate_near(int language, const char *split, size_t count, size_t first, size_t length, size_t margin);
+
+// Total NLL per panel and language, of the reference ([0]) and of the model ([1]); kl: the model's total KL from the
+// reference (top tokens plus a rest bin, as the gate's), when the reference side was scored with the same panels.
+struct quality { unsigned mask; double nll[PANELS][LANGUAGES][2], tokens[PANELS][LANGUAGES], kl[PANELS][LANGUAGES]; };
+// Fills the reference side, the model side, or both (NULL skips one): the reference can be scored before
+// quantize_model takes it over.
+void quality_score(struct quality *quality, struct panels *panels, const struct reference *reference,
+                   const struct reference *model);
+// Reuse the search reference NLLs and exact top-token distributions for the same checkpoint and panel rows.
+void quality_reference_cached(struct quality *quality, struct panels *panels, const struct reference *reference,
+                              const char (*checkpoint)[65], const char *directory);
+// NLL difference per token, model minus reference, over all panels of a language.
+double quality_gap(const struct quality *quality, int language);
+// KL per token over all panels of a language (C model only).
+double quality_kl(const struct quality *quality, int language);
+// "EN +1.23%, IT ..., code ...": the perplexity change per language of mask (gap per language, nats), for log lines.
+const char *gaps_text(const double *gap, unsigned mask);
+// "panels": {...}, "quality": {...} with NLL and perplexity change, as JSON members.
+void quality_json(FILE *out, const struct quality *quality);
+
+// Total NLL of a compiled binary (its `score` command) per panel and language, in nll[..][..][1]; the reference's
+// totals are copied from quality. work is a scratch file path.
+void native_quality(struct quality *native, const struct quality *quality, const struct panels *panels,
+                    const char *binary, const char *work);
+
+// Per-row NLL on the gate panel: the reference ([GATE_REFERENCE]), the binary as it reads a prompt (its prefill
+// paths, all GATE_ROWS rows) and as it generates (one token at a time through its decode path, the first DECODE_ROWS
+// rows: ~4x slower per token). Fidelity per row of the binary's sides: KL(reference || binary) summed over tokens, on
+// the reference's REFERENCE_TOP most likely tokens plus one bin for the rest (a lower bound of the full KL, tight when
+// those tokens hold most of the mass), and how many tokens have the reference's argmax as their own.
+enum { GATE_REFERENCE, GATE_PREFILL, GATE_DECODE, GATE_SIDES };
+struct gate {
+    unsigned mask;
+    double nll[LANGUAGES][GATE_ROWS][GATE_SIDES], tokens[LANGUAGES][GATE_ROWS];
+    uint32_t top[LANGUAGES][GATE_ROWS][PANEL_LENGTH - 1][REFERENCE_TOP];
+    float logp[LANGUAGES][GATE_ROWS][PANEL_LENGTH - 1][REFERENCE_TOP];
+    double kl[LANGUAGES][GATE_ROWS][GATE_SIDES], agree[LANGUAGES][GATE_ROWS][GATE_SIDES];
+    size_t decode_rows;  // runtime measurement count, outside the reference cache
+};
+// The reference side is reusable for the same checkpoint, composition, reference code and held-out rows.
+void gate_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
+                    const char (*checkpoint)[65], const char *directory);
+// side: GATE_PREFILL or GATE_DECODE. grouped requires a runtime with MODELC_SCORE_GROUP_ROWS.
+void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped);
+// NLL gap per token, binary (side) minus reference, and its paired standard error over the rows.
+double gate_gap(const struct gate *gate, int language, int side, double *error);
+// Mean KL per token (nat), binary (side) from the reference, and the share of tokens whose argmax agrees.
+double gate_kl(const struct gate *gate, int language, int side, double *agreement);
+// "gate": {...}, as a JSON member; z is the one-sided bound the gate reads.
+void gate_json(FILE *out, const struct gate *gate, double z);

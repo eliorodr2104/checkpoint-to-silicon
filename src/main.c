@@ -1,0 +1,499 @@
+// C2Si compiles a model into a standalone macOS arm64 executable. See docs/spec.md for the stages.
+#include <mach-o/dyld.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "analysis/sensitivity.h"
+#include "compile.h"
+#include "common/util.h"
+#include "emit/link.h"
+#include "eval/eval.h"
+#include "lower/lower.h"
+#include "frontend/corpus.h"
+#include "frontend/tokenizer.h"
+#include "quant/block.h"
+#include "quant/sequential.h"
+#include "ir/model.h"
+#include "reference/reference.h"
+#include "target/target.h"
+
+static int usage(bool help)
+{
+    fputs("Checkpoint to Silicon (C2Si)\n\n"
+          "usage: c2si compile MODEL_DIR -o OUTPUT [--reduction PCT | --budget BYTES] [--quality PCT] [--corpora DIR]\n"
+          "                     [--bits BITS.json] [--target host|m2|m3|m4|PROFILE.json] [--report FILE]\n"
+          "                     [--sensitivity FILE] [--prefer speed|eco] [--stop PCT] [--languages en,it] [--focus en|it]\n"
+          "                     [--reconstruct on|off] [--memory GIB] [--cache DIR] [--keep-build DIR] [--loop-passes N]\n"
+          "       c2si inspect MODEL_DIR [--loop-passes N]\n"
+          "       c2si tokenize MODEL_DIR [FILE]\n"
+          "       c2si score MODEL_DIR < IDS\n"
+          "       c2si hidden MODEL_DIR FILE < IDS\n"
+          "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE]\n"
+          "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
+          "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
+          "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
+          "                    [--memory GIB] [--cache DIR] [--loop-passes N]\n"
+          "       c2si gate MODEL_DIR BINARY [--corpora DIR] [--languages ...] [--quality PCT]\n"
+          "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT\n"
+          "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
+          "       c2si --help\n\n"
+          "compile: the whole pipeline. Measures how much each matrix suffers at 3-6 bits, picks the widths under the\n"
+          "budget (default: the smallest whose perplexity passes the gate; --reduction 70 targets a 70% reduction from FP16), quantizes (Hadamard + sequential GPTQ), checks perplexity on the\n"
+          "test panels (default --quality 5 percent per language), lowers, links OUTPUT and checks it against the\n"
+          "model it came from. Writes the report (OUTPUT.json, or --report) and copies the tokenizer files next to OUTPUT;\n"
+          "exits 2 on gate failure. OUTPUT is kept if it agrees with the C model. --bits uses an earlier width plan instead of\n"
+          "measuring them (~20 minutes for a 0.5B). --sensitivity FILE keeps the measured table in FILE and reads it back\n"
+          "on the next compile (or bits) of the same checkpoint and rows, skipping the measurement. --target host\n"
+          "(default) probes this Mac and measures the runtime's thresholds and the speed and energy with the linked\n"
+          "binary; another target is compiled with its profile only. --prefer: which prefill unit the binary's auto mode\n"
+          "takes by prompt length, the fastest or the one with the least energy (default eco; MODEL_PREFER at run time).\n"
+          "--stop: the size search skips an attempt that would shrink the smallest passing matrices by less than PCT\n"
+          "percent (default 1.5, about the gate's build-to-build spread; 0 searches all attempts).\n"
+          "--languages: selects the readout vocabulary and gate panels. Special tokens, chat template tokens, bytes,\n"
+          "digits and punctuation stay. MoE builds also keep the code, math and reasoning corpora and gate panels. --focus: the\n"
+          "language whose quality matters most; the other kept languages may lose twice the --quality limit.\n"
+          "MODELC_MOE_CALIBRATION_BOOST=code:2 doubles the code train rows for MoE calibration and width allocation.\n"
+          "It accepts en, it, code, math or reasoning with a positive integer multiplier and leaves the gate limits and panels unchanged.\n"
+          "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
+          "--memory: the RAM the compile may hold (GiB of footprint; compile, quantize, lower). More RAM buys time: experts,\n"
+          "matrices and row blocks are quantized side by side, each still one at a time inside, so the output is the same\n"
+          "byte for byte. Default: no budget, one at a time (the streaming peak).\n"
+          "--cache: keep each calibrated layer (its codes and the calibration state after it) in DIR under a key of what\n"
+          "it depends on; a later compile reuses every layer before the first one whose widths or inputs changed, byte\n"
+          "for byte (compile, quantize, lower; not with --reconstruct on).\n"
+          "--keep-build: keep the chosen schedule.h, forward.h and weights.bin (plus weights.bin.experts for MoE)\n"
+          "in a new DIR, for c2si link DIR/schedule.h DIR/weights.bin OUTPUT.\n"
+          "--loop-passes: try 2, 3 or 4 passes on a composition with a shared learned loop transition. Width allocation,\n"
+          "quality baselines and router targets use the checkpoint's original pass count.\n"
+          "inspect: read a Hugging Face model directory (config.json + safetensors), tag every tensor, check shapes, print\n"
+          "the model as a composition of technologies (blocks of ops, the layer applications, the matrices).\n"
+          "tokenize: UTF-8 text (FILE or stdin) to \"COUNT ID ID ...\", the input format of compiled binaries.\n"
+          "score: FP32 reference NLL of token sequences (\"COUNT ID ...\", repeated) as \"SCORE NLL TOKENS HITS\",\n"
+          "the same line compiled binaries print for `score`.\n"
+          "hidden: FP32 reference of one sequence into FILE as raw float32: the residual stream after each layer\n"
+          "(layers x COUNT x width), after the final norm (COUNT x width), then the logits (COUNT x vocab).\n"
+          "route: MoE routing profile, JSON on stdout: per language and layer, how often each expert is chosen over the\n"
+          "first N tokens (default 4096) of a corpus split (default train), and the share of routing events of the best\n"
+          "1, 2, 4, ... experts. --trace: every token's choices as bytes (rows x layers x 512 x experts per token).\n"
+          "bits: the sensitivity table and the widths (compile's first stages); JSON on stdout.\n"
+          "quantize: sequential GPTQ with the widths of a `bits` result and perplexity on the test panels; JSON on stdout.\n"
+          "probe: measure this Mac (CPU features, SME and NEON peaks, memory bandwidth, GPU cores): its target profile,\n"
+          "for compile --target on another machine. Then the SSD, for expert streaming (pread, mapped faults, small\n"
+          "parallel reads; ~10 s) on a 2 GiB temporary file in --ssd DIR (default $TMPDIR); --ssd off skips it.\n"
+          "gate: compile's gate on a linked binary (MoE: every panel language), gate JSON on stdout.\n"
+          "lower: quantize with the widths of a `bits` result and write DIRECTORY/schedule.h and weights.bin for link.\n"
+          "link: build an executable from a lowered schedule and its weight payload (emit stage).\n"
+          "Corpora default to data/corpora. build/modelc remains a compatibility command.\n", help ? stdout : stderr);
+    return help ? 0 : 2;
+}
+
+static void tokenize(const char *directory, const char *file)
+{
+    size_t length = 0, capacity = 1 << 16;
+    char *text;
+    if (file) {
+        text = read_text(file, &length);
+    } else {
+        text = checked_malloc(capacity);
+        for (size_t got; (got = fread(text + length, 1, capacity - length, stdin)) > 0;)
+            if ((length += got) == capacity) text = checked_realloc(text, capacity *= 2);
+    }
+    struct tokenizer *t = tokenizer_open(directory);
+    uint32_t *ids;
+    size_t count = tokenizer_encode(t, text, length, &ids);
+    printf("%zu", count);
+    for (size_t i = 0; i < count; ++i) printf(" %u", ids[i]);
+    putchar('\n');
+    free(ids);
+    free(text);
+    tokenizer_close(t);
+}
+
+static void score(const char *directory)
+{
+    struct model m;
+    model_open(&m, directory);
+    struct reference r;
+    reference_map(&r, &m);
+    // All rows first; each run of rows of one length is scored together, layer-major (each layer widened once).
+    struct score total = {0, 0, 0, 0};
+    unsigned count;
+    size_t rows = 0, used = 0, *start = NULL;
+    uint32_t *ids = NULL;
+    while (scanf("%u", &count) == 1) {
+        ids = checked_realloc(ids, (used + count + 1) * sizeof(*ids));
+        start = checked_realloc(start, (rows + 2) * sizeof(*start));
+        for (unsigned i = 0; i < count; ++i) check(scanf("%u", ids + used + i) == 1, "score: expected %u ids", count);
+        start[rows++] = used, used += count, start[rows] = used;
+    }
+    struct score *scores = checked_malloc((rows ? rows : 1) * sizeof(*scores));
+    for (size_t k = 0, run; k < rows; k += run) {
+        const size_t length = start[k + 1] - start[k];
+        for (run = 1; k + run < rows && start[k + run + 1] - start[k + run] == length; ++run) {}
+        if (length >= 2) reference_score_rows(&r, ids + start[k], run, length, scores, NULL, NULL);
+        for (size_t j = 0; length >= 2 && j < run; ++j)
+            total.nll += scores[j].nll, total.tokens += scores[j].tokens, total.hits += scores[j].hits;
+    }
+    free(ids), free(start), free(scores);
+    check(total.tokens, "score: no tokens to score");
+    printf("SCORE %.12f %zu %zu\n", total.nll / total.tokens, total.tokens, total.hits);
+    reference_close(&r);
+    model_close(&m);
+}
+
+static void hidden(const char *directory, const char *file)
+{
+    struct model m;
+    model_open(&m, directory);
+    struct reference r;
+    reference_open(&r, &m);
+    unsigned T;
+    check(scanf("%u", &T) == 1 && T, "hidden: expected COUNT ID ...");
+    uint32_t *ids = checked_malloc(T * sizeof(*ids));
+    for (unsigned i = 0; i < T; ++i) check(scanf("%u", ids + i) == 1, "hidden: expected %u ids", T);
+    const size_t W = m.width, V = r.head.rows;
+    float *x = checked_malloc(T * W * sizeof(float)), *logits = checked_malloc(T * V * sizeof(float));
+    FILE *out = fopen(file, "wb");
+    check(out, "cannot write %s", file);
+    reference_embed(&r, NULL, ids, T, x);
+    for (unsigned l = 0; l < m.layers; ++l) {
+        reference_block(&m, r.layers + l, x, T, NULL);
+        check(fwrite(x, sizeof(float), T * W, out) == T * W, "cannot write %s", file);
+    }
+    reference_final_norm(&r, x, T);
+    reference_linear(x, T, &r.head, logits);
+    check(fwrite(x, sizeof(float), T * W, out) == T * W && fwrite(logits, sizeof(float), T * V, out) == T * V
+          && fclose(out) == 0, "cannot write %s", file);
+    free(x), free(logits), free(ids);
+    reference_close(&r);
+    model_close(&m);
+}
+
+static void route(const char *directory, const char *corpora, const char *split, size_t tokens, const char *trace)
+{
+    struct model m;
+    model_open(&m, directory);
+    struct reference r;
+    reference_map(&r, &m);
+    reference_routing(stdout, &r, corpora, split, tokens, trace);
+    reference_close(&r);
+    model_close(&m);
+}
+
+// MoE: the table of compile (keyed by the checkpoint's hashes, so compile's --sensitivity file is read back) and the
+// widths under --budget (payload + expert file) or --reduction; the "experts" and "moe_sensitivity" members.
+static void moe_bits(const struct compile_options *o, struct model *m)
+{
+    check(o->budget || o->reduction, "bits: a MoE model takes --budget or --reduction");
+    char (*hash)[65] = checked_malloc(m->file_count * sizeof(*hash));
+    for (size_t i = 0; i < m->file_count; ++i) sha256_mapped(m->files[i], hash[i]);
+    double room, budget = weight_budget(m, o->reduction, o->budget, &room);
+    room = budget - moe_fixed_bytes(m);
+    struct moe_setup moe;
+    moe_setup_open(&moe, m, o->corpora, o->focus);
+    struct reference r;
+    reference_map(&r, m);
+    struct sensitivity s = {0};
+    moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])hash, &r, &s);
+    unsigned *widths = allocate_widths(&s, room);
+    printf("{\"model\": \"%s\", \"budget_bytes\": %.1f, \"group\": %d, \"rotation\": true,\n ", o->model, budget, QUANT_GROUP);
+    if (o->loop_passes)
+        printf("\"loop_passes\": {\"checkpoint\": %u, \"compiled\": %u},\n ", m->composition->loop.passes, o->loop_passes);
+    widths_json(stdout, m, widths, &s);
+    puts("}");
+    free(widths), free(hash), free((uint32_t *)moe.calibration.ids);
+    sensitivity_free(&s);
+    moe_setup_close(&moe);
+    reference_close(&r);
+}
+
+static void bits(const struct compile_options *o)
+{
+    struct model m;
+    model_open(&m, o->model);
+    composition_check_loop_passes(m.composition, o->loop_passes);
+    if (m.experts) {
+        moe_bits(o, &m);
+        model_close(&m);
+        return;
+    }
+    struct rows english = {0}, italian = {0}, calibration = calibration_rows(&m, o->corpora, &english, &italian);
+    double room, budget = weight_budget(&m, o->reduction, o->budget, &room);
+    const double overhead = budget - room;  // FP16 vectors and alignment
+    struct reference r;
+    reference_open(&r, &m);
+    model_drop_pages(&m);
+    struct sensitivity s = {0};  // s.moe stays NULL on a dense model (allocate_widths reads it)
+    sensitivity_cached(o->sensitivity, NULL, &r, calibration, english, italian, &s);
+    unsigned *widths = o->reduction || o->budget ? allocate_widths(&s, room)
+                                                 : widths_for_kl(&s, (log1p(o->quality / 100) - QUALITY_MARGIN) / QUALITY_PRIOR, &room);
+    if (!o->reduction && !o->budget) budget = room + overhead;  // predicted only: `compile` measures it
+    structure_note(&m, widths, &s);
+    printf("{\"model\": \"%s\", \"budget_bytes\": %.1f, \"group\": %d, \"rotation\": true,\n ", o->model, budget, QUANT_GROUP);
+    widths_json(stdout, &m, widths, &s);
+    puts("}");
+    free(widths);
+    free((uint32_t *)calibration.ids), free((uint32_t *)english.ids), free((uint32_t *)italian.ids);
+    sensitivity_free(&s);
+    reference_close(&r);
+    model_close(&m);
+}
+
+// MODELC_LAYERS: use a layer-limited MoE slice in quantize and lower.
+static void cut_layers(struct model *m)
+{
+    const char *layers = getenv("MODELC_LAYERS");
+    if (layers && m->experts) {
+        check(atoi(layers) > 0 && (unsigned)atoi(layers) <= m->layers, "MODELC_LAYERS: 1 to %u", m->layers);
+        m->layers = (unsigned)atoi(layers);
+        composition_cut(m->composition, m->layers);
+    }
+}
+
+static void quantize(const struct compile_options *o)
+{
+    struct model m;
+    model_open(&m, o->model);
+    cut_layers(&m);
+    composition_check_loop_passes(m.composition, o->loop_passes);
+    const unsigned checkpoint_passes = m.composition->loop.passes;
+    unsigned *widths = read_widths(&m, o->bits);
+    struct moe_setup moe, *experts = m.experts ? &moe : NULL;
+    struct rows calibration;
+    if (experts) moe_setup_open(&moe, &m, o->corpora, o->focus), calibration = moe.calibration;
+    else calibration = calibration_rows(&m, o->corpora, NULL, NULL);
+    struct reference r;
+    open_reference(&r, &m, o->reconstruct);
+    struct sensitivity s = {0};
+    if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, NULL, &r, &s);
+    struct panels panels;
+    const unsigned served = languages_served(&m, o->languages);
+    panels_open(&panels, o->model, o->corpora, served);
+    size_t seen;
+    bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, served, &seen) : NULL;
+    panels.keep = keep;
+    struct quality quality = {0};
+    quality_score(&quality, &panels, &r, NULL);
+    compile_loop_variant(&m, &r, o);
+    struct quantized_model q;
+    quantize_model(&r, calibration, widths, &q, NULL, moe_options(experts, &m, widths));
+    if (o->reconstruct) reconstruct_blocks(&q, o->corpora);
+    quality_score(&quality, &panels, NULL, &q.values);
+    double payload = 0;
+    for (size_t i = 0; i < q.count; ++i) payload += q.packed_bytes[i];
+    for (size_t i = 0; i < m.tensor_count; ++i)
+        if (m.tensors[i].rank == 1) payload += 2.0 * tensor_elements(m.tensors + i);
+    printf("{\"weights_bytes\": %.0f,\n ", payload);
+    if (o->loop_passes)
+        printf("\"loop_passes\": {\"checkpoint\": %u, \"compiled\": %u},\n ", checkpoint_passes, o->loop_passes);
+    quality_json(stdout, &quality);
+    if (s.moe && !isnan(predicted_kl(&s, widths))) printf(",\n \"predicted_kl\": %.6g", predicted_kl(&s, widths));
+    puts("}");
+    panels_close(&panels);
+    free(keep);
+    if (s.moe) sensitivity_free(&s);
+    if (experts) moe_setup_close(&moe);
+    free(widths), free((uint32_t *)calibration.ids);
+    quantized_model_free(&q);
+    reference_close(&r);
+    model_close(&m);
+}
+
+static void lower_command(const struct compile_options *o)
+{
+    struct model m;
+    model_open(&m, o->model);
+    cut_layers(&m);
+    composition_check_loop_passes(m.composition, o->loop_passes);
+    unsigned *widths = read_widths(&m, o->bits);
+    struct moe_setup moe, *experts = m.experts ? &moe : NULL;
+    struct rows calibration;
+    if (experts) moe_setup_open(&moe, &m, o->corpora, o->focus), calibration = moe.calibration;
+    else calibration = calibration_rows(&m, o->corpora, NULL, NULL);
+    struct reference r;
+    open_reference(&r, &m, o->reconstruct);
+    struct sensitivity s = {0};
+    if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, NULL, &r, &s);
+    compile_loop_variant(&m, &r, o);
+    struct quantized_model q;
+    quantize_model(&r, calibration, widths, &q, NULL, moe_options(experts, &m, widths));
+    if (o->reconstruct) reconstruct_blocks(&q, o->corpora);
+    char *schedule = path_join(o->output, "schedule.h"), *weights = path_join(o->output, "weights.bin");
+    size_t seen;
+    bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, languages_served(&m, o->languages), &seen) : NULL;
+    printf("%zu\n", lower(&q, schedule, weights, keep));
+    free(keep), free(schedule), free(weights), free(widths), free((uint32_t *)calibration.ids);
+    if (s.moe) sensitivity_free(&s);
+    if (experts) moe_setup_close(&moe);
+    quantized_model_free(&q);
+    reference_close(&r);
+    model_close(&m);
+}
+
+static void inspect(const char *directory, unsigned loop_passes)
+{
+    struct model m;
+    model_open(&m, directory);
+    composition_set_loop_passes(m.composition, loop_passes);
+    uint64_t parameters = 0, bytes = 0;
+    for (size_t i = 0; i < m.tensor_count; ++i) parameters += tensor_elements(m.tensors + i), bytes += m.tensors[i].bytes;
+    unsigned roles[ROLE_COUNT] = {0};
+    for (size_t i = 0; i < m.tensor_count; ++i) ++roles[m.tagged[i].role];
+    printf("model        %s (%s)\n", m.architecture, m.model_type);
+    printf("layers       %u, width %u, ffn %u, vocab %u, context %u\n", m.layers, m.width, m.hidden, m.vocab, m.context);
+    printf("attention    %u heads, %u kv heads, head dim %u, rope theta %g, norm eps %g\n", m.heads, m.kv_heads,
+           m.head_dim, m.rope_theta, m.norm_eps);
+    if (m.experts)
+        printf("experts      %u, %u per token%s, expert ffn %u, shared ffn %u\n", m.experts, m.experts_per_token,
+               m.norm_topk_prob ? " (renormalized)" : "", m.expert_hidden, m.shared_expert_hidden);
+    printf("embeddings   %s\n", m.tied_embeddings ? "tied with the head" : "separate head");
+    printf("tensors      %zu in %zu file(s), %.1f M parameters, %.1f MB (%s)\n", m.tensor_count, m.file_count,
+           parameters / 1e6, bytes / 1e6, dtype_name(m.tensors[0].dtype));
+    printf("roles       ");
+    for (int r = 0; r < ROLE_COUNT; ++r)
+        if (roles[r]) printf(" %s %u", role_name((enum role)r), roles[r]);
+    putchar('\n');
+    composition_print(stdout, m.composition);
+    composition_features(stdout, m.composition);
+    model_close(&m);
+}
+
+static unsigned parse_loop_passes(const char *text)
+{
+    check(text[0] >= '2' && text[0] <= '4' && !text[1], "--loop-passes: expected 2, 3 or 4");
+    return (unsigned)(text[0] - '0');
+}
+
+int main(int argc, char **argv)
+{
+    // The allocator keeps freed large blocks resident in a cache that malloc_zone_pressure_relief does not empty: a
+    // compile's per-layer buffers would stay in its footprint. It is read at start, so set and exec; unset after, so
+    // the binaries a compile runs keep the default.
+    char self[4096];
+    uint32_t size = sizeof(self);
+    if (!getenv("MallocLargeCache") && !_NSGetExecutablePath(self, &size)) {
+        setenv("MallocLargeCache", "0", 1);
+        execv(self, argv);
+    }
+    unsetenv("MallocLargeCache");
+    if (argc < 2) return usage(false);
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
+    if (argc >= 3 && !strcmp(argv[1], "inspect")) {
+        if (argc != 3 && (argc != 5 || strcmp(argv[3], "--loop-passes"))) return usage(false);
+        inspect(argv[2], argc == 5 ? parse_loop_passes(argv[4]) : 0);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "score")) {
+        score(argv[2]);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "hidden")) {
+        hidden(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "route")) {
+        const char *corpora = "data/corpora", *split = "train", *trace = NULL;
+        double tokens = 4096;
+        for (int i = 3; i < argc; i += 2) {
+            check(i + 1 < argc, "route: %s needs a value", argv[i]);
+            if (!strcmp(argv[i], "--corpora")) corpora = argv[i + 1];
+            else if (!strcmp(argv[i], "--tokens")) tokens = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--split")) split = argv[i + 1];
+            else if (!strcmp(argv[i], "--trace")) trace = argv[i + 1];
+            else return usage(false);
+        }
+        check(tokens >= 1, "route: --tokens must be positive");
+        route(argv[2], corpora, split, (size_t)tokens, trace);
+        return 0;
+    }
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "tokenize")) {
+        tokenize(argv[2], argc == 4 ? argv[3] : NULL);
+        return 0;
+    }
+    const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");
+    const bool gate_command = !strcmp(argv[1], "gate");
+    const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
+    if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
+        struct compile_options o = {
+            .model = argv[2], .corpora = "data/corpora", .quality = 5, .target = "host", .stop = QUALITY_STOP, .focus = -1,
+        };
+        int i = 3;
+        if (quantize_command || gate_command) {
+            if (argc < 4) return usage(false);
+            o.bits = argv[i++];  // gate: the binary
+        }
+        for (; i < argc; i += 2) {
+            check(i + 1 < argc, "%s: %s needs a value", argv[1], argv[i]);
+            if (!strcmp(argv[i], "--corpora")) o.corpora = argv[i + 1];
+            else if (!strcmp(argv[i], "--reduction")) o.reduction = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--budget")) o.budget = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--quality")) o.quality = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--bits")) o.bits = argv[i + 1];
+            else if (!strcmp(argv[i], "-o")) o.output = argv[i + 1];
+            else if (!strcmp(argv[i], "--target")) o.target = argv[i + 1];
+            else if (!strcmp(argv[i], "--report")) o.report = argv[i + 1];
+            else if (!strcmp(argv[i], "--sensitivity")) o.sensitivity = argv[i + 1];
+            else if (!strcmp(argv[i], "--prefer")) o.prefer = argv[i + 1];
+            else if (!strcmp(argv[i], "--stop")) o.stop = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--languages")) o.languages = languages_parse(argv[i + 1]);
+            else if (!strcmp(argv[i], "--cache")) calibrate_cache = argv[i + 1];
+            else if (!strcmp(argv[i], "--keep-build") && !strcmp(argv[1], "compile")) o.keep_build = argv[i + 1];
+            else if (!strcmp(argv[i], "--loop-passes") && !gate_command) o.loop_passes = parse_loop_passes(argv[i + 1]);
+            else if (!strcmp(argv[i], "--memory")) {
+                const double gib = atof(argv[i + 1]);
+                check(gib > 0, "--memory: a positive number of GiB");
+                memory_budget = (size_t)(gib * (1 << 30));
+            }
+            else if (!strcmp(argv[i], "--focus")) {
+                const unsigned focus = languages_parse(argv[i + 1]);
+                check(!(focus & (focus - 1)), "--focus: one language");
+                o.focus = __builtin_ctz(focus);
+            }
+            else if (!strcmp(argv[i], "--reconstruct") && (!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off")))
+                o.reconstruct = !strcmp(argv[i + 1], "on");
+            else return usage(false);
+        }
+        check(o.reduction >= 0 && o.reduction < 100 && o.budget >= 0 && o.quality > 0 && o.stop >= 0 && o.stop < 100,
+              "invalid reduction, budget, quality or stop");
+        check(!o.prefer || !strcmp(o.prefer, "speed") || !strcmp(o.prefer, "eco"), "--prefer: speed or eco");
+        check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
+              "--focus: one of the --languages");
+        if (gate_command) return gate_binary(&o, o.bits);
+        if (bits_command) bits(&o);
+        else if (lower_stage) {
+            check(o.output, "lower: -o DIRECTORY is required");
+            lower_command(&o);
+        } else if (quantize_command) quantize(&o);
+        else {
+            check(o.output, "compile: -o OUTPUT is required");
+            return compile_model(&o);
+        }
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "probe")) {
+        const char *output = NULL, *ssd = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+        for (int i = 2; i < argc; i += 2) {
+            check(i + 1 < argc, "probe: %s needs a value", argv[i]);
+            if (!strcmp(argv[i], "-o")) output = argv[i + 1];
+            else if (!strcmp(argv[i], "--ssd")) ssd = argv[i + 1];
+            else return usage(false);
+        }
+        struct target t;
+        target_probe(&t);
+        if (strcmp(ssd, "off")) target_probe_ssd(&t, ssd);
+        FILE *out = output ? fopen(output, "w") : stdout;
+        check(out, "cannot write %s", output);
+        target_json(out, &t);
+        fputc('\n', out);
+        check(out == stdout || fclose(out) == 0, "cannot write %s", output);
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "link")) {
+        emit_binary(argv[2], argv[3], argv[4], "native");
+        return 0;
+    }
+    return usage(false);
+}

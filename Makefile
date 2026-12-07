@@ -1,0 +1,114 @@
+# C2Si: the compiler binary, its tests and the C benchmarks. Plain make, system clang, no dependencies.
+CC      := xcrun clang
+CFLAGS  := -std=c17 -O3 -mcpu=apple-m4 -g -Wall -Wextra -Werror -Wno-unused-function -arch arm64
+LDLIBS  := -framework CoreFoundation -framework Accelerate -framework IOKit -lIOReport
+RUNTIME := $(CURDIR)/runtime
+MODEL   ?= data/models/qwen2.5-0.5b-instruct
+
+SOURCES := $(wildcard src/*.c src/*/*.c)
+LIBRARY := $(filter-out src/main.c,$(SOURCES))
+HEADERS := $(wildcard src/*.h src/*/*.h)
+
+.PHONY: all test features clean runtime-check metal-test
+all: build/c2si
+
+OBJECTS := $(patsubst src/%.c,build/obj/%.o,$(LIBRARY))
+REFERENCE_OBJECTS := $(filter-out build/obj/lower/% build/obj/emit/% build/obj/target/%,$(OBJECTS))
+OBJECTS += build/obj/reference_id.o
+CPPFLAGS += -DRUNTIME_DIR='"$(RUNTIME)"'
+
+# Native-only changes do not change the checkpoint reference used by the search and gate.
+build/obj/reference_id.o: $(REFERENCE_OBJECTS)
+	@/usr/bin/shasum -a 256 $^ | /usr/bin/shasum -a 256 | awk '{ print "const char modelc_reference_id[65] = \"" $$1 "\";" }' | $(CC) $(CFLAGS) -x c -c - -o $@
+
+build/obj/%.o: src/%.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(OBJECTS:.o=.d)
+
+build/modelc: src/main.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OBJECTS) $(LDLIBS) -o $@
+
+# Both command names use the same executable.
+build/c2si: build/modelc
+	ln -sfn modelc $@
+
+build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OBJECTS) $(LDLIBS) -o $@
+
+build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
+
+runtime-check:
+	$(CC) -mcpu=native -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime -fsyntax-only runtime/native.c
+	$(CC) -mcpu=native -fblocks -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -fsyntax-only runtime/metal.m runtime/metal_loop.m
+
+build/metal_ops.metallib: runtime/metal_ops.metal runtime/metal_ops.h runtime/metal_experts.metal runtime/metal_experts.h | build
+	xcrun metal -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
+
+build/test_metal_ops: tests/test_metal_ops.m runtime/metal_ops.h runtime/metal_experts.h runtime/metal_pipeline.h runtime/metal_loop.h runtime/metal_loop.m | build
+	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< runtime/metal_loop.m -framework Metal -framework Foundation -o $@
+
+build/metal_ops.%.metallib: build/metal_ops.metallib runtime/metal_archive.sh
+	/bin/sh runtime/metal_archive.sh $< $@ $*
+
+metal-test: build/test_metal_ops build/metal_ops$(if $(MODELC_METAL_ARCH),.$(MODELC_METAL_ARCH)).metallib
+	build/test_metal_ops $(word 2,$^) $(if $(MODELC_METAL_ARCH),--archive)
+
+# Missing checkpoints fail by default. MODELC_ALLOW_SKIP=1 permits partial local runs.
+MODEL_TESTS := test_model test_tokenizer test_reference
+TINY        ?= data/models/tiny-qwen2
+TINY_MOE    ?= data/models/tiny-qwen3moe
+TINY_INKLING ?= data/models/tiny-inkling2
+with_model = python3 tests/with_model.py
+
+build/test_tune_cache: tests/test_tune_cache.c src/lower/tune.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/lower/tune.o,$(OBJECTS)) $(LDLIBS) -o $@
+
+build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
+
+build/test_sme_ring: tests/test_sme_ring.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+
+build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+
+build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+
+test: runtime-check build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+	MODEL_THREADS=1 build/test_sme_ring
+	build/test_sme_ring
+	build/test_attention_bf16
+	build/test_tune_cache
+	build/test_score_rows
+	build/test_gate
+	build/test_dspark_block
+	python3 -I tests/test_dspark_schema.py build/test_inkling
+	build/test_json
+	build/test_quant
+	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin
+	@for t in $(MODEL_TESTS); do $(with_model) build/$$t "$(MODEL)" || exit 1; done
+	$(with_model) build/test_moe "$(TINY_MOE)"
+	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-bits.json
+	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json
+	$(with_model) build/test_moe_small "$(TINY_MOE)"
+	$(with_model) build/test_inkling "$(TINY_INKLING)"
+	$(with_model) build/test_inkling_native "$(TINY_INKLING)"
+	$(with_model) tests/link.sh "$(TINY)"
+	$(with_model) build/test_table_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-table.json
+	$(with_model) build/test_table_native "$(TINY_INKLING)" tests/fixtures/tiny-inkling2-table.json 8 48 --synthetic
+
+features: build/modelc build/test_inkling_native build/test_table_native
+	tests/features.sh data/models/tiny-qwen3 "$(TINY_MOE)" "$(TINY_INKLING)"
+	$(with_model) build/test_table_native "$(TINY)" tests/fixtures/tiny-qwen2-table.json
+	$(with_model) build/test_table_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-table.json
+	$(with_model) build/test_table_native "$(TINY_INKLING)" tests/fixtures/tiny-inkling2-table.json 8 48 --synthetic
+
+build:
+	mkdir -p build
+
+clean:
+	rm -rf build
