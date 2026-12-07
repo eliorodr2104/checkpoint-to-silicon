@@ -1,6 +1,28 @@
 // The loop (technology message and the run list's controls): a pass restarts the carry from where the loop began, and
 // gated messages from the previous pass's block states mix into its inputs. Included by native.c, after residual.c.
 
+static const row_t *cache_message_sources(const struct carry *s, unsigned T)
+{
+    if (T != 1) return NULL;
+    static int enabled = -1;
+    if (enabled < 0) enabled = setting("CACHE_MESSAGE_SOURCES", 0, 1);
+    if (!enabled) return NULL;
+
+    static row_t *normed;
+    if (!normed) {
+        const size_t bytes = CARRY_SOURCES * sizeof(row_t), charge = page_bytes(bytes);
+        if (memory.bounded && memory_room() < charge) return NULL;
+        normed = malloc(bytes);
+        if (!normed) return NULL;
+        memory_charge(charge);
+    }
+    const uint64_t mark = detail_start();
+    for (unsigned i = 0; i < s->previous_count; ++i)
+        rms_row(s->previous[i][0], MODEL_WIDTH, 1e-6f, NULL, normed[i]);
+    detail_end(DETAIL_RESIDUAL, mark);
+    return normed;
+}
+
 // The control before an application: save the carry entering the loop, or restart from it with the previous pass's
 // block states after its first (that one is pre_h, the same in every pass) and its output as message sources.
 static void carry_control(struct carry *s, unsigned control, unsigned T)
@@ -18,6 +40,9 @@ static void carry_control(struct carry *s, unsigned control, unsigned T)
     give(s->B[s->pre_n]);
     s->h = take(), s->n = s->pre_n;
     memcpy(s->h, s->pre_h, T * sizeof(row_t));
+    // The snapshots in previous[] are read-only until the next restart. A new block_run starts with a clear carry,
+    // including after prompt rewind. The scratch can persist across calls, while its readable contents cannot.
+    s->normalized_previous = cache_message_sources(s, T);
 }
 
 static void carry_free(struct carry *s)
@@ -122,6 +147,19 @@ static bool message_metal(const struct carry *s, const struct gpu_message *messa
 }
 #endif
 
+static void message_read(const struct carry *s, const float *const *queries, unsigned count, unsigned T, row_t *const *out)
+{
+    if (T == 1 && s->normalized_previous) {
+        const uint64_t mark = detail_start();
+        residual_mix(s->normalized_previous, s->previous_count, queries, count, 0, out);
+        detail_end(DETAIL_RESIDUAL, mark);
+        return;
+    }
+    const float *previous[CARRY_SOURCES];
+    for (unsigned i = 0; i < s->previous_count; ++i) previous[i] = s->previous[i][0];
+    attention_residual_many(previous, s->previous_count, queries, count, T, out);
+}
+
 // A message gate: m = the read of the previous pass's sources with the query, g = down [rms(h), rms(m)],
 // out = (1 - tanh(forget g)) h + tanh(gain g) m.
 static void message_gate(const struct carry *s, const struct message_w *w, unsigned rank, float eps, row_t *h, unsigned T,
@@ -133,11 +171,10 @@ static void message_gate(const struct carry *s, const struct message_w *w, unsig
         if (message_metal(s, &message, 1, rank, eps, T)) return;
     }
 #endif
-    const float *previous[CARRY_SOURCES];
-    for (unsigned i = 0; i < s->previous_count; ++i) previous[i] = s->previous[i][0];
     message_reserve(rank);
     row_t *message = take();
-    attention_residual(previous, s->previous_count, vector_f32(w->query), 1, T, &message);
+    const float *query = vector_f32(w->query);
+    message_read(s, &query, 1, T, &message);
     for (unsigned t = 0; t < T; ++t) {
         rms_row(h[t], MODEL_WIDTH, eps, NULL, message_inputs[t]);
         rms_row(message[t], MODEL_WIDTH, eps, NULL, message_inputs[t] + MODEL_WIDTH);
@@ -152,7 +189,7 @@ static void message_gate(const struct carry *s, const struct message_w *w, unsig
 #endif
     if (!projected) {
         bf16_multiply(1, &w->down, &rank, &message_down, message_inputs[0], 2 * MODEL_WIDTH, T);
-    if (T == 1 && message_pool_gates(1, rank)) {
+        if (T == 1 && message_pool_gates(1, rank)) {
             const struct message_gate_job job = {bf16_rows(w->forget), bf16_rows(w->gain), message_down, h[0], message[0], out[0]};
             if (message_gates_neon(&job, 1, rank)) {
                 give(message);
@@ -194,12 +231,11 @@ static void message_gate_triplet(const struct carry *s, const struct message_w *
     }
 
     message_reserve(rank);
-    const float *previous[CARRY_SOURCES], *queries[3];
+    const float *queries[3];
     row_t message[3];
     row_t *destinations[3] = {message, message + 1, message + 2};
-    for (unsigned i = 0; i < s->previous_count; ++i) previous[i] = s->previous[i][0];
     for (unsigned i = 0; i < 3; ++i) queries[i] = vector_f32(w[i]->query);
-    attention_residual_many(previous, s->previous_count, queries, 3, 1, destinations);
+    message_read(s, queries, 3, 1, destinations);
 
     struct bf16_job down[3], gates[6];
     for (unsigned i = 0; i < 3; ++i) {

@@ -106,6 +106,62 @@ static void check_message_blend(void)
     puts("test_attention_bf16: pooled message fusion matches the separate blend, with in-place output and alias guards");
 }
 
+static void check_message_sources(unsigned T, bool room)
+{
+    const size_t charged = page_bytes(CARRY_SOURCES * sizeof(row_t));
+    const bool cached = T == 1 && room;
+    struct carry s = {.h = take()};
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i) s.h[t][i] = fixture_value();
+    carry_control(&s, 1, T);
+    row_t query[3], expected[3][2], result[3][2];
+    const float *queries[3] = {query[0], query[1], query[2]};
+    row_t *expected_out[3] = {expected[0], expected[1], expected[2]};
+    row_t *result_out[3] = {result[0], result[1], result[2]};
+    for (unsigned q = 0; q < 3; ++q)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i) query[q][i] = fixture_value();
+
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned block = 0; block < 2; ++block) {
+            row_t *value = take();
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned i = 0; i < MODEL_WIDTH; ++i) value[t][i] = fixture_value();
+            row_t *buffers[] = {s.h, value};
+            residual_write(&s, buffers, 1, 0, 0, true, true, T);
+            s.h = buffers[0];
+            give(value);
+        }
+        const typeof(memory) saved = memory;
+        memory.bounded = true;
+        memory.total = room ? charged : 0;
+        carry_control(&s, 2, T);
+        assert(s.previous_count == 2 && (!!s.normalized_previous == cached));
+        if (cached && !pass) assert(memory.scratch == charged);
+        else assert(memory.scratch == saved.scratch);
+        memory = saved;
+
+        struct carry uncached = s;
+        uncached.normalized_previous = NULL;
+        for (unsigned q = 1; q <= 3; q += 2) {
+            message_read(&uncached, queries, q, T, expected_out);
+            message_read(&s, queries, q, T, result_out);
+            for (unsigned i = 0; i < q; ++i)
+                assert(!memcmp(expected[i], result[i], T * sizeof(row_t)));
+        }
+    }
+    carry_free(&s);
+}
+
+static void check_message_cache(void)
+{
+    setenv("MODEL_CACHE_MESSAGE_SOURCES", "1", 1);
+    check_message_sources(1, false);  // tight budget leaves the original read path active
+    check_message_sources(1, true);   // both the single and triplet reads reuse each pass's new snapshots
+    check_message_sources(2, true);   // bulk forward does not use a previous decode's scratch
+    unsetenv("MODEL_CACHE_MESSAGE_SOURCES");
+    puts("test_attention_bf16: cached message sources match repeated reads across restart, budget fallback and prefill");
+}
+
 static void check_empty_attention_chunks(void)
 {
     enum { CHUNKS = 3 };
@@ -249,6 +305,7 @@ int main(void)
     check_bf16();
     check_bf16_batch();
     check_message_blend();
+    check_message_cache();
     check_empty_attention_chunks();
     check_neon_relative_tile();
     check_fp16_qk();

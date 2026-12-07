@@ -41,29 +41,37 @@ static void give(row_t *b)
 
 struct carry {
     row_t *h, *B[MODEL_LAYERS + 2], *pre_h, *previous[CARRY_SOURCES];
+    const row_t *normalized_previous;
     unsigned n, pre_n, previous_count;
 };
 
 static struct { const float *const *sources, *const *queries; unsigned n, count; row_t *const *out; } res;
 
-static void residual_task(const struct phase *p, unsigned t)
+static inline void residual_mix(const row_t *normed, unsigned n, const float *const *queries,
+                                unsigned count, unsigned t, row_t *const *out)
 {
-    (void)p;
-    float normed[CARRY_SOURCES][MODEL_WIDTH], logit[CARRY_SOURCES];
+    float logit[CARRY_SOURCES];
     const float scale = 1.0f / sqrtf((float)MODEL_WIDTH);
-    for (unsigned i = 0; i < res.n; ++i) rms_row(res.sources[i] + (size_t)t * MODEL_WIDTH, MODEL_WIDTH, 1e-6f, NULL, normed[i]);
-    for (unsigned q = 0; q < res.count; ++q) {
+    for (unsigned q = 0; q < count; ++q) {
         float peak = -INFINITY, total = 0;
-        for (unsigned i = 0; i < res.n; ++i) peak = fmaxf(peak, logit[i] = dot_f32(res.queries[q], normed[i], MODEL_WIDTH) * scale);
-        for (unsigned i = 0; i < res.n; ++i) total += logit[i] = expf(logit[i] - peak);
-        for (unsigned i = 0; i < res.n; ++i) logit[i] /= total;
-        float *o = res.out[q][t];
+        for (unsigned i = 0; i < n; ++i) peak = fmaxf(peak, logit[i] = dot_f32(queries[q], normed[i], MODEL_WIDTH) * scale);
+        for (unsigned i = 0; i < n; ++i) total += logit[i] = expf(logit[i] - peak);
+        for (unsigned i = 0; i < n; ++i) logit[i] /= total;
+        float *o = out[q][t];
         for (unsigned c = 0; c < MODEL_WIDTH; c += 4) {
             float32x4_t acc = vdupq_n_f32(0);
-            for (unsigned i = 0; i < res.n; ++i) acc = vfmaq_f32(acc, vdupq_n_f32(logit[i]), vld1q_f32(normed[i] + c));
+            for (unsigned i = 0; i < n; ++i) acc = vfmaq_f32(acc, vdupq_n_f32(logit[i]), vld1q_f32(normed[i] + c));
             vst1q_f32(o + c, acc);
         }
     }
+}
+
+static void residual_task(const struct phase *p, unsigned t)
+{
+    (void)p;
+    row_t normed[CARRY_SOURCES];
+    for (unsigned i = 0; i < res.n; ++i) rms_row(res.sources[i] + (size_t)t * MODEL_WIDTH, MODEL_WIDTH, 1e-6f, NULL, normed[i]);
+    residual_mix(normed, res.n, res.queries, res.count, t, res.out);
 }
 
 // count query vectors over the same n sources of T rows each: out[q] gets T rows.
