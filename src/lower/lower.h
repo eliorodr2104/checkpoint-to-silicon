@@ -44,3 +44,5 @@ void c_name(char *out, size_t size, const char *a, const char *b);
 // Prepare call grouping and, with a writable copy, coalesce reads with their immediate RMSNorm consumers.
 // Multi-query coalescing requires all query weights bound on every visit to the block.
 struct block lower_plan_block(const struct block *source, struct op *rewritten, uint8_t *call_size, bool bound_multi_reads);
+// The dead RMSNorm buffer a mixer may overwrite after consuming its inputs, or zero to keep them separate.
+unsigned lower_mixer_reuses_norm(const struct block *block, unsigned mixer);

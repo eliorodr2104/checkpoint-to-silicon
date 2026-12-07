@@ -217,6 +217,7 @@ static unsigned block_row_slots(const struct block *block, bool bound_multi_read
         const unsigned count = calls[i];
         for (unsigned j = 0; j < count; ++j)
             if (!row_operands(o + j, steps + i)) return 0;
+        if (count == 1) steps[i].reuse_input = lower_mixer_reuses_norm(block, i);
         held |= steps[i].writes;
         const bool conv_swap = o->tech == TECH_CONV && o->in[0] == o->out[0];
         const unsigned peak = (unsigned)__builtin_popcount(held) + conv_swap;

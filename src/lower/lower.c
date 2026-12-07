@@ -447,11 +447,18 @@ static void plan_index(char *out, size_t size, unsigned per, unsigned first, uns
     else snprintf(out, size, "%u * (layer - %u) + %u", per, first, base);
 }
 
-static void write_workspace(FILE *f, bool reuse)
+static void write_workspace(FILE *f, const struct composition *c, bool reuse)
 {
     // check_driver proved there is one mixer at a time. Attention stores KV before returning; the next mixer can
     // start after its pool phases have finished. The MoE prefetcher owns expert slots, not these activation arrays.
-    fprintf(f, "\n#ifndef MODEL_REUSE_WORKSPACE\n#define MODEL_REUSE_WORKSPACE %d\n#endif\n", reuse);
+    bool mixer_reuse = true;
+    for (unsigned b = 0; mixer_reuse && b < c->block_count; ++b) {
+        const struct block *k = c->blocks + b;
+        for (unsigned i = 1; i < k->count; i += 3)
+            if (!lower_mixer_reuses_norm(k, i)) { mixer_reuse = false; break; }
+    }
+    fprintf(f, "\n#ifndef MODEL_REUSE_WORKSPACE\n#define MODEL_REUSE_WORKSPACE %d\n#endif\n"
+               "#define DRIVER_REUSE_NORM_ROWS %d\n", reuse, mixer_reuse);
     fputs("struct driver_attention_scratch {\n"
           "    float query[BLOCK][MODEL_Q], mixed[BLOCK][MODEL_Q], key[BLOCK][MODEL_KV], value[BLOCK][MODEL_KV];\n"
           "};\n"
@@ -459,7 +466,12 @@ static void write_workspace(FILE *f, bool reuse)
           "    float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];\n"
           "};\n"
           "struct driver_workspace {\n"
-          "    float x[BLOCK][MODEL_WIDTH], normalized[BLOCK][MODEL_WIDTH], residual[BLOCK][MODEL_WIDTH];\n"
+          "    float x[BLOCK][MODEL_WIDTH];\n"
+          "#if MODEL_REUSE_WORKSPACE && DRIVER_REUSE_NORM_ROWS\n"
+          "    union { float normalized[BLOCK][MODEL_WIDTH], residual[BLOCK][MODEL_WIDTH]; };\n"
+          "#else\n"
+          "    float normalized[BLOCK][MODEL_WIDTH], residual[BLOCK][MODEL_WIDTH];\n"
+          "#endif\n"
           "    float cosine[BLOCK][MODEL_HEAD_WIDTH / 2], sine[BLOCK][MODEL_HEAD_WIDTH / 2];\n"
           "#if MODEL_REUSE_WORKSPACE\n"
           "    union {\n"
@@ -480,7 +492,8 @@ static void write_workspace(FILE *f, bool reuse)
           "    DRIVER_WORKSPACE_SAVED_BYTES = DRIVER_WORKSPACE_SEPARATE_BYTES - DRIVER_WORKSPACE_BYTES\n"
           "};\n"
           "_Static_assert(DRIVER_WORKSPACE_SAVED_BYTES == (MODEL_REUSE_WORKSPACE ?\n"
-          "               (DRIVER_ATTENTION_BYTES < DRIVER_FFN_BYTES ? DRIVER_ATTENTION_BYTES : DRIVER_FFN_BYTES) : 0),\n"
+          "               (DRIVER_ATTENTION_BYTES < DRIVER_FFN_BYTES ? DRIVER_ATTENTION_BYTES : DRIVER_FFN_BYTES)\n"
+          "               + (DRIVER_REUSE_NORM_ROWS ? sizeof(((struct driver_workspace *)0)->normalized) : 0) : 0),\n"
           "               \"driver workspace: unexpected scratch size\");\n", f);
 }
 
@@ -521,7 +534,7 @@ static void write_forward(const struct composition *c, const char *path, bool gp
                            "tables have the model's one inner width\");\n", e->top_k, (e->hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP, name);
             }
         }
-    write_workspace(f, reuse);
+    write_workspace(f, c, reuse);
     fputs("\n// T <= BLOCK consecutive tokens from position through all layers; each matrix is read once for the whole block.\n"
           "// logits: NULL, or MODEL_READOUT values for the last token (all = false), or T rows of them.\n"
           "static void block_step(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"

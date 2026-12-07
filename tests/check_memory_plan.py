@@ -112,8 +112,10 @@ def check(compiler, lowered):
                 results.append((record["decode_steps"], record["bench_checksum"]))
             assert results[0] == results[1]
 
-    dims = {k: int(v) for k, v in re.findall(r"(?m)^#define MODEL_(Q|KV|HIDDEN) (\d+)$", schedule)}
+    dims = {k: int(v) for k, v in re.findall(r"(?m)^#define MODEL_(Q|KV|HIDDEN|WIDTH) (\d+)$", schedule)}
     saved = 4 * block * min(2 * (dims["Q"] + dims["KV"]), 2 * dims["HIDDEN"])
+    if re.search(r"(?m)^#define DRIVER_REUSE_NORM_ROWS 1$", forward):
+        saved += 4 * block * dims["WIDTH"]
     assert saved > 0
     print(f"workspace: exact decode logits and batched checksums, {saved} planned static bytes saved")
 

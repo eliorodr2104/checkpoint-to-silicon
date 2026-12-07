@@ -47,10 +47,23 @@ static void check_triplet(void)
     }
 }
 
+static void check_mixer(void)
+{
+    struct row_step steps[] = {
+        {.writes = B(1)},  // norm of the carry
+        {.reads = B(1), .writes = B(2), .reuse_input = 1},
+        {.reads = B(2)},   // residual sum into the carry
+    };
+    assert(plan_row_slots(steps, 3) == 1 && steps[0].slot[1] == steps[1].slot[2]);
+    steps[2].reads |= B(1);
+    assert(plan_row_slots(steps, 3) == 2 && steps[0].slot[1] != steps[1].slot[2]);
+}
+
 int main(void)
 {
     check_sliding();
     check_triplet();
+    check_mixer();
     struct row_step undefined[] = {{.reads = B(1), .writes = B(2)}, {.reads = B(2)}};
     assert(!plan_row_slots(undefined, sizeof(undefined) / sizeof(*undefined)));
     puts("row plan: disjoint lifetimes reuse slots, grouped inputs and convolution stay separate");

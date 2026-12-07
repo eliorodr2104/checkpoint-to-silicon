@@ -13,6 +13,22 @@ static bool read_value_dead(const struct block *block, unsigned first, unsigned 
     return true;
 }
 
+unsigned lower_mixer_reuses_norm(const struct block *block, unsigned mixer)
+{
+    if (!mixer || mixer >= block->count) return 0;
+    const struct op *o = block->ops + mixer, *norm = o - 1;
+    const unsigned source = norm->out[0], dest = o->out[0];
+    if (norm->tech != TECH_NORM || !source || source >= BUFFERS || !dest || dest >= BUFFERS || source == dest)
+        return 0;
+    // Both attention drivers finish their input projections before output. Dense FFN finishes gate/up before down.
+    // MoE keeps reading its input after clearing and writing the output.
+    const unsigned inputs = o->tech == TECH_ATTENTION ? o->p.attention.inputs : o->tech == TECH_FFN ? 1 : 0;
+    if (inputs != 1 && inputs != 3) return 0;
+    for (unsigned j = 0; j < inputs; ++j)
+        if (o->in[j] == source && read_value_dead(block, mixer + 1, source)) return source;
+    return 0;
+}
+
 static unsigned read_into_norm(const struct block *block, unsigned first, bool bound_multi_reads)
 {
     const struct op *read = block->ops + first;
