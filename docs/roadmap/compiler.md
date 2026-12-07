@@ -6,18 +6,20 @@
 
 ## CMP-COST · Build cost at fixed memory and quality
 
-**Priority** P2b · **Models** compiler and Inkling reference workload · **Area** compiler · **Stage** active · **Tiny** measured · **Real** current phase measurements in progress · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P1 · **Models** compiler and Inkling reference workload · **Area** compiler · **Stage** active · **Tiny** measured · **Real** 4 GiB host tuning measured; cold/warm comparisons open · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Compare cold and warm builds with the same model, widths, calibration rows, gate coverage and resource caps. Separate reference, sensitivity, calibration, lower/link, tune and validation costs. Optimize the largest remaining phase and retain reproducible passing results. Historical durations and estimates are comparison points.
 - **IT** Confronta build a freddo e a caldo con modello, bit, righe di calibrazione, copertura e limiti uguali. Misura separatamente reference, sensibilità, calibrazione, lower/link, tune e validazione. Ottimizza la fase più costosa e conserva i risultati riproducibili che passano. Tempi storici e stime servono per il confronto.
 - **ES-VE** Compara compilaciones en frío y en caliente con el mismo modelo, bits, filas, cobertura y límites. Mide por separado referencia, sensibilidad, calibración, lower/link, tune y validación. Optimiza la fase más costosa y guarda los resultados reproducibles que pasen. Usa los tiempos históricos y las estimaciones como referencia.
 - **Evidence** A tiny cold-reference host build took 108.05 s, of which 36.6 s was tuning. With a cached gate reference and fresh sensitivity, calibration and tuning, the integrated tiny run took 89.97 s. The earlier real 10.9 GB host tune alone took 10,794 s. [Tiny host measurements](../measurements/evidence.md#small-fixtures-and-targeted-comparisons) · [Measurement protocol](../en/measurements/protocol.md) · [Compiler stages](../en/compiler/pipeline.md)
 
+- **Measured on Inkling** The original 320-row teacher reference took 5,540 s and the 90 search reference rows took 2,068 s. In the linked run, host tuning took 9,290 s, including 3,194 s for SME and 1,886 s for KV. SME quality checks alone took 2,741 s. The initial lowering took 32 s and the final link 8.5 s. Preserve calibration and gate coverage when evaluating reuse of these expensive stages. [Measurement protocol](../en/measurements/protocol.md)
+
 <a id="cmp-memory"></a>
 
 ## CMP-MEMORY · Bound compilation and release file-backed pages
 
-**Priority** P1 · **Models** compiler and Inkling reference workload · **Area** memory · **Stage** implemented · **Tiny** bounded readout, carry and payload parity verified · **Real** end-to-end cap pending · **Depends on** none
+**Priority** P0 · **Models** compiler and Inkling reference workload · **Area** memory · **Stage** implemented · **Tiny** bounded readout, carry and payload parity verified · **Real** end-to-end cap pending · **Depends on** none
 
 - **EN** Preserve forward batch shape and gate arithmetic. Check that cold reference, cache store/restore, C-candidate scoring, lowering and tuning remain under the aggregate limit, with both RSS and physical footprint recorded.
 - **IT** Mantieni la forma dei batch e l’aritmetica del gate. Verifica che reference a freddo, scrittura e ripristino cache, scoring C, lowering e tuning rientrino nel limite aggregato. Registra RSS e footprint fisico.
@@ -28,7 +30,7 @@
 
 ## CMP-SAMPLE · Explicit exploratory and full gate modes
 
-**Priority** P2b · **Models** all built text models · **Area** validation · **Stage** planned · **Tiny** existing decode fallback verified · **Real** sampled procedure prepared · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P1 · **Models** all built text models · **Area** validation · **Stage** planned · **Tiny** existing decode fallback verified · **Real** sampled procedure prepared · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Let the compiler finish with a tuned binary plus an explicitly sampled report. Select rows before computing their teacher, cache matching rows for the full gate, and report real coverage and full-gate status separately. Compare the two modes on one binary.
 - **IT** Fai terminare il compilatore con binario ottimizzato e report esplicitamente a campione. Scegli le righe prima di calcolare il teacher, riusa quelle corrispondenti nel gate completo e riporta separatamente copertura e stato completo. Confronta le modalità sullo stesso binario.
@@ -39,7 +41,7 @@
 
 ## CMP-REFERENCE · Reuse weights during cold teacher forward
 
-**Priority** P2b · **Models** mapped MoE, starting with Inkling · **Area** reference · **Stage** planned · **Tiny** exact tiled arithmetic verified · **Real** main I/O cost observed · **Depends on** [CMP-MEMORY](#cmp-memory)
+**Priority** P1 · **Models** mapped MoE, starting with Inkling · **Area** reference · **Stage** planned · **Tiny** exact tiled arithmetic verified · **Real** main I/O cost observed · **Depends on** [CMP-MEMORY](#cmp-memory)
 
 - **EN** Measure checkpoint reads, expert widening and forward separately. Try reusing a layer's weights across multiple fixed-shape row batches within the cap. Require the same logits and row scores and compare read bytes and wall time.
 - **IT** Misura a parte letture del checkpoint, conversione degli esperti e forward. Prova a riusare i pesi di un layer fra batch della stessa forma entro il limite. Richiedi gli stessi logit e score per riga e confronta byte letti e tempo reale.
@@ -50,7 +52,7 @@
 
 ## CMP-TUNE · Cold KV, SME and draft verification
 
-**Priority** P2b · **Models** dense and MoE · **Area** tuning · **Stage** implemented · **Tiny** verified · **Real** cold timings and chosen settings pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P1 · **Models** dense and MoE · **Area** tuning · **Stage** implemented · **Tiny** verified · **Real** Inkling cold KV/SME and final tuning measured · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Separate link, prefill, score, energy and draft-verification wall time. Compare selected settings with the exhaustive choice, keep every candidate that can win, and rerun matched real native prefill and decode. Reuse an exact prefix only when expert residency and rollback are comparable.
 - **IT** Misura separatamente link, prefill, score, energia e verifica delle bozze. Confronta le impostazioni con la selezione esaustiva, conserva tutti i candidati che possono vincere e ripeti prefill e decode nativi sul reale. Riusa un prefisso esatto solo con residenza esperti e rollback comparabili.
@@ -61,7 +63,7 @@
 
 ## CMP-CACHE · Reuse calibration, sensitivity, tune and artifacts
 
-**Priority** P2b · **Models** compiler and Inkling reference workload · **Area** compiler · **Stage** implemented · **Tiny** byte parity verified · **Real** partial replay verified · **Depends on** none
+**Priority** P1 · **Models** compiler and Inkling reference workload · **Area** compiler · **Stage** implemented · **Tiny** byte parity verified · **Real** partial replay verified · **Depends on** none
 
 - **EN** Reuse teacher panels, unchanged calibrated segments and sensitivity, and qualify tuned settings by runtime, inputs and effective resource limits. Compare payload bytes and gate results after restore, and retain lowering artifacts for direct relink.
 - **IT** Riusa pannelli teacher, segmenti calibrati invariati e sensibilità. Valida le impostazioni di tuning rispetto a runtime, input e limiti effettivi. Confronta byte del payload e risultati del gate dopo il ripristino e conserva i file del lowering per il relink diretto.
@@ -72,7 +74,7 @@
 
 ## CMP-SENS · Cheaper MoE sensitivity and loop calibration
 
-**Priority** P2b · **Models** MoE, looped Inkling · **Area** quantization · **Stage** experimental · **Tiny** exact worker scheduling verified · **Real** anchor and scheduling impact pending · **Depends on** [INK-GATE](inkling.md#ink-gate)
+**Priority** P1 · **Models** MoE, looped Inkling · **Area** quantization · **Stage** experimental · **Tiny** exact worker scheduling verified · **Real** anchor and scheduling impact pending · **Depends on** [INK-GATE](inkling.md#ink-gate)
 
 - **EN** Compare the optional four-bit-anchor sensitivity and possible cross-layer scheduling at fixed rows and caps. Record exact payload parity for scheduling and all five gate panels for approximations. Retain the full-sensitivity baseline.
 - **IT** Confronta sensibilità con ancora opzionale a quattro bit e possibile pianificazione fra layer, a righe e limiti fissi. Registra parità esatta del payload per la pianificazione e i cinque pannelli per le approssimazioni. Conserva la baseline di sensibilità completa.
@@ -83,9 +85,75 @@
 
 ## CMP-AUDIT · Exact compiler kernels and tiled factor option
 
-**Priority** P2b · **Models** dense and MoE · **Area** kernels · **Stage** implemented · **Tiny** verified · **Real** optional tiled factorization impact pending · **Depends on** [CMP-COST](#cmp-cost)
+**Priority** P2 · **Models** dense and MoE · **Area** kernels · **Stage** implemented · **Tiny** verified · **Real** optional tiled factorization impact pending · **Depends on** [CMP-COST](#cmp-cost)
 
 - **EN** Preserve exact packed bytes in the audited repair, GPTQ, cache and reference optimizations. Compare optional `MODELC_TILED_CHOLESKY=1` against LAPACK on a model build and require the native gate before making it the default.
 - **IT** Preserva i byte dei pesi nelle ottimizzazioni verificate di repair, GPTQ, cache e reference. Confronta l’opzione `MODELC_TILED_CHOLESKY=1` con LAPACK su una build e richiedi il gate nativo prima di cambiare il default.
 - **ES-VE** Conserva exactamente los bytes empaquetados en las optimizaciones de reparación, GPTQ, caché y referencia. Compara `MODELC_TILED_CHOLESKY=1` con LAPACK en una compilación y exige el gate nativo antes de cambiar el valor por defecto.
 - **Evidence** Transposed repair, parallel products, concurrent experts, calibrated-layer reuse and exact reference exponentials are implemented. At width 4,864 tiled factor preparation took 0.262 s versus 0.374 s with LAPACK. Repeated tiled factors and packed weights matched exactly. [Quantizer](../../src/quant/quant.c) · [Factorization test](../../tests/test_quant.c#L506)
+
+<a id="cmp-domain-alloc"></a>
+
+## CMP-DOMAIN-ALLOC · Allocate expert widths against the worst calibration domain
+
+**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** experimental · **Tiny** proxy checks only · **Real** qualification pending · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
+
+- **EN** Fit on training data. Compare scalar allocation, extra code calibration and domain-aware allocation at the same byte budget. Record actual bytes, widths, rare-expert coverage and the five independent prefill/decode gate deltas.
+- **IT** Confronta allocazione scalare, calibrazione extra sul codice e piano per dominio con lo stesso budget. Registra byte effettivi, bit, copertura degli esperti rari e scarti sui cinque domini riservati in prefill e decode.
+- **ES-VE** Compara la asignación escalar, la calibración adicional con código y el reparto por dominio con el mismo presupuesto. Registra bytes reales, cobertura de expertos poco frecuentes y resultados de los cinco dominios reservados en prefill y decode.
+- **Evidence** Enable the prototype with `--domain-alloc on` on `bits` or `compile`. The starting allocator prices a shared gate/up/down width per expert. The experimental policy uses training routing as a loss proxy. Per-projection widths need a separate layout and equal-byte comparison. [Sensitivity and allocation](../../src/analysis/moe.c) · [Gate](inkling.md#ink-gate)
+
+<a id="cmp-cost-model"></a>
+
+## CMP-COST-MODEL · Measure the execution cost of an expert format
+
+**Priority** P1 · **Models** routed and looped MoE · **Area** latency, I/O and energy · **Stage** planned · **Tiny** pending · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [INK-PREFETCH](inkling.md#ink-prefetch)
+
+- **EN** Measure compute, unpack and cold reads by shape, bit width, batch, activation format and backend. Fit on part of the trace, report held-out prediction errors and compare the selected plan with the byte-only baseline.
+- **IT** Misura calcolo, decompressione e letture a freddo per forma, bit, batch, attivazioni e backend. Verifica gli errori su tracce riservate e confronta il piano scelto con quello basato sui byte.
+- **ES-VE** Mide cómputo, desempaquetado y lecturas en frío por forma, bits, lote, activaciones y backend. Evalúa el error en trazas reservadas y compara el plan con el que usa solo los bytes.
+- **Evidence** Ternary saves disk bytes and expands in an expert slot. Weight expected miss time by routing frequency and residency. Concurrent reads can hide some compute time, so calibrate the estimated sum against full requests. [Lowered expert layout](../../src/lower/lower.c) · [Runtime](../../runtime/native.c)
+
+<a id="cmp-pareto"></a>
+
+## CMP-PARETO · Keep comparable non-dominated build candidates
+
+**Priority** P1 · **Models** supported models · **Area** candidate selection · **Stage** experimental · **Tiny** report-level checks · **Real** qualification pending · **Depends on** [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc), [CMP-COST-MODEL](compiler.md#cmp-cost-model), [MODEL-COMPARE](models.md#model-compare)
+
+- **EN** Compare candidates with matching checkpoint, evaluation protocol and hardware. Keep the trade-offs among size, individual domain losses and measured resource objectives. Select on search panels, then validate the selected candidate once on independent texts.
+- **IT** Confronta checkpoint, protocollo e hardware equivalenti. Conserva i compromessi tra dimensione, perdita per dominio e risorse misurate. Scegli sui pannelli di ricerca e valida la scelta su testi indipendenti.
+- **ES-VE** Compara candidatos del mismo checkpoint, protocolo y hardware. Conserva los compromisos entre tamaño, pérdida por dominio y recursos medidos. Selecciona con los paneles de búsqueda y valida el resultado con textos independientes.
+- **Evidence** The report reader is the first step. Bounded candidate generation, promotion, cache keys, replicate uncertainty and end-to-end comparison against sequential search remain open. Compile cap, measured runtime memory, energy, tail latency and build time have distinct meanings. [Report analysis](../../tools/pareto.py) · [Existing host tuner](../../src/lower/tune.c)
+
+<a id="cmp-kernel-ir"></a>
+
+## CMP-KERNEL-IR · Represent target kernel choices in lowering
+
+**Priority** P2 · **Models** supported compositions · **Area** code generation · **Stage** experimental · **Tiny** M4 generated RMSNorm matches shared kernel at widths 64 and 2304 · **Real** qualification pending · **Depends on** [MODEL-ABLATION](models.md#model-ablation), [INK-DECODE](inkling.md#ink-decode)
+
+- **EN** Profile a hot shape before adding a typed kernel plan. Bind shape, tile, layout, accumulation, activation precision and backend. Inspect generated assembly and code size, compare against the existing kernel at fixed weights and check end-to-end speed and parity.
+- **IT** Individua una forma costosa e rappresenta tile, layout, accumulo, precisione e backend. Controlla disassemblato e dimensione del codice, poi confronta a pesi fissi parità e prestazioni della richiesta intera.
+- **ES-VE** Identifica una forma costosa y representa bloques, disposición, acumulación, precisión y backend. Revisa el ensamblador y el tamaño del código. Compara paridad y tiempo de la solicitud completa con los mismos pesos.
+- **Evidence** Setting `MODELC_EMIT_RMS=1` during lowering emits width-specialized weighted F32 RMSNorm arithmetic, with one-row and two-row NEON bodies on SME2 targets. The two-row loop shares a scale load. Other targets and unweighted norms use the existing path. The planning IR for other kernels remains open. [Emitter](../../src/lower/norm_emit.h) · [Parity test](../../tests/test_emit_norm.c) Dynamic routing needs a legal fallback. [Driver emission](../../src/lower/general.c) · [Native kernels](../../runtime/tech)
+
+<a id="cmp-memory-plan"></a>
+
+## CMP-MEMORY-PLAN · Reuse scratch across disjoint buffer lifetimes
+
+**Priority** P2 · **Models** supported compositions · **Area** scratch allocation · **Stage** experimental · **Tiny** matched logits and prefill/decode checksums on tiny Qwen2 · **Real** qualification pending · **Depends on** [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline), [RUN-MEMORY](runtime.md#run-memory)
+
+- **EN** Annotate reads, writes, aliasing and buffer lifetimes. Reuse an aligned range only after its last consumer. Measure actual peak scratch and footprint and compare outputs across loop re-entry, ring wrap, draft rollback and backend synchronization.
+- **IT** Annota letture, scritture, alias e durata dei temporanei. Riusa uno spazio allineato dopo l’ultimo lettore. Verifica picco di scratch, footprint e output nei casi di loop, ring KV, rollback e sincronizzazione tra backend.
+- **ES-VE** Registra lecturas, escrituras, alias y vida útil de los temporales. Reutiliza un rango alineado después de su último lector. Comprueba el pico de memoria y la salida con bucles, rotación del KV, rollback y sincronización.
+- **Evidence** The simple residual-sum driver supports `MODELC_MEMORY_PLAN=1` at lowering. Attention Q, mixed, K and V arrays share storage with FFN gate/up scratch across synchronous calls. Compile-time checks verify the union size. The tiny Qwen2 comparison saved 3,670,016 static bytes at the linked block size with identical logits and benchmark checksums. Runtime RSS is a separate measurement. The model weights, RoPE tables and KV retain independent storage. [Lowering](../../src/lower/lower.c) · [Same-payload relink check](../../tests/check_memory_plan.py) KV and persistent carry outlive a single operation. [Runtime memory](runtime.md#run-memory) · [Native runtime](../../runtime/native.c)
+
+<a id="cmp-pass-pipeline"></a>
+
+## CMP-PASS-PIPELINE · Make graph rewrites explicit and test their legality
+
+**Priority** P2 · **Models** supported compositions · **Area** composition and lowering · **Stage** experimental · **Tiny** 16 visits share 12 binding rows, single-use and alias checks passed · **Real** qualification pending · **Depends on** [MODEL-ABLATION](models.md#model-ablation)
+
+- **EN** Start from a measured existing fusion. Describe matching, dependencies, state effects and legality. Compare before/after on two compositions, including a rejected pattern. Preserve numerical order where required.
+- **IT** Parti da una fusione misurata. Esplicita pattern, dipendenze, effetti sullo stato e condizioni di applicazione. Verifica due composizioni e un caso che deve essere rifiutato, preservando l’ordine numerico richiesto.
+- **ES-VE** Parte de una fusión medida. Especifica el patrón, las dependencias, los cambios de estado y cuándo se puede aplicar. Compara dos composiciones e incluye un caso que deba rechazarse sin alterar el orden numérico requerido.
+- **Evidence** The original real Inkling schedule contains 48 visits and 36 distinct block/layer pairs. Repeated visits with the same block and stored layer now share immutable binding rows. Each visit retains its own KV, convolution state, control and prefetch position. With `MODELC_COALESCE_READ_NORM=1` a single-query read writes directly to its RMSNorm destination when the old temporary has no remaining consumer. Carry and alias conflicts retain the original graph. [Legality tests](../../tests/test_lower_plan.c) A generic rewrite needs parity and measurable benefit before replacing them. [Compiler pipeline](../en/compiler/pipeline.md) · [Lowering](../../src/lower/general.c)

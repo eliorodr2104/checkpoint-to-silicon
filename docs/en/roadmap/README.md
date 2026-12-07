@@ -2,11 +2,25 @@
 
 **English** · [Italiano](../../it/roadmap/README.md) · [Español VE](../../es-VE/roadmap/README.md)
 
-[Browse by status](../../roadmap/status.md) · [Measurement results](../measurements/results.md)
+[Browse by status](../../roadmap/status.md) · [Measurement results](../measurements/results.md) · [Original review IDs and P0–P3 mapping](../../roadmap/README.md#architectural-review)
 
 Start with the real Inkling 2 Mini build and its native checks. Measure decode and fresh prefill separately at the same memory and quality. Reuse artifacts when changing only the runtime. Later work covers long context, Qwen3-30B-A3B and the generic Qwen4 composition.
 
 The linked records give the priority, dependencies, acceptance criteria and supporting measurements. `Tiny` is fixture evidence. `Real` tracks the checkpoint at its intended scale. `Implemented` indicates that the code exists, while `Complete` closes the scope named in that record. `Deferred` records scheduled for later keep their own acceptance criteria. Build times and throughput estimates serve as comparison points.
+
+## How the architectural review changes the order of work
+
+The first experiment uses a single linked checkpoint. Separate fresh prefill from greedy decode, preserve the payload and test the same inputs at 6 and 8 GiB of runtime memory. The compiler’s 4 GiB cap describes a different process. An early external baseline gives context; the independent five-domain gate still determines release quality.
+
+- **P0 · Attribute gains** · [MODEL-ABLATION · Fixed-payload comparisons](../../roadmap/models.md#model-ablation)
+- **P1 · Allocate numeric precision** · [CMP-DOMAIN-ALLOC · Allocate bits by domain](../../roadmap/compiler.md#cmp-domain-alloc) · [CMP-COST-MODEL · Measure format cost](../../roadmap/compiler.md#cmp-cost-model) · [CMP-PARETO · Compare candidate trade-offs](../../roadmap/compiler.md#cmp-pareto)
+- **P1 · Reduce decode stalls** · [RUN-EXPERT-LOCALITY · Trace routing transitions](../../roadmap/runtime.md#run-expert-locality) · [RUN-PERSISTENT-SCHED · Test persistent workers](../../roadmap/runtime.md#run-persistent-sched)
+- **P2 · Change generated computation** · [CMP-KERNEL-IR · Specialize hot kernel shapes](../../roadmap/compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE · Verify reusable fusions](../../roadmap/compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN · Reuse temporary buffers](../../roadmap/compiler.md#cmp-memory-plan)
+- **P2 · Select a schedule under pressure** · [RUN-ADAPTIVE-PLAN · Select precompiled schedules](../../roadmap/runtime.md#run-adaptive-plan)
+
+The compiler specializes the forward driver, constants and layout; compressed matrices remain in the executable and expert sidecar. The historical dense 296 MB versus 397 MB comparison combines format, kernels and configuration. It cannot isolate the effect of code generation. For equal-quality requests, divide compile time by the measured time saved per request to estimate how many requests amortize the build. A positive saving is required. [Qwen2.5 / Ollama](../measurements/results.md)
+
+Keep the corpus split and token IDs fixed for each comparison. Thin evidence on a small fixture can justify a prototype. Promotion requires held-out quality and end-to-end timing at the stated memory budget. After these tests, qualify long context from page selection to trace to SSD, followed by additional Qwen compositions.
 
 ## Inkling 2 Mini
 

@@ -2,11 +2,25 @@
 
 [English](../../en/roadmap/README.md) · **Italiano** · [Español VE](../../es-VE/roadmap/README.md)
 
-[Sfoglia per stato](../../roadmap/status.md) · [Risultati delle misure](../measurements/results.md)
+[Sfoglia per stato](../../roadmap/status.md) · [Risultati delle misure](../measurements/results.md) · [Tutti gli ID del documento originale, da P0 a P3](../../roadmap/README.md#architectural-review)
 
 Si parte dalla build reale di Inkling 2 Mini e dalle verifiche native. Decode e prefill a freddo vanno misurati separatamente, a memoria e qualità uguali. Per le modifiche al solo runtime si riusano i file di build. Il lavoro successivo riguarda il contesto lungo, Qwen3-30B-A3B e la composizione generica di Qwen4.
 
 Ogni scheda riporta priorità, dipendenze, criteri di accettazione in italiano e prove. `Tiny` indica le verifiche sui modelli di prova. `Real` indica quelle sul checkpoint alla scala prevista. `Implemented` segnala che il codice c’è. `Complete` chiude il lavoro descritto nella scheda. `Deferred` rimanda le verifiche a una fase successiva. Tempi di build e stime di velocità servono per il confronto.
+
+## Come la revisione cambia l’ordine dei lavori
+
+Il primo esperimento parte da un solo checkpoint già collegato. Separa il prefill su prompt nuovo dal decode greedy, conserva il payload e ripeti gli stessi input a 6 e 8 GiB di memoria del runtime. Il limite di 4 GiB della compilazione riguarda un processo diverso. Una baseline esterna iniziale dà un termine di confronto. La qualità per il rilascio si verifica sui cinque domini riservati.
+
+- **P0 · Attribuire i guadagni** · [MODEL-ABLATION · Confronti a pesi fissi](../../roadmap/models.md#model-ablation)
+- **P1 · Assegnare la precisione numerica** · [CMP-DOMAIN-ALLOC · Ripartire i bit per dominio](../../roadmap/compiler.md#cmp-domain-alloc) · [CMP-COST-MODEL · Misurare il costo dei formati](../../roadmap/compiler.md#cmp-cost-model) · [CMP-PARETO · Confrontare i candidati](../../roadmap/compiler.md#cmp-pareto)
+- **P1 · Ridurre le attese del decode** · [RUN-EXPERT-LOCALITY · Tracciare le transizioni del router](../../roadmap/runtime.md#run-expert-locality) · [RUN-PERSISTENT-SCHED · Provare worker persistenti](../../roadmap/runtime.md#run-persistent-sched)
+- **P2 · Intervenire sul calcolo generato** · [CMP-KERNEL-IR · Specializzare i kernel costosi](../../roadmap/compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE · Verificare le fusioni riusabili](../../roadmap/compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN · Riutilizzare i buffer temporanei](../../roadmap/compiler.md#cmp-memory-plan)
+- **P2 · Scegliere lo schedule sotto pressione** · [RUN-ADAPTIVE-PLAN · Scegliere fra schedule precompilati](../../roadmap/runtime.md#run-adaptive-plan)
+
+Il compilatore specializza il driver del forward, le costanti e il layout. Le matrici compresse restano dati nell’eseguibile e nel file degli esperti. Nel confronto storico del modello denso, i 296 MB contro 397 MB riflettono anche formati e configurazioni diversi. Per isolare il vantaggio della generazione del codice servono gli stessi pesi e kernel. A qualità equivalente, dividendo il tempo di build per i secondi risparmiati a richiesta si ottiene il numero di richieste per ammortizzare la compilazione, purché il risparmio sia positivo. [Qwen2.5 / Ollama](../measurements/results.md)
+
+Mantieni fissi split e ID dei token per ogni confronto. Un risultato tiny può motivare un prototipo. Per promuoverlo servono qualità su dati riservati e tempi end-to-end al budget dichiarato. Seguono il contesto lungo, dalla selezione delle pagine alla traccia e poi all’SSD, e le ulteriori composizioni Qwen.
 
 ## Inkling 2 Mini
 

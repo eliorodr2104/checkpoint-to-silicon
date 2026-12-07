@@ -17,7 +17,7 @@
 
 ## RUN-MEMORY · Total runtime memory and pressure
 
-**Priority** P2 · **Models** dense, MoE, Inkling · **Area** memory · **Stage** implemented · **Tiny** verified · **Real** 6/8 GiB runs pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P0 · **Models** dense, MoE, Inkling · **Area** memory · **Stage** implemented · **Tiny** verified · **Real** 6/8 GiB runs pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Include fixed state, core, KV, workspaces and experts in `MODEL_MEMORY`, and compare peak RSS with the budget plus 2%. Check page-ins, pressure handling and output stability in the real 6/8 GiB sessions.
 - **IT** Includi stato fisso, pesi principali, KV, scratch ed esperti in `MODEL_MEMORY`. Confronta il picco RSS con il budget più il 2%. Verifica page-in, reazione alla pressione e stabilità dell’output nelle sessioni reali a 6 e 8 GiB.
@@ -72,7 +72,7 @@
 
 ## RUN-SME · SME operand precision and long-context attention
 
-**Priority** P3 · **Models** dense and MoE · **Area** SME · **Stage** planned · **Tiny** worker distribution and pool scheduling implemented and exact path covered · **Real** outlier and attention follow-ups pending · **Depends on** [CMP-TUNE](compiler.md#cmp-tune), [CTX-BASE](models.md#ctx-base)
+**Priority** P2 · **Models** dense and MoE · **Area** SME · **Stage** planned · **Tiny** worker distribution and pool scheduling implemented and exact path covered · **Real** outlier and attention follow-ups pending · **Depends on** [CMP-TUNE](compiler.md#cmp-tune), [CTX-BASE](models.md#ctx-base)
 
 - **EN** Gate token-dependent int16 on all panels. Compare the remaining KIVI/SMOPA and FP32 FMOPA cases with the current long-context path. Keep exact-output tests for SME worker shares and work moved from the main thread to the pool.
 - **IT** Valida la scelta dell’int16 per token su tutti i pannelli. Confronta i casi ancora aperti per KIVI/SMOPA e FMOPA FP32 con il percorso per il contesto lungo. Mantieni i test di output esatto per la distribuzione ai worker SME e il lavoro spostato dal thread principale al pool.
@@ -83,7 +83,7 @@
 
 ## RUN-GPU-KERNELS · Metal epilogue, tiles and attention
 
-**Priority** P3 · **Models** Inkling and shared Metal paths · **Area** Metal · **Stage** planned · **Tiny** component baseline available · **Real** pending · **Depends on** [INK-PREFILL](inkling.md#ink-prefill)
+**Priority** P2 · **Models** Inkling and shared Metal paths · **Area** Metal · **Stage** planned · **Tiny** component baseline available · **Real** pending · **Depends on** [INK-PREFILL](inkling.md#ink-prefill)
 
 - **EN** When a qualifying GPU driver is available, compare the fused SiLU·up/int8 epilogue, tile shapes and simdgroup attention against the same CPU and GPU baselines. Require parity and report total wall time including transfers.
 - **IT** Quando è disponibile un driver GPU qualificato, confronta l’epilogo fuso SiLU·up/int8, le forme dei tile e l’attenzione simdgroup con le stesse baseline CPU e GPU. Richiedi parità e riporta il tempo totale inclusi i trasferimenti.
@@ -100,3 +100,37 @@
 - **IT** Qualifica il formato pesi a tabella e la cache dei pannelli richiesti da LUTI4 dentro SMOPA. Confronta dimensione, qualità e velocità a regime. Valuta la fattibilità su ANE dopo la qualifica del formato.
 - **ES-VE** Valida el formato de pesos con tabla y la caché de paneles que necesita LUTI4 dentro de SMOPA. Compara tamaño, calidad y velocidad sostenida. Evalúa la viabilidad en ANE después de validar el formato.
 - **Evidence** Current affine groups need their own scale and offset, which a LUTI4 table lookup alone cannot reproduce. The existing table and affine paths have separate regression coverage. [Packed format definitions](../../src/quant/quant.h) · [Native table test](../../tests/test_table_native.c) · [Execution units](../en/hardware/execution-units.md)
+
+<a id="run-expert-locality"></a>
+
+## RUN-EXPERT-LOCALITY · Predict expert prefetch from routing transitions
+
+**Priority** P1 · **Models** routed and looped MoE · **Area** expert residency · **Stage** experimental · **Tiny** offline trace checks · **Real** qualification pending · **Depends on** [INK-PREFETCH](inkling.md#ink-prefetch), [RUN-MEMORY](runtime.md#run-memory)
+
+- **EN** Train forecasts on training traces and evaluate unseen validation rows. Compare marginal frequency, previous token, preceding routed application and previous visit of a shared layer. Qualify an exact prefetch policy at matched 6/8 GiB with miss time, wasted reads, p50/p95/p99, footprint, swap and token parity.
+- **IT** Stima le transizioni sul train e valutale sul valid. Confronta frequenza, token precedente, applicazione precedente e visita precedente del layer condiviso. Per promuovere il prefetch misura attese, byte inutili, p50/p95/p99, footprint, swap e parità dei token a 6/8 GiB.
+- **ES-VE** Estima las transiciones con entrenamiento y evalúalas con validación. Compara frecuencia, token anterior, aplicación anterior y visita anterior de la misma capa. Para activar la lectura anticipada mide esperas, bytes desperdiciados, p50/p95/p99, huella, swap y paridad a 6/8 GiB.
+- **Evidence** The CLI observes the reference router. The offline scorer conditions on the first selected expert and predicts top-k; its recall measures agreement, while physical I/O depends on extent widths, residency and the runtime. Compare frequency and miss time saved per resident byte before enabling prefetch. Keep approximate routing (MODEL_SKIP) separate. [Trace producer](../../src/reference/routing.c) · [Held-out scorer](../../tools/routing_locality.py)
+
+<a id="run-persistent-sched"></a>
+
+## RUN-PERSISTENT-SCHED · Reduce synchronization in one measured decode region
+
+**Priority** P1 · **Models** dense and looped MoE · **Area** decode scheduling · **Stage** experimental · **Tiny** pending · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [MODEL-ABLATION](models.md#model-ablation)
+
+- **EN** Measure useful work, idle workers, synchronization, routing and I/O separately. Select one frequent region for local dependencies. Keep necessary barriers for routing, reductions, causal attention and state. Accept only with matched ABBA timing, parity, energy and memory.
+- **IT** Separa lavoro utile, inattività, sincronizzazione, routing e I/O. Prova dipendenze locali in una regione frequente. Mantieni le barriere necessarie per riduzioni, routing, causalità e stato. Confronta ABBA, parità, energia e memoria.
+- **ES-VE** Separa trabajo útil, inactividad, sincronización, enrutamiento y E/S. Prueba dependencias locales en una región frecuente. Conserva las barreras que protegen las reducciones, el enrutamiento, la causalidad y el estado. Compara ABBA, paridad, energía y memoria.
+- **Evidence** The opt-in decode setting `MODEL_CACHE_MESSAGE_SOURCES=1` computes normalized snapshots once per loop restart for a single token when memory permits. The same weighted residual reduction consumes them throughout that pass. Persistent worker scheduling remains open. [Loop runtime](../../runtime/tech/loop.c) · [Cache and restart test](../../tests/test_attention_bf16.c)
+- **Profile** In the documented Inkling profile, 405 pool phases include 49.3 ms work and 19.4 ms between phases. The latter is a ceiling on what eliminating all gaps could save for that run. 2.56 GB/token is estimated operand traffic. [Decode evidence](inkling.md#ink-decode)
+
+<a id="run-adaptive-plan"></a>
+
+## RUN-ADAPTIVE-PLAN · Choose among precompiled schedules under load
+
+**Priority** P2 · **Models** supported compositions · **Area** runtime policy · **Stage** conditional · **Tiny** pending · **Real** qualification pending · **Depends on** [CMP-KERNEL-IR](compiler.md#cmp-kernel-ir), [CMP-PARETO](compiler.md#cmp-pareto)
+
+- **EN** Choose among validated variants for short decode, prompt prefill and pressure changes. Measure dispatch, transfers and synchronization by region. Check hysteresis, fallback, thermal behavior, latency tails, energy and cap compliance on workload transitions.
+- **IT** Scegli fra varianti validate per decode breve, prefill e pressione di memoria. Misura invio, trasferimenti e sincronizzazioni per regione. Verifica isteresi, fallback, temperatura, code di latenza, energia e rispetto del limite al cambio del carico.
+- **ES-VE** Selecciona variantes validadas para decode corto, prefill y presión de memoria. Mide envío, transferencias y sincronización por región. Comprueba histéresis, respaldo, temperatura, colas de latencia, energía y cumplimiento del límite cuando cambia la carga.
+- **Evidence** Existing host tuning selects static policies. Tiny hybrid prefill at 1,037 tokens took 297.41 ms versus 70.45 ms on CPU. Measure end-to-end transitions before extending offload. [Hybrid prefill](inkling.md#ink-prefill) · [Host tuner](../../src/lower/tune.c)

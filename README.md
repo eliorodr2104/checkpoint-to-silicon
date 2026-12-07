@@ -90,7 +90,7 @@ Ollama led the 512-token prefill in this comparison. The q70 CPU path had the hi
 
 In the 12.61 GB Qwen3 build, 2,011 of the 6,144 routed experts received 2 bits, 2,323 received 3 bits and 1,810 received 4 bits. Attention, the head and the embedding used 4 bits. This is one measured allocation at one storage budget.
 
-Prompt lengths, memory settings and decode protocols differ across these builds. The [measurement log](docs/measurements/evidence.md) records the full protocols. The [roadmap](docs/en/roadmap/README.md) tracks the new Inkling build, matched comparisons and Qwen4 support.
+Prompt lengths, memory settings and decode protocols differ across these builds. The [measurement log](docs/measurements/evidence.md) records the full protocols. The [roadmap](docs/en/roadmap/README.md) tracks model qualification and compiler development. The [architectural review index](docs/roadmap/README.md#architectural-review) maps each original ID and priority to its implementation and acceptance criteria.
 
 ## Repository map
 

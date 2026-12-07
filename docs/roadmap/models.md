@@ -116,9 +116,20 @@
 
 ## MODEL-COMPARE · Idle-machine energy and quality comparison
 
-**Priority** P3 · **Models** qualified dense and MoE models · **Area** benchmark · **Stage** deferred · **Tiny** supporting benchmarks available · **Real** final matched comparison pending · **Depends on** applicable optimization work, approval for comparison checkpoint
+**Priority** P0 · **Models** qualified dense and MoE models · **Area** benchmark · **Stage** planned · **Tiny** supporting benchmarks available · **Real** final matched comparison pending · **Depends on** available compatible checkpoint and backend for the baseline, independent gate for the final comparison
 
-- **EN** After optimization, measure NEON and GPU decode energy and compare the qualified models with Ollama/llama.cpp using the matched Q4_K_M baseline. Match prompts, context, memory, output and quality. Report prefill, decode, RAM, CPU/GPU, system energy and model files separately.
-- **IT** Dopo l’ottimizzazione, misura l’energia di decode NEON e GPU e confronta i modelli qualificati con Ollama/llama.cpp usando una baseline Q4_K_M comparabile. Allinea prompt, contesto, memoria, output e qualità. Riporta separatamente prefill, decode, RAM, CPU/GPU, energia di sistema e file.
-- **ES-VE** Tras optimizar, mide la energía de decode en NEON y GPU y compara los modelos validados con Ollama/llama.cpp usando una referencia Q4_K_M comparable. Iguala prompt, contexto, memoria, salida y calidad. Reporta por separado prefill, decode, RAM, CPU/GPU, energía total y archivos.
+- **EN** Record the available baseline early with MLX, llama.cpp or Ollama where the architecture is supported. After qualification, repeat it, measure NEON and GPU decode energy and compare the qualified models with Ollama/llama.cpp using the matched Q4_K_M baseline. Match prompts, context, memory, output and quality. Report prefill, decode, RAM, CPU/GPU, system energy and model files separately.
+- **IT** Raccogli subito la baseline disponibile con MLX, llama.cpp o Ollama dove è supportata l’architettura. Dopo la qualifica ripetila, misura l’energia di decode NEON e GPU e confronta i modelli qualificati con Ollama/llama.cpp usando una baseline Q4_K_M comparabile. Allinea prompt, contesto, memoria, output e qualità. Riporta separatamente prefill, decode, RAM, CPU/GPU, energia di sistema e file.
+- **ES-VE** Toma una referencia inicial con MLX, llama.cpp u Ollama donde se admita la arquitectura. Tras la validación repítela, mide la energía de decode en NEON y GPU y compara los modelos validados con Ollama/llama.cpp usando una referencia Q4_K_M comparable. Iguala prompt, contexto, memoria, salida y calidad. Reporta por separado prefill, decode, RAM, CPU/GPU, energía total y archivos.
 - **Evidence** Earlier comparisons use different models and protocols. The final GGUF is about 18.6 GB and requires separate download approval. [Comparison protocol](../en/measurements/protocol.md) · [Prior comparisons](../en/measurements/results.md#comparison-with-ollama-on-qwen25-05b) · [Benchmark tool](../../tools/bench_compare.py) · [Energy instrument](../../tools/energy.c)
+
+<a id="model-ablation"></a>
+
+## MODEL-ABLATION · Attribute gains with matched, paired runs
+
+**Priority** P0 · **Models** supported models · **Area** measurement · **Stage** active · **Tiny** harness checks · **Real** qualification pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+
+- **EN** Capture an initial baseline and repeat after qualification. Isolate specialization, kernels, fusions, scheduling, expert residency and tuning at fixed payload. For quantization hold the checkpoint, byte budget, calibration and evaluation inputs fixed. Report paired samples and output parity.
+- **IT** Raccogli una baseline iniziale e ripetila dopo la qualifica. Isola specializzazione, kernel, fusioni, scheduling, residenza e tuning con lo stesso payload. Per la quantizzazione fissa checkpoint, budget, calibrazione e input di valutazione. Pubblica campioni appaiati e parità.
+- **ES-VE** Toma una referencia inicial y repítela tras la validación. Aísla especialización, kernels, fusiones, planificación, residencia y ajuste con los mismos pesos. Para cuantización fija checkpoint, presupuesto, calibración y entradas de evaluación. Reporta las muestras pareadas y la paridad.
+- **Evidence** ABBA comparisons measure two native configurations. Isolating AOT codegen needs a comparable generic driver with identical arithmetic and kernels. External engine comparisons combine several factors. [Benchmark tooling](../../tools/bench_compare.py) · [External baseline](#model-compare)

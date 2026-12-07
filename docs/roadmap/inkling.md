@@ -6,23 +6,23 @@
 
 ## INK-BUILD · Reproducible 4 GiB host build
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** active · **Tiny** verified · **Real** C-candidate search complete, KV tuning measured, final native checks pending · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** active · **Tiny** verified · **Real** linked under 4 GiB; native search complete, full gate deferred · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
 
 - **EN** Finish the real build within 4 GiB and retain `schedule.h`, `forward.h`, core weights and expert weights. Relink a runtime-only change and compare native scores on the same weights. Record C search, native search and sampled gate coverage separately.
 - **IT** Completa la build reale entro 4 GiB e conserva `schedule.h`, `forward.h`, pesi principali e pesi degli esperti. Ricollega una modifica al solo runtime e confronta gli score nativi sugli stessi pesi. Registra separatamente i pannelli C, quelli nativi e la copertura del gate a campione.
 - **ES-VE** Termina la compilación real dentro de 4 GiB y guarda `schedule.h`, `forward.h`, los pesos principales y los de los expertos. Vuelve a enlazar un cambio que solo afecte al runtime y compara los puntajes nativos con los mismos pesos. Anota por separado la búsqueda C, la nativa y la cobertura del gate por muestreo.
-- **Evidence** Tiny relink took 5.3 s and reproduced eight score rows. The resumed real run reused both teacher baselines, sensitivity and all calibrated segments. Its local log (`data/builds/inkling-4g/resume-score/compile.log`) records all 90 C-candidate search rows, 31.91 s for lowering, 10.3 s for the first link and the initial native tuning. The KV comparison completed in 1,886.1 s, including 695.83 s for two quality score calls over 32,760 next-token positions. The [emitted expert formats](../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) give the actual P0/T1/2/3/4-bit allocation before final tuning. [Run measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Retained artifacts and relink](../en/compiler/pipeline.md) · [Link regression](../../tests/link.sh)
+- **Evidence** Tiny relink took 5.3 s and reproduced eight score rows. The resumed real run reused both teacher baselines, sensitivity and all calibrated segments. Its local log (`data/builds/inkling-4g/resume-score/compile.log`) records all 90 C-candidate search rows, 31.91 s for lowering, 10.3 s for the first link and host tuning (9,289.6 s) and the final link (8.5 s). The final executable and expert sidecar occupy 10,907,837,344 bytes. Peak sampled group RSS was 3,901 MiB. The KV comparison completed in 1,886.1 s, including 695.83 s for two quality score calls over 32,760 next-token positions. The [emitted expert formats](../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) give the actual P0/T1/2/3/4-bit allocation before final tuning. [Run measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Retained artifacts and relink](../en/compiler/pipeline.md) · [Link regression](../../tests/link.sh)
 
 <a id="ink-gate"></a>
 
 ## INK-GATE · Five-panel native gate and code quality
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** quality · **Stage** deferred · **Tiny** verified · **Real** full gate pending · **Depends on** [INK-BUILD](#ink-build)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** quality · **Stage** deferred · **Tiny** verified · **Real** full gate pending · **Depends on** [INK-BUILD](#ink-build)
 
 - **EN** Run the full native prefill and decode gate for EN, IT, code, math and reasoning on the selected binary, and retain the JSON verdict. If code exceeds the configured threshold, compare extra code calibration, widths for code-heavy experts and a larger weight budget at otherwise fixed settings.
 - **IT** Esegui il gate nativo completo in prefill e decode per EN, IT, codice, matematica e ragionamento sul binario scelto e conserva il verdetto JSON. Se il codice supera la soglia configurata, confronta più righe di calibrazione, bit aggiuntivi per gli esperti usati dal codice e un budget pesi maggiore a parità delle altre impostazioni.
 - **ES-VE** Corre el gate nativo completo de prefill y decode para EN, IT, código, matemáticas y razonamiento sobre el binario seleccionado y guarda el resultado JSON. Si el código supera el umbral, compara más calibración, más bits para los expertos usados por código y un presupuesto mayor para los pesos con las demás condiciones fijas.
-- **Evidence** Tiny passed all five panels. The resumed real C-candidate search returned EN +2.60%, IT +4.02%, code +5.53%, math +1.44% and reasoning −0.30% perplexity. The code result repeats the earlier C run and exceeds the 5% threshold. The 4 GiB exploratory build reserves a smaller final native sample. [Search measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Gate protocol](../en/measurements/protocol.md) · [Gate regression](../../tests/test_gate.c)
+- **Evidence** Tiny passed all five panels. The resumed real C-candidate search returned EN +2.60%, IT +4.02%, code +5.53%, math +1.44% and reasoning −0.30% perplexity. The code result repeats the earlier C run and exceeds the 5% threshold. The final binary completed the same 90 search rows in 769.94 s. Maximum native/C NLL difference was 0.0016 nat/token. Native search perplexity deltas were EN +2.53%, IT +4.17%, code +5.46%, math +1.39% and reasoning −0.14%. These rows and the exploratory sample do not substitute for the full gate. [Search measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Gate protocol](../en/measurements/protocol.md) · [Gate regression](../../tests/test_gate.c)
 
 <a id="ink-refit"></a>
 
@@ -39,7 +39,7 @@
 
 ## INK-DECODE · Decode kernels and synchronization
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** end-to-end comparison pending · **Depends on** [INK-BUILD](#ink-build)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** end-to-end comparison pending · **Depends on** [INK-BUILD](#ink-build)
 
 - **EN** Profile serial work, short-context attention, grouped small matrices, BF16, routing and worker tails. Compare 4 threads and all cores at fixed memory. Keep exact outputs and improvements that survive matched ABBA timings. Include the optional controller fusion and pool wait when measuring them.
 - **IT** Profila il lavoro seriale, l’attenzione a contesto breve, le piccole matrici raggruppate, BF16, routing e attese dei worker. Confronta quattro thread e tutti i core a memoria fissa. Conserva gli output esatti e i guadagni confermati dalle sequenze ABBA, includendo fusione dei controller e attesa del pool se misurate.
@@ -50,7 +50,7 @@
 
 ## INK-PREFETCH · Expert prefetch, slots and pressure
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** tuning pending · **Depends on** [INK-DECODE](#ink-decode), [RUN-MEMORY](runtime.md#run-memory)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** runtime · **Stage** implemented · **Tiny** verified · **Real** tuning pending · **Depends on** [INK-DECODE](#ink-decode), [RUN-MEMORY](runtime.md#run-memory)
 
 - **EN** Compare `MODEL_PREFETCH` and `MODEL_SLOTS` at 6 and 8 GiB using short alternating runs. Record cache hits, read submission and wait time, faults and page-ins by phase, then retain passing defaults.
 - **IT** Confronta `MODEL_PREFETCH` e `MODEL_SLOTS` a 6 e 8 GiB con prove brevi alternate. Registra hit, invio e attesa delle letture, page fault e page-in per fase, poi conserva i default validati.
@@ -105,7 +105,7 @@
 
 ## INK-PREFILL · Fresh prefill, prefix reuse and hybrid Metal
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** parity and timings pending · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** parity and timings pending · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
 
 - **EN** Compare fresh 1,024-token CPU/SME and hybrid Metal prefill on the real model at matched memory and quality. Measure prefix reuse separately and account for transfers, synchronization and fallback. Qualify the full GPU driver before choosing automatic offload.
 - **IT** Confronta sul modello reale il prefill a freddo di 1.024 token su CPU/SME e Metal ibrido, a memoria e qualità uguali. Misura il riuso del prefisso a parte e conteggia trasferimenti, sincronizzazione e fallback. Qualifica il driver GPU completo prima dell’uso automatico.
