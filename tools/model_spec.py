@@ -66,6 +66,22 @@ def read_text_spec(folder):
     return TextSpec(vocab, context, stop_ids(folder, vocab, *sources, limit=8))
 
 
+def native_context(spec, info):
+    """Check fields the executable publishes and return the strictest context bound."""
+    if 'vocab_size' in info and (type(info['vocab_size']) is not int or info['vocab_size'] != spec.vocab):
+        raise ValueError('native vocabulary differs from the checkpoint')
+    if 'stop_ids' in info:
+        stops = info['stop_ids']
+        if not isinstance(stops, list) or not all(type(i) is int for i in stops) or set(stops) != set(spec.stop_ids):
+            raise ValueError('native stop IDs differ from the checkpoint')
+    limit = info.get('context_limit')
+    if limit is None:
+        return spec.context
+    if type(limit) is not int or limit <= 0:
+        raise ValueError('invalid native context limit')
+    return min(limit, spec.context) if spec.context else limit
+
+
 def read_spec(folder):
     config = json.loads((folder / 'config.json').read_text())
     family = config['model_type']

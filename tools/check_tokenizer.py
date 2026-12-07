@@ -7,7 +7,6 @@ import random
 import subprocess
 from pathlib import Path
 
-from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 TRICKY = (list("aZ09 \t\n\r'.,!?-_()[]{}\"$€£%&/\\") + ["'s", "'LL", "'Re", " \n ", "\n\n", "  ", " ", "　",
@@ -32,6 +31,7 @@ def main():
     p.add_argument('--random', type=int, default=3000)
     p.add_argument('--skip-corpora', action='store_true')
     args = p.parse_args()
+    from tokenizers import Tokenizer
     reference = Tokenizer.from_file(str(Path(args.model) / 'tokenizer.json'))
     failures = 0
     for path in [] if args.skip_corpora else sorted(args.corpora.iterdir()):

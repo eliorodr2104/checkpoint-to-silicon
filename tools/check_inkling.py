@@ -19,13 +19,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-import numpy as np
-import torch
 
 IDS = '5 17 254 3 99 99 42 7 180 299 0 64 12 12 12 140 77 230 1 8 150 33 271 96'  # test_inkling's row
 
 
 def run_c(test, model, mode, *args, stdin=None):
+    import numpy as np
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / 'out.f32'
         subprocess.run([test, str(model), mode, *map(str, args), str(out)], input=stdin, text=True, check=True)
@@ -33,6 +32,8 @@ def run_c(test, model, mode, *args, stdin=None):
 
 
 def check_hidden(args):
+    import numpy as np
+    import torch
     from transformers import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
     ids = [int(x) for x in args.ids.split()]
     T = len(ids)
@@ -70,6 +71,8 @@ def check_hidden(args):
 
 
 def check_decode(args):
+    import numpy as np
+    import torch
     from transformers.core_model_loading import Inkling2LoopDequantizeExperts, Interleave
     index = json.loads((args.model / 'model.safetensors.index.json').read_text())['weight_map']
     headers = {}
@@ -124,7 +127,14 @@ def main():
     p.add_argument('--tolerance', type=float, default=1e-5)
     p.add_argument('--decode', help='LAYER:EXPERT pairs of a real checkpoint to decode')
     args = p.parse_args()
-    sys.exit(0 if (check_decode if args.decode else check_hidden)(args) else 1)
+    try:
+        config = json.loads((args.model / 'config.json').read_text())
+        if config.get('model_type') != 'inkling2_loop' or not isinstance(config.get('text_config'), dict):
+            p.error('this reference checker requires an inkling2_loop checkpoint with a nested text_config')
+        ok = (check_decode if args.decode else check_hidden)(args)
+    except (OSError, ImportError, ValueError) as error:
+        p.error(str(error))
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == '__main__':

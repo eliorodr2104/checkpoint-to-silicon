@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ('', None):
     sys.path.insert(0, str(ROOT))
 
-from tools.model_spec import hashes, read_text_spec
+from tools.model_spec import hashes, native_context, read_text_spec
 
 
 def ollama(host, payload=None, *, endpoint='/api/generate'):
@@ -228,7 +228,10 @@ def main(argv=None):
                 raise ValueError('native info must contain an object')
         except (OSError, subprocess.SubprocessError, ValueError):
             info = {}  # old native binaries can still report observed request counters
-        limit = info.get('context_limit')
+        try:
+            limit = native_context(spec, info)
+        except ValueError as error:
+            p.error(f'{label}: {error}')
         if type(limit) is int and total > limit:
             p.error(f'{label}: {total} requested tokens exceed the binary context of {limit}')
         engine_config[label] = {'kind': 'native', 'path': path, 'resident': resident, 'info': info,

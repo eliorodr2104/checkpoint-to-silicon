@@ -20,13 +20,19 @@ after N tokens, and the runtime's rule interpolates between the two contexts at 
 choose_depth does between TUNE_VERIFY_COST and TUNE_VERIFY_COST_LONG.
 """
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if __package__ in ('', None):
+    sys.path.insert(0, str(ROOT))
+from tools.model_spec import TextSpec, hashes, native_context, read_text_spec
+
 SYSTEM = 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.'
 PROMPTS = [
     'What is the difference between weather and climate? Answer in a short paragraph.',
@@ -67,6 +73,8 @@ def serve(binary, requests, env):
         elif line.startswith('METRICS '):
             answers.append((tokens, json.loads(line[8:])))
             tokens = []
+    if len(answers) != len(requests) or tokens:
+        raise ValueError(f'native serve returned {len(answers)} complete replies for {len(requests)} requests')
     return answers
 
 
@@ -193,13 +201,58 @@ def break_even(cost, target, drafting):
     return out
 
 
+def validate_rows(prompts, answers, limit, spec, context):
+    if not isinstance(prompts, list) or not prompts or not isinstance(answers, list) or len(prompts) != len(answers):
+        raise ValueError('replay requires one complete answer for each prompt')
+    for row, (ids, answer) in enumerate(zip(prompts, answers), 1):
+        for sequence in (ids, answer):
+            if not isinstance(sequence, list) or not sequence or any(type(i) is not int or not 0 <= i < spec.vocab for i in sequence):
+                raise ValueError(f'row {row}: empty sequence or token outside checkpoint vocabulary')
+        if context and len(ids) + limit > context:
+            raise ValueError(f'row {row}: requested generation exceeds context {context}')
+        if len(answer) > limit or any(i in spec.stop_ids for i in answer[:-1]) or (len(answer) < limit and answer[-1] not in spec.stop_ids):
+            raise ValueError(f'row {row}: answer length or stop token disagrees with the checkpoint')
+
+
+def prompt_texts(args):
+    texts = PROMPTS
+    if args.context:  # about 4 characters per token in EN, 3.5 in IT
+        en = (args.corpora / 'wiki-test.txt').read_text()
+        treebank = args.corpora / 'it-train.conllu'
+        if treebank.is_file():
+            it = '\n'.join(line[9:] for line in treebank.read_text().splitlines() if line.startswith('# text = '))
+        else:
+            it = (args.corpora / 'it-train.txt').read_text()
+        texts = [en[i * 4 * args.context:(i + 1) * 4 * args.context] + '\n\nSummarize the text above in a few sentences.'
+                 for i in range(8)]
+        texts += [it[i * 7 * args.context // 2:(i + 1) * 7 * args.context // 2]
+                  + '\n\nRiassumi il testo qui sopra in poche frasi.' for i in range(8)]
+    return texts
+
+
+def replay_identity(args, texts):
+    # Local cache identity. Replacing the binary or its sidecar invalidates a live replay.
+    def stamp(path):
+        status = path.stat()
+        return [str(path.resolve()), status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns]
+
+    payload = Path(os.environ.get('MODEL_EXPERT_FILE') or os.environ.get('QWEN_EXPERT_FILE') or str(args.binary) + '.experts')
+    files = [args.model / name for name in ('config.json', 'generation_config.json', 'tokenizer.json',
+                                             'tokenizer_config.json', 'chat_template.jinja')]
+    settings = {k: v for k, v in os.environ.items() if k.startswith(('MODEL_', 'QWEN_'))}
+    digest = hashlib.sha256(json.dumps([SYSTEM, texts, settings], sort_keys=True).encode()).hexdigest()
+    return {'binary': stamp(args.binary), 'experts': stamp(payload) if payload.is_file() else None,
+            'metadata': hashes([f for f in files if f.is_file()]), 'context': args.context,
+            'workload_sha256': digest}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--binary', type=Path, default=ROOT / 'build/qwen', help='compiled executable (default build/qwen)')
     p.add_argument('--model', type=Path, default=ROOT / 'data/models/qwen2.5-0.5b-instruct', help='tokenizer')
     p.add_argument('--corpora', type=Path, default=ROOT / 'data/corpora', help='corpus directory (default data/corpora)')
     p.add_argument('--answers', type=Path, required=True, help='greedy answers (JSON), written when missing')
-    p.add_argument('--limit', type=int, default=256, help='tokens per answer')
+    p.add_argument('--limit', type=int, help='tokens per answer (new answers default to 256)')
     p.add_argument('--costs', help='K = 1..8 verification costs, comma-separated (default: measured)')
     p.add_argument('--rounds', type=int, default=4, help='rounds of the cost measurement')
     p.add_argument('--draft-cost', type=float, default=0.0,
@@ -209,36 +262,51 @@ def main():
     p.add_argument('--costs-long', help='the costs after --context tokens (default: measured)')
     args = p.parse_args()
     args.binary = args.binary.resolve()
-
-    if args.answers.is_file():
-        data = json.loads(args.answers.read_text())
+    cached = json.loads(args.answers.read_text()) if args.answers.is_file() else None
+    if args.limit is None:
+        args.limit = cached['limit'] if cached else 256
+    if type(args.limit) is not int or args.limit < 1 or args.rounds < 1 or args.context < 0:
+        p.error('limit and rounds must be positive and context must be nonnegative')
+    live = cached is None or args.check or not args.costs or (args.context and not args.costs_long)
+    if live or (args.model / 'config.json').is_file():
+        spec = read_text_spec(args.model)
+    elif cached.get('text_spec'):
+        spec = TextSpec(**cached['text_spec'])
     else:
-        texts = PROMPTS
-        if args.context:  # about 4 characters per token in EN, 3.5 in IT
-            en = (args.corpora / 'wiki-test.txt').read_text()
-            treebank = args.corpora / 'it-train.conllu'
-            if treebank.is_file():
-                it = '\n'.join(line[9:] for line in treebank.read_text().splitlines() if line.startswith('# text = '))
-            else:
-                it = (args.corpora / 'it-train.txt').read_text()
-            texts = [en[i * 4 * args.context:(i + 1) * 4 * args.context] + '\n\nSummarize the text above in a few sentences.'
-                     for i in range(8)]
-            texts += [it[i * 7 * args.context // 2:(i + 1) * 7 * args.context // 2]
-                      + '\n\nRiassumi il testo qui sopra in poche frasi.' for i in range(8)]
-        if __package__ in (None, ''):
-            sys.path.insert(0, str(ROOT))
+        p.error('legacy offline answers need --model to validate the vocabulary and stop IDs')
+    info = json.loads(subprocess.check_output([args.binary, 'info'])) if live else {}
+    context = native_context(spec, info)
+    texts = prompt_texts(args) if live else None
+    identity = replay_identity(args, texts) if live else None
+
+    if cached is not None:
+        data = cached
+        if data['limit'] != args.limit or ('context' in data and data['context'] != args.context):
+            p.error('cached workload differs from --limit or --context')
+        if live and data.get('source') != identity:
+            p.error('cached answers have a different or unknown source. Choose a new --answers path for live replay')
+    else:
         from frontend.chat.template import template
         render = template(args.model)
         config = json.loads((args.model / 'config.json').read_text())
         system = [{'role': 'system', 'content': SYSTEM}] if config.get('model_type') == 'qwen2' else []
         prompts = [tokenize(args.model, render([*system, {'role': 'user', 'content': text}])) for text in texts]
+        if any(not ids or any(i < 0 or i >= spec.vocab for i in ids) or (context and len(ids) + args.limit > context) for ids in prompts):
+            p.error('prompt or requested generation is outside the vocabulary or context of this binary')
         answers = serve(args.binary, [(ids, args.limit) for ids in prompts], {'MODEL_DRAFT': '0'})
-        data = {'limit': args.limit, 'prompts': prompts, 'answers': [tokens for tokens, _ in answers]}
-        args.answers.write_text(json.dumps(data))
+        data = {'source': identity, 'text_spec': vars(spec), 'context': args.context, 'limit': args.limit, 'prompts': prompts, 'answers': [tokens for tokens, _ in answers]}
+        validate_rows(prompts, data['answers'], args.limit, spec, context)
+        with args.answers.open('x') as out:
+            json.dump(data, out)
     limit, prompts, answers = data['limit'], data['prompts'], data['answers']
+    validate_rows(prompts, answers, limit, spec, context)
     wiki = None
     if not args.costs or (args.context and not args.costs_long):
         wiki = tokenize(args.model, (args.corpora / 'wiki-test.txt').read_text()[:5 * (args.context + 256) + 8000])
+    if wiki is not None:
+        required = max(384 if not args.costs else 0, args.context + 128 if args.context and not args.costs_long else 0)
+        if len(wiki) < required or (context and required > context):
+            p.error(f'verification cost probes require {required} in-range corpus tokens')
     short = [float(x) for x in args.costs.split(',')] if args.costs else verify_costs(args.binary, wiki[:256 + 128], 256, args.rounds)
     print('verify cost, K = 1..8:', ' '.join(f'{c:.3f}' for c in short))
     long = None
@@ -246,6 +314,8 @@ def main():
         long = ([float(x) for x in args.costs_long.split(',')] if args.costs_long
                 else verify_costs(args.binary, wiki[:args.context + 128], args.context, args.rounds))
         print(f'verify cost after {args.context} tokens:', ' '.join(f'{c:.3f}' for c in long))
+    if any(len(row) != DEPTH + 1 or not all(math.isfinite(x) and x > 0 for x in row) for row in (short, long or short)):
+        p.error('verification costs must contain eight positive finite values')
     cost = Costs(short, long, args.context or 4096)
     tokens = sum(len(a) for a in answers)
     print(f'{len(answers)} answers, {tokens} tokens, limit {limit}, prompts {sum(map(len, prompts)) / len(prompts):.0f} tokens on average')
@@ -256,7 +326,7 @@ def main():
         for prompt, answer in zip(prompts, answers):
             s, a, c = replay(prompt, answer, limit, cost, fixed)
             steps, accepted, spent, base = steps + s, accepted + a, spent + c, base + s + a
-        return steps, accepted, base / spent
+        return steps, accepted, base / spent if spent else 1.0
 
     results = {}
     choices = [(f'K={k}', k) for k in range(DEPTH + 1)] + [('chosen', Depth(cost))]
@@ -286,7 +356,6 @@ def main():
         print(f'  {label:26s}' + ' '.join(f'k={k + 1}: {"-" if a is None else f"{a:.2f}"}' for k, a in enumerate(row)))
 
     if args.check:  # the depth chosen per step with the binary's own costs (info), as one serve session
-        info = json.loads(subprocess.run([args.binary, 'info'], capture_output=True, text=True, check=True).stdout)
         own = Costs(info['verify'], info.get('verify_long'), info.get('verify_at', 4096))
         for fixed in ['4', None]:
             got = serve(args.binary, [(ids, limit) for ids in prompts], {'MODEL_DRAFT': fixed} if fixed else {})
@@ -296,7 +365,12 @@ def main():
             want = run(int(fixed)) if fixed else run(Depth(own), own)
             print(f'check MODEL_DRAFT={fixed or "unset"}: tokens {"identical" if same else "DIFFERENT"}, '
                   f'runtime passes {steps} accepted {accepted}, replay {want[0]} {want[1]}')
+            if not same or (steps, accepted) != want[:2]:
+                raise ValueError('native token stream or draft counters differ from replay')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        raise SystemExit(f'replay: {error}') from None

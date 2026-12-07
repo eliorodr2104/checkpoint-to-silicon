@@ -4547,7 +4547,10 @@ int main(int argc, char **argv)
           "this binary needs FEAT_I8MM (USDOT): Apple M2 or later");
     if (argc == 2 && !strcmp(argv[1], "info")) {
         const bool fast = SETTING("PREFER") ? !strcmp(SETTING("PREFER"), "speed") : TUNE_PREFER;
-        printf("{\"weights_bytes\":%zu,\"vocab_size\":%u,\"readout_rows\":%u,\"layers\":%u,\"context_limit\":%u,\"sme\":%s,\"sme_tokens\":%u,\"sme_units\":%u,"
+        fputs("{\"stop_ids\":[", stdout);
+        for (size_t j = 0; j < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++j)
+            printf("%s%u", j ? "," : "", model_stop_ids[j]);
+        printf("],\"weights_bytes\":%zu,\"vocab_size\":%u,\"readout_rows\":%u,\"layers\":%u,\"context_limit\":%u,\"sme\":%s,\"sme_tokens\":%u,\"sme_units\":%u,"
                "\"threads\":%u,\"gpu_tokens\":%u,\"gpu_tokens_serve\":%u,\"gpu\":%s,\"gpu_hybrid\":%s,"
                "\"gpu_hybrid_residual\":%s,\"gpu_hybrid_message\":%s,\"gpu_hybrid_conv\":%s,"
                "\"gpu_hybrid_expert\":%s,\"gpu_hybrid_attention\":%s,\"prefer\":\"%s\",\"sme_tokens_eco\":%u,"
