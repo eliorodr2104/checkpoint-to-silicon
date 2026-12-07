@@ -675,6 +675,42 @@ struct attention_c {
     bool value_norm, gate, sink, dynamic;
 };
 
+static struct { bool active; unsigned layer, written; } attention_trace;
+
+static void attention_trace_vector(const float *row, unsigned count)
+{
+    putchar('[');
+    for (unsigned i = 0; i < count; ++i) {
+        check(isfinite(row[i]), "attention-trace: nonfinite tensor value");
+        printf("%s%.8e", i ? "," : "", (double)row[i]);  // nine significant digits and a floating-point signed zero
+    }
+    putchar(']');
+}
+
+__attribute__((cold, noinline)) static void attention_trace_row(const struct attention_c *c, const struct kv_layer *kv,
+                                                              unsigned format, unsigned T, unsigned position,
+                                                              const float *query, const float *mixed)
+{
+    check(format == KV_FP16 && T == 1 && position == attention_trace.written &&
+          c->heads == MODEL_HEADS && c->kv_heads == MODEL_KV_HEADS && c->head_width == MODEL_HEAD_WIDTH &&
+          !c->window && !c->d_rel && !c->taps && !c->sink, "attention-trace: incompatible attention visit");
+    const kv_t *keys = (const kv_t *)kv->keys + (size_t)position * MODEL_KV;
+    const kv_t *values = (const kv_t *)kv->values + (size_t)position * MODEL_KV;
+    float row[MODEL_KV];
+    printf("{\"op\":\"write\",\"position\":%u,\"key\":", position);
+    for (unsigned i = 0; i < MODEL_KV; ++i) row[i] = keys[i];
+    attention_trace_vector(row, MODEL_KV);
+    fputs(",\"value\":", stdout);
+    for (unsigned i = 0; i < MODEL_KV; ++i) row[i] = values[i];
+    attention_trace_vector(row, MODEL_KV);
+    printf("}\n{\"op\":\"query\",\"position\":%u,\"query\":", position);
+    attention_trace_vector(query, MODEL_Q);
+    fputs(",\"native_attention\":", stdout);
+    attention_trace_vector(mixed, MODEL_Q);
+    puts("}");
+    ++attention_trace.written;
+}
+
 // One attention op over the block, step.normalized in, step.residual out: q/k/v in one pool phase, per token the
 // biases, q/k norms, RoPE and rotation (step_qkv), the block's keys and values stored, attention (SME from sme_tokens
 // tokens, else chunked NEON tasks and their merge), o. plan: the op's q/k/v entry in model_plan (o is the next).
@@ -733,6 +769,8 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         }
         merge_attention(attention, T, mixed[0]);
     }
+    if (__builtin_expect(attention_trace.active, 0) && layer == attention_trace.layer)
+        attention_trace_row(c, &kv, model->format, T, position, query[0], mixed[0]);
     if (kv_side(model->format, 1) == KV_INT8) per_token(step_mixed, T);
     unsigned width = MODEL_WIDTH;
     float *out = step.residual[0];

@@ -3951,6 +3951,31 @@ static bool end_token(unsigned id)
     return false;
 }
 
+static void trace_attention(struct compiled_model *model, unsigned *ids, unsigned layer)
+{
+    const unsigned count = read_ids(ids);
+    check(count && count <= 256 && (size_t)count * (2 * MODEL_Q + 2 * MODEL_KV) <= 262144,
+          "attention-trace: expected 1 to 256 tokens and at most 262144 values");
+#ifdef MODEL_YARN_ORIGINAL
+    check(!yarn_on || count <= MODEL_YARN_ORIGINAL, "attention-trace: dynamic YaRN would change cached keys");
+#endif
+    const unsigned capacity = count < ATTENTION_TILE ? ATTENTION_TILE : count;
+    printf("{\"schema\":1,\"capacity\":%u,\"query_heads\":%u,\"kv_heads\":%u,\"width\":%u,\"page_tokens\":%u,"
+           "\"window\":0,\"scale\":%.9g,\"layer\":%u,\"visit\":%u,\"backend\":\"neon\",\"kv_format\":\"fp16\"}\n",
+           capacity, (unsigned)MODEL_HEADS, (unsigned)MODEL_KV_HEADS, (unsigned)MODEL_HEAD_WIDTH, (unsigned)ATTENTION_TILE,
+           (double)MODEL_ATTENTION_SCALE, layer, layer);
+    attention_trace = (typeof(attention_trace)){true, layer, 0};
+    rope_end = count;
+    for (unsigned i = 0; i < count; ++i) {
+        rope_pass(model, i, 1);
+        check(!rope_scale, "attention-trace: unexpected dynamic RoPE");
+        block_step(model, ids + i, 1, i, NULL, false);
+        check(attention_trace.written == i + 1, "attention-trace: layer must have exactly one attention visit per token");
+    }
+    attention_trace.active = false;
+    check(fflush(stdout) == 0 && !ferror(stdout), "attention-trace: could not write JSONL");
+}
+
 static void trace_logits(struct compiled_model *model, unsigned *ids, unsigned prefix)
 {
     unsigned count = read_ids(ids);
@@ -4387,7 +4412,7 @@ int main(int argc, char **argv)
 {
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--help"))) {
         puts("qwen score | generate MAX_TOKENS [TEMPERATURE TOP_K TOP_P SEED] | bench PREFILL_TOKENS"
-             " | logits PREFIX_TOKENS | serve | info\n"
+             " | logits PREFIX_TOKENS | attention-trace LAYER | serve | info\n"
              "stdin: token count followed by token IDs. score accepts multiple sequences.\n"
              "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
              "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
@@ -4402,6 +4427,8 @@ int main(int argc, char **argv)
              "MODEL_MEMORY=N|NK|NM|NG (bare N: GiB) budgets total process memory: core, workspace, rings, KV and experts.\n"
              "MoE default: available memory less 1 GiB, unless MODEL_BUDGET is set alone. Expert caches shrink to make room.\n"
              "METRICS reports memory_bytes (resident plus compressed, including swapped) and memory_budget_bytes.\n"
+             "attention-trace: JSONL for one 1-based dense layer, up to 256 tokens from one input row.\n"
+             "Requires MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu, with fixed RoPE.\n"
              "MODEL_KV=0..5: the KV cache in FP16, int8 rows, e4m3 rows, int8 keys with FP16 values (1-3: no Metal path),\n"
              "KIVI (FP16 plus int8 keys per 128-position group, read by decode from MODEL_KIVI_FROM positions on), or compact\n"
              "(5: KIVI's int8 keys without the FP16 copy and int8 values, about half of FP16; Metal prefill runs on a\n"
@@ -4480,9 +4507,18 @@ int main(int argc, char **argv)
     bool generate = !strcmp(argv[1], "generate");
     bool score = !strcmp(argv[1], "score");
     bool logits = !strcmp(argv[1], "logits");
+    bool attn_trace = !strcmp(argv[1], "attention-trace");
     bool serve = !strcmp(argv[1], "serve");
-    check(((score || serve) && argc == 2) || ((bench || generate || logits) && argc == 3) || (generate && argc == 7),
+    check(((score || serve) && argc == 2) || ((bench || generate || logits || attn_trace) && argc == 3) || (generate && argc == 7),
           "see qwen --help");
+    if (attn_trace) {
+#if defined(MODEL_RUN) || defined(MODEL_EXPERTS)
+        check(false, "attention-trace: requires the simple dense driver");
+#endif
+        const char *kv = SETTING("KV"), *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE");
+        check(kv && !strcmp(kv, "0") && (MODEL_KV_FORMATS & 1) && prefill && !strcmp(prefill, "neon") &&
+              decode && !strcmp(decode, "cpu"), "attention-trace: set MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu");
+    }
     struct sampler sampler = {0, 1, 0, 0x9e3779b97f4a7c15ULL};
     if (argc == 7) {
         sampler.temperature = strtof(argv[3], NULL);
@@ -4657,6 +4693,7 @@ int main(int argc, char **argv)
             fflush(stdout);
         }
     } else if (logits) trace_logits(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid prefix length"));
+    else if (attn_trace) trace_attention(&model, ids, number(argv[2], MODEL_LAYERS, "attention-trace: invalid 1-based layer") - 1);
     else run_tokens(&model, ids, number(argv[2], MODEL_CONTEXT, "invalid length"), bench, 0, &sampler);
 #if MODEL_DSPARK
     mtp_close();

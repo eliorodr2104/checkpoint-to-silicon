@@ -28,12 +28,12 @@
 
 ## CTX-TRACE · Locality before SSD
 
-**Priority** P3 · **Models** long-context dense and MoE · **Area** SSD locality · **Stage** implemented · **Tiny** SSD probe available, locality trace pending · **Real** trace pending · **Depends on** [CTX-SELECT](#ctx-select)
+**Priority** P3 · **Models** long-context dense and MoE · **Area** SSD locality · **Stage** implemented · **Tiny** projected Q and resident KV captured on dense CPU · **Real** trace pending · **Depends on** [CTX-SELECT](#ctx-select)
 
 - **EN** Log selected page IDs and replay 64–1,024 MB warm caches. Proceed with a cold KV tier only if misses are at most 5% at 512 MB or less, or revise selection first.
 - **IT** Registra gli ID delle pagine selezionate e simula cache da 64 a 1.024 MB. Prosegui con il tier freddo solo se i miss sono al massimo il 5% con 512 MB o meno. Altrimenti rivedi la selezione.
 - **ES-VE** Registra los ID de las páginas seleccionadas y reproduce cachés de 64 a 1.024 MB. Avanza al nivel frío solo si los fallos son de hasta 5% con 512 MB o menos. Si no, ajusta la selección primero.
-- **Evidence** The SSD probe covers 8, 16 and 64 KiB reads across queue depths 1–64 and a prefill read-back pattern. Selected-KV locality data remains pending. [SSD probe](../../src/target/target.c#L340) · [Existing expert-tier simulator](../../tools/simulate_tiers.py)
+- **Evidence** The SSD probe covers 8, 16 and 64 KiB reads across queue depths 1–64 and a prefill read-back pattern. On a dense decoder, `attention-trace LAYER` captures the post-RoPE query, resident FP16 keys and values, and the NEON pre-projection output. The export is bounded to one layer, one request and 256 tokens. Two tiny layers with 49 tokens reproduced the native mixed output within 4.77×10⁻⁷ using the scalar dense oracle. Keeping one older page plus the latest page reduced logical KV-group rows per layer from 2,450 to 1,874, with minimum retained mass of 25.66% and 21.13%. These short traces provide a correctness check. Long-context locality and eligibility for SSD remain open. [Native export regression](../../tests/check_context_export.py) [SSD probe](../../src/target/target.c#L340) · [Existing expert-tier simulator](../../tools/simulate_tiers.py)
 
 <a id="ctx-spill"></a>
 
