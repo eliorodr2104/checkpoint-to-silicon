@@ -26,3 +26,13 @@ The recipe identifies checkpoint tensors and constructs the operations. The C re
 | Agent integration | A local caller can launch the CLI or exchange requests and responses with `serve` over standard streams. The Python client supplies tokenization and chat templates. HTTP, MCP and tool execution are outside this interface. |
 
 [Runtime protocol](../interfaces/cli-and-chat.md) · [Context and cache](../runtime/context-and-cache.md) · [Execution units](../hardware/execution-units.md) · [DSpark evidence](../../../tests/test_inkling_native.c)
+
+## Which boundaries must a new composition cross?
+
+`model_open` opens metadata and tensors. In `compose`, `recipe_of` looks up the declared type, `make_op` builds parameterized operations, and bindings associate tensor names with operand roles. `check_op` checks shapes and constraints. A recognized type is only the first step: incompatible tensor dimensions can still rule out that composition. [Checkpoint reader](../../../src/frontend/model.c#L250) · [Composition and checks](../../../src/frontend/compose.c#L244)
+
+The reference must be able to execute the operations, and lowering must translate them to a driver. `lower_general_kind` distinguishes compositions with loops or particular residuals from the regular path. `emit_gpu_rule` separately checks eligibility for a Metal path. A checkpoint can therefore produce a working CPU executable with different GPU coverage. A support claim should say which boundary the test reached and on which checkpoint. [Lowering selection](../../../src/lower/lower.c#L589) · [GPU rule](../../../src/lower/lower.c#L287) · [Inkling example](../thesis/inkling.md)
+
+---
+
+[Handbook](../README.md) · [Previous · Research questions](../research/README.md) · [Next · CLI and chat](../interfaces/cli-and-chat.md)

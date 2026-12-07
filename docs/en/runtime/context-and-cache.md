@@ -28,3 +28,17 @@ This example sends two identical greedy requests to a loaded binary using FP16 K
 printf 'generate 2 4 11 12 13 14\ngenerate 2 4 11 12 13 14\n' |
   MODEL_KV=0 MODEL_PREFILL=neon MODEL_DRAFT=0 "$BIN" serve
 ```
+
+## Trace two chat turns through `run_tokens`
+
+On the first turn the process receives token IDs. If it has no reusable history, `run_tokens` sends the entire prompt to `prefill`. KV holds the projected keys and values for a position and an application. The projection weights remain part of the model and can serve other prompts.
+
+On the next turn the client renders the complete conversation again. The runtime compares the IDs with its retained history. The first changed ID gives only an **upper bound** on how much can be reused. A restart needs the surviving window rows, convolution state and a boundary compatible with the KV format.
+
+`restart_position` finds a valid position and `kv_rewind` updates cache state. The runtime then calls `prefill(model, ids + reused, prompt - reused, reused)` on just the required suffix. Exact prompt replay has additional eligibility checks. [ID comparison and prefill call](../../../runtime/native.c#L4030) · [KV management](../../../runtime/native.c#L606)
+
+If turn two is much faster, check `reused_tokens` before attributing the improvement to SME or weight precision. To measure a new prompt, count the tokens actually processed and match expert residency. The KV cache can be empty while expert weights are still in memory. [Requests from the chat client](../interfaces/cli-and-chat.md) · [Measurement protocol](../measurements/protocol.md)
+
+---
+
+[Handbook](../README.md) · [Previous · Prefill and decode](decode-and-prefill.md) · [Next · Execution units](../hardware/execution-units.md)

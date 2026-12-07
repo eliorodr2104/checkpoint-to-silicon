@@ -26,3 +26,15 @@ La receta identifica los tensores del checkpoint y arma las operaciones. La refe
 | Integración con agentes | Un programa local puede invocar la CLI o intercambiar solicitudes y respuestas con `serve` mediante los flujos estándar. El cliente Python aplica el tokenizador y la plantilla de chat. HTTP, MCP y la ejecución de herramientas quedan fuera de esta interfaz. |
 
 [Protocolo del runtime](../interfaces/cli-and-chat.md) · [Contexto y caché](../runtime/context-and-cache.md) · [Unidades de ejecución](../hardware/execution-units.md) · [Pruebas de DSpark](../../../tests/test_inkling_native.c)
+
+## ¿Qué recorrido exige una composición nueva?
+
+`model_open` abre los metadatos y los tensores. Dentro de `compose`, `recipe_of` busca la receta del tipo declarado, `make_op` construye operaciones parametrizadas y los vínculos asocian los nombres de los tensores a sus funciones. `check_op` comprueba las dimensiones y restricciones. Reconocer el tipo es solo el primer paso: las dimensiones de un tensor todavía pueden impedir que se use esa composición. [Lectura del checkpoint](../../../src/frontend/model.c#L250) · [Composición y controles](../../../src/frontend/compose.c#L244)
+
+La referencia debe poder ejecutar las operaciones y el compilador debe poder traducirlas a un programa. `lower_general_kind` distingue las composiciones con bucles o residuales particulares de la ruta habitual. Por separado, `emit_gpu_rule` comprueba si el plan admite una ruta Metal.
+
+Por eso un checkpoint puede producir un ejecutable para CPU y tener una cobertura distinta en GPU. Al declarar compatibilidad conviene identificar el punto que alcanzó la prueba y el checkpoint que se usó. [Selección de la ruta](../../../src/lower/lower.c#L589) · [Regla de GPU](../../../src/lower/lower.c#L287) · [Caso de Inkling](../thesis/inkling.md)
+
+---
+
+[Índice](../README.md) · [Anterior · Preguntas de investigación](../research/README.md) · [Siguiente · CLI y chat](../interfaces/cli-and-chat.md)

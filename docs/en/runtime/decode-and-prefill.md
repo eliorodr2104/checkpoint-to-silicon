@@ -2,23 +2,48 @@
 
 **English** · [Italiano](../../it/runtime/decode-and-prefill.md) · [Español VE](../../es-VE/runtime/decode-and-prefill.md)
 
-**Prefill** reads prompt tokens in blocks, builds the attention and convolution state, and computes the logits for the first new token. **Decode** uses that state and appends the generated tokens in order. A `bench` request uses supplied continuation tokens, so two backends can process the same sequence even if their scores differ. `serve` keeps weights and session state open between requests. [Native runtime](../../../runtime/native.c), [runtime map](../../design/runtime.md)
+A generated binary accepts token IDs. In `run_tokens`, a generation request first processes the prompt, which gives it the logits used to choose the **first** new token. The decode loop then feeds the chosen token back in and obtains the logits used to choose the next.
 
-## Why the work changes
+The generated CPU driver `block_step` works in both cases. Its arguments include token count `T`, the starting position, and whether logits are needed for every input or just the final one. [Request loop](../../../runtime/native.c#L4003) · [How the driver is generated](../compiler/pipeline.md)
 
-- **Prefill.** Many tokens use each matrix. That amortizes weight reads and gives SME matrix tiles or eligible Metal kernels enough work to use their lanes. Attention, packed operand conversion, expert routing, and the final readout still contribute to latency. [SME dispatch](../../../runtime/native.c), [attention](../../../runtime/tech/attention.c), [Metal shaders](../../../runtime/prefill.metal)
-- **Decode.** A one-token step usually uses NEON matrix kernels and the shared worker pool. Weights, the growing attention context, and any expert misses must be served again. Pool dispatch, short projections, and synchronization show up more clearly at this shape. [Pool and timing](../../../runtime/native.c), [expert routing](../../../runtime/tech/moe.c)
-- **Speculative verification.** The target can check several proposed tokens in one pass. Prompt lookup proposes sequences already seen in the context. Eligible Inkling builds can use a separate DSpark drafter with `MODEL_MTP_DIR=DIR` and `MODEL_KV=0`. The target verifies proposals before accepting them. `MODEL_DRAFT=0` gives a one-token decode comparison. [Generation and verification](../../../runtime/native.c), [DSpark state](../../../runtime/tech/mtp.c)
+## Prefill builds the state
 
-## Read a benchmark
+`prefill` can send an eligible request to the dense Metal driver or split it across CPU and GPU. On the CPU it breaks the input into blocks of at most `BLOCK` tokens. Qwen's generated driver embeds the IDs and visits the layers in order for each such block. In `attention_layer`, the shared projection entry computes Q/K/V from the same input, `kv_store` saves K and V, and causality bounds which positions each query may attend to. Generation requests logits only after the final prompt token. With Inkling, the generated application list also updates local attention rings and convolution history. [Prefill](../../../runtime/native.c#L3450) · [Qwen attention](../../../runtime/tech/attention.c#L681) · [State and layouts](context-and-cache.md)
 
-Set `BIN` to an existing compiled binary. This input has four prompt tokens and two forced decode tokens.
+With many tokens, each pass can use a packed weight panel for several positions. Eligible matrix products can use SME, while the actual tile, alignment, and precision determine dispatch. Attention still reads prior context, and routing determines how many tokens each expert receives. A large prompt does not imply a large matrix product for every expert. [Kernel paths](../hardware/assembly-and-c.md) · [Expert block](../../../runtime/tech/moe.c#L308)
+
+## Decode advances the same program a token at a time
+
+With drafting disabled, the CPU generation loop usually invokes the same forward with `T=1`. Its positions grow and the existing KV and convolution state retrieve what earlier tokens contributed. Dense projections read packed weights again. Short projections and some attention work stay on the main thread to avoid a worker round, while larger phases use the pool.
+
+CPU decode mainly uses NEON matrix products. Supported int8-key attention can still use an SME scoring kernel, and eligible dense builds can explicitly select Metal decode. These are separate decisions from which engine handles multi-token prefill. [Projection dispatch](../../../runtime/native.c#L2150) · [SME key scoring](../../../runtime/tech/sme_attention.c) · [Execution units](../hardware/execution-units.md)
+
+## Inkling example from router to expert output
+
+1. The general driver calls `moe_block` at each MoE application. For one token, `route_token` obtains the router logits and `moe_select` selects the top experts. Inkling ranks 128 sigmoid scores plus a learned selection bias, then uses **the unbiased selected scores** for the normalized and scaled contributions of its eight experts. Ordinary Qwen MoE uses the recipe's softmax rule. [Generated call](../../../src/lower/general.c#L547) · [Selection](../../../runtime/tech/moe.c#L21)
+2. The runtime counts and groups tokens by expert. Expert data ordered toward the hot end of the sidecar may already be in the mapped prefix. If it is outside the prefix, `issue_experts` checks reusable slots and starts reads for the misses. The kernels wait for the slots they need. The next application's router can predict what to read ahead during single-token decode. A prediction affects residency. The actual next route still comes from its own activations. [Expert reads](../../../runtime/native.c#L2676) · [Prefetch](../../../runtime/tech/moe.c)
+3. Each selected expert runs gate and up, combines them, and projects the result with down. The ordinary activation is `SiLU(gate) × up`. Inkling also applies the configured softcaps to gate and up. The runtime adds each down result times its routing weight, in expert-ID order. In prefill, a common expert can serve many positions in a batch and reach the SME threshold for that expert. In decode, the select, wait and compute work repeats at every application. Inkling 2 Mini has 24 stored layers and 48 applications per token. Keeping one stored copy of an expert saves file bytes; visiting it again still costs compute and can require a read. [MoE arithmetic and scheduling](../../../runtime/tech/moe.c#L308) · [Measured Inkling workload](../../measurements/evidence.md)
+
+With all selected experts enabled, streaming changes where the operands come from. `MODEL_SKIP` is an explicit approximate decode option. It can drop a cold low-weight expert and reweight the others. Pruning and ternary are separate, build-time choices. [Expert allocation](../compiler/weights/experts.md) · [Runtime expert budget](context-and-cache.md)
+
+## Requests, speculation, and measurement
+
+`serve` keeps a process open and can reuse a retained prefix for eligible requests. Generated token IDs are determined by greedy choice or sampling. Speculation proposes more tokens using prompt lookup, or DSpark on an eligible Inkling build with `MODEL_MTP_DIR=DIR` and FP16 KV (`MODEL_KV=0`). The target verifies proposals together in one pass. Proposal cost, expert reads and how many tokens the target accepts determine the speed benefit. `MODEL_DRAFT=0` gives a one-token generation baseline. [Verification loop](../../../runtime/native.c#L4003) · [DSpark state](../../../runtime/tech/mtp.c)
+
+With `BIN` set to a compiled executable, this short benchmark processes four prompt tokens and feeds two supplied continuation tokens through decode. It keeps backend and input fixed, which is useful when comparing numeric or performance changes.
+
+**How to read the input.** The leading `6` counts the six IDs that follow.
 
 ```sh
 "$BIN" info
-printf '6 11 12 13 14 15 16\n' | MODEL_PREFILL=neon MODEL_DRAFT=0 "$BIN" bench 4
+printf '6 11 12 13 14 15 16\n' |
+  MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu "$BIN" bench 4
 ```
 
-Read `prefill_ms`, `decode_ms`, `decode_steps`, and `reused_tokens` in `METRICS`. The short request checks the protocol. For a comparison, hold the binary, token IDs, cache format, thread count, and memory budget fixed. Measure a fresh prompt and a reused prompt as separate cases. `MODEL_PROFILE=detail` adds decode phase measurements on stderr. [Protocol and profiler](../../../runtime/native.c), [benchmark driver](../../../src/eval/bench.c)
+Read `prefill_ms`, `decode_ms`, `decode_steps` and `reused_tokens` in `METRICS`. Ordinary `bench` uses the supplied continuation and a fresh prompt. Use `serve` generation for reuse or draft acceptance, and keep it separate from teacher-forced scores. `MODEL_PROFILE=detail` adds CPU decode phase measurements on stderr.
 
-The recorded 68.7 ms per token for Inkling was a historical M4 decode run after a 26-token prompt, with 127 generated tokens and `MODEL_DRAFT=0 MODEL_MEMORY=8`. About 49.3 ms was in pool phases and 19.4 ms between them. The 2.56 GB of weights read per token and the serial time describe that run. The same profile is still needed on the current real build. [Inkling measurements](../../measurements/evidence.md)
+In the recorded real Inkling profile, 68.7 ms per token split into 49.3 ms of worker phases and 19.4 ms between them, with about 2.56 GB of weight traffic attributed to the operations per token by the profiler. That run used greedy decode, drafts off, and `MODEL_MEMORY=8` after a 26-token prompt. Both serial time and the volume of weights consumed matter, even on a machine with a fast matrix unit. [Measurement protocol](../measurements/protocol.md) · [Inkling measurements](../../measurements/evidence.md)
+
+---
+
+[Handbook](../README.md) · [Previous · Matrix reuse](../compiler/weights/matrix-reuse.md) · [Next · Context and cache](context-and-cache.md)

@@ -42,3 +42,13 @@ python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --g
 Pass the checkpoint directory explicitly with `--model`. The client reads unprefixed tokenizer filenames from that directory. The compiler writes companions with the output binary name as a prefix.
 
 The client uses the checkpoint's tokenizer and chat template, streams the generated text, and keeps one native process for greedy turns. Sampling uses a separate `generate` process per turn. Use `--prompt` for one reply or `--max-tokens` to limit the reply. A blank line or Ctrl-D exits. `/reset` clears the conversation. The compiler TUI and a separate chat TUI are planned. The existing interfaces are the CLI and the Python terminal client. [Client options](../../../frontend/chat/run.py) · [Interface directories](../../../frontend/README.md) · [Dependencies](../../../tools/requirements.txt)
+
+## Trace one sentence from terminal to executable
+
+1. **Messages to IDs.** Inside `main`, `reply` applies the checkpoint template and then tokenizes with `add_special_tokens=False`. The template already contains role markers. The client checks for a nonempty prompt, valid vocabulary IDs and room for a response. Changing the template can therefore turn identical visible text into a different numerical request. [Preparing the request](../../../frontend/chat/run.py#L157)
+2. **IDs to predictions.** `Engine.request` sends the ID count and IDs. It retains a `serve` process for greedy requests and starts `generate` with request options for sampling. In native code `run_tokens` distinguishes the prompt from a supplied continuation, checks reuse and enters prefill and decode. [Sending to the process](../../../frontend/chat/run.py#L41) · [Native entry point](../../../runtime/native.c#L4003)
+3. **Predictions to text.** `Engine.stream` reads each `TOKEN` line, holds incomplete UTF-8 sequences and interprets reasoning and answer markers. A `METRICS` line ends a greedy request. The client appends the visible answer to conversation history and renders the next prompt from the template. [Reading the response](../../../frontend/chat/run.py#L63) · [When the prefix can be reused](../runtime/context-and-cache.md)
+
+---
+
+[Handbook](../README.md) · [Previous · Model support](../support/matrix.md) · [Next · Roadmap](../roadmap/README.md)

@@ -20,7 +20,9 @@ El binario indica los formatos disponibles en la máscara `kv_formats` de `info`
 
 `serve` puede reutilizar un prefijo común mientras conserve el estado necesario para retomarlo. Toma en cuenta las filas sobrescritas en los búferes circulares y los límites de los grupos de KV. Las solicitudes greedy idénticas y compatibles pueden reutilizar el límite del prompt ya confirmado. `MODEL_REUSE=0` permite comparar con un prefill desde cero. [Reutilización del prefijo](../../../runtime/native.c), [retroceso de KV](../../../runtime/native.c#L606)
 
-El MoE también tiene una caché para los pesos de los expertos. El archivo auxiliar deja los expertos más usados en un prefijo mapeado y carga los demás en espacios reutilizables. `MODEL_MEMORY` cubre el núcleo, los búferes de trabajo, KV y los expertos dentro del proceso. `MODEL_BUDGET` limita el nivel de expertos sujeto al mínimo de espacios para un token. `METRICS` muestra reutilización, memoria residente y comprimida, aciertos de caché y bytes leídos de los expertos. [Residencia de expertos](../../../runtime/native.c#L2419), [estado y métricas](../../../runtime/native.c)
+El MoE también tiene una caché para los pesos de los expertos. El archivo auxiliar deja los expertos más usados en un prefijo mapeado y carga los demás en espacios reutilizables. `MODEL_MEMORY` cubre el núcleo, los búferes de trabajo, KV y los expertos dentro del proceso.
+
+`MODEL_BUDGET` limita el nivel de expertos sujeto al mínimo de espacios para un token. `METRICS` muestra reutilización, memoria residente y comprimida, aciertos de caché y bytes leídos de los expertos. [Residencia de expertos](../../../runtime/native.c#L2419), [estado y métricas](../../../runtime/native.c)
 
 Este ejemplo envía dos solicitudes greedy idénticas al mismo servidor con KV FP16. `reused_tokens` indica cuánto se reutilizó en la segunda solicitud.
 
@@ -28,3 +30,17 @@ Este ejemplo envía dos solicitudes greedy idénticas al mismo servidor con KV F
 printf 'generate 2 4 11 12 13 14\ngenerate 2 4 11 12 13 14\n' |
   MODEL_KV=0 MODEL_PREFILL=neon MODEL_DRAFT=0 "$BIN" serve
 ```
+
+## Sigue dos turnos de chat dentro de `run_tokens`
+
+En el primer turno el proceso recibe los ID de los tokens. Si no tiene historial reutilizable, `run_tokens` envía todo el prompt a `prefill`. La KV guarda las claves y los valores proyectados para cada posición y aplicación. Los pesos de esas proyecciones permanecen en el modelo y pueden servir para otros textos.
+
+En el siguiente turno el cliente vuelve a construir toda la conversación. El runtime compara los ID con el historial conservado. El primer ID que cambia da solo un **límite superior** a la parte reutilizable. Para reanudar el cálculo todavía deben estar disponibles las filas de la ventana, el estado de la convolución y un punto compatible con el formato KV.
+
+`restart_position` identifica una posición válida y `kv_rewind` actualiza la caché. El runtime llama a `prefill(model, ids + reused, prompt - reused, reused)` para procesar el sufijo necesario. La repetición exacta de un prompt tiene condiciones adicionales. [Comparación de ID y llamada a prefill](../../../runtime/native.c#L4030) · [Gestión de KV](../../../runtime/native.c#L606)
+
+Si el segundo turno tarda mucho menos, revisa `reused_tokens` antes de atribuir la mejora a SME o a la precisión de los pesos. Para medir una entrada nueva hay que contar los tokens realmente procesados y mantener comparable la residencia de los expertos. La KV puede estar vacía mientras los pesos de los expertos siguen en memoria. [Solicitudes del cliente](../interfaces/cli-and-chat.md) · [Protocolo de medición](../measurements/protocol.md)
+
+---
+
+[Índice](../README.md) · [Anterior · Prefill y decode](decode-and-prefill.md) · [Siguiente · Unidades de ejecución](../hardware/execution-units.md)

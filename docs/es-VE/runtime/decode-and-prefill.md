@@ -2,23 +2,48 @@
 
 [English](../../en/runtime/decode-and-prefill.md) · [Italiano](../../it/runtime/decode-and-prefill.md) · **Español VE**
 
-El **prefill** procesa el prompt por bloques, construye el estado de atención y convolución y calcula los logits del primer token nuevo. La **decodificación** usa ese estado y agrega los tokens generados en orden. En `bench` la continuación viene en la entrada, así que dos backends procesan la misma secuencia aunque sus puntuaciones difieran. `serve` mantiene abiertos los pesos y el estado de la sesión entre solicitudes. [Runtime nativo](../../../runtime/native.c), [mapa del runtime](../../design/runtime.md)
+El binario generado recibe identificadores de tokens. Ante una solicitud de generación, `run_tokens` procesa el prompt y obtiene los logits con los que escoge el **primer** token nuevo. En la decodificación ese token vuelve a entrar al modelo para obtener los logits del siguiente.
 
-## Cómo cambia el trabajo
+El driver de CPU generado, `block_step`, sirve para ambas fases. Recibe la cantidad de tokens `T`, la posición inicial y si se necesitan logits para todas las entradas o solo para la última. [Ciclo de la solicitud](../../../runtime/native.c#L4003) · [Cómo se genera el driver](../compiler/pipeline.md)
 
-- **Prefill.** Cada matriz se usa para varios tokens. Eso reparte el costo de leer los pesos y les da más trabajo a los bloques de SME o a los kernels compatibles de Metal. La atención, la conversión de operandos empaquetados, el enrutamiento de expertos y la proyección final también suman latencia. [Selección de SME](../../../runtime/native.c), [atención](../../../runtime/tech/attention.c), [shaders Metal](../../../runtime/prefill.metal)
-- **Decodificación.** Un paso de un solo token suele usar kernels NEON para los productos de matrices y el grupo de hilos de trabajo. Cada paso accede a los pesos y al contexto de atención y carga los expertos que faltan. A esa escala se nota más el costo de repartir el trabajo, ejecutar proyecciones pequeñas y sincronizar. [Hilos y mediciones](../../../runtime/native.c), [enrutamiento de expertos](../../../runtime/tech/moe.c)
-- **Verificación especulativa.** El modelo principal puede revisar varias propuestas en una pasada. La búsqueda en el prompt propone secuencias que ya aparecieron en el contexto. Una compilación compatible de Inkling puede usar el proponente DSpark con `MODEL_MTP_DIR=DIR` y `MODEL_KV=0`. El modelo principal verifica cada propuesta antes de aceptarla. `MODEL_DRAFT=0` permite comparar con un paso por token. [Generación y verificación](../../../runtime/native.c), [estado de DSpark](../../../runtime/tech/mtp.c)
+## El prefill prepara el estado
 
-## Cómo leer una prueba de rendimiento
+`prefill` puede usar el driver denso de Metal en una solicitud compatible o repartirla entre CPU y GPU. En CPU, divide la entrada en bloques de hasta `BLOCK` tokens. El driver de Qwen convierte los identificadores en embeddings y recorre las capas en orden para cada bloque. En `attention_layer`, la proyección compartida calcula Q/K/V a partir de la misma entrada y `kv_store` guarda K y V. La causalidad limita las posiciones que cada query puede consultar. Para generar, se piden logits después del último token del prompt. En Inkling, la lista de aplicaciones también actualiza los búferes circulares de atención local y el historial de convolución. [Prefill](../../../runtime/native.c#L3450) · [Atención de Qwen](../../../runtime/tech/attention.c#L681) · [Estado y formatos](context-and-cache.md)
 
-Asigna a `BIN` la ruta de un ejecutable que ya tengas compilado. La entrada contiene cuatro tokens de prompt y dos tokens de continuación forzada.
+Con varios tokens, cada pasada puede usar un panel de pesos para varias posiciones. Las proyecciones compatibles pueden usar SME según la forma, la alineación y la precisión. La atención sigue consultando el contexto previo. La selección de expertos determina cuántos tokens llegan a cada uno. Aun con un prompt largo, un experto puede recibir pocos tokens. [Rutas de los kernels](../hardware/assembly-and-c.md) · [Bloque de expertos](../../../runtime/tech/moe.c#L308)
+
+## La decodificación ejecuta el mismo programa token por token
+
+Con las propuestas desactivadas, el ciclo de generación en CPU suele invocar el mismo forward con `T=1`. Las posiciones avanzan. La caché KV y la convolución recuperan el estado producido por los tokens anteriores. Las proyecciones densas vuelven a leer los pesos empaquetados. Algunas proyecciones cortas y parte de la atención se quedan en el hilo principal para evitar una ronda de sincronización. Las fases mayores usan el grupo de hilos.
+
+La CPU usa principalmente productos NEON para decodificar. La atención con claves int8 compatibles todavía puede calcular sus puntajes en SME. En compilaciones densas elegibles, también se puede elegir explícitamente Metal para decodificar. La decisión para prefill de varios tokens es independiente. [Selección de proyecciones](../../../runtime/native.c#L2150) · [Puntajes int8 con SME](../../../runtime/tech/sme_attention.c) · [Unidades de ejecución](../hardware/execution-units.md)
+
+## Inkling desde el enrutador hasta la salida de los expertos
+
+1. El driver general llama a `moe_block` en cada aplicación de MoE. Para un token, `route_token` obtiene los logits del enrutador y `moe_select` escoge los expertos. Inkling ordena 128 puntajes sigmoides más un sesgo de selección. Para sus ocho expertos elegidos, normaliza y escala **los puntajes sin sesgo**. Un Qwen MoE convencional usa el softmax de su receta. [Llamada generada](../../../src/lower/general.c#L547) · [Selección](../../../runtime/tech/moe.c#L21)
+2. El runtime cuenta y agrupa los tokens por experto. Los expertos más usados pueden estar en el prefijo mapeado del archivo auxiliar. Fuera del prefijo, `issue_experts` consulta las ranuras reutilizables e inicia las lecturas faltantes. Los kernels esperan a que se carguen las ranuras que usan. Al decodificar un solo token, se puede usar el enrutador de la siguiente aplicación para estimar qué conviene leer por adelantado. Ese cálculo afecta la residencia. La selección real se hace con las activaciones de la aplicación siguiente. [Lectura de expertos](../../../runtime/native.c#L2676) · [Lectura anticipada](../../../runtime/tech/moe.c)
+3. Cada experto calcula gate y up, los combina y aplica la proyección down. La activación habitual es `SiLU(gate) × up`. Inkling también aplica los límites suaves configurados a gate y up. El runtime suma cada salida de down multiplicada por el peso de la selección, en orden de identificador del experto. En prefill, muchos tokens en el mismo grupo pueden alcanzar el umbral SME de ese experto. Al decodificar, la selección, la espera y el cálculo se repiten en cada aplicación. Inkling 2 Mini tiene 24 capas almacenadas y 48 aplicaciones por token. Guardar una sola copia de un experto ahorra bytes. Una nueva visita igual cuesta cálculo y puede exigir una lectura. [Aritmética y planificación MoE](../../../runtime/tech/moe.c#L308) · [Mediciones con Inkling](../../measurements/evidence.md)
+
+Con todos los expertos elegidos habilitados, la lectura bajo demanda cambia de dónde vienen los operandos. `MODEL_SKIP` activa un modo aproximado de decodificación que puede omitir un experto fuera de memoria con peso bajo y volver a normalizar los demás. La poda y el ternario son decisiones de compilación distintas. [Asignación de expertos](../compiler/weights/experts.md) · [Presupuesto del runtime](context-and-cache.md)
+
+## Solicitudes, propuestas y medición
+
+`serve` mantiene abierto el proceso y puede reutilizar un prefijo guardado para solicitudes compatibles. El identificador nuevo se escoge de forma greedy o por muestreo. La decodificación especulativa puede proponer tokens mediante una búsqueda en el prompt o usar DSpark en una compilación Inkling compatible con `MODEL_MTP_DIR=DIR` y KV FP16 (`MODEL_KV=0`). El modelo principal verifica las propuestas juntas en una sola pasada. La velocidad depende del costo de proponer, las lecturas de expertos y cuántos tokens acepta el modelo principal. `MODEL_DRAFT=0` da una base de generación de un token por paso. [Ciclo de verificación](../../../runtime/native.c#L4003) · [Estado de DSpark](../../../runtime/tech/mtp.c)
+
+Configura `BIN` con el ejecutable compilado. Esta prueba corta procesa cuatro tokens de prompt y pasa dos tokens suministrados por la decodificación. La entrada y el backend quedan fijos para comparar cambios numéricos o de rendimiento.
+
+**Cómo leer la entrada.** El primer número, `6`, indica que le siguen seis ID.
 
 ```sh
 "$BIN" info
-printf '6 11 12 13 14 15 16\n' | MODEL_PREFILL=neon MODEL_DRAFT=0 "$BIN" bench 4
+printf '6 11 12 13 14 15 16\n' |
+  MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu "$BIN" bench 4
 ```
 
-En `METRICS` revisa `prefill_ms`, `decode_ms`, `decode_steps` y `reused_tokens`. Esa solicitud corta comprueba el protocolo. Para comparar, conserva el binario, los ID, el formato de caché, la cantidad de hilos y el límite de memoria. Mide los prompts nuevos y los reutilizados por separado. `MODEL_PROFILE=detail` agrega los tiempos de las fases de decodificación en stderr. [Protocolo y perfil](../../../runtime/native.c), [control de la prueba](../../../src/eval/bench.c)
+Lee `prefill_ms`, `decode_ms`, `decode_steps` y `reused_tokens` en `METRICS`. El `bench` común usa la continuación suministrada y un prompt nuevo. Usa generación con `serve` para evaluar reutilización y aceptación de propuestas, por separado de las pruebas con continuación impuesta. `MODEL_PROFILE=detail` agrega los tiempos de las fases de CPU en stderr. En el perfil registrado con Inkling real, los 68,7 ms por token se repartieron entre 49,3 ms en el grupo de hilos y 19,4 ms entre fases.
 
-Los 68,7 ms por token de Inkling son de una medición histórica en M4, con un prompt de 26 tokens, 127 tokens generados y `MODEL_DRAFT=0 MODEL_MEMORY=8`. Alrededor de 49,3 ms se fueron en las fases del grupo de hilos y 19,4 ms entre fases. Los 2,56 GB de pesos leídos por token y el tiempo serial corresponden a esa prueba. Falta medir el mismo perfil en la compilación real actual. [Mediciones de Inkling](../../measurements/evidence.md)
+El perfil atribuyó a las operaciones unos 2,56 GB de tráfico de pesos por token. La prueba usó decodificación greedy, propuestas desactivadas y `MODEL_MEMORY=8` después de un prompt de 26 tokens. Los bytes leídos y el tiempo serial importan incluso con una unidad matricial rápida. [Protocolo de medición](../measurements/protocol.md) · [Mediciones con Inkling](../../measurements/evidence.md)
+
+---
+
+[Índice](../README.md) · [Anterior · Reutilización de matrices](../compiler/weights/matrix-reuse.md) · [Siguiente · Contexto y caché](context-and-cache.md)

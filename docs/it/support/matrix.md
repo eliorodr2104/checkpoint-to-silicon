@@ -26,3 +26,15 @@ La ricetta riconosce i tensori del checkpoint e costruisce le operazioni. Il rif
 | Integrazione con agenti | Un chiamante locale può avviare la CLI o scambiare richieste e risposte con `serve` tramite i flussi standard. Il client Python gestisce tokenizer e template di chat. HTTP, MCP e l’esecuzione di tool esulano da questa interfaccia. |
 
 [Protocollo del runtime](../interfaces/cli-and-chat.md) · [Contesto e cache](../runtime/context-and-cache.md) · [Unità di esecuzione](../hardware/execution-units.md) · [Prove DSpark](../../../tests/test_inkling_native.c)
+
+## Che percorso deve superare una nuova composizione?
+
+`model_open` apre i metadati e i tensori. In `compose`, `recipe_of` cerca la ricetta per il tipo dichiarato, `make_op` costruisce operazioni parametrizzate e i binding associano i nomi dei tensori ai rispettivi ruoli. `check_op` controlla forme e vincoli. Un tipo riconosciuto è solo il primo passaggio: una forma incompatibile impedisce di usare quella composizione. [Lettore del checkpoint](../../../src/frontend/model.c#L250) · [Composizione e controlli](../../../src/frontend/compose.c#L244)
+
+Il riferimento deve saper eseguire le operazioni e il lowering deve poterle tradurre in un driver. `lower_general_kind` distingue le composizioni con loop o residui particolari dal percorso comune. `emit_gpu_rule` verifica separatamente se è disponibile un percorso Metal per il piano.
+
+Quindi un checkpoint può arrivare a un eseguibile CPU e avere una copertura GPU diversa. Per aggiungere una riga alla matrice di supporto occorre indicare fino a quale di questi punti è arrivato il test e su quale checkpoint. [Scelta del lowering](../../../src/lower/lower.c#L589) · [Regola GPU](../../../src/lower/lower.c#L287) · [Caso Inkling](../thesis/inkling.md)
+
+---
+
+[Indice](../README.md) · [Prima · Domande di ricerca](../research/README.md) · [Dopo · CLI e chat](../interfaces/cli-and-chat.md)

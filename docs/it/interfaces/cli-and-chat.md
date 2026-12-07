@@ -41,4 +41,16 @@ python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --g
 
 Indica la directory del checkpoint con `--model`. Il client cerca in quella directory i file del tokenizer senza prefisso. I file affiancati dal compilatore all’eseguibile hanno invece il nome del binario come prefisso.
 
-Il client usa il tokenizer e il template di chat del checkpoint, mostra il testo man mano che arriva e mantiene un processo nativo per i turni greedy. Con il campionamento avvia un processo `generate` per turno. Usa `--prompt` per una risposta singola o `--max-tokens` per limitarla. Una riga vuota o Ctrl-D chiude il client. `/reset` svuota la conversazione. Le TUI del compilatore e della chat sono in programma. Le interfacce già disponibili sono la CLI e il client Python da terminale. [Opzioni del client](../../../frontend/chat/run.py) · [Interfacce](../../../frontend/README.md) · [Dipendenze](../../../tools/requirements.txt)
+Il client usa il tokenizer e il template di chat del checkpoint, mostra il testo man mano che arriva e mantiene un processo nativo per i turni greedy. Con il campionamento avvia un processo `generate` per turno. Usa `--prompt` per una risposta singola o `--max-tokens` per limitarla.
+
+Una riga vuota o Ctrl-D chiude il client. `/reset` svuota la conversazione. Le TUI del compilatore e della chat sono in programma. Le interfacce già disponibili sono la CLI e il client Python da terminale. [Opzioni del client](../../../frontend/chat/run.py) · [Interfacce](../../../frontend/README.md) · [Dipendenze](../../../tools/requirements.txt)
+
+## Seguire una frase dal terminale all’eseguibile
+
+1. **Da messaggi a ID.** In `main`, la funzione interna `reply` applica il template del checkpoint, poi chiama il tokenizer con `add_special_tokens=False`: il template ha già scritto i marcatori di ruolo. Controlla che il prompt sia non vuoto, che gli ID rientrino nel vocabolario e che resti spazio nella finestra. Per questo lo stesso testo con un template diverso può produrre una richiesta numericamente diversa. [Preparazione della richiesta](../../../frontend/chat/run.py#L157)
+2. **Da ID a predizioni.** `Engine.request` invia il numero di ID e gli ID stessi. Per il greedy tiene aperto `serve`. Per il campionamento avvia `generate` con i parametri della richiesta. Nel nativo `run_tokens` distingue il prompt da una continuazione imposta, decide il riuso e chiama prefill e decode. [Invio al processo](../../../frontend/chat/run.py#L41) · [Ingresso nel runtime](../../../runtime/native.c#L4003)
+3. **Da predizioni a testo.** `Engine.stream` consuma una riga `TOKEN` per volta, attende il completamento delle sequenze UTF-8 e interpreta i marcatori di ragionamento e risposta. La riga `METRICS` chiude la richiesta greedy. Il client reinserisce nella cronologia la risposta visibile: il successivo prompt viene ricostruito dal template. [Lettura della risposta](../../../frontend/chat/run.py#L63) · [Perché il prefisso può essere riutilizzato](../runtime/context-and-cache.md)
+
+---
+
+[Indice](../README.md) · [Prima · Modelli supportati](../support/matrix.md) · [Dopo · Roadmap](../roadmap/README.md)
