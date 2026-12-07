@@ -1,4 +1,5 @@
 #include "lower.h"
+#include "expert_order.h"
 #include "quant_emit.h"
 
 #include <math.h>
@@ -90,6 +91,7 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 // The expert file: each expert one extent gate | up | down at a 16 KB boundary, in
 // tiers of per-layer usage rank: every layer's most used expert (layer by layer), then every layer's second, and so on,
 // so a memory budget is a prefix of the file. Usage: the calibration routing events (expert_uses; ties: lower id).
+// The optional miss-density order treats each avoided cold read equally and prioritizes those events per resident byte.
 // The schedule gets the MoE bounds, per expert its offset in the file and width, the file and largest-extent sizes,
 // the counts and the collection (struct expert_collection). Driven by the composition's matrix list: each layer's
 // experts are the codes of its collection's matrix, at the op's padded inner width. From a codes file (the streaming
@@ -99,6 +101,8 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 // (t1_pack); the runtime reads it into the end of a slot and unpacks it forward in place into the 2-bit layout (16
 // bytes more per group), so a slot holds the padded extent plus that.
 enum { EXPERT_ALIGN = 16384 };  // the page size: F_NOCACHE reads need offset, length and buffer aligned
+static size_t expert_aligned(size_t bytes) { return (bytes + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN; }
+
 static const uint32_t *ranked_uses;
 static int by_uses(const void *a, const void *b)
 {
@@ -106,59 +110,87 @@ static int by_uses(const void *a, const void *b)
     return ranked_uses[x] != ranked_uses[y] ? (ranked_uses[x] < ranked_uses[y]) - (ranked_uses[x] > ranked_uses[y]) : (x > y) - (x < y);
 }
 
+static size_t expert_in_round(const unsigned *rank, unsigned layers, unsigned experts, size_t ordinal)
+{
+    const size_t layer = ordinal % layers;
+    return layer * experts + rank[layer * experts + ordinal / layers];
+}
+
 void write_experts(const struct quantized_model *q, FILE *schedule, const char *path)
 {
     const struct composition *c = q->values.model->composition;
     const struct collection k = collection_of(c);
     const unsigned L = k.layers, E = k.experts;
-    const size_t F = k.hidden, W = c->width;
-    unsigned *rank = checked_malloc((size_t)L * E * sizeof(unsigned));  // rank[l * E + r]: layer l's r-th expert
-    size_t *offset = checked_malloc((size_t)L * E * sizeof(size_t)), position = 0, slot = 0;
-    size_t *source = checked_malloc((size_t)L * E * sizeof(size_t));  // each expert's place among its layer's codes
-    unsigned *width = checked_malloc((size_t)L * E * sizeof(unsigned));
+    const size_t F = k.hidden, W = c->width, count = (size_t)L * E;
+    const char *policy = getenv("MODELC_EXPERT_ORDER");
+    const bool density = policy && !strcmp(policy, "miss-density");
+    check(!policy || density || !strcmp(policy, "frequency"), "MODELC_EXPERT_ORDER: frequency or miss-density");
+    unsigned *rank = checked_malloc(count * sizeof(*rank));  // rank[l * E + r]: layer l's r-th expert
+    size_t *offset = checked_malloc(count * sizeof(*offset)), position = 0, slot = 0;
+    size_t *source = checked_malloc(count * sizeof(*source));  // each expert's place among its layer's codes
+    unsigned *width = checked_malloc(count * sizeof(*width));
     for (unsigned l = 0; l < L; ++l) {
-        for (unsigned e = 0, at = 0; e < E; ++e) {
-            const unsigned b = width[l * E + e] = q->expert_bits ? q->expert_bits[l * E + e] : q->bits[k.matrix[l]];
-            source[l * E + e] = at, at += 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
+        const size_t layer = (size_t)l * E;
+        size_t at = 0;
+        for (unsigned e = 0; e < E; ++e) {
+            const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e] : q->bits[k.matrix[l]];
+            source[layer + e] = at, at += 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
+            rank[layer + e] = e;
         }
-        for (unsigned e = 0; e < E; ++e) rank[l * E + e] = e;
-        if (q->expert_uses) ranked_uses = q->expert_uses + (size_t)l * E, qsort(rank + l * E, E, sizeof(unsigned), by_uses);
+        if (q->expert_uses) ranked_uses = q->expert_uses + layer, qsort(rank + layer, E, sizeof(*rank), by_uses);
+    }
+    struct expert_priority *order = NULL;
+    if (density && q->expert_uses) {
+        order = checked_malloc(count * sizeof(*order));
+        bool observed = false;
+        for (size_t r = 0; r < count; ++r) {
+            const size_t entry = expert_in_round(rank, L, E, r);
+            const unsigned b = width[entry];
+            const size_t bytes = b >= 2 ? expert_aligned(2 * pack_bytes(F, W, b) + pack_bytes(W, F, b)) : 0;
+            const uint32_t uses = q->expert_uses[entry];
+            order[r] = (struct expert_priority){entry, r, bytes, uses};
+            observed |= bytes && uses;
+        }
+        if (observed) qsort(order, count, sizeof(*order), by_miss_density);
+        else free(order), order = NULL;
     }
     FILE *file = fopen(path, "wb");
     check(file, "lower: cannot write %s", path);
     static const uint8_t zeros[EXPERT_ALIGN];
-    for (unsigned r = 0; r < E; ++r)
-        for (unsigned l = 0; l < L; ++l) {
-            const unsigned e = rank[l * E + r], b = width[l * E + e];
-            const size_t i = k.matrix[l], bytes = 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
-            const size_t extent = b == WIDTH_TERNARY ? 2 * t1_bytes(F, W) + t1_bytes(W, F) : bytes;
-            const size_t padded = (extent + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN;
-            const uint8_t *codes = q->packed[i] + source[l * E + e];
-            uint8_t *t1 = NULL;
-            if (b == WIDTH_TERNARY) {  // gate, up, down each base-3
-                t1 = checked_malloc(extent);
-                t1_pack(codes, F, W, t1);
-                t1_pack(codes + pack_bytes(F, W, 2), F, W, t1 + t1_bytes(F, W));
-                t1_pack(codes + 2 * pack_bytes(F, W, 2), W, F, t1 + 2 * t1_bytes(F, W));
-                codes = t1;
-            }
-            check(fwrite(codes, 1, extent, file) == extent && fwrite(zeros, 1, padded - extent, file) == padded - extent,
-                  "lower: write failed");
-            free(t1);
-            if (q->codes) {  // the codes file frees the expert's whole pages: one copy of the experts on disk, not two
-                const off_t page = getpagesize(), start = (off_t)(q->codes_offset[i] + source[l * E + e]);
-                struct fpunchhole hole = {0, 0, (start + page - 1) / page * page, 0};
-                hole.fp_length = (start + (off_t)bytes) / page * page - hole.fp_offset;
-                check(hole.fp_length <= 0 || fcntl(q->codes_fd, F_PUNCHHOLE, &hole) == 0, "lower: cannot free the expert codes");
-            }
-            const size_t unpacked = b == WIDTH_TERNARY ? (padded + bytes - extent + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN : padded;
-            offset[l * E + e] = extent ? position : 0, position += padded;
-            slot = padded > slot ? padded : slot, slot = unpacked > slot ? unpacked : slot;
-            if (l == L - 1)  // a round over the layers done: their code pages leave memory (codes in a file)
-                for (unsigned j = 0; j < L; ++j) quantized_release(q, k.matrix[j]);
+    for (size_t r = 0; r < count; ++r) {
+        const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, r);
+        const unsigned l = (unsigned)(entry / E), b = width[entry];
+        const size_t i = k.matrix[l], bytes = 2 * pack_bytes(F, W, b) + pack_bytes(W, F, b);
+        const size_t extent = b == WIDTH_TERNARY ? 2 * t1_bytes(F, W) + t1_bytes(W, F) : bytes;
+        const size_t padded = expert_aligned(extent);
+        const uint8_t *codes = q->packed[i] + source[entry];
+        uint8_t *t1 = NULL;
+        if (b == WIDTH_TERNARY) {  // gate, up, down each base-3
+            t1 = checked_malloc(extent);
+            t1_pack(codes, F, W, t1);
+            t1_pack(codes + pack_bytes(F, W, 2), F, W, t1 + t1_bytes(F, W));
+            t1_pack(codes + 2 * pack_bytes(F, W, 2), W, F, t1 + 2 * t1_bytes(F, W));
+            codes = t1;
         }
+        check(fwrite(codes, 1, extent, file) == extent && fwrite(zeros, 1, padded - extent, file) == padded - extent,
+              "lower: write failed");
+        free(t1);
+        if (q->codes) {  // the codes file frees the expert's whole pages: one copy of the experts on disk, not two
+            const off_t page = getpagesize(), start = (off_t)(q->codes_offset[i] + source[entry]);
+            struct fpunchhole hole = {0, 0, (start + page - 1) / page * page, 0};
+            hole.fp_length = (start + (off_t)bytes) / page * page - hole.fp_offset;
+            check(hole.fp_length <= 0 || fcntl(q->codes_fd, F_PUNCHHOLE, &hole) == 0, "lower: cannot free the expert codes");
+        }
+        const size_t unpacked = b == WIDTH_TERNARY ? expert_aligned(padded + bytes - extent) : padded;
+        offset[entry] = extent ? position : 0, position += padded;
+        slot = padded > slot ? padded : slot, slot = unpacked > slot ? unpacked : slot;
+        if (order) quantized_release(q, i);  // the global order has no per-layer rounds to bound clean mappings
+        else if (l == L - 1)  // a round over the layers done: their code pages leave memory (codes in a file)
+            for (unsigned j = 0; j < L; ++j) quantized_release(q, k.matrix[j]);
+    }
     check(fclose(file) == 0, "lower: cannot write %s", path);
     emit_moe_bounds(schedule, c);
+    if (order) fputs("#define MODEL_EXPERT_MISS_DENSITY 1\n", schedule);
     fprintf(schedule, "#define MODEL_EXPERT_FILE_BYTES %zu\n#define MODEL_EXPERT_SLOT_BYTES %zu\n"
                       "static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {\n", position, slot);
     for (unsigned l = 0; l < L; ++l) {
@@ -182,7 +214,7 @@ void write_experts(const struct quantized_model *q, FILE *schedule, const char *
     fprintf(schedule, "#define MODEL_EXPERT_COLLECTIONS 1\n#define MODEL_EXPERT_ENTRIES %zu\n"
                       "static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS] = {\n"
                       "    {%u, %u, %zu, 0, model_experts[0], model_expert_uses[0]},\n};\n", (size_t)L * E, L, E, F);
-    free(rank), free(offset), free(source), free(width), free(k.matrix);
+    free(order), free(rank), free(offset), free(source), free(width), free(k.matrix);
 }
 
 // ---- Generated driver ----
