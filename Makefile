@@ -70,17 +70,19 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io: build/test_%: tests/test_%.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
-build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_pool_wait: tests/test_pool_wait.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
-build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
-build/test_attention_pages: tests/test_attention_pages.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_attention_pages: tests/test_attention_pages.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+
+build/test_expert_order: runtime/expert_layout.h
 
 build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@

@@ -301,7 +301,7 @@ static bool expert_slot(const struct model *m, size_t u)
 double moe_unit_bytes(const struct model *m, size_t u, unsigned bits)
 {
     const size_t C = matrix_count(m), W = m->width;
-    if (u >= C) return (double)((expert_file_bytes(m, bits) + 16383) / 16384 * 16384);  // lower's EXPERT_ALIGN
+    if (u >= C) return (double)((expert_file_bytes(m, bits) + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN);
     if (u == 0 || u == C - 1) return (double)pack_bytes(m->vocab, W, bits);
     if (expert_slot(m, u)) return 0;
     const struct tensor *t = m->composition->matrices[u].binding->tensor;
@@ -342,10 +342,14 @@ size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *ba
     const size_t core = matrix_count(m), count = s->count - core;
     const unsigned *widths = baseline + core;
     double matrix_bytes = 0;
+    size_t padding = 0;
     for (size_t u = 0; u < s->count; ++u) {
         const double bytes = moe_unit_bytes(m, u, baseline[u]);
         matrix_bytes += bytes;
-        if (u >= core) *aligned_expert_bytes += (size_t)bytes;
+        if (u >= core) {
+            *aligned_expert_bytes += (size_t)bytes;
+            padding += expert_layout_padding(expert_file_bytes(m, baseline[u]));
+        }
     }
     if (matrix_bytes > room) return 0;
 
@@ -354,11 +358,12 @@ size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *ba
         struct moe_projection_candidate best = {SIZE_MAX, SIZE_MAX, 1u << g};
         double signal = 0;
         for (unsigned b = 2; b < 4; ++b) {
-            const double extra = moe_unit_bytes(m, core, expert_projection_v1(b, b + 1)) - moe_unit_bytes(m, core, b);
+            const unsigned raised = expert_projection_v1(b, b + 1), lowered = expert_projection_v1(b + 1, b);
+            const double extra = moe_unit_bytes(m, core, raised) - moe_unit_bytes(m, core, b);
             size_t trade = SIZE_MAX;
             double trade_signal = 0;
             if (extra) {
-                const double saving = moe_unit_bytes(m, core, b + 1) - moe_unit_bytes(m, core, expert_projection_v1(b + 1, b));
+                const double saving = moe_unit_bytes(m, core, b + 1) - moe_unit_bytes(m, core, lowered);
                 if (saving != extra) continue;  // an equal raw bit exchange can still change the aligned sidecar size
                 trade_signal = INFINITY;
                 for (size_t e = 0; e < count; ++e)
@@ -368,6 +373,13 @@ size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *ba
                     }
                 if (trade == SIZE_MAX) continue;
             }
+            // Proposals keep the scalar plan's sidecar size. If there is no
+            // surviving padding for the identity, even an equal extent trade adds a page.
+            const size_t before = expert_layout_padding(expert_file_bytes(m, b))
+                                  + (extra && expert_layout_padding(expert_file_bytes(m, b + 1)));
+            const size_t after = expert_layout_padding(expert_file_bytes(m, raised))
+                                 + (extra && expert_layout_padding(expert_file_bytes(m, lowered)));
+            if (padding + after <= before) continue;
             for (size_t e = 0; e < count; ++e)
                 if (widths[e] == b) {
                     const double change = adjacent_scalar_error(d, count, e, b, g);

@@ -21,7 +21,8 @@ size_t expert_bytes(const struct model *m, unsigned bits)
 size_t expert_file_bytes(const struct model *m, unsigned bits)
 {
     if (bits != WIDTH_TERNARY) return expert_bytes(m, bits);
-    return 2 * t1_bytes(m->expert_hidden, m->width) + t1_bytes(m->width, m->expert_hidden);
+    const size_t hidden = (m->expert_hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+    return 2 * t1_bytes(hidden, m->width) + t1_bytes(m->width, hidden);
 }
 
 size_t layer_expert_bytes(const struct model *m, const unsigned *bits, unsigned uniform)

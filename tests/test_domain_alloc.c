@@ -101,6 +101,16 @@ static void check_projection_candidates(void)
     assert(proposals[0].expert == 0 && proposals[0].trade == SIZE_MAX);
     assert(proposals[1].expert == 2 && proposals[1].trade == SIZE_MAX);
 
+    // The down-width exchange preserves the aligned bytes at this shape,
+    // but neither the scalar nor projected extents have room for the layout record.
+    m.width = 512, m.expert_hidden = moe_op.p.moe.hidden = 2816;
+    const unsigned raised = expert_projection_v1(2, 3), lowered = expert_projection_v1(3, 2);
+    assert(!expert_layout_padding(expert_file_bytes(&m, 2)) && !expert_layout_padding(expert_file_bytes(&m, 3)));
+    assert(!expert_layout_padding(expert_file_bytes(&m, raised)) && !expert_layout_padding(expert_file_bytes(&m, lowered)));
+    assert(moe_unit_bytes(&m, CORE, 2) + moe_unit_bytes(&m, CORE, 3)
+           == moe_unit_bytes(&m, CORE, raised) + moe_unit_bytes(&m, CORE, lowered));
+    assert(!moe_projection_candidates(&s, baseline, plan_bytes(&m, baseline), proposals, &expert_bytes));
+
     // At this real-sized geometry, exchanging 3- and 4-bit down projections adds one aligned page.
     m.width = 2304, m.expert_hidden = moe_op.p.moe.hidden = 1152;
     const unsigned unbalanced[UNITS] = {4,4,4,3,4,3,4};

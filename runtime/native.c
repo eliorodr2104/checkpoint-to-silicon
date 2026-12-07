@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "expert_format.h"
+#include "expert_layout.h"
 
 struct weight { size_t offset; unsigned bits; };
 // Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
@@ -2620,11 +2621,16 @@ static void open_experts(const struct compiled_model *model)
     tier.fd = open(path, O_RDONLY);
     const int mapped = open(path, O_RDONLY);
     off_t end = tier.fd >= 0 ? lseek(tier.fd, 0, SEEK_END) : -1;
-    if (end != (off_t)MODEL_EXPERT_FILE_BYTES || mapped < 0 || fcntl(tier.fd, F_NOCACHE, 1)) {
+    if (end != (off_t)MODEL_EXPERT_FILE_BYTES || mapped < 0) {
         fprintf(stderr, "%s: missing, or not this model's expert file (%lld bytes, expected %zu)\n", path, (long long)end,
                 (size_t)MODEL_EXPERT_FILE_BYTES);
         exit(EXIT_FAILURE);
     }
+#ifdef MODEL_EXPERT_LAYOUT_OFFSET
+    check(expert_layout_matches(tier.fd, mapped, MODEL_EXPERT_LAYOUT_OFFSET, model_expert_layout_record),
+          "expert sidecar layout does not match the compiled schedule");
+#endif
+    check(!fcntl(tier.fd, F_NOCACHE, 1), "could not enable uncached expert reads");
     // Leave room for the first 4,096 positions where possible, with the selected KV layout.
     const size_t slot = MODEL_EXPERT_SLOT_BYTES, floor = MOE_K * slot;
     size_t budget = 0;

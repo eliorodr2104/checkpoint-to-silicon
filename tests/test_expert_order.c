@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -10,6 +11,7 @@
 #include "../src/lower/expert_order.h"
 #include "../src/lower/lower.h"
 #include "../src/quant/quant.h"
+#include "../runtime/expert_layout.h"
 
 enum { LAYERS = 2, EXPERTS = 4, WIDTH = 256, HIDDEN = 128, PAGE = 16384, N = LAYERS * EXPERTS };
 static unsigned widths[N] = {4, 2, WIDTH_TERNARY, WIDTH_PRUNED, 4, 2, QUANT_TABLE | 3, 2};
@@ -17,15 +19,16 @@ static const uint32_t observed[N] = {72, 60, 99, 0, 50, 36, 6, 2};
 
 struct layout {
     char *bytes;
-    size_t size, offset[N], extent[N], slot;
+    size_t size, offset[N], extent[N], slot, record_at;
+    unsigned char record[EXPERT_LAYOUT_RECORD_BYTES];
     bool ranked;
 };
 
 static size_t padded(size_t size, size_t page) { return (size + page - 1) / page * page; }
 
-static size_t packed(unsigned b)
+static size_t packed(unsigned b, unsigned hidden)
 {
-    return 2 * pack_bytes(HIDDEN, WIDTH, expert_gate_width(b)) + pack_bytes(WIDTH, HIDDEN, expert_down_width(b));
+    return 2 * pack_bytes(hidden, WIDTH, expert_gate_width(b)) + pack_bytes(WIDTH, hidden, expert_down_width(b));
 }
 
 static void fill_ternary(uint8_t *out)
@@ -41,13 +44,13 @@ static void fill_ternary(uint8_t *out)
     pack_matrix(codes, unit, offset, scale, WIDTH, HIDDEN, WIDTH_TERNARY, out + 2 * part);
 }
 
-static struct layout write_layout(const char *work, const char *policy, bool counts)
+static struct layout write_layout(const char *work, const char *policy, bool counts, unsigned hidden)
 {
     const unsigned bindings = SLOT_READ_QUERIES - SLOT_ROUTER;
     struct binding binding[LAYERS][SLOT_COUNT] = {0};
     struct binding *rows[] = {binding[0], binding[1]};
     unsigned kind[LAYERS] = {0};
-    struct op moe = {.tech = TECH_MOE, .p.moe = {.experts = EXPERTS, .top_k = 2, .hidden = HIDDEN}};
+    struct op moe = {.tech = TECH_MOE, .p.moe = {.experts = EXPERTS, .top_k = 2, .hidden = hidden}};
     struct block block = {.ops = &moe, .count = 1, .bindings = bindings, .name = "fixture"};
     struct matrix_entry matrices[] = {
         {.layer = -1},
@@ -64,7 +67,7 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     size_t codes_offset[3] = {0}, sizes[3] = {0}, total = 0;
     for (unsigned l = 0; l < LAYERS; ++l) {
         codes_offset[l + 1] = total;
-        for (unsigned e = 0; e < EXPERTS; ++e) sizes[l + 1] += packed(widths[l * EXPERTS + e]);
+        for (unsigned e = 0; e < EXPERTS; ++e) sizes[l + 1] += packed(widths[l * EXPERTS + e], hidden);
         total += padded(sizes[l + 1], (size_t)getpagesize());
     }
     char *codes_path = path_join(work, "test-expert-codes.XXXXXX");
@@ -78,7 +81,7 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
         uint8_t *out = codes_of[l + 1];
         for (unsigned e = 0; e < EXPERTS; ++e) {
             const unsigned id = l * EXPERTS + e, b = widths[id];
-            const size_t size = packed(b);
+            const size_t size = packed(b, hidden);
             if (b == WIDTH_TERNARY) fill_ternary(out);
             else memset(out, 0x20 + (int)id, size);
             out += size;
@@ -93,17 +96,35 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     const unsigned tags = write_experts(&q, schedule, sidecar);
     const bool projected = (widths[N - 1] & EXPERT_PROJECTION_FORMAT_V1) != 0;
     const bool plain3 = expert_gate_width(widths[N - 1]) == 3;
-    assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3)) | (plain3 ? 1u << 3 : 0)));
+    if (hidden == HIDDEN)
+        assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3)) | (plain3 ? 1u << 3 : 0)));
     assert(!fclose(schedule) && !munmap(codes, total) && !close(fd));
 
-    struct layout out = {0};
+    struct layout out = {.record_at = SIZE_MAX};
     out.bytes = read_text(sidecar, &out.size);
     char *text = read_text(header, NULL);
     out.ranked = strstr(text, "#define MODEL_EXPERT_MISS_DENSITY 1\n") != NULL;
     const char *slots = strstr(text, "#define MODEL_EXPERT_SLOT_BYTES ");
     assert(slots && sscanf(slots, "#define MODEL_EXPERT_SLOT_BYTES %zu", &out.slot) == 1);
-    assert(strstr(text, "#define MODEL_EXPERT_LOW_WIDTHS 1\n"));
+    assert((strstr(text, "#define MODEL_EXPERT_LOW_WIDTHS 1\n") != NULL) == (hidden == HIDDEN));
     assert((strstr(text, "#define MODEL_EXPERT_PROJECTION_V1 1\n") != NULL) == projected);
+    const char *record = strstr(text, "#define MODEL_EXPERT_LAYOUT_OFFSET ");
+    assert((record != NULL) == projected);
+    if (record) {
+        assert(sscanf(record, "#define MODEL_EXPERT_LAYOUT_OFFSET %zu", &out.record_at) == 1);
+        const char *values = strchr(strstr(record, "model_expert_layout_record[]"), '{') + 1;
+        for (size_t j = 0; j < sizeof(out.record); ++j) {
+            unsigned byte;
+            int n;
+            assert(sscanf(values, "%u%n", &byte, &n) == 1 && byte <= 255);
+            out.record[j] = (unsigned char)byte;
+            values += n + 1;
+        }
+        assert(!memcmp(out.record, EXPERT_LAYOUT_MAGIC, sizeof(EXPERT_LAYOUT_MAGIC) - 1));
+        int cached = open(sidecar, O_RDONLY), reads = open(sidecar, O_RDONLY);
+        assert(cached >= 0 && reads >= 0 && expert_layout_matches(reads, cached, (off_t)out.record_at, out.record));
+        assert(!close(cached) && !close(reads));
+    }
     const char *line = strstr(text, "static const struct weight model_experts[");
     assert(line);
     for (unsigned l = 0; l < LAYERS; ++l) {
@@ -115,19 +136,49 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
             int consumed;
             assert(sscanf(pair, "{%zu, %u}%n", &out.offset[id], &bits, &consumed) == 2 && bits == widths[id]);
             pair += consumed + (e + 1 < EXPERTS ? 2 : 0);
-            const size_t raw = bits == WIDTH_TERNARY ? 2 * t1_bytes(HIDDEN, WIDTH) + t1_bytes(WIDTH, HIDDEN) : packed(bits);
+            const size_t raw = bits == WIDTH_TERNARY ? 2 * t1_bytes(HIDDEN, WIDTH) + t1_bytes(WIDTH, HIDDEN)
+                                                    : packed(bits, hidden);
             out.extent[id] = padded(raw, PAGE);
             assert(out.offset[id] % PAGE == 0 && out.offset[id] + out.extent[id] <= out.size);
             const char *extent = out.bytes + out.offset[id];
             if (bits >= 2)
                 for (size_t j = 0; j < raw; ++j) assert((uint8_t)extent[j] == 0x20 + id);
-            for (size_t j = raw; j < out.extent[id]; ++j) assert(!extent[j]);
+            for (size_t j = raw; j < out.extent[id]; ++j) {
+                const size_t at = out.offset[id] + j;
+                if (at >= out.record_at && at - out.record_at < sizeof(out.record)) continue;
+                assert(!extent[j]);
+            }
             if (bits == WIDTH_PRUNED) assert(!out.offset[id] && !out.extent[id]);
         }
     }
     assert(!unlink(sidecar) && !unlink(header));
     free(text), free(sidecar), free(header);
     return out;
+}
+
+static void check_equal_bytes(const char *work)
+{
+    widths[N - 1] = expert_projection_v1(2, 4);
+    struct layout a = write_layout(work, NULL, true, HIDDEN);
+    widths[N - 1] = expert_projection_v1(3, 2);
+    struct layout b = write_layout(work, NULL, true, HIDDEN);
+    assert(a.size == b.size && a.record_at == b.record_at);
+    assert(memcmp(a.record, b.record, sizeof(a.record)));
+    assert(!memcmp(a.offset, b.offset, sizeof(a.offset)) && !memcmp(a.extent, b.extent, sizeof(a.extent)));
+    char *path = path_join(work, "test-expert-swap.XXXXXX");
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && !unlink(path) && write(fd, b.bytes, b.size) == (ssize_t)b.size);
+    assert(expert_layout_matches(fd, fd, (off_t)b.record_at, b.record));
+    assert(!expert_layout_matches(fd, fd, (off_t)a.record_at, a.record));
+    assert(!close(fd));
+    free(path), free(a.bytes), free(b.bytes);
+
+    // At width 256 and hidden width 1152, every (2,4) extent is exactly page-aligned.
+    for (unsigned i = 0; i < N; ++i) widths[i] = expert_projection_v1(2, 4);
+    a = write_layout(work, NULL, false, 1152);
+    assert(a.slot == packed(widths[0], 1152) && a.slot % PAGE == 0);
+    assert(a.record_at == N * a.slot && a.size == a.record_at + PAGE);
+    free(a.bytes);
 }
 
 int main(int argc, char **argv)
@@ -143,7 +194,7 @@ int main(int argc, char **argv)
     qsort(wide, sizeof(wide) / sizeof(*wide), sizeof(*wide), by_miss_density);
     assert(wide[0].entry == 1 && wide[1].entry == 3 && wide[2].entry == 0 && wide[3].entry == 2 && wide[4].entry == 4);
 
-    struct layout base = write_layout(work, NULL, true), density = write_layout(work, "miss-density", true);
+    struct layout base = write_layout(work, NULL, true, HIDDEN), density = write_layout(work, "miss-density", true, HIDDEN);
     assert(!base.ranked && density.ranked && base.size == density.size && base.slot == density.slot);
     assert(!base.offset[2] && !density.offset[1]);  // T1 first by frequency, the 2-bit expert first by density
     assert(density.offset[0] < density.offset[5]);  // equal ratios preserve the old relative order
@@ -152,7 +203,7 @@ int main(int argc, char **argv)
         assert(!memcmp(base.bytes + base.offset[i], density.bytes + density.offset[i], base.extent[i]));
     free(base.bytes), free(density.bytes);
 
-    base = write_layout(work, "frequency", false), density = write_layout(work, "miss-density", false);
+    base = write_layout(work, "frequency", false, HIDDEN), density = write_layout(work, "miss-density", false, HIDDEN);
     assert(!density.ranked && base.size == density.size && !memcmp(base.bytes, density.bytes, base.size));
     assert(!memcmp(base.offset, density.offset, sizeof(base.offset)));
     free(base.bytes), free(density.bytes);
@@ -160,20 +211,26 @@ int main(int argc, char **argv)
     // The mask still needs affine 2 when T1 is the only expert that will execute it.
     for (unsigned i = 0; i < N; ++i)
         if (widths[i] == 2) widths[i] = 4;
-    base = write_layout(work, "frequency", true);
+    base = write_layout(work, "frequency", true, HIDDEN);
     free(base.bytes);
     widths[N - 1] = 3;
-    base = write_layout(work, "frequency", true);
+    base = write_layout(work, "frequency", true, HIDDEN);
     widths[N - 1] = expert_projection_v1(3, 4);
     assert(expert_gate_width(widths[N - 1]) == 3 && expert_down_width(widths[N - 1]) == 4);
-    struct layout projected = write_layout(work, "frequency", true);
+    struct layout projected = write_layout(work, "frequency", true, HIDDEN);
     assert(base.size == projected.size && base.slot == projected.slot);
     for (unsigned i = 0; i + 1 < N; ++i) {
         assert(base.offset[i] == projected.offset[i] && base.extent[i] == projected.extent[i]);
-        assert(!memcmp(base.bytes + base.offset[i], projected.bytes + projected.offset[i], base.extent[i]));
+        const size_t bytes = base.extent[i];
+        for (size_t j = 0; j < bytes; ++j) {
+            const size_t at = base.offset[i] + j;
+            if (at >= projected.record_at && at - projected.record_at < sizeof(projected.record)) continue;
+            assert(base.bytes[at] == projected.bytes[at]);
+        }
     }
     free(projected.bytes);
     free(base.bytes);
+    check_equal_bytes(work);
     assert(!rmdir(work));
     free(work);
     puts("expert order: aligned extents, exact density ties, P0/T1, streamed codes and no-count fallback");

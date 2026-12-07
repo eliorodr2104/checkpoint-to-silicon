@@ -3,6 +3,7 @@
 #include "norm_emit.h"
 #include "quant_emit.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -103,12 +104,37 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 // its entry is {0, 0}, the width the router reads as "never choose". A ternary expert (WIDTH_TERNARY) is stored base-3
 // (t1_pack); the runtime reads it into the end of a slot and unpacks it forward in place into the 2-bit layout (16
 // bytes more per group), so a slot holds the padded extent plus that.
-enum { EXPERT_ALIGN = 16384 };  // the page size: F_NOCACHE reads need offset, length and buffer aligned
+// F_NOCACHE reads need offset, length and buffer aligned.
 static size_t expert_aligned(size_t bytes) { return (bytes + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN; }
 
 static size_t expert_packed_bytes(size_t W, size_t F, unsigned format)
 {
     return 2 * pack_bytes(F, W, expert_gate_width(format)) + pack_bytes(W, F, expert_down_width(format));
+}
+
+static void write_expert_layout(FILE *file, FILE *schedule, size_t at, size_t padding,
+                                size_t W, size_t F, unsigned L, unsigned E, const size_t *offset, const unsigned *width)
+{
+    unsigned char page[EXPERT_ALIGN] = EXPERT_LAYOUT_MAGIC;
+    const uint64_t shape[] = {W, F, L, E, QUANT_GROUP, EXPERT_ALIGN};
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    CC_SHA256_Update(&hash, page, sizeof(EXPERT_LAYOUT_MAGIC) - 1);
+    CC_SHA256_Update(&hash, shape, sizeof(shape));
+    for (size_t i = 0; i < (size_t)L * E; ++i) {
+        const uint64_t entry[] = {offset[i], width[i]};
+        CC_SHA256_Update(&hash, entry, sizeof(entry));
+    }
+    _Static_assert(EXPERT_LAYOUT_RECORD_BYTES == sizeof(EXPERT_LAYOUT_MAGIC) - 1 + CC_SHA256_DIGEST_LENGTH,
+                   "expert layout record length");
+    CC_SHA256_Final(page + sizeof(EXPERT_LAYOUT_MAGIC) - 1, &hash);
+    check(fseeko(file, (off_t)at, SEEK_SET) == 0 && fwrite(page, 1, padding, file) == padding,
+          "lower: could not write expert sidecar layout");
+    fprintf(schedule, "#ifndef EXPERT_LAYOUT_RECORD_BYTES\n#error This expert sidecar requires a layout-aware runtime\n"
+                      "#endif\n#define MODEL_EXPERT_LAYOUT_OFFSET %zu\n"
+                      "static const unsigned char model_expert_layout_record[] = {", at);
+    for (size_t i = 0; i < EXPERT_LAYOUT_RECORD_BYTES; ++i) fprintf(schedule, "%s%u", i ? ", " : "", page[i]);
+    fputs("};\n", schedule);
 }
 
 static const uint32_t *ranked_uses;
@@ -134,14 +160,16 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     const bool density = policy && !strcmp(policy, "miss-density");
     check(!policy || density || !strcmp(policy, "frequency"), "MODELC_EXPERT_ORDER: frequency or miss-density");
     unsigned *rank = checked_malloc(count * sizeof(*rank));  // rank[l * E + r]: layer l's r-th expert
-    size_t *offset = checked_malloc(count * sizeof(*offset)), position = 0, slot = 0;
+    size_t *offset = checked_malloc(count * sizeof(*offset)), position = 0, slot = 0, record_at = SIZE_MAX;
     size_t *source = checked_malloc(count * sizeof(*source));  // each expert's place among its layer's codes
     unsigned *width = checked_malloc(count * sizeof(*width));
+    bool projected = false;
     for (unsigned l = 0; l < L; ++l) {
         const size_t layer = (size_t)l * E;
         size_t at = 0;
         for (unsigned e = 0; e < E; ++e) {
             const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e] : q->bits[k.matrix[l]];
+            projected |= (b & EXPERT_PROJECTION_FORMAT_V1) != 0;
             source[layer + e] = at, at += expert_packed_bytes(W, F, b);
             rank[layer + e] = e;
         }
@@ -171,6 +199,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, b);
         const size_t extent = b == WIDTH_TERNARY ? 2 * t1_bytes(F, W) + t1_bytes(W, F) : bytes;
         const size_t padded = expert_aligned(extent);
+        if (projected && record_at == SIZE_MAX && expert_layout_padding(extent)) record_at = position + extent;
         const uint8_t *codes = q->packed[i] + source[entry];
         uint8_t *t1 = NULL;
         if (b == WIDTH_TERNARY) {  // gate, up, down each base-3
@@ -196,6 +225,12 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         else if (l == L - 1)  // a round over the layers done: their code pages leave memory (codes in a file)
             for (unsigned j = 0; j < L; ++j) quantized_release(q, k.matrix[j]);
     }
+    if (projected) {
+        const bool footer = record_at == SIZE_MAX;
+        write_expert_layout(file, schedule, footer ? position : record_at, footer ? EXPERT_ALIGN : EXPERT_LAYOUT_RECORD_BYTES,
+                            W, F, L, E, offset, width);
+        if (footer) position += EXPERT_ALIGN;
+    }
     check(fclose(file) == 0, "lower: cannot write %s", path);
     emit_moe_bounds(schedule, c);
     if (order) fputs("#define MODEL_EXPERT_MISS_DENSITY 1\n", schedule);
@@ -214,11 +249,10 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         fputs("},\n", schedule);
     }
     fputs("};\n", schedule);
-    bool low = false, projected = false;  // pruned or ternary experts need router masking or T1 unpacking
+    bool low = false;  // pruned or ternary experts need router masking or T1 unpacking
     unsigned tags = 0;
     for (size_t i = 0; i < count; ++i) {
         low |= width[i] < 2;
-        projected |= (width[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
         if (width[i] != WIDTH_PRUNED) {
             const unsigned b = width[i] == WIDTH_TERNARY ? 2 : width[i];
             tags |= neon_dispatch_tag(expert_gate_width(b)) | neon_dispatch_tag(expert_down_width(b));
