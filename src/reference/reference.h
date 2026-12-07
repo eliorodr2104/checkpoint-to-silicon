@@ -146,6 +146,7 @@ void reference_score_kept(const struct reference *reference, const uint32_t *ids
 // Routing profile (routing.c) as JSON on out: per language (en, it) the first `tokens` tokens of a corpus split in rows
 // of 512, each its own sequence; per MoE layer how often each expert is chosen and the share of routing events its
 // best 1, 2, 4, ..., experts experts take, and that share averaged over the layers. trace (a path, or NULL) gets the
-// per-token choices as reference_sweep's trace (English rows, then Italian), for cache simulations (tools/simulate_tiers.py).
+// per-token top-k IDs as bytes, English rows then Italian. Ordinary sweeps are row/layer/token/rank. Repeated
+// applications stream application/row/token/rank and expose their stored layer IDs in application_layers.
 void reference_routing(FILE *out, const struct reference *reference, const char *corpora, const char *split, size_t tokens,
                        const char *trace);

@@ -33,7 +33,7 @@ void reference_routing(FILE *out, const struct reference *r, const char *corpora
                        const char *trace_path)
 {
     if (r->inkling) {
-        inkling_routing(out, r->inkling, corpora, tokens);
+        inkling_routing(out, r->inkling, corpora, split, tokens, trace_path);
         return;
     }
     const struct model *m = r->model;
@@ -102,13 +102,20 @@ void reference_routing(FILE *out, const struct reference *r, const char *corpora
 
 // Inkling: one layer-major sweep of both languages' rows through the 48 layer applications; counted per
 // application, and per stored layer over its passes (the expert slots hold a stored layer's experts for every pass).
-struct inkling_counts { uint64_t *counts; const unsigned *group; size_t L, E, K; };
+struct inkling_counts { uint64_t *counts; const unsigned *group; size_t L, E, K; FILE *trace; uint8_t *row; };
 
 static void count_routes(void *context, const uint32_t *chosen, size_t T)
 {
     const struct inkling_counts *c = context;
-    for (size_t t = 0; t < T; ++t)
-        for (size_t j = 0; j < c->K; ++j) ++c->counts[(size_t)c->group[t / c->L] * c->E + chosen[t * c->K + j]];
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t j = 0; j < c->K; ++j) {
+            uint32_t e = chosen[t * c->K + j];
+            ++c->counts[(size_t)c->group[t / c->L] * c->E + e];
+            if (c->trace) c->row[(t % c->L) * c->K + j] = (uint8_t)e;
+        }
+        if (c->trace && (t + 1) % c->L == 0)
+            check(fwrite(c->row, c->K, c->L, c->trace) == c->L, "route: failed to write trace");
+    }
 }
 
 static void routing_json(FILE *out, const char *kind, unsigned index, int pass, const uint64_t *counts, size_t E,
@@ -124,15 +131,20 @@ static void routing_json(FILE *out, const char *kind, unsigned index, int pass, 
     fputs("]}", out);
 }
 
-void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, size_t tokens)
+void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, const char *split, size_t tokens,
+                    const char *trace_path)
 {
     const struct model *m = k->model;
     const size_t E = m->experts, K = m->experts_per_token, L = tokens < 512 ? tokens : 512, A = inkling_applications(k);
+    check(E && K && (!trace_path || E <= 256), "route: expected a routed model, up to 256 experts for a byte trace");
     check(L, "route: no tokens");
     size_t n = 1;
     while ((size_t)1 << (n - 1) < E) ++n;
-    fprintf(out, "{\"model\": \"%s\", \"experts\": %zu, \"experts_per_token\": %zu, \"row_tokens\": %zu, \"best\": [",
-            m->directory, E, K, L);
+    fprintf(out, "{\"model\": \"%s\", \"split\": \"%s\", \"experts\": %zu, \"experts_per_token\": %zu, "
+                 "\"row_tokens\": %zu, \"trace_layout\": \"application-row-token-rank\", \"application_layers\": [",
+            m->directory, split, E, K, L);
+    for (unsigned a = 0; a < A; ++a) fprintf(out, "%s%u", a ? ", " : "", inkling_layer_of(k, a));
+    fputs("], \"best\": [", out);
     for (size_t j = 0; j < n; ++j) fprintf(out, "%s%zu", j ? ", " : "", (size_t)1 << j < E ? (size_t)1 << j : E);
     fputs("],\n \"languages\": {", out);
     struct tokenizer *t = tokenizer_open(m->directory);
@@ -141,7 +153,7 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, si
     uint32_t *ids[2];
     for (int g = 0; g < 2; ++g) {
         size_t count;
-        ids[g] = corpus_tokens(t, corpora, LANGUAGES[g], "train", &count);
+        ids[g] = corpus_tokens(t, corpora, LANGUAGES[g], split, &count);
         rows[g] = (tokens < count ? tokens : count) / L;
         check(rows[g], "route: corpus %s shorter than one row", LANGUAGES[g]);
         all += rows[g];
@@ -153,7 +165,9 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, si
         for (size_t r = 0; r < rows[g]; ++r, ++row) memcpy(batch + row * L, ids[g] + r * L, L * sizeof(uint32_t)), group[row] = (unsigned)g;
     uint64_t *counts = calloc(2 * A * E, sizeof(*counts)), *step = calloc(2 * E, sizeof(*step));
     check(counts && step, "out of memory");
-    struct inkling_counts c = {step, group, L, E, K};
+    FILE *trace = trace_path ? fopen(trace_path, "wb") : NULL;
+    check(!trace_path || trace, "route: cannot open trace");
+    struct inkling_counts c = {step, group, L, E, K, trace, trace ? checked_malloc(L * K) : NULL};
     const struct inkling_taps taps = {NULL, count_routes, &c};
     struct inkling_state s;
     inkling_begin(k, &s, batch, all, L);
@@ -168,6 +182,8 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, si
         for (int g = 0; g < 2; ++g) memcpy(counts + ((size_t)g * A + a) * E, step + g * E, E * sizeof(*step));
         fprintf(stderr, "route: application %u (layer %u)\n", a, l);
     }
+    if (trace) check(fclose(trace) == 0, "route: failed to close trace");
+    free(c.row);
     inkling_state_free(k, &s);
     double *hit = checked_malloc(n * sizeof(double)), *mean = checked_malloc(n * sizeof(double));
     uint64_t *stored = checked_malloc(m->layers * E * sizeof(*stored));

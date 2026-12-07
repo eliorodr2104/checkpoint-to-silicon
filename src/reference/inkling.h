@@ -120,4 +120,5 @@ struct score inkling_score(const struct inkling *inkling, const uint32_t *ids, s
 void inkling_quantize_input(float *x, size_t rows, size_t columns, bool nvfp4);
 
 // Routing profile per layer application (routing.c's JSON with "applications" for "layers").
-void inkling_routing(FILE *out, const struct inkling *inkling, const char *corpora, size_t tokens);
+void inkling_routing(FILE *out, const struct inkling *inkling, const char *corpora, const char *split, size_t tokens,
+                    const char *trace_path);
