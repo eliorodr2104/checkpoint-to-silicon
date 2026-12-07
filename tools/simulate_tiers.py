@@ -16,8 +16,9 @@ slot share of the hits, MB read and read rounds (layers with a miss) per decoded
 Usage: simulate_tiers.py ROUTE.json TRACE schedule.h BUDGET... (bytes, or with K, M or G as MODEL_BUDGET)
 """
 import argparse
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import json
+from pathlib import Path
 import re
 
 
@@ -36,6 +37,126 @@ def read_schedule(path):
     assert len(pairs) == layers * experts, 'schedule.h: expert table size'
     offsets = [[pairs[l * experts + e][0] for e in range(experts)] for l in range(layers)]
     return layers, experts, slot, offsets
+
+
+class MixedSchedule:
+    """The extent table and execution order of a retained single-collection MoE build."""
+
+    def __init__(self, path: Path):
+        text = path.read_text()
+
+        def define(name):
+            found = re.search(rf"(?m)^#define {name} (\d+)$", text)
+            if not found:
+                raise ValueError(f"{path}: missing {name}")
+            return int(found[1])
+
+        first = text.index("model_experts[MODEL_LAYERS][MODEL_EXPERTS]")
+        table = text[first:text.index("};", first)]
+        layers = define("MODEL_LAYERS")
+        self.experts, self.top_k = define("MODEL_EXPERTS"), define("MODEL_EXPERTS_PER_TOKEN")
+        self.slot, self.file_bytes = define("MODEL_EXPERT_SLOT_BYTES"), define("MODEL_EXPERT_FILE_BYTES")
+        self.weight_bytes = self.file_bytes + define("OPERAND_BYTES")
+        self.shape = (define("MODEL_WIDTH"), define("MODEL_HIDDEN"))
+        pairs = [(int(offset), int(bits)) for offset, bits in re.findall(r"\{(\d+),\s*(\d+)\}", table)]
+        if define("MODEL_EXPERT_COLLECTIONS") != 1 or len(pairs) != layers * self.experts or not self.slot:
+            raise ValueError(f"{path}: unsupported expert table")
+        if any(bits not in (1, 2, 3, 4) for _, bits in pairs):
+            raise ValueError(f"{path}: replay requires unpruned T1 or affine 2–4 bit experts")
+        ordered = sorted(offset for offset, _ in pairs) + [self.file_bytes]
+        extents = {lo: hi - lo for lo, hi in zip(ordered, ordered[1:])}
+        if ordered[0] != 0 or any(lo % 16_384 or not 0 < extent <= self.slot for lo, extent in extents.items()):
+            raise ValueError(f"{path}: invalid expert extents")
+        self.table = [(offset, bits, extents[offset]) for offset, bits in pairs]
+        self.widths = [[bits for _, bits in pairs[i:i + self.experts]] for i in range(0, len(pairs), self.experts)]
+        self.ternary = any(bits == 1 for _, bits in pairs)
+        forward = path.with_name("forward.h").read_text()
+        if "model_run[MODEL_RUN]" in forward:
+            run = forward.split("model_run[MODEL_RUN]", 1)[1].split("};", 1)[0]
+            self.visits = [int(l) for l in re.findall(r"(?m)^    \{\d+, \d+, (\d+), ", run)]
+            if not self.visits or min(self.visits) < 0 or max(self.visits) >= layers:
+                raise ValueError(f"{path}: invalid application order")
+        else:
+            self.visits = list(range(layers))
+
+    def placement(self, budget):
+        if not self.ternary and self.file_bytes <= budget:
+            return 0, self.file_bytes
+        if budget < self.top_k * self.slot:
+            raise ValueError("expert budget cannot hold one token's slots")
+        slots = min(len(self.table), max(self.top_k, budget // (2 * self.slot)))
+        prefix = (budget - slots * self.slot) // 16_384 * 16_384
+        return slots, min(self.file_bytes, prefix)
+
+
+def replay_mixed(trace, layout, language, row, prompt, slots, prefix):
+    """One fresh bench request: prefix and LRU slots, no prefetch or MODEL_SKIP; count decode separately."""
+    if trace.layers != layout.visits or trace.visits != list(range(len(layout.visits))) or (trace.E, trace.K) != (
+            layout.experts, layout.top_k):
+        raise ValueError("route trace and schedule have different expert applications")
+    if not 0 <= row < len(trace.groups[language]) or not 0 < prompt < trace.T:
+        raise ValueError("bench row or prompt outside the trace")
+    if slots < 0 or slots > len(layout.table) or prefix < 0 or (not slots and layout.ternary):
+        raise ValueError("unsupported slot or prefix configuration")
+    row = trace.groups[language][row]
+    stamp = 0
+    owners, used = [None] * slots, [0] * slots
+    owner_slot = {}
+    counts = {name: Counter() for name in ("uses", "prefix_hits", "slot_hits", "misses", "read_bytes")}
+    rounds = 0
+
+    def batch(layer, choices, decode):
+        nonlocal stamp, rounds
+        misses = held = 0
+        while choices:
+            stamp += 1
+            length = 0
+            for expert in choices:
+                key = layer * layout.experts + expert
+                offset, bits, extent = layout.table[key]
+                if bits >= 2 and offset + extent <= prefix:
+                    length += 1
+                    continue
+                if held == slots:
+                    break
+                length += 1
+                held += 1
+                if key in owner_slot:
+                    used[owner_slot[key]] = stamp
+            if not length:
+                raise ValueError("expert request has no available slots")
+            for expert in choices[:length]:
+                key = layer * layout.experts + expert
+                offset, bits, extent = layout.table[key]
+                if bits >= 2 and offset + extent <= prefix:
+                    counter = "prefix_hits"
+                elif key in owner_slot:
+                    counter = "slot_hits"
+                else:
+                    counter = "misses"
+                    # The runtime marks hits for the whole sub-batch before assigning any misses.
+                    i = min((i for i in range(slots) if used[i] != stamp),
+                            key=lambda i: (-1 if owners[i] is None else used[i], i))
+                    if owners[i] is not None:
+                        del owner_slot[owners[i]]
+                    owners[i], owner_slot[key], used[i] = key, i, stamp
+                    misses += 1
+                    if decode:
+                        counts["read_bytes"][bits] += extent
+                if decode:
+                    counts["uses"][bits] += 1
+                    counts[counter][bits] += 1
+            choices = choices[length:]
+            if decode:
+                rounds += bool(misses)
+            misses = held = 0
+
+    for visit, layer in enumerate(layout.visits):
+        batch(layer, sorted({expert for t in range(prompt) for expert in trace.choice(row, visit, t)}), False)
+    for t in range(prompt, trace.T):
+        for visit, layer in enumerate(layout.visits):
+            batch(layer, sorted(trace.choice(row, visit, t)), True)
+    return rounds, counts
 
 
 def simulate(stream, layers, experts, slot, offsets, budget, prefill, decode, policy='lru', decay=1.0):

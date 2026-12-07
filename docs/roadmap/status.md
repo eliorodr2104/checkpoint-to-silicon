@@ -28,9 +28,8 @@
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 
-## Planned · In programma · Previsto (10)
+## Planned · In programma · Previsto (9)
 
-- [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-REFERENCE](compiler.md#cmp-reference) · P1 · Reuse weights during cold teacher forward
 - [CMP-SAMPLE](compiler.md#cmp-sample) · P1 · Explicit exploratory and full gate modes
 - [CTX-OPTIONS](models.md#ctx-options) · P3 · Gated context options
@@ -45,8 +44,9 @@
 
 —
 
-## Experiments · Esperimenti · Experimentos (9)
+## Experiments · Esperimenti · Experimentos (10)
 
+- [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc) · P1 · Allocate expert widths against the worst calibration domain
 - [CMP-KERNEL-IR](compiler.md#cmp-kernel-ir) · P2 · Represent target kernel choices in lowering
 - [CMP-MEMORY-PLAN](compiler.md#cmp-memory-plan) · P2 · Reuse scratch across disjoint buffer lifetimes

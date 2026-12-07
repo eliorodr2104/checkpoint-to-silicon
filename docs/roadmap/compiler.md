@@ -107,12 +107,12 @@
 
 ## CMP-COST-MODEL · Measure the execution cost of an expert format
 
-**Priority** P1 · **Models** routed and looped MoE · **Area** latency, I/O and energy · **Stage** planned · **Tiny** pending · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [INK-PREFETCH](inkling.md#ink-prefetch)
+**Priority** P1 · **Models** routed and looped MoE · **Area** latency, I/O and energy · **Stage** experimental · **Tiny** trace replay and synthetic fit verified · **Real** qualification pending · **Depends on** [INK-DECODE](inkling.md#ink-decode), [INK-PREFETCH](inkling.md#ink-prefetch)
 
 - **EN** Measure compute, unpack and cold reads by shape, bit width, batch, activation format and backend. Fit on part of the trace, report held-out prediction errors and compare the selected plan with the byte-only baseline.
 - **IT** Misura calcolo, decompressione e letture a freddo per forma, bit, batch, attivazioni e backend. Verifica gli errori su tracce riservate e confronta il piano scelto con quello basato sui byte.
 - **ES-VE** Mide cómputo, desempaquetado y lecturas en frío por forma, bits, lote, activaciones y backend. Evalúa el error en trazas reservadas y compara el plan con el que usa solo los bytes.
-- **Evidence** Ternary saves disk bytes and expands in an expert slot. Weight expected miss time by routing frequency and residency. Concurrent reads can hide some compute time, so calibrate the estimated sum against full requests. [Lowered expert layout](../../src/lower/lower.c) · [Runtime](../../runtime/native.c)
+- **Evidence** The [offline cost model](../../tools/expert_cost.py) combines native timing with trace replay on the retained NEON expert layout. It fits resident computation by width and the exposed portion of I/O, checks errors on separate validation rows and retains the baseline if a predicted gain is within twice the largest held-out absolute error. The tiny fully resident trace replayed 384 expert assignments per split. Fitting and selection were tested on controlled fixtures. A measured comparison needs at least two retained plans, matching benchmark token IDs and budgets that distinguish the read costs. Pruned plans are outside the current model. [Study manifest and regression](../../tests/test_expert_cost.py)
 
 <a id="cmp-pareto"></a>
 

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Use synthetic counters for the fit and the public benchmark/trace shapes for plan selection."""
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from expert_cost import fit, predict, study
+from routing_locality import Trace
+from simulate_tiers import MixedSchedule, replay_mixed
+
+
+def check_fit():
+    rows = []
+    for widths, io in (({4: 2}, (0, 0, 0)), ({2: 2}, (0, 0, 0)), ({4: 2}, (.2, .5, 0)),
+                       ({4: 2}, (.1, 1., 0)), ({2: 2}, (.3, 1., 1))):
+        read = 2 * io[0] + .3 * io[1] + .7 * io[2]
+        rows.append({"compute": widths, "io": io, "read": read, "wall": 8 - widths.get(2, 0) + .4 * read})
+    model = fit(rows)
+    heldout = {"compute": {2: 1, 4: 1}, "io": (.25, .6, .35)}
+    wall, read = predict(model, heldout)
+    expected_io = .5 + .18 + .245
+    assert math.isclose(read, expected_io) and math.isclose(wall, 7 + .4 * expected_io)
+    assert math.isclose(model["read_wall_fraction"], .4)
+    try:
+        fit(rows[:2] + [dict(rows[2], io=(1, 1, 0)), dict(rows[3], io=(2, 2, 0))])
+    except ValueError as exc:
+        assert "collinear" in str(exc)
+    else:
+        raise AssertionError("collinear read costs should be rejected")
+
+
+def put(path, content):
+    path.write_text(json.dumps(content))
+
+
+def layout(root, name, widths, repeats=1):
+    directory = root / name
+    directory.mkdir()
+    dims = {"LAYERS": 1, "EXPERTS": 3, "EXPERTS_PER_TOKEN": 2, "WIDTH": 64, "HIDDEN": 64,
+            "EXPERT_SLOT_BYTES": 16384, "EXPERT_FILE_BYTES": 3 * 16384, "EXPERT_COLLECTIONS": 1}
+    schedule = directory / "schedule.h"
+    schedule.write_text("".join(f"#define MODEL_{k} {v}\n" for k, v in dims.items()) +
+                        "#define OPERAND_BYTES 128\n"
+                        "static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {{" +
+                        ", ".join(f"{{{i * 16384}, {b}}}" for i, b in enumerate(widths)) + "}};\n")
+    (directory / "forward.h").write_text("static const struct run_entry model_run[MODEL_RUN] = {\n" +
+                                         "    {0, 0, 0, 0, 0, 0, 0, NULL, 0},\n" * repeats + "};\n")
+    for name, length in (("weights.bin", 128), ("weights.bin.experts", 3 * 16384)):
+        with (directory / name).open("wb") as file:
+            file.truncate(length)
+    return schedule
+
+
+def route(split, repeats=1):
+    return {"model": "fixture", "split": split, "experts": 3, "experts_per_token": 2, "row_tokens": 4,
+            "trace_layout": "application-row-token-rank", "application_layers": [0] * repeats,
+            "languages": {name: {"tokens": 4, "layers": [{"layer": 0}]} for name in ("en", "it")}}
+
+
+def check_replay(root):
+    schedule = MixedSchedule(layout(root, "mixed", [1, 4, 3], repeats=2))
+    # T1 is first on disk. A prefix covering the file still loads it into a slot on its first decode use;
+    # the second visit and the later token reuse the stored layer's slot.
+    data = bytes([1, 2, 0, 1, 0, 2, 1, 2] * 4)
+    trace = Trace(route("train", repeats=2), data)
+    rounds, result = replay_mixed(trace, schedule, "en", 0, 1, 2, 3 * 16_384)
+    assert rounds == result["misses"][1] == 1
+    assert result["slot_hits"][1] == 3 and result["read_bytes"][1] == 16_384
+    assert sum(result["uses"].values()) == 12
+
+
+def quality(root, name, widths):
+    teacher = {lang: {"nll_reference": 3, "tokens": 6 * 511} for lang in ("en", "it")}
+    scores = {lang: {"nll_reference": 3, "nll": 3 + math.log1p(.02), "delta_perplexity_pct": 2, "tokens": 18 * 511}
+              for lang in teacher}
+    config = {"languages": ["en", "it"], "architecture": "fixture", "quality": scores,
+              "panels": {name: teacher for name in ("audit", "heldout", "second_test")},
+              "sha256": {"checkpoint": ["1" * 64], "config.json": "2" * 64, "payload": "3" * 64},
+              "target": {"name": "fixture", "cpu": "test", "source": "probe", "p_cores": 1, "e_cores": 0,
+                         "gpu_cores": 0, "memory": 1024},
+              "vocabulary": {"tokens": 32, "readout_rows": 32}, "weights_bytes": 3 * 16384 + 128, "experts": [widths],
+              "bits": {"head": 4}}
+    put(root / f"{name}.json", config)
+
+
+def bench(path, ms):
+    record = {"prompt_tokens": 1, "decode_steps": 3, "reused_tokens": 0, "accepted_drafts": 0, "decode_ms": ms * 3,
+              "expert_budget_bytes": 3 * 16384, "expert_prefix_bytes": 3 * 16384,
+              "expert_slots": 0, "expert_slots_active": 0, "decode_experts": {"read_bytes": 0, "rounds": 0,
+              "prefetches": 0, "skipped": 0, "read_ms": 0, "hits": 6, "slot_hits": 0, "misses": 0}}
+    path.write_text("METRICS " + json.dumps(record) + "\n")
+
+
+def check_choice(root):
+    plans = []
+    for b in (2, 3, 4):
+        name, widths = f"q{b}", [b] * 3
+        layout(root, name, widths)
+        quality(root, name, widths)
+        plans.append({"id": name, "schedule": f"{name}/schedule.h", "report": f"{name}.json"})
+    description = {}
+    for index, split in enumerate(("train", "valid")):
+        put(root / f"{split}.json", route(split))
+        (root / f"{split}.bin").write_bytes(bytes([index, 2, 0, 1, 0, 2, 1, 2] * 2))
+        description[split] = {"route": f"{split}.json", "choices": f"{split}.bin"}
+    samples = {}
+    for key in ("fit", "validate"):
+        samples[key] = []
+        for b in (2, 4):
+            name = f"{key}-{b}.log"
+            bench(root / name, b)
+            samples[key].append({"plan": f"q{b}", "language": "en", "row": 0, "benchmark": name})
+    manifest = root / "study.json"
+    put(manifest, {"workload": {"backend": "neon", "threads": 2, "prompt_tokens": 1,
+                                "prefetch": 0, "decay": 0, "skip": 0}, "plans": plans,
+                   "traces": description, **samples, "selection": {"baseline": "q4", "expert_budget_bytes": 3 * 16384,
+                   "max_weight_bytes": 3 * 16384 + 128, "max_validation_relative_error": .1,
+                   "max_search_ppl_pct": {"en": 5, "it": 5}}})
+    report = study(manifest)
+    assert report["selected"] == "q2" and report["errors"]["validation_max_relative"] < 1e-10
+    assert "missing calibration" in report["candidates"][1]["excluded"]
+    bench(root / "validate-2.log", 10.)
+    report = study(manifest)
+    assert report["selected"] == "q4" and "held-out error" in report["selection_reason"]
+
+
+if __name__ == "__main__":
+    check_fit()
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".expert-cost-") as temp:
+        root = Path(temp)
+        check_replay(root)
+        check_choice(root)
+    print("expert cost: mixed replay, separate held-out fit and constrained format selection")
