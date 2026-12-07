@@ -94,7 +94,7 @@ static unsigned config_count(const struct json *config, const char *key, unsigne
 static void stop_ids_from(struct model *m, const struct json *object)
 {
     const struct json *eos = object ? json_get(object, "eos_token_id") : NULL;
-    if (!eos) return;
+    if (!eos || eos->type == JSON_NULL) return;
     const struct json *items = eos->type == JSON_ARRAY ? eos->items : eos;
     const size_t count = eos->type == JSON_ARRAY ? eos->count : 1;
     for (size_t i = 0; i < count && m->stop_count < sizeof(m->stop_ids) / sizeof(*m->stop_ids); ++i) {
@@ -117,6 +117,7 @@ static void read_stop_ids(struct model *m, const struct json *config)
     }
     free(path);
     if (!m->stop_count) stop_ids_from(m, config);
+    if (!m->stop_count && m->roles_absent) stop_ids_from(m, json_get(config, "text_config"));
 }
 
 static void read_config(struct model *m)

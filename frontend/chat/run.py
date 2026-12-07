@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Generate text with a compiled decoder and its source tokenizer, once or as an interactive chat."""
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ''):
     sys.path.insert(0, str(ROOT))
 
 from frontend.chat.template import template
-from tools.model_spec import hashes, read_spec
+from tools.model_spec import hashes, read_text_spec
 
 
 def sampling(folder, args):
@@ -30,12 +30,39 @@ def sampling(folder, args):
 
 
 def markers(tokenizer):
-    """Special tokens that open reasoning (<think>, <|content_thinking|>) and that open the answer (</think>,
-    <|content_text|>), read from the tokenizer, so any checkpoint that has them gets the split."""
-    special = {token.content: i for i, token in tokenizer.get_added_tokens_decoder().items() if token.special}
+    """Reasoning and visible-answer markers used by Qwen and Inkling templates."""
+    special = {token.content: i for i, token in tokenizer.get_added_tokens_decoder().items()
+               if token.special or token.content in ('<think>', '</think>')}
     start = {i for text, i in special.items() if 'think' in text and '/' not in text}
     end = {i for text, i in special.items() if '/think' in text or 'content_text' in text}
     return start, end
+
+
+def starts_in_reasoning(ids, start, tokenizer):
+    if start:
+        for token in reversed(ids):
+            if token in start:
+                return True
+            if not tokenizer.decode([token], skip_special_tokens=False).isspace():
+                break
+    return False
+
+
+@dataclass
+class Reply:
+    tokens: list
+    answer: list
+    metrics: dict
+    thinking: bool
+
+
+def no_visible_answer(reply, budget, stop_ids):
+    where = ' durante il ragionamento' if reply.thinking else ''
+    if reply.tokens and reply.tokens[-1] in stop_ids:
+        return f'Il modello ha emesso il token di fine {reply.tokens[-1]}{where}, senza testo visibile.'
+    if len(reply.tokens) == budget:
+        return f'Il budget di {budget} token è esaurito{where}, senza testo visibile.'
+    return f'Il modello si è fermato{where} senza testo visibile ({len(reply.tokens)} token).'
 
 
 class Engine:
@@ -60,33 +87,36 @@ class Engine:
         self.server.stdin.flush()
         return self.server.stdout, None
 
-    def stream(self, ids, max_tokens, tokenizer, out):
-        """Print text as tokens arrive, return (tokens, answer tokens, metrics). Reasoning, between a thinking marker
-        and the next answer marker, goes dimmed to stderr and stays out of the answer."""
+    def stream(self, ids, max_tokens, tokenizer, out, *, stop_ids, show_reasoning):
+        """Print complete text chunks as tokens arrive. Reasoning stays out of the answer."""
         lines, process = self.request(ids, max_tokens)
         tokens, answer, pending, metrics = [], [], [], None
         start, end = markers(tokenizer)
-        thinking = False
+        thinking = starts_in_reasoning(ids, start, tokenizer)
         for line in lines:
             label, value = line.rstrip('\n').split(' ', 1)
             if label == 'TOKEN':
                 token = int(value)
                 tokens.append(token)
+                if token in stop_ids:
+                    continue
                 if token in start or token in end:
                     thinking, pending = token in start, []
                     continue
-                if not thinking:
-                    answer.append(token)
+                if thinking and not show_reasoning:
+                    continue
                 pending.append(token)
                 # Byte-level BPE: chunks decode independently. Hold back a partial UTF-8 sequence.
                 text = tokenizer.decode(pending, skip_special_tokens=True)
                 if not text.endswith('\ufffd'):
                     if thinking:
-                        sys.stderr.write(paint('2', text))
+                        sys.stderr.write(paint('2', text, sys.stderr))
                         sys.stderr.flush()
-                    elif out:
-                        out.write(text)
-                        out.flush()
+                    else:
+                        answer.extend(pending)
+                        if out:
+                            out.write(text)
+                            out.flush()
                     pending = []
             elif label == 'METRICS':
                 metrics = json.loads(value)
@@ -94,9 +124,9 @@ class Engine:
                     break
         if process is not None and process.wait():
             raise SystemExit(process.stderr.read())
-        if process is None and metrics is None:
-            raise SystemExit('the serve process ended without an answer')
-        return tokens, answer, metrics
+        if metrics is None:
+            raise SystemExit('the decoder process ended without a METRICS line')
+        return Reply(tokens, answer, metrics, thinking)
 
     def close(self):
         if self.server is not None:
@@ -133,6 +163,7 @@ def main():
     p.add_argument('--chat', action='store_true', help='interactive conversation; empty line or Ctrl-D exits')
     p.add_argument('--max-tokens', type=int, default=256)
     p.add_argument('--effort', help='reasoning_effort for templates that take it (Inkling: none, low, medium, high)')
+    p.add_argument('--show-reasoning', action='store_true', help='write reasoning to stderr even when redirected')
     p.add_argument('--raw', action='store_true', help='no chat template')
     p.add_argument('--greedy', action='store_true', help='always pick the most likely token')
     p.add_argument('--temperature', type=float)
@@ -143,13 +174,19 @@ def main():
     args = p.parse_args()
     folder = args.model or (args.binary.parent if (args.binary.parent / 'tokenizer.json').is_file() else ROOT / 'data/models/qwen2.5-0.5b-instruct')
     try:
-        spec = read_spec(folder)
-    except ValueError:  # compositions model_spec doesn't lay out (Inkling): run.py needs only these three
-        config = json.loads((folder / 'config.json').read_text())
-        text = {**config, **config.get('text_config', {})}
-        eos = config['eos_token_id']
-        spec = SimpleNamespace(vocab=text['vocab_size'], stop_ids=tuple(eos if isinstance(eos, list) else [eos]),
-                               context=text.get('max_position_embeddings') or text['model_max_length'])
+        spec = read_text_spec(folder)
+    except (OSError, ValueError) as error:
+        p.error(f'{folder}: {error}')
+    binary = args.binary.resolve()
+    context = spec.context
+    if context is None:
+        try:
+            info = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True)
+            context = json.loads(info.stdout)['context_limit']
+            if type(context) is not int or context < 1:
+                raise ValueError('context_limit must be a positive integer')
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
+            p.error(f'cannot determine the context length from {binary.name} info ({error})')
     manifest = args.binary.parent / 'report.json'
     if manifest.is_file():
         expected = json.loads(manifest.read_text()).get('metadata_sha256')
@@ -159,52 +196,56 @@ def main():
     tokenizer = Tokenizer.from_file(str(folder / 'tokenizer.json'))
     render = None if args.raw else template(folder, args.effort)
     options = sampling(folder, args)
-    engine = Engine(args.binary.resolve(), options)
+    engine = Engine(binary, options)
 
     def reply(messages_or_text):
         text = messages_or_text if render is None else render(messages_or_text)
         ids = tokenizer.encode(text, add_special_tokens=False).ids
-        budget = min(args.max_tokens, spec.context - len(ids))
+        budget = min(args.max_tokens, context - len(ids))
         if not ids or max(ids) >= spec.vocab or budget < 1:
             p.error('a nonempty prompt, matching vocabulary and free context are required')
         if args.chat:
             print('\n' + paint('1;32', 'modello ›', sys.stdout), end=' ', flush=True)
-        tokens, answer, metrics = engine.stream(ids, budget, tokenizer, sys.stdout)
+        result = engine.stream(ids, budget, tokenizer, sys.stdout, stop_ids=spec.stop_ids,
+                               show_reasoning=args.show_reasoning or sys.stderr.isatty())
         print(flush=True)
-        if args.metrics and metrics:
-            print('\n' + report(tokens, metrics), file=sys.stderr)
-        return tokenizer.decode(answer, skip_special_tokens=True), tokens
+        if args.metrics:
+            print('\n' + report(result.tokens, result.metrics), file=sys.stderr)
+        answer = tokenizer.decode(result.answer, skip_special_tokens=True)
+        return answer, None if answer.strip() else no_visible_answer(result, budget, spec.stop_ids)
 
-    if not args.chat:
-        prompt = args.prompt if args.prompt is not None else sys.stdin.read()
-        if not prompt.strip():
-            p.error('empty prompt')
-        text, tokens = reply(prompt if render is None else [{'role': 'user', 'content': prompt}])
+    try:
+        if not args.chat:
+            prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+            if not prompt.strip():
+                p.error('empty prompt')
+            _, reason = reply(prompt if render is None else [{'role': 'user', 'content': prompt}])
+            if reason:
+                p.exit(1, reason + '\n')
+            return
+        if render is None:
+            p.error('--chat needs the chat template')
+        print(f'{args.binary.name}: chat con {args.binary.stat().st_size / 1e6:.0f} MB di binario. '
+              'Riga vuota o Ctrl-D per uscire, /reset per ricominciare.', file=sys.stderr)
+        messages = []
+        while True:
+            try:
+                line = input('\n' + paint('1;36', 'tu ›', sys.stdout) + ' ')
+            except EOFError:
+                break
+            if not line.strip():
+                break
+            if line.strip() == '/reset':
+                messages = []
+                continue
+            turn = [*messages, {'role': 'user', 'content': line}]
+            text, reason = reply(turn)
+            if reason:
+                print(reason, file=sys.stderr)
+            else:
+                messages = [*turn, {'role': 'assistant', 'content': text}]
+    finally:
         engine.close()
-        if not text.strip():
-            if tokens and tokens[0] in spec.stop_ids:
-                p.exit(1, f'Il modello ha emesso subito il token di fine {tokens[0]}.\n')
-            p.exit(1, f'Il modello non ha prodotto testo visibile ({len(tokens)} token).\n')
-        return
-    if render is None:
-        p.error('--chat needs the chat template')
-    print(f'{args.binary.name}: chat con {args.binary.stat().st_size / 1e6:.0f} MB di binario. '
-          'Riga vuota o Ctrl-D per uscire, /reset per ricominciare.', file=sys.stderr)
-    messages = []
-    while True:
-        try:
-            line = input('\n' + paint('1;36', 'tu ›', sys.stdout) + ' ')
-        except EOFError:
-            break
-        if not line.strip():
-            break
-        if line.strip() == '/reset':
-            messages = []
-            continue
-        messages.append({'role': 'user', 'content': line})
-        text, _ = reply(messages)
-        messages.append({'role': 'assistant', 'content': text})
-    engine.close()
 
 
 if __name__ == '__main__':

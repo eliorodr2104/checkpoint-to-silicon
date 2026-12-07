@@ -27,6 +27,45 @@ class ModelSpec:
         return self.kv_heads * self.head_width
 
 
+@dataclass(frozen=True)
+class TextSpec:
+    vocab: int
+    context: int | None
+    stop_ids: tuple
+
+
+def stop_ids(folder, vocab, *configs, limit=None):
+    generation = folder / 'generation_config.json'
+    if generation.is_file():
+        configs = (json.loads(generation.read_text()), *configs)
+    for config in configs:
+        eos = config.get('eos_token_id')
+        if eos is None or eos == []:
+            continue
+        ids = (eos if isinstance(eos, list) else [eos])[:limit]
+        if any(type(i) is not int or not 0 <= i < vocab for i in ids):
+            raise ValueError('invalid EOS token IDs')
+        return tuple(dict.fromkeys(ids))
+    raise ValueError('no EOS token IDs in the checkpoint configuration')
+
+
+def read_text_spec(folder):
+    """Tokenizer metadata shared by flat and nested checkpoints, independent of their tensor layouts."""
+    config = json.loads((folder / 'config.json').read_text())
+    if not isinstance(config, dict):
+        raise ValueError('config.json must contain an object')
+    text = config if 'hidden_size' in config else config.get('text_config', config)
+    if not isinstance(text, dict):
+        raise ValueError('text_config must be an object')
+    vocab = text.get('vocab_size', config.get('vocab_size'))
+    context = text.get('max_position_embeddings') or text.get('model_max_length') or config.get('max_position_embeddings')
+    if type(vocab) is not int or vocab <= 0 or context is not None and (type(context) is not int or context <= 0):
+        raise ValueError('invalid checkpoint vocabulary or context length')
+    # Compiled decoders keep the first eight configured IDs, before deduplication.
+    sources = (config,) if text is config else (config, text)
+    return TextSpec(vocab, context, stop_ids(folder, vocab, *sources, limit=8))
+
+
 def read_spec(folder):
     config = json.loads((folder / 'config.json').read_text())
     family = config['model_type']
@@ -45,15 +84,8 @@ def read_spec(folder):
     eps, theta = float(config['rms_norm_eps']), float(config.get('rope_theta', 10000))
     if not (math.isfinite(eps) and eps > 0 and math.isfinite(theta) and theta > 0):
         raise ValueError('invalid RMSNorm or RoPE values')
-    generation = folder / 'generation_config.json'
-    eos = json.loads(generation.read_text()).get('eos_token_id') if generation.is_file() else None
-    if eos is None:
-        eos = config.get('eos_token_id')
-    ids = eos if isinstance(eos, list) else [eos]
-    if not ids or any(type(i) is not int or not 0 <= i < vocab for i in ids):
-        raise ValueError('invalid EOS token IDs')
     return ModelSpec(family, width, hidden, heads, kv, head_width, layers, vocab, context, eps, theta,
-                     bool(config.get('tie_word_embeddings')), tuple(dict.fromkeys(ids)))
+                     bool(config.get('tie_word_embeddings')), stop_ids(folder, vocab, config))
 
 
 def weight_files(path):

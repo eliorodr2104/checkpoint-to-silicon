@@ -55,3 +55,5 @@ Una línea vacía o Ctrl-D cierra el cliente. `/reset` limpia la conversación. 
 ---
 
 [Índice](../README.md) · [Anterior · Modelos compatibles](../support/matrix.md) · [Siguiente · Hoja de ruta](../roadmap/README.md)
+
+Si el modelo termina sin dar una respuesta visible, el cliente indica si agotó el presupuesto de tokens o emitió un token de fin. El historial interactivo conserva los turnos completados. El razonamiento se muestra en el terminal por stderr. Usa `--show-reasoning` para incluirlo cuando redirijas stderr.

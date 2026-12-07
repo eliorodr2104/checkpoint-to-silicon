@@ -53,3 +53,5 @@ The client uses the checkpoint's tokenizer and chat template, streams the genera
 ---
 
 [Handbook](../README.md) · [Previous · Model support](../support/matrix.md) · [Next · Roadmap](../roadmap/README.md)
+
+If a request ends before producing a visible answer, the client reports whether it exhausted the token budget or emitted an EOS token. Interactive history keeps completed replies. Reasoning goes to the terminal on stderr. Use `--show-reasoning` to include it when redirecting stderr.

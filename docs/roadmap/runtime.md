@@ -55,7 +55,7 @@
 - **EN** Check `check_*.py`, `bench_compare.py` and `replay.py` with Inkling. Each relevant path must support its configuration or exit with a clear reason. Cover nested vocabulary, context and stop IDs.
 - **IT** Verifica `check_*.py`, `bench_compare.py` e `replay.py` con Inkling. Ogni percorso deve gestirne la configurazione o spiegare chiaramente il rifiuto. Includi vocabolario, contesto e stop ID annidati.
 - **ES-VE** Revisa `check_*.py`, `bench_compare.py` y `replay.py` con Inkling. Cada ruta pertinente debe aceptar su configuración o explicar claramente por qué se detiene. Incluye vocabulario, contexto e ID de parada anidados.
-- **Evidence** Chat reads `config.json` / `text_config` if the dense reader rejects the type. [Chat entry point](../../frontend/chat/run.py) · [Checkpoint helper](../../tools/model_spec.py) · [Interfaces](../en/interfaces/cli-and-chat.md)
+- **Evidence** Chat and the frontend read stop IDs in generation, top-level and nested config order. The client can read a missing context limit from the binary. When the allowance expires during reasoning, the client reports the stop cause and keeps incomplete turns out of history. Six CLI fixtures cover stdout, stderr, metadata and subsequent turns. [Regression](../../tests/test_chat_run.py) [Chat entry point](../../frontend/chat/run.py) · [Checkpoint helper](../../tools/model_spec.py) · [Interfaces](../en/interfaces/cli-and-chat.md)
 
 <a id="run-metal"></a>
 

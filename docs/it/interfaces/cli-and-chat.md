@@ -55,3 +55,5 @@ Una riga vuota o Ctrl-D chiude il client. `/reset` svuota la conversazione. Le T
 ---
 
 [Indice](../README.md) · [Prima · Modelli supportati](../support/matrix.md) · [Dopo · Roadmap](../roadmap/README.md)
+
+Se manca una risposta visibile, il client indica se il modello ha esaurito il budget di token o ha emesso un token di fine. La cronologia interattiva conserva i turni completati. Il ragionamento viene mostrato sul terminale tramite stderr. Per includerlo quando reindirizzi stderr usa `--show-reasoning`.
