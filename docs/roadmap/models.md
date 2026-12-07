@@ -127,7 +127,7 @@
 
 ## MODEL-ABLATION · Attribute gains with matched, paired runs
 
-**Priority** P0 · **Models** supported models · **Area** measurement · **Stage** active · **Tiny** harness checks · **Real** qualification pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
+**Priority** P0 · **Models** supported models · **Area** measurement · **Stage** active · **Tiny** harness checks · **Real** Q4 and controller switches measured at 4 GiB, whole-driver ablation pending · **Depends on** [INK-BUILD](inkling.md#ink-build)
 
 - **EN** Capture an initial baseline and repeat after qualification. Isolate specialization, kernels, fusions, scheduling, expert residency and tuning at fixed payload. For quantization hold the checkpoint, byte budget, calibration and evaluation inputs fixed. Report paired samples and output parity.
 - **IT** Raccogli una baseline iniziale e ripetila dopo la qualifica. Isola specializzazione, kernel, fusioni, scheduling, residenza e tuning con lo stesso payload. Per la quantizzazione fissa checkpoint, budget, calibrazione e input di valutazione. Pubblica campioni appaiati e parità.
