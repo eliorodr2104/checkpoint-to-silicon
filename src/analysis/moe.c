@@ -785,8 +785,18 @@ static double get(const struct json *v)
 
 static void moe_save(const char *file, const char *key, const struct moe_sensitivity *t)
 {
-    FILE *out = fopen(file, "w");
-    check(out, "cannot write %s", file);
+    char *temp = checked_malloc(strlen(file) + sizeof(".XXXXXX"));
+    sprintf(temp, "%s.XXXXXX", file);
+    const int fd = mkstemp(temp);
+    FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!out) {
+        if (fd >= 0) {
+            close(fd);
+            unlink(temp);
+        }
+        free(temp);
+        fail("cannot write %s", file);
+    }
     fprintf(out, "{\"version\": %d, \"key\": \"%s\", \"weighting\": %u, \"prior\": %g,", MOE_VERSION, key, t->weighting, t->prior);
     if (t->anchor4) fputs(" \"anchor_bits\": 4,", out);
     fputs("\n \"head_kl\": [", out);
@@ -807,7 +817,12 @@ static void moe_save(const char *file, const char *key, const struct moe_sensiti
         fputs("]}", out);
     }
     fputs("]}\n", out);
-    check(fclose(out) == 0, "cannot write %s", file);
+    bool ok = !ferror(out) && fflush(out) == 0 && fsync(fd) == 0;
+    if (fclose(out)) ok = false;
+    if (ok) ok = rename(temp, file) == 0;
+    if (!ok) unlink(temp);
+    free(temp);
+    check(ok, "cannot write %s", file);
 }
 
 static bool moe_load(const char *file, const char *key, struct moe_sensitivity *t)

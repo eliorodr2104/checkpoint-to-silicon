@@ -79,9 +79,13 @@ build/test_pool_wait: tests/test_pool_wait.c runtime/native.c $(wildcard runtime
 build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
+build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.c src/common/util.c $(HEADERS) | build
+	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
+
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_expert_order build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
+test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
+	build/test_moe_cache build
 	build/test_expert_order build
 	build/test_row_plan
 	build/test_domain_alloc
