@@ -146,6 +146,22 @@ static unsigned plan_entries(const struct op *o) { return o->tech == TECH_ATTENT
 
 static bool has_state(const struct op *o) { return o->tech == TECH_ATTENTION; }
 
+bool lower_read_into_norm(const struct block *block, unsigned first)
+{
+    if (first >= block->count || block->count - first < 2) return false;
+    const struct op *read = block->ops + first, *norm = read + 1;
+    const unsigned tmp = read->out[0], dest = norm->out[0];
+    if (read->tech != TECH_READ || read->p.read.queries != 1 || norm->tech != TECH_NORM || norm->in[0] != tmp
+        || !tmp || !dest || dest == tmp || dest == read->in[0]) return false;
+    // A later consumer of the unnormalized value needs its original buffer. A new definition ends that lifetime.
+    for (unsigned i = first + 2; i < block->count; ++i) {
+        const struct op *o = block->ops + i;
+        for (unsigned j = 0; j < 3; ++j) if (o->in[j] == tmp) return false;
+        if (o->out[0] == tmp) break;
+    }
+    return true;
+}
+
 static bool message_triplet(const struct block *block, unsigned first)
 {
     if (block->count - first < 3) return false;
@@ -472,6 +488,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     char *forward = path_sibling(schedule_path, "forward.h");
     FILE *f = fopen(forward, "w");
     check(f, "lower: cannot write %s", forward);
+    const char *coalesce = getenv("MODELC_COALESCE_READ_NORM");
+    const bool coalesce_norm = coalesce && !strcmp(coalesce, "1");
     const char *emit_rms = getenv("MODELC_EMIT_RMS");
     const bool emitted_rms = emit_rms && !strcmp(emit_rms, "1") && c->width % 16 == 0;
     const char *norm = emitted_rms ? "emitted_norm_rows" : "norm_rows";
@@ -511,8 +529,20 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 name, name, name, BUFFERS);
         unsigned plan_in = 0;
         size_t ring = 0;
+        unsigned norm_input = 0;
         for (unsigned i = 0; i < k->count; ++i) {
             const struct op *o = k->ops + i;
+            struct op rewritten;
+            if (norm_input) {
+                rewritten = *o;
+                rewritten.in[0] = norm_input;
+                norm_input = 0;
+                o = &rewritten;
+            } else if (coalesce_norm && lower_read_into_norm(k, i)) {
+                rewritten = *o;
+                rewritten.out[0] = norm_input = k->ops[i + 1].out[0];
+                o = &rewritten;
+            }
             snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
             char constant[96];
             snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);

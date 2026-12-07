@@ -40,3 +40,6 @@ size_t append_readout(struct payload *p, const struct quantized_model *q, const 
 void emit_readout(FILE *out, const struct readout_order *words, bool tied);
 void signs(FILE *out, const char *upper, const char *lower, size_t n);
 void c_name(char *out, size_t size, const char *a, const char *b);
+
+// A single-query residual read whose result can be written directly into its RMSNorm consumer's buffer.
+bool lower_read_into_norm(const struct block *block, unsigned first);
