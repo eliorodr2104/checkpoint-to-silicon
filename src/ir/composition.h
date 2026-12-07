@@ -1,0 +1,162 @@
+// Model composition: per layer kind (a block) a short
+// list of technology instances (ops) with their parameters and tensor bindings, a run list of layer applications, a
+// residual scheme and the list of quantizable matrices. compose() builds it from config.json and the checkpoint's
+// tensor names through one recipe per model_type (src/frontend/recipes.c, data only); every stage after the frontend
+// reads this, never a model_type.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+struct json;
+
+struct model;
+struct tensor;
+
+enum tech { TECH_EMBED, TECH_NORM, TECH_ATTENTION, TECH_CONV, TECH_FFN, TECH_MOE, TECH_READ, TECH_WRITE, TECH_MESSAGE,
+            TECH_UNEMBED, TECH_COUNT };
+
+// Binding slots, grouped by technology (slot_first[tech] .. slot_first[tech + 1]); an op's slot s is binding
+// op->first + s - slot_first[op->tech] of its layer's row. Absent tensors leave the binding empty.
+enum slot {
+    SLOT_EMBED_WEIGHT,
+    SLOT_NORM_WEIGHT,                                                      // none: unweighted
+    SLOT_Q, SLOT_K, SLOT_V, SLOT_O, SLOT_Q_BIAS, SLOT_K_BIAS, SLOT_V_BIAS, SLOT_O_BIAS, SLOT_Q_NORM, SLOT_K_NORM,
+    SLOT_GATE, SLOT_SINK, SLOT_RELATIVE, SLOT_Q_SCALE, SLOT_RELATIVE_SCALE, SLOT_RELATIVE_PROJ,  // output gate, ...
+    SLOT_K_CONV, SLOT_V_CONV, SLOT_K_DYNAMIC, SLOT_V_DYNAMIC,             // k/v short convolutions
+    SLOT_CONV_WEIGHT,
+    SLOT_FFN_GATE, SLOT_FFN_UP, SLOT_FFN_DOWN,
+    SLOT_ROUTER, SLOT_ROUTER_BIAS, SLOT_EXPERT_GATE, SLOT_EXPERT_UP, SLOT_EXPERT_DOWN, SLOT_EXPERT_GATE_UP,
+    SLOT_SHARED_GATE, SLOT_SHARED_UP, SLOT_SHARED_DOWN, SLOT_SHARED_EXPERT_GATE,
+    SLOT_READ_QUERIES,
+    SLOT_WRITE_NONE,                                                       // writes bind nothing
+    SLOT_MESSAGE_DOWN, SLOT_MESSAGE_FORGET, SLOT_MESSAGE_GAIN, SLOT_MESSAGE_QUERY,
+    SLOT_UNEMBED_WEIGHT,
+    SLOT_COUNT
+};
+extern const enum slot slot_first[TECH_COUNT + 1];
+const char *tech_name(enum tech tech);
+const char *slot_label(enum slot slot);
+
+// How a binding's tensor is stored in the checkpoint.
+enum source { SRC_PLAIN, SRC_NVFP4, SRC_MXFP8 };
+
+// One tensor, or rows of one, an op uses. Experts: either one stacked tensor (experts x rows x columns) or, when the
+// checkpoint has one tensor per expert, experts holds them (count entries).
+struct binding {
+    const struct tensor *tensor;          // NULL: absent
+    const struct tensor **experts;
+    uint32_t row0, stride;                // rows used: row0, row0 + stride, ... (interleaved gate/up: stride 2)
+    enum source source;
+};
+
+enum rope { ROPE_NONE, ROPE_PLAIN, ROPE_SCALED_LINEAR, ROPE_SCALED_BANDS };
+enum router_score { SCORE_SOFTMAX, SCORE_SIGMOID };
+enum residual { RESIDUAL_SUM, RESIDUAL_BLOCK_ATTENTION };
+
+struct norm_p { float eps; };
+struct attention_p {
+    unsigned heads, kv_heads, head_dim, inputs;  // inputs: 1 (q, k, v read one buffer) or 3
+    unsigned window;                             // sliding window, 0: none
+    enum rope rope;
+    double theta, factor, low, high, original;   // RoPE and its scaling (linear: factor; banded: all four)
+    // Dynamic YaRN on plain RoPE: plain below yarn_original positions; a row or session
+    // past it runs at the scale yarn_scale gives (factor at most yarn_factor) from position yarn_original on, every
+    // key re-rotated once. yarn_original 0: none (no RoPE, or linear/banded scaling).
+    double yarn_original, yarn_factor, beta_fast, beta_slow;
+    bool yarn_truncate;                          // the correction range rounded outward (transformers' truncate)
+    unsigned taps;                               // k/v short convolutions (bound k_conv/v_conv), 0: none
+    unsigned d_rel, extent;                      // relative bias from the hidden state (bound relative), 0: none
+    float qk_clip, relative_clip;                // scaled L2 clips (bound q_scale/relative_scale), 0: none
+    float log_floor, log_alpha;                  // log scaling of q and r, floor 0: none
+    float eps;                                   // q/k norms, value norm
+    bool value_norm;                             // unweighted RMS norm of each value head
+};
+struct conv_p { unsigned channels, taps; };
+struct ffn_p { unsigned hidden; };
+struct moe_p {
+    unsigned experts, top_k, hidden, shared_hidden;
+    enum router_score score;
+    bool renormalize;                            // the top-k weights to sum 1
+    float scale;                                 // times the weights (1: none)
+    float gate_cap, up_cap;                      // softcapped SwiGLU, 0: plain SwiGLU
+};
+struct read_p { unsigned queries; };             // block attention residual reads: queries outputs
+struct write_p { bool partial; };                // block attention residual: the attention's write (partial sum)
+struct message_p { unsigned rank, index; float eps; };  // index: which message query (q, k, v, mlp)
+
+struct op {
+    enum tech tech;
+    union { struct norm_p norm; struct attention_p attention; struct conv_p conv; struct ffn_p ffn; struct moe_p moe;
+            struct read_p read; struct write_p write; struct message_p message; } p;
+    uint8_t in[3], out[3];   // buffer ids within the block, BUFFER_CARRY the residual scheme's carry
+    uint16_t first;          // its bindings in the layer's binding row
+    const char *label;       // the recipe's name for the instance (its bindings' namespace)
+};
+enum { BUFFER_CARRY = 0, BUFFERS = 8 };
+
+struct block { struct op *ops; unsigned count, bindings; const char *name; };
+// One layer application: stored layer, its block, the loop pass (0 outside the loop). control: CONTROL_SAVE (the
+// carry is saved before it: the loop starts), CONTROL_RESTART (the carry restarts from the saved one, messages from
+// the previous pass).
+enum { CONTROL_SAVE = 1, CONTROL_RESTART = 2 };
+struct application { uint16_t block, layer, pass; uint8_t control; };
+
+// A quantizable matrix, in the order of the widths JSON: label ("word", "head", "3.q", "3.gate", "embedding"),
+// layer (-1: model level) and the binding (NULL: a slot kept only for the order, as a MoE layer's up and down).
+struct matrix_entry { char label[16]; int layer; const struct binding *binding; };
+
+struct composition {
+    const char *model_type;
+    unsigned width, vocab, readout, layers, context;   // readout: logits used (<= vocab)
+    float logit_cap;                                   // tanh(x / cap) cap on the logits, 0: none
+    bool tied;
+    struct op prologue[2], epilogue[3];                // embed (+ norm); final read (block residual), norm, unembed
+    unsigned prologue_count, epilogue_count;
+    struct binding model_bindings[8];                  // the prologue's and epilogue's (op.first indexes it)
+    struct block *blocks;          unsigned block_count;
+    unsigned *block_of;                                // per stored layer, its block outside loop passes >= 2
+    struct application *run;       unsigned run_count;
+    struct binding **bindings;                         // [stored layer][its block's bindings]; looped blocks share
+    struct { enum residual kind; unsigned block; } residual;
+    struct { unsigned start, end, passes; } loop;      // passes 0: no loop
+    struct matrix_entry *matrices; size_t matrix_count;
+    size_t tensors_bound, tensors_ignored;
+};
+
+// The recipe of model->model_type applied to its config.json and tensors; fails naming the first tensor no op binds.
+struct composition *compose(const struct model *model);
+void composition_free(struct composition *composition);
+// The first `layers` stored layers only (a cut of a model, MODELC_LAYERS): their applications and matrices, the
+// model-level ones kept. Not inside or after a loop.
+void composition_cut(struct composition *composition, unsigned layers);
+// The fixed loop can repeat its learned shared transition. A checkpoint with a pass-specific transition is refused.
+void composition_check_loop_passes(const struct composition *composition, unsigned passes);
+void composition_set_loop_passes(struct composition *composition, unsigned passes);
+void composition_print(FILE *out, const struct composition *composition);
+
+// A technology's capability record: what its runtime kernel keeps and serves,
+// repeated by the runtime in schedule.h (MODEL_KV_FORMATS, MODEL_GPU, MODEL_RESTART_MARGIN) and printed by info.
+// kv_formats: bit f for KV format f of the op's state (0: no KV); state: its run-time state class (NULL: none);
+// restart: the state restarts at any earlier position (else only within a ring's margin); sme: its products run on
+// the SME unit in prefill; metal: a Metal kernel exists; expert_tiers: its experts are served from the expert file.
+struct tech_caps { unsigned kv_formats; const char *state; bool restart, sme, metal, expert_tiers; };
+struct tech_caps tech_caps(const struct op *op);
+// Per feature, applies or refused with the missing capability named, from the composition's ops (inspect).
+void composition_features(FILE *out, const struct composition *composition);
+// The binding of an op's slot in stored layer l (model-level ops: l < 0).
+const struct binding *op_binding(const struct composition *c, const struct op *op, int layer, enum slot slot);
+// The rotary angle per position of dimension pair i (i < head_dim / 2), scaling included, as transformers computes it.
+double rope_frequency(const struct attention_p *attention, unsigned pair);
+// YaRN at scale s > 1 (arXiv 2309.00071), as transformers' _compute_yarn_parameters: pair i's frequency, and the
+// attention factor that multiplies cos and sin (0.1 ln s + 1).
+double yarn_frequency(const struct attention_p *attention, double scale, unsigned pair);
+double yarn_attention(double scale);
+// The YaRN scale for a row or session whose positions end at `end`: 1 up to yarn_original, else the smallest of 2, 4,
+// 8, ... (yarn_factor last) that covers it; 0 when no scale does (past yarn_original x yarn_factor) or there is no YaRN.
+double yarn_scale(const struct attention_p *attention, size_t end);
+// The rope_scaling object of a config (or of the env MODELC_ROPE_SCALING, a JSON object that replaces it, as
+// vLLM's --rope-scaling does: Qwen3's card asks for YaRN with original_max_position_embeddings 32768), NULL if none.
+const struct json *rope_scaling(const struct json *config);

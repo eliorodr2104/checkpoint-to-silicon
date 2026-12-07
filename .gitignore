@@ -1,0 +1,20 @@
+# Local checkpoints, corpora and model outputs. /data also matches a symlink.
+/data
+build/
+/out/
+*.bin
+*.experts
+*.safetensors
+*.gguf
+*.metallib
+*.dSYM/
+
+# Workstation settings and caches
+/.claude
+/.codex
+.env
+.env.*
+!.env.example
+.DS_Store
+.venv/
+__pycache__/

@@ -1,0 +1,181 @@
+// The recipes: per model_type, the config keys, the operation templates, the
+// tensor names and the widths order. Data only; the one place in modelc that names a model family.
+#include "recipes.h"
+
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"  // a table: absent fields are 0
+
+// Buffers of a block: 0 the carry (BUFFER_CARRY), 1-7 scratch.
+#define OP(tech, label, i0, i1, i2, o0, o1, o2, flags, n) {tech, label, {i0, i1, i2}, {o0, o1, o2}, flags, n}
+
+// Llama-shaped decoders: RMSNorm, attention (RoPE, GQA), running sum; SwiGLU or MoE.
+#define DECODER_KEYS                                                                                                   \
+    {F_LAYERS, "num_hidden_layers", 0}, {F_WIDTH, "hidden_size", 0}, {F_VOCAB, "vocab_size", 0},                       \
+    {F_CONTEXT, "max_position_embeddings", 0}, {F_HIDDEN, "intermediate_size", 0},                                     \
+    {F_HEADS, "num_attention_heads", 0}, {F_KV_HEADS, "num_key_value_heads", 0}, {F_HEAD_DIM, "head_dim", 0},          \
+    {F_EPS, "rms_norm_eps", 1e-6}, {F_THETA, "rope_theta", 10000}, {F_TIED, "tie_word_embeddings", 0},                 \
+    {F_EXPERTS, "num_experts|num_local_experts", 0}, {F_TOP_K, "num_experts_per_tok", 0},                             \
+    {F_EXPERT_HIDDEN, "moe_intermediate_size", 0}, {F_SHARED_HIDDEN, "shared_expert_intermediate_size", 0},           \
+    {F_ROUTE_SCALE, NULL, 1}
+#define DECODER_BLOCK(ffn)                                                                                             \
+    {"decoder", {OP(TECH_NORM, "attn_norm", 0, 0, 0, 1, 0, 0, 0, 0), OP(TECH_ATTENTION, "attn", 1, 0, 0, 2, 0, 0, 0, 0), \
+                 OP(TECH_WRITE, "write", 2, 0, 0, 0, 0, 0, 0, 0), OP(TECH_NORM, "ffn_norm", 0, 0, 0, 1, 0, 0, 0, 0),     \
+                 OP(ffn, "mlp", 1, 0, 0, 2, 0, 0, 0, 0), OP(TECH_WRITE, "write", 2, 0, 0, 0, 0, 0, 0, 0)}}
+#define DECODER_ENDS                                                                                                   \
+    .prologue = {OP(TECH_EMBED, "embed", 0, 0, 0, 0, 0, 0, 0, 0)},                                                     \
+    .epilogue = {OP(TECH_NORM, "norm", 0, 0, 0, 0, 0, 0, 0, 0), OP(TECH_UNEMBED, "head", 0, 0, 0, 0, 0, 0, 0, 0)}
+#define L "model.layers.%d."
+#define DECODER_TENSORS                                                                                                \
+    {"model.embed_tokens.weight", "embed", SLOT_EMBED_WEIGHT}, {"lm_head.weight", "head", SLOT_UNEMBED_WEIGHT},        \
+    {"model.norm.weight", "norm", SLOT_NORM_WEIGHT}, {L "input_layernorm.weight", "attn_norm", SLOT_NORM_WEIGHT},      \
+    {L "post_attention_layernorm.weight", "ffn_norm", SLOT_NORM_WEIGHT},                                               \
+    {L "self_attn.q_proj.weight", "attn", SLOT_Q}, {L "self_attn.k_proj.weight", "attn", SLOT_K},                      \
+    {L "self_attn.v_proj.weight", "attn", SLOT_V}, {L "self_attn.o_proj.weight", "attn", SLOT_O},                      \
+    {L "self_attn.q_proj.bias", "attn", SLOT_Q_BIAS}, {L "self_attn.k_proj.bias", "attn", SLOT_K_BIAS},                \
+    {L "self_attn.v_proj.bias", "attn", SLOT_V_BIAS}, {L "self_attn.o_proj.bias", "attn", SLOT_O_BIAS},                \
+    {L "self_attn.q_norm.weight", "attn", SLOT_Q_NORM}, {L "self_attn.k_norm.weight", "attn", SLOT_K_NORM}
+#define DENSE_TENSORS                                                                                                  \
+    DECODER_TENSORS, {L "mlp.gate_proj.weight", "mlp", SLOT_FFN_GATE}, {L "mlp.up_proj.weight", "mlp", SLOT_FFN_UP},  \
+    {L "mlp.down_proj.weight", "mlp", SLOT_FFN_DOWN}
+#define DENSE_MATRICES                                                                                                 \
+    {"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"o", "attn", SLOT_O},                        \
+    {"gate", "mlp", SLOT_FFN_GATE}, {"up", "mlp", SLOT_FFN_UP}, {"down", "mlp", SLOT_FFN_DOWN}
+// MoE layers keep the dense widths order: the gate slot holds all the experts' width, up and down follow it.
+#define MOE_MATRICES                                                                                                   \
+    {"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"o", "attn", SLOT_O},                        \
+    {"gate", "mlp", SLOT_EXPERT_GATE}, {"up", "mlp", SLOT_EXPERT_UP}, {"down", "mlp", SLOT_EXPERT_DOWN}
+#define DENSE(type) {type, NULL, {DECODER_KEYS}, .blocks = {DECODER_BLOCK(TECH_FFN)}, DECODER_ENDS,                    \
+                     .tensors = {DENSE_TENSORS}, .matrices = {DENSE_MATRICES}}
+#define QWEN_MOE_TENSORS                                                                                               \
+    DECODER_TENSORS, {L "mlp.gate.weight", "mlp", SLOT_ROUTER},                                                        \
+    {L "mlp.experts.%d.gate_proj.weight", "mlp", SLOT_EXPERT_GATE},                                                    \
+    {L "mlp.experts.%d.up_proj.weight", "mlp", SLOT_EXPERT_UP},                                                        \
+    {L "mlp.experts.%d.down_proj.weight", "mlp", SLOT_EXPERT_DOWN},                                                    \
+    {L "mlp.shared_expert.gate_proj.weight", "mlp", SLOT_SHARED_GATE},                                                 \
+    {L "mlp.shared_expert.up_proj.weight", "mlp", SLOT_SHARED_UP},                                                     \
+    {L "mlp.shared_expert.down_proj.weight", "mlp", SLOT_SHARED_DOWN},                                                 \
+    {L "mlp.shared_expert_gate.weight", "mlp", SLOT_SHARED_EXPERT_GATE}
+
+// Inkling 2 (transformers' Inkling2LoopForCausalLM): block attention residuals, a looped middle, sliding and full
+// layers, MoE with sigmoid scores; no RoPE.
+#define I "model.llm.layers.%d."
+#define CONTROLLER(name, label)                                                                                        \
+    {I "controllers." name ".down_weight", label, SLOT_MESSAGE_DOWN},                                                  \
+    {I "controllers." name ".forget_weight", label, SLOT_MESSAGE_FORGET},                                              \
+    {I "controllers." name ".gain_weight", label, SLOT_MESSAGE_GAIN}
+#define INKLING_MLP(m0, m1, w1)                                                                                    \
+    OP(TECH_MOE, "mlp", m0, 0, 0, m1, 0, 0, OP_SIGMOID, 0), OP(TECH_CONV, "mlp_conv", m1, 0, 0, m1, 0, 0, 0, 0),       \
+    OP(TECH_WRITE, "write", m1, w1, 0, 0, 0, 0, 0, 0)
+enum { SLIDING = OP_LOCAL | OP_NO_ROPE | OP_VALUE_NORM, FULL = OP_THREE | OP_NO_ROPE | OP_LOG_SCALE | OP_VALUE_NORM };
+
+const char rope_banded[] = "llama3";
+
+const struct recipe recipes[] = {
+    DENSE("llama"), DENSE("mistral"), DENSE("qwen2"), DENSE("qwen3"),
+    {"qwen2_moe", NULL, {DECODER_KEYS, {F_RENORMALIZE, "norm_topk_prob", 0}}, .blocks = {DECODER_BLOCK(TECH_MOE)},
+     DECODER_ENDS, .tensors = {QWEN_MOE_TENSORS}, .matrices = {MOE_MATRICES}},
+    {"qwen3_moe", NULL, {DECODER_KEYS, {F_RENORMALIZE, "norm_topk_prob", 0}}, .blocks = {DECODER_BLOCK(TECH_MOE)},
+     DECODER_ENDS, .tensors = {QWEN_MOE_TENSORS}, .matrices = {MOE_MATRICES}},
+    {"mixtral", NULL, {DECODER_KEYS, {F_RENORMALIZE, NULL, 1}}, .blocks = {DECODER_BLOCK(TECH_MOE)}, DECODER_ENDS,
+     .tensors = {DECODER_TENSORS, {L "block_sparse_moe.gate.weight", "mlp", SLOT_ROUTER},
+                 {L "block_sparse_moe.experts.%d.w1.weight", "mlp", SLOT_EXPERT_GATE},
+                 {L "block_sparse_moe.experts.%d.w3.weight", "mlp", SLOT_EXPERT_UP},
+                 {L "block_sparse_moe.experts.%d.w2.weight", "mlp", SLOT_EXPERT_DOWN}},
+     .matrices = {MOE_MATRICES}},
+    {"inkling2_loop", "text_config",
+     {{F_LAYERS, "num_hidden_layers", 0}, {F_WIDTH, "hidden_size", 0}, {F_VOCAB, "vocab_size", 0},
+      {F_READOUT, "unpadded_vocab_size", 0}, {F_CONTEXT, "model_max_length", 0}, {F_HIDDEN, "intermediate_size", 0},
+      {F_HEADS, "num_attention_heads", 0}, {F_KV_HEADS, "num_key_value_heads", 0}, {F_HEAD_DIM, "head_dim", 0},
+      {F_LOCAL_HEADS, "swa_num_attention_heads", 0}, {F_LOCAL_KV_HEADS, "swa_num_key_value_heads", 0},
+      {F_LOCAL_HEAD_DIM, "swa_head_dim", 0}, {F_EPS, "rms_norm_eps", 1e-6}, {F_WINDOW, "sliding_window_size", 0},
+      {F_EXTENT, "rel_extent", 0}, {F_EXPERTS, "n_routed_experts", 0}, {F_TOP_K, "num_experts_per_tok", 0},
+      {F_RENORMALIZE, NULL, 1}, {F_ROUTE_SCALE, "route_scale", 1}, {F_GATE_CAP, "mlp_gate_softcap", 0},
+      {F_UP_CAP, "mlp_up_softcap", 0}, {F_D_REL, "d_rel", 0}, {F_TAPS, "sconv_kernel_size", 4},
+      {F_BLOCK, "n_layers_per_attn_res_block", 0}, {F_LOOP_START, "loop_config.core_start", 0},
+      {F_LOOP_END, "loop_config.core_end", 0}, {F_PASSES, "loop_config.num_passes", 0},
+      {F_RANK, "loop_config.gate_rank", 0}, {F_QK_CLIP, "qk_l2_clip_threshold", 0},
+      {F_REL_CLIP, "rel_l2_clip_threshold", 0}, {F_LOG_FLOOR, "log_scaling_n_floor", 0},
+      {F_LOG_ALPHA, "log_scaling_alpha", 0}, {F_LOGIT_CAP, "final_logit_softcapping", 0}},
+     .kind_key = "layer_types", .kind_values = {"hybrid_sliding", "hybrid"}, .ids_key = "local_layer_ids", .period = 6,
+     .block_of = {{0, 2}, {1, 3}},
+     .blocks = {
+         {"sliding", {OP(TECH_READ, "attn_res", 0, 0, 0, 1, 0, 0, 0, 1), OP(TECH_NORM, "attn_norm", 1, 0, 0, 2, 0, 0, 0, 0),
+                      OP(TECH_ATTENTION, "attn", 2, 0, 0, 3, 0, 0, SLIDING, 0),
+                      OP(TECH_CONV, "attn_conv", 3, 0, 0, 3, 0, 0, 0, 0),
+                      OP(TECH_WRITE, "write", 3, 0, 0, 4, 0, 0, OP_PARTIAL, 0),
+                      OP(TECH_READ, "mlp_res", 4, 0, 0, 1, 0, 0, 0, 1), OP(TECH_NORM, "mlp_norm", 1, 0, 0, 2, 0, 0, 0, 0),
+                      INKLING_MLP(2, 3, 4)}},
+         {"full", {OP(TECH_READ, "attn_res", 0, 0, 0, 1, 2, 3, 0, 3), OP(TECH_NORM, "q_norm", 1, 0, 0, 5, 0, 0, 0, 0),
+                   OP(TECH_NORM, "k_norm", 2, 0, 0, 6, 0, 0, 0, 0), OP(TECH_NORM, "v_norm", 3, 0, 0, 7, 0, 0, 0, 0),
+                   OP(TECH_ATTENTION, "attn", 5, 6, 7, 1, 0, 0, FULL, 0),
+                   OP(TECH_CONV, "attn_conv", 1, 0, 0, 1, 0, 0, 0, 0),
+                   OP(TECH_WRITE, "write", 1, 0, 0, 4, 0, 0, OP_PARTIAL, 0),
+                   OP(TECH_READ, "mlp_res", 4, 0, 0, 2, 0, 0, 0, 1), OP(TECH_NORM, "mlp_norm", 2, 0, 0, 3, 0, 0, 0, 0),
+                   INKLING_MLP(3, 1, 4)}},
+         {"sliding looped", {OP(TECH_READ, "attn_res", 0, 0, 0, 1, 0, 0, 0, 1),
+                             OP(TECH_MESSAGE, "ctl_q", 1, 0, 0, 5, 0, 0, 0, 0),
+                             OP(TECH_MESSAGE, "ctl_k", 1, 0, 0, 6, 0, 0, 0, 1),
+                             OP(TECH_MESSAGE, "ctl_v", 1, 0, 0, 7, 0, 0, 0, 2),
+                             OP(TECH_NORM, "attn_norm", 5, 0, 0, 5, 0, 0, 0, 0),
+                             OP(TECH_NORM, "attn_norm", 6, 0, 0, 6, 0, 0, 0, 0),
+                             OP(TECH_NORM, "attn_norm", 7, 0, 0, 7, 0, 0, 0, 0),
+                             OP(TECH_ATTENTION, "attn", 5, 6, 7, 2, 0, 0, SLIDING | OP_THREE, 0),
+                             OP(TECH_CONV, "attn_conv", 2, 0, 0, 2, 0, 0, 0, 0),
+                             OP(TECH_WRITE, "write", 2, 0, 0, 4, 0, 0, OP_PARTIAL, 0),
+                             OP(TECH_READ, "mlp_res", 4, 0, 0, 1, 0, 0, 0, 1),
+                             OP(TECH_MESSAGE, "ctl_mlp", 1, 0, 0, 2, 0, 0, 0, 3),
+                             OP(TECH_NORM, "mlp_norm", 2, 0, 0, 2, 0, 0, 0, 0), INKLING_MLP(2, 3, 4)}},
+         {"full looped", {OP(TECH_READ, "attn_res", 0, 0, 0, 1, 2, 3, 0, 3),
+                          OP(TECH_MESSAGE, "ctl_q", 1, 0, 0, 5, 0, 0, 0, 0),
+                          OP(TECH_MESSAGE, "ctl_k", 2, 0, 0, 6, 0, 0, 0, 1),
+                          OP(TECH_MESSAGE, "ctl_v", 3, 0, 0, 7, 0, 0, 0, 2),
+                          OP(TECH_NORM, "q_norm", 5, 0, 0, 5, 0, 0, 0, 0), OP(TECH_NORM, "k_norm", 6, 0, 0, 6, 0, 0, 0, 0),
+                          OP(TECH_NORM, "v_norm", 7, 0, 0, 7, 0, 0, 0, 0),
+                          OP(TECH_ATTENTION, "attn", 5, 6, 7, 1, 0, 0, FULL, 0),
+                          OP(TECH_CONV, "attn_conv", 1, 0, 0, 1, 0, 0, 0, 0),
+                          OP(TECH_WRITE, "write", 1, 0, 0, 4, 0, 0, OP_PARTIAL, 0),
+                          OP(TECH_READ, "mlp_res", 4, 0, 0, 2, 0, 0, 0, 1),
+                          OP(TECH_MESSAGE, "ctl_mlp", 2, 0, 0, 3, 0, 0, 0, 3),
+                          OP(TECH_NORM, "mlp_norm", 3, 0, 0, 3, 0, 0, 0, 0), INKLING_MLP(3, 1, 4)}}},
+     .prologue = {OP(TECH_EMBED, "embed", 0, 0, 0, 0, 0, 0, 0, 0), OP(TECH_NORM, "embed_norm", 0, 0, 0, 0, 0, 0, 0, 0)},
+     .epilogue = {OP(TECH_READ, "out_res", 0, 0, 0, 0, 0, 0, 0, 1), OP(TECH_NORM, "norm", 0, 0, 0, 0, 0, 0, 0, 0),
+                  OP(TECH_UNEMBED, "head", 0, 0, 0, 0, 0, 0, 0, 0)},
+     .tensors = {{"model.llm.embed.weight", "embed", SLOT_EMBED_WEIGHT},
+                 {"model.llm.embed_norm.weight", "embed_norm", SLOT_NORM_WEIGHT},
+                 {"model.llm.norm.weight", "norm", SLOT_NORM_WEIGHT},
+                 {"model.llm.unembed.weight", "head", SLOT_UNEMBED_WEIGHT},
+                 {"model.llm.attn_res.output_query", "out_res", SLOT_READ_QUERIES},
+                 {"model.llm.attn_res.attn_queries.%d", "attn_res", SLOT_READ_QUERIES, 0, -1},
+                 {"model.llm.attn_res.mlp_queries.%d", "mlp_res", SLOT_READ_QUERIES},
+                 {I "attn_norm.weight", "attn_norm", SLOT_NORM_WEIGHT},
+                 {I "q_input_norm.weight", "q_norm", SLOT_NORM_WEIGHT},
+                 {I "k_input_norm.weight", "k_norm", SLOT_NORM_WEIGHT},
+                 {I "v_input_norm.weight", "v_norm", SLOT_NORM_WEIGHT},
+                 {I "mlp_norm.weight", "mlp_norm", SLOT_NORM_WEIGHT},
+                 {I "attn.wq_du.weight", "attn", SLOT_Q}, {I "attn.wk_dv.weight", "attn", SLOT_K},
+                 {I "attn.wv_dv.weight", "attn", SLOT_V}, {I "attn.wo_ud.weight", "attn", SLOT_O},
+                 {I "attn.gate_attn.weight", "attn", SLOT_GATE}, {I "attn.attn_sink_proj.weight", "attn", SLOT_SINK},
+                 {I "attn.wr_du.weight", "attn", SLOT_RELATIVE},
+                 {I "attn.q_l2_clip.scale", "attn", SLOT_Q_SCALE},
+                 {I "attn.rel_l2_clip.scale", "attn", SLOT_RELATIVE_SCALE},
+                 {I "attn.rel_logits_proj.proj", "attn", SLOT_RELATIVE_PROJ},
+                 {I "attn.k_sconv.weight", "attn", SLOT_K_CONV}, {I "attn.v_sconv.weight", "attn", SLOT_V_CONV},
+                 {I "attn.k_sconv.static_w", "attn", SLOT_K_CONV}, {I "attn.v_sconv.static_w", "attn", SLOT_V_CONV},
+                 {I "attn.k_sconv.weight_proj", "attn", SLOT_K_DYNAMIC},
+                 {I "attn.v_sconv.weight_proj", "attn", SLOT_V_DYNAMIC},
+                 {I "attn_sconv.weight", "attn_conv", SLOT_CONV_WEIGHT},
+                 {I "mlp_sconv.weight", "mlp_conv", SLOT_CONV_WEIGHT},
+                 {I "mlp.gate.weight", "mlp", SLOT_ROUTER}, {I "mlp.gate.bias", "mlp", SLOT_ROUTER_BIAS},
+                 {I "mlp.experts.w13_weight", "mlp", SLOT_EXPERT_GATE_UP, 2},
+                 {I "mlp.experts.w2_weight", "mlp", SLOT_EXPERT_DOWN},
+                 CONTROLLER("attn", "ctl_q"), CONTROLLER("k", "ctl_k"), CONTROLLER("v", "ctl_v"),
+                 CONTROLLER("mlp", "ctl_mlp"),
+                 {"model.llm.middle_cycle_cross_pass_queries", "ctl_q", SLOT_MESSAGE_QUERY, 0, 0, 2, 0},
+                 {"model.llm.middle_cycle_cross_pass_queries", "ctl_mlp", SLOT_MESSAGE_QUERY, 0, 0, 2, 1},
+                 {"model.llm.middle_cycle_cross_pass_kv_queries", "ctl_k", SLOT_MESSAGE_QUERY, 0, 0, 2, 0},
+                 {"model.llm.middle_cycle_cross_pass_kv_queries", "ctl_v", SLOT_MESSAGE_QUERY, 0, 0, 2, 1}},
+     .ignored = {"model.visual."}, .companions = {"_scale", "_amax", "_outer_scale_denominator"},
+     .matrices = {{"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"gate", "attn", SLOT_GATE},
+                  {"o", "attn", SLOT_O}, {"experts", "mlp", SLOT_EXPERT_GATE_UP}},
+     .residual = RESIDUAL_BLOCK_ATTENTION},
+};
+const unsigned recipe_count = sizeof(recipes) / sizeof(*recipes);

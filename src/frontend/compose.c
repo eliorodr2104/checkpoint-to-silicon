@@ -1,0 +1,709 @@
+// compose(): a model's recipe (recipes.c) applied to its config.json and its tensors. Generic: every family-specific
+// fact comes from the recipe; this file only reads config keys, binds tensor names and checks shapes.
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../common/json.h"
+#include "../ir/model.h"
+#include "recipes.h"
+
+const enum slot slot_first[TECH_COUNT + 1] = {
+    [TECH_EMBED] = SLOT_EMBED_WEIGHT, [TECH_NORM] = SLOT_NORM_WEIGHT, [TECH_ATTENTION] = SLOT_Q,
+    [TECH_CONV] = SLOT_CONV_WEIGHT, [TECH_FFN] = SLOT_FFN_GATE, [TECH_MOE] = SLOT_ROUTER,
+    [TECH_READ] = SLOT_READ_QUERIES, [TECH_WRITE] = SLOT_WRITE_NONE, [TECH_MESSAGE] = SLOT_MESSAGE_DOWN,
+    [TECH_UNEMBED] = SLOT_UNEMBED_WEIGHT, [TECH_COUNT] = SLOT_COUNT,
+};
+
+const char *tech_name(enum tech t)
+{
+    static const char *const names[TECH_COUNT] = {"embed", "norm", "attention", "conv", "ffn", "moe", "read", "write",
+                                                  "message", "unembed"};
+    return names[t];
+}
+
+const char *slot_label(enum slot s)
+{
+    static const char *const names[SLOT_COUNT] = {
+        "weight", "weight", "q", "k", "v", "o", "q_bias", "k_bias", "v_bias", "o_bias", "q_norm", "k_norm", "gate",
+        "sink", "relative", "q_scale", "relative_scale", "relative_proj", "k_conv", "v_conv", "k_dynamic", "v_dynamic",
+        "weight", "gate", "up", "down", "router", "router_bias", "expert_gate", "expert_up", "expert_down",
+        "expert_gate_up", "shared_gate", "shared_up", "shared_down", "shared_expert_gate", "queries", "-", "down",
+        "forget", "gain", "query", "weight"};
+    return names[s];
+}
+
+double rope_frequency(const struct attention_p *a, unsigned i)
+{
+    const double base = pow(a->theta, -2.0 * i / a->head_dim);
+    if (a->rope == ROPE_SCALED_LINEAR) return base / a->factor;
+    if (a->rope != ROPE_SCALED_BANDS) return base;
+    // Banded: long wavelengths slowed by the factor, short ones kept, a smooth blend between.
+    const double wavelength = 2 * M_PI / base, low = a->original / a->low, high = a->original / a->high;
+    if (wavelength < high) return base;
+    if (wavelength > low) return base / a->factor;
+    const double smooth = (a->original / wavelength - a->low) / (a->high - a->low);
+    return (1 - smooth) * base / a->factor + smooth * base;
+}
+
+double yarn_frequency(const struct attention_p *a, double s, unsigned i)
+{
+    // transformers: find_correction_range(beta_fast, beta_slow) over the original context, linear_ramp_factor, then
+    // interpolation (base / s) where the ramp is 1 and extrapolation (base) where it is 0.
+    const double dim = a->head_dim, base = pow(a->theta, -2.0 * i / dim);
+    double low = dim * log(a->yarn_original / (a->beta_fast * 2 * M_PI)) / (2 * log(a->theta));
+    double high = dim * log(a->yarn_original / (a->beta_slow * 2 * M_PI)) / (2 * log(a->theta));
+    if (a->yarn_truncate) low = floor(low), high = ceil(high);
+    low = fmax(low, 0), high = fmin(high, dim - 1);
+    if (low == high) high += 0.001;
+    const double ramp = fmin(fmax((i - low) / (high - low), 0), 1);
+    return base / s * ramp + base * (1 - ramp);
+}
+
+double yarn_attention(double s) { return s <= 1 ? 1 : 0.1 * log(s) + 1; }
+
+double yarn_scale(const struct attention_p *a, size_t end)
+{
+    if (!a->yarn_original) return 0;
+    if (end <= a->yarn_original) return 1;
+    for (double s = 2;; s *= 2) {
+        const double scale = s < a->yarn_factor ? s : a->yarn_factor;
+        if (end <= scale * a->yarn_original) return scale;
+        if (scale == a->yarn_factor) return 0;
+    }
+}
+
+const struct json *rope_scaling(const struct json *config)
+{
+    static struct json *forced;
+    const char *text = getenv("MODELC_ROPE_SCALING"), *error = NULL;
+    if (text && !forced) check((forced = json_parse(text, &error)) && forced->type == JSON_OBJECT, "MODELC_ROPE_SCALING: %s",
+                               error ? error : "not a JSON object");
+    const struct json *s = text ? forced : json_get(config, "rope_scaling");
+    return s && s->type == JSON_OBJECT ? s : NULL;
+}
+
+// The member at a '.'-separated path, or NULL.
+static const struct json *member(const struct json *object, const char *path)
+{
+    char key[64];
+    for (const char *dot; object && (dot = strchr(path, '.')); path = dot + 1) {
+        snprintf(key, sizeof(key), "%.*s", (int)(dot - path), path);
+        object = json_get(object, key);
+    }
+    return object ? json_get(object, path) : NULL;
+}
+
+static void read_fields(const struct recipe *r, const struct json *root, double *v, bool *given)
+{
+    for (const struct recipe_key *k = r->keys; k < r->keys + 48 && (k->keys || k->fallback); ++k) {
+        v[k->field] = k->fallback, given[k->field] = !!k->keys;
+        bool found = false;
+        for (const char *key = k->keys; key && *key && !found;) {
+            const char *bar = strchr(key, '|');
+            char name[64];
+            snprintf(name, sizeof(name), "%.*s", (int)(bar ? bar - key : (long)strlen(key)), key);
+            const struct json *j = member(root, name);
+            if (j && j->type == JSON_NUMBER) v[k->field] = j->number, found = true;
+            else if (j && j->type == JSON_BOOL) v[k->field] = j->boolean, found = true;
+            else check(!j || j->type == JSON_NULL, "config.json: %s is not a number", name);
+            key = bar ? bar + 1 : "";
+        }
+        given[k->field] = found;
+    }
+    // The generic defaults (recipes.h).
+    static const enum field from[][2] = {{F_KV_HEADS, F_HEADS}, {F_LOCAL_HEADS, F_HEADS}, {F_LOCAL_KV_HEADS, F_KV_HEADS},
+                                         {F_EXPERT_HIDDEN, F_HIDDEN}, {F_READOUT, F_VOCAB}, {F_LOCAL_EXTENT, F_WINDOW}};
+    for (size_t i = 0; i < sizeof(from) / sizeof(*from); ++i)
+        if (!given[from[i][0]]) v[from[i][0]] = v[from[i][1]];
+    if (!given[F_HEAD_DIM] && v[F_HEADS]) v[F_HEAD_DIM] = floor(v[F_WIDTH] / v[F_HEADS]);
+    if (!given[F_LOCAL_HEAD_DIM]) v[F_LOCAL_HEAD_DIM] = v[F_HEAD_DIM];
+}
+
+static unsigned count_of(const double *v, enum field f)
+{
+    check(v[f] >= 0 && v[f] <= 1e9 && v[f] == (unsigned)v[f], "config.json: bad value %g (field %d)", v[f], f);
+    return (unsigned)v[f];
+}
+
+// Plain RoPE gets dynamic YaRN: from the config's context with factor 4 and transformers' defaults unless the
+// rope_scaling is "yarn", whose original context, factor and betas then apply (dynamically, not from token 0).
+static struct attention_p rope_of(const struct json *root, unsigned context)
+{
+    struct attention_p a = {.rope = ROPE_PLAIN, .factor = 1, .yarn_original = context, .yarn_factor = 4, .beta_fast = 32,
+                            .beta_slow = 1, .yarn_truncate = true};
+    const struct json *s = rope_scaling(root);
+    if (!s) return a;
+    const char *type = json_string(s, "rope_type", json_string(s, "type", "default"));
+    a.factor = json_number(s, "factor", 1);
+    if (!strcmp(type, "yarn")) {
+        a.factor = 1, a.yarn_factor = json_number(s, "factor", 0);
+        a.yarn_original = json_number(s, "original_max_position_embeddings", context);
+        a.beta_fast = json_number(s, "beta_fast", 32), a.beta_slow = json_number(s, "beta_slow", 1);
+        a.yarn_truncate = json_bool(s, "truncate", true);
+        check(a.yarn_factor > 1 && a.yarn_original >= 1 && a.beta_fast > a.beta_slow && a.beta_slow > 0,
+              "config.json: yarn rope_scaling needs factor > 1, original_max_position_embeddings and beta_fast > beta_slow > 0");
+        // Fixed attention factors are for static YaRN at one factor; the dynamic scales take 0.1 ln s + 1.
+        check(!json_get(s, "attention_factor") && !json_get(s, "mscale") && !json_get(s, "mscale_all_dim"),
+              "config.json: yarn with attention_factor or mscale is not supported (dynamic YaRN derives it per scale)");
+        return a;
+    }
+    a.yarn_original = 0;
+    if (!strcmp(type, "linear")) a.rope = ROPE_SCALED_LINEAR;
+    else if (!strcmp(type, rope_banded)) {
+        a.rope = ROPE_SCALED_BANDS;
+        a.low = json_number(s, "low_freq_factor", 1), a.high = json_number(s, "high_freq_factor", 4);
+        a.original = json_number(s, "original_max_position_embeddings", 8192);
+        check(a.high > a.low, "config.json: banded rope_scaling needs high_freq_factor > low_freq_factor");
+    } else {
+        check(!strcmp(type, "default"), "config.json: unsupported rope_scaling type %s", type);
+        a.yarn_original = context;
+    }
+    check(a.factor > 0, "config.json: invalid rope_scaling factor");
+    return a;
+}
+
+static struct op make_op(const struct recipe_op *r, const double *v, const struct attention_p *rope)
+{
+    struct op o = {.tech = r->tech, .label = r->label};
+    memcpy(o.in, r->in, 3), memcpy(o.out, r->out, 3);
+    const bool local = r->flags & OP_LOCAL;
+    switch (r->tech) {
+    case TECH_NORM: o.p.norm.eps = (float)v[F_EPS]; break;
+    case TECH_ATTENTION: {
+        struct attention_p *a = &o.p.attention;
+        *a = *rope;
+        if (r->flags & OP_NO_ROPE) a->rope = ROPE_NONE, a->yarn_original = 0;
+        a->theta = v[F_THETA];
+        a->heads = count_of(v, local ? F_LOCAL_HEADS : F_HEADS), a->kv_heads = count_of(v, local ? F_LOCAL_KV_HEADS : F_KV_HEADS);
+        a->head_dim = count_of(v, local ? F_LOCAL_HEAD_DIM : F_HEAD_DIM);
+        a->inputs = r->flags & OP_THREE ? 3 : 1, a->window = local ? count_of(v, F_WINDOW) : 0;
+        a->taps = count_of(v, F_TAPS), a->d_rel = count_of(v, F_D_REL);
+        a->extent = count_of(v, local ? F_LOCAL_EXTENT : F_EXTENT);
+        a->qk_clip = (float)v[F_QK_CLIP], a->relative_clip = (float)v[F_REL_CLIP];
+        if (r->flags & OP_LOG_SCALE) a->log_floor = (float)v[F_LOG_FLOOR], a->log_alpha = (float)v[F_LOG_ALPHA];
+        a->eps = (float)v[F_EPS], a->value_norm = r->flags & OP_VALUE_NORM;
+        check(a->heads && a->kv_heads && a->head_dim && a->heads % a->kv_heads == 0, "config.json: bad attention shape");
+        break;
+    }
+    case TECH_CONV: o.p.conv = (struct conv_p){count_of(v, F_WIDTH), count_of(v, F_TAPS)}; break;
+    case TECH_FFN: o.p.ffn.hidden = count_of(v, F_HIDDEN); break;
+    case TECH_MOE:
+        o.p.moe = (struct moe_p){count_of(v, F_EXPERTS), count_of(v, F_TOP_K), count_of(v, F_EXPERT_HIDDEN),
+                                 count_of(v, F_SHARED_HIDDEN), r->flags & OP_SIGMOID ? SCORE_SIGMOID : SCORE_SOFTMAX,
+                                 v[F_RENORMALIZE] != 0, (float)v[F_ROUTE_SCALE], (float)v[F_GATE_CAP], (float)v[F_UP_CAP]};
+        check(o.p.moe.experts && o.p.moe.top_k && o.p.moe.top_k <= o.p.moe.experts, "config.json: bad experts");
+        break;
+    case TECH_READ: o.p.read.queries = r->n; break;
+    case TECH_WRITE: o.p.write.partial = r->flags & OP_PARTIAL; break;
+    case TECH_MESSAGE: o.p.message = (struct message_p){count_of(v, F_RANK), r->n, (float)v[F_EPS]}; break;
+    default: break;
+    }
+    return o;
+}
+
+// Labels to binding offsets: ops with one label share their bindings.
+struct labels { const char *name[64]; enum tech tech[64]; unsigned first[64], count; uint64_t blocks[64]; unsigned bindings; };
+
+static unsigned label_first(struct labels *l, const struct op *o, unsigned block)
+{
+    unsigned i = 0;
+    while (i < l->count && strcmp(l->name[i], o->label)) ++i;
+    if (i == l->count) {
+        check(l->count < 64, "compose: too many op labels");
+        l->name[l->count++] = o->label, l->first[i] = l->bindings, l->tech[i] = o->tech;
+        l->bindings += slot_first[o->tech + 1] - slot_first[o->tech];
+    }
+    check(l->tech[i] == o->tech, "compose: label %s on two technologies", o->label);
+    l->blocks[i] |= 1ull << block;
+    return l->first[i];
+}
+
+static const struct op *labelled(const struct op *ops, unsigned count, const char *label)
+{
+    for (unsigned i = 0; i < count; ++i)
+        if (!strcmp(ops[i].label, label)) return ops + i;
+    return NULL;
+}
+
+// Name against a pattern with %d fields: their values into numbers (at most 2); true on a whole match.
+static bool match(const char *pattern, const char *name, int *numbers, int *found)
+{
+    *found = 0;
+    while (*pattern) {
+        if (pattern[0] == '%' && pattern[1] == 'd') {
+            if (*name < '0' || *name > '9' || *found == 2) return false;
+            int n = 0;
+            while (*name >= '0' && *name <= '9') n = n * 10 + (*name++ - '0');
+            numbers[(*found)++] = n, pattern += 2;
+        } else if (*pattern++ != *name++) return false;
+    }
+    return !*name;
+}
+
+static const struct recipe *recipe_of(const char *type)
+{
+    for (unsigned i = 0; i < recipe_count; ++i)
+        if (!strcmp(recipes[i].model_type, type)) return recipes + i;
+    fail("compose: no recipe for model_type \"%s\"", type);
+}
+
+const struct binding *op_binding(const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const struct binding *row = layer < 0 ? c->model_bindings : c->bindings[layer];
+    return row + o->first + (s - slot_first[o->tech]);
+}
+
+static bool shaped(const struct tensor *t, uint64_t rows, uint64_t columns)
+{
+    return columns ? t->rank == 2 && t->shape[0] == rows && t->shape[1] == columns : t->rank == 1 && t->shape[0] == rows;
+}
+
+// Required bindings and the shapes of the common slots; the other slots are checked where they are widened.
+static void check_op(const struct composition *c, const struct op *o, int layer, const struct model *m)
+{
+    const uint64_t W = c->width;
+    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
+        const struct binding *b = op_binding(c, o, layer, s);
+        const bool required = s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
+                              || s == SLOT_FFN_UP || s == SLOT_FFN_DOWN || s == SLOT_ROUTER || s == SLOT_EXPERT_DOWN
+                              || s == SLOT_CONV_WEIGHT || s == SLOT_EMBED_WEIGHT || s == SLOT_UNEMBED_WEIGHT
+                              || (o->tech == TECH_MESSAGE);
+        check(b->tensor || !required, "layer %d: %s has no %s (%s)", layer, o->label, slot_label(s), m->model_type);
+        if (!b->tensor || b->stride || b->source != SRC_PLAIN) continue;
+        const struct attention_p *a = &o->p.attention;
+        const uint64_t Q = (uint64_t)a->heads * a->head_dim, KV = (uint64_t)a->kv_heads * a->head_dim;
+        uint64_t rows = 0, columns = 0;  // 0 x 0: not checked here
+        switch (s) {
+        case SLOT_EMBED_WEIGHT: case SLOT_UNEMBED_WEIGHT: rows = c->vocab, columns = W; break;
+        case SLOT_NORM_WEIGHT: rows = W; break;
+        case SLOT_Q: rows = Q, columns = W; break;
+        case SLOT_K: case SLOT_V: rows = KV, columns = W; break;
+        case SLOT_O: rows = W, columns = Q; break;
+        case SLOT_Q_BIAS: rows = Q; break;
+        case SLOT_K_BIAS: case SLOT_V_BIAS: rows = KV; break;
+        case SLOT_O_BIAS: rows = W; break;
+        case SLOT_Q_NORM: case SLOT_K_NORM: rows = a->head_dim; break;
+        case SLOT_FFN_GATE: case SLOT_FFN_UP: rows = o->p.ffn.hidden, columns = W; break;
+        case SLOT_FFN_DOWN: rows = W, columns = o->p.ffn.hidden; break;
+        case SLOT_ROUTER: rows = o->p.moe.experts, columns = W; break;
+        case SLOT_SHARED_GATE: case SLOT_SHARED_UP: rows = o->p.moe.shared_hidden, columns = W; break;
+        case SLOT_SHARED_DOWN: rows = W, columns = o->p.moe.shared_hidden; break;
+        case SLOT_SHARED_EXPERT_GATE: rows = 1, columns = W; break;
+        default: break;
+        }
+        if (s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN) {
+            const bool down = s == SLOT_EXPERT_DOWN;
+            for (unsigned e = 0; b->experts && e < o->p.moe.experts; ++e)
+                check(b->experts[e] && shaped(b->experts[e], down ? W : o->p.moe.hidden, down ? o->p.moe.hidden : W),
+                      "layer %d: expert %u's %s is missing or does not match config.json", layer, e, slot_label(s));
+        } else if (rows) {
+            check(shaped(b->tensor, rows, columns), "tensor %s: shape does not match config.json (expected %llu x %llu)",
+                  b->tensor->name, (unsigned long long)rows, (unsigned long long)columns);
+        }
+    }
+    if (o->tech == TECH_MOE) {
+        const struct binding *gate = op_binding(c, o, layer, SLOT_EXPERT_GATE), *up = op_binding(c, o, layer, SLOT_EXPERT_UP);
+        check(op_binding(c, o, layer, SLOT_EXPERT_GATE_UP)->tensor || (gate->tensor && up->tensor),
+              "layer %d: no expert gate and up", layer);
+    }
+}
+
+static void bind(struct binding *b, const struct tensor *t, const struct recipe_tensor *p, unsigned row0)
+{
+    check(!b->tensor, "tensor %s: a second tensor for one slot (%s)", t->name, b->tensor->name);
+    *b = (struct binding){t, NULL, row0, p->stride, t->dtype == DTYPE_U8 ? SRC_NVFP4 : t->dtype == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_PLAIN};
+}
+
+struct composition *compose(const struct model *m)
+{
+    struct composition *c = calloc(1, sizeof(*c));
+    check(c, "out of memory");
+    const struct recipe *r = recipe_of(m->model_type);
+    c->model_type = r->model_type;
+    char *path = path_join(m->directory, "config.json"), *text = read_text(path, NULL);
+    const char *error = NULL;
+    struct json *config = json_parse(text, &error);
+    check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
+    const struct json *root = r->root ? json_get(config, r->root) : config;
+    check(root && root->type == JSON_OBJECT, "%s: no %s", path, r->root);
+    double v[F_FIELDS] = {0};
+    bool given[F_FIELDS] = {false};
+    read_fields(r, root, v, given);
+    c->layers = count_of(v, F_LAYERS), c->width = count_of(v, F_WIDTH), c->vocab = count_of(v, F_VOCAB);
+    c->readout = count_of(v, F_READOUT), c->context = count_of(v, F_CONTEXT), c->tied = v[F_TIED] != 0;
+    c->logit_cap = (float)v[F_LOGIT_CAP];
+    check(c->layers && c->width && c->vocab && c->readout <= c->vocab, "%s: missing or inconsistent dimensions", path);
+    const struct attention_p rope = rope_of(root, c->context);
+
+    // Blocks, model-level ops and the binding offsets of their labels.
+    struct labels layer_labels = {0}, model_labels = {0};
+    while (c->block_count < RECIPE_BLOCKS && r->blocks[c->block_count].name) ++c->block_count;
+    c->blocks = calloc(c->block_count, sizeof(*c->blocks));
+    check(c->blocks, "out of memory");
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        struct block *k = c->blocks + b;
+        k->name = r->blocks[b].name;
+        while (k->count < RECIPE_OPS && r->blocks[b].ops[k->count].label) ++k->count;
+        k->ops = checked_malloc(k->count * sizeof(*k->ops));
+        for (unsigned i = 0; i < k->count; ++i) {
+            k->ops[i] = make_op(r->blocks[b].ops + i, v, &rope);
+            k->ops[i].first = (uint16_t)label_first(&layer_labels, k->ops + i, b);
+        }
+    }
+    for (unsigned b = 0; b < c->block_count; ++b) c->blocks[b].bindings = layer_labels.bindings;
+    for (int end = 0; end < 2; ++end) {
+        const struct recipe_op *ops = end ? r->epilogue : r->prologue;
+        struct op *out = end ? c->epilogue : c->prologue;
+        unsigned *count = end ? &c->epilogue_count : &c->prologue_count;
+        for (*count = 0; *count < (end ? 3u : 2u) && ops[*count].label; ++*count) {
+            out[*count] = make_op(ops + *count, v, &rope);
+            out[*count].first = (uint16_t)label_first(&model_labels, out + *count, 0);
+        }
+    }
+    check(model_labels.bindings <= sizeof(c->model_bindings) / sizeof(*c->model_bindings), "compose: model bindings");
+
+    // Layer kinds, blocks and the run list.
+    c->residual.kind = r->residual, c->residual.block = count_of(v, F_BLOCK);
+    c->loop.passes = count_of(v, F_PASSES), c->loop.start = count_of(v, F_LOOP_START), c->loop.end = count_of(v, F_LOOP_END);
+    check(!c->loop.passes || (c->loop.start < c->loop.end && c->loop.end <= c->layers), "%s: bad loop", path);
+    check(c->residual.kind == RESIDUAL_SUM || c->residual.block, "%s: no attention-residual block size", path);
+    const struct json *types = r->kind_key ? member(root, r->kind_key) : NULL;
+    const struct json *ids = r->ids_key ? member(root, r->ids_key) : NULL;
+    check(!types || (types->type == JSON_ARRAY && types->count == c->layers), "%s: bad %s", path, r->kind_key);
+    check(!ids || ids->type == JSON_ARRAY, "%s: bad %s", path, r->ids_key);
+    c->block_of = checked_malloc(c->layers * sizeof(unsigned));
+    unsigned *looped = checked_malloc(c->layers * sizeof(unsigned));
+    for (unsigned l = 0; l < c->layers; ++l) {
+        int kind = r->period && (l + 1) % r->period == 0;
+        if (ids) {
+            kind = 1;
+            for (size_t i = 0; i < ids->count; ++i) kind &= ids->items[i].number != l;
+        }
+        if (types) {
+            const struct json *t = types->items + l;
+            kind = -1;
+            for (int k = 0; k < 2 && t->type == JSON_STRING; ++k)
+                if (r->kind_values[k] && !strcmp(t->string, r->kind_values[k])) kind = k;
+            check(kind >= 0, "%s: layer type %u", path, l);
+        }
+        c->block_of[l] = (unsigned)r->block_of[kind][0], looped[l] = (unsigned)r->block_of[kind][1];
+        check(c->block_of[l] < c->block_count && looped[l] < c->block_count, "compose: layer %u has no block", l);
+    }
+    const unsigned loops = c->loop.passes ? c->loop.end - c->loop.start : 0;
+    c->run_count = c->layers + (c->loop.passes ? (c->loop.passes - 1) * loops : 0);
+    c->run = checked_malloc(c->run_count * sizeof(*c->run));
+    for (unsigned a = 0, l = 0, pass = 0; a < c->run_count; ++a) {
+        const bool in_loop = loops && l >= c->loop.start && l < c->loop.end;
+        if (in_loop && l == c->loop.start) ++pass;
+        const uint8_t control = !in_loop || l != c->loop.start ? 0 : pass == 1 ? CONTROL_SAVE : CONTROL_RESTART;
+        c->run[a] = (struct application){(uint16_t)(in_loop && pass > 1 ? looped[l] : c->block_of[l]), (uint16_t)l,
+                                         (uint16_t)(in_loop ? pass : 0), control};
+        l = in_loop && l + 1 == c->loop.end && pass < c->loop.passes ? c->loop.start : l + 1;
+    }
+
+    // Bindings: every tensor bound by the recipe's names, a companion of a bound one, or ignored.
+    c->bindings = checked_malloc(c->layers * sizeof(*c->bindings));
+    for (unsigned l = 0; l < c->layers; ++l) {
+        c->bindings[l] = calloc(layer_labels.bindings ? layer_labels.bindings : 1, sizeof(struct binding));
+        check(c->bindings[l], "out of memory");
+    }
+    const unsigned experts = given[F_EXPERTS] ? count_of(v, F_EXPERTS) : 0;
+    for (size_t i = 0; i < m->tensor_count; ++i) {
+        const struct tensor *t = m->tensors + i;
+        bool ignored = false, bound = false;
+        for (int k = 0; k < 4 && r->ignored[k]; ++k) ignored |= !strncmp(t->name, r->ignored[k], strlen(r->ignored[k]));
+        if (ignored) { ++c->tensors_ignored; continue; }
+        char stripped[256];
+        for (int pass = 0; pass < 2 && !bound; ++pass) {
+            const char *name = t->name;
+            if (pass) {  // a companion: the name of a bound tensor plus a recipe suffix
+                name = NULL;
+                for (int k = 0; k < 4 && r->companions[k] && !name; ++k) {
+                    const size_t n = strlen(t->name), s = strlen(r->companions[k]);
+                    if (n > s && n - s < sizeof(stripped) && !strcmp(t->name + n - s, r->companions[k]))
+                        snprintf(stripped, sizeof(stripped), "%.*s", (int)(n - s), t->name), name = stripped;
+                }
+                if (!name) break;
+            }
+            for (const struct recipe_tensor *p = r->tensors; p < r->tensors + RECIPE_TENSORS && p->pattern; ++p) {
+                int n[2], found;
+                if (!match(p->pattern, name, n, &found)) continue;
+                bound = true;
+                if (pass) break;
+                const int layer = found ? n[0] - p->layer_offset : -1;
+                check(layer < (int)c->layers, "tensor %s: layer out of range", t->name);
+                if (layer < 0 && !p->loop_stride) {
+                    const struct op *o = labelled(c->prologue, c->prologue_count, p->label);
+                    if (!o) o = labelled(c->epilogue, c->epilogue_count, p->label);
+                    check(o, "compose: no model-level op %s", p->label);
+                    bind(c->model_bindings + o->first + (p->slot - slot_first[o->tech]), t, p, 0);
+                    continue;
+                }
+                unsigned j = 0;
+                while (j < layer_labels.count && strcmp(layer_labels.name[j], p->label)) ++j;
+                check(j < layer_labels.count, "compose: no op %s", p->label);
+                const unsigned first = layer_labels.first[j] + (p->slot - slot_first[layer_labels.tech[j]]);
+                for (unsigned l = layer < 0 ? c->loop.start : (unsigned)layer;
+                     l < (layer < 0 ? c->loop.end : (unsigned)layer + 1); ++l) {
+                    const uint64_t used = 1ull << c->block_of[l] | 1ull << looped[l];
+                    check(layer < 0 || (layer_labels.blocks[j] & used), "tensor %s: layer %u has no op %s", t->name, l, p->label);
+                    struct binding *b = c->bindings[l] + first;
+                    if (found == 2) {  // one tensor per expert
+                        check(n[1] >= 0 && (unsigned)n[1] < experts, "tensor %s: expert out of range", t->name);
+                        if (!b->experts) b->experts = calloc(experts, sizeof(*b->experts)), b->tensor = t;
+                        check(b->experts && !b->experts[n[1]], "tensor %s: duplicate expert", t->name);
+                        b->experts[n[1]] = t;
+                    } else {
+                        bind(b, t, p, layer < 0 ? p->loop_stride * (l - c->loop.start) + p->loop_row : 0);
+                    }
+                }
+            }
+        }
+        check(bound, "tensor %s: unknown for model_type %s", t->name, m->model_type);
+        ++c->tensors_bound;
+    }
+    free(looped);
+
+    // The unembedding: its own tensor, else the embedding when tied.
+    const struct op *embed = labelled(c->prologue, c->prologue_count, "embed"), *head = NULL;
+    for (unsigned i = 0; i < c->epilogue_count; ++i)
+        if (c->epilogue[i].tech == TECH_UNEMBED) head = c->epilogue + i;
+    check(embed && head, "compose: %s has no embed or unembed op", r->model_type);
+    struct binding *word = c->model_bindings + head->first;
+    check(word->tensor || c->tied, "untied model without its head");
+    if (!word->tensor) *word = *op_binding(c, embed, -1, SLOT_EMBED_WEIGHT);
+    for (unsigned i = 0; i < c->prologue_count; ++i) check_op(c, c->prologue + i, -1, m);
+    for (unsigned i = 0; i < c->epilogue_count; ++i) check_op(c, c->epilogue + i, -1, m);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        for (unsigned i = 0; i < k->count; ++i) check_op(c, k->ops + i, c->run[a].layer, m);
+    }
+
+    // The quantizable matrices: the unembedding, each layer's, the embedding when untied.
+    size_t per_layer = 0;
+    while (per_layer < 8 && r->matrices[per_layer].name) ++per_layer;
+    c->matrix_count = 1 + c->layers * per_layer + !c->tied;
+    c->matrices = calloc(c->matrix_count, sizeof(*c->matrices));
+    check(c->matrices, "out of memory");
+    c->matrices[0] = (struct matrix_entry){"", -1, word};
+    snprintf(c->matrices[0].label, 16, c->tied ? "word" : "head");
+    for (unsigned l = 0; l < c->layers; ++l)
+        for (size_t k = 0; k < per_layer; ++k) {
+            struct matrix_entry *e = c->matrices + 1 + l * per_layer + k;
+            const struct recipe_matrix *x = r->matrices + k;
+            const struct op *o = labelled(c->blocks[c->block_of[l]].ops, c->blocks[c->block_of[l]].count, x->label);
+            check(o, "compose: no op %s for matrix %s", x->label, x->name);
+            snprintf(e->label, 16, "%u.%s", l, x->name);
+            e->layer = (int)l, e->binding = op_binding(c, o, (int)l, x->slot);
+        }
+    if (!c->tied) {
+        struct matrix_entry *e = c->matrices + c->matrix_count - 1;
+        *e = (struct matrix_entry){"embedding", -1, op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)};
+    }
+    json_free(config), free(text), free(path);
+    return c;
+}
+
+void composition_cut(struct composition *c, unsigned layers)
+{
+    if (layers >= c->layers) return;
+    check(!c->loop.passes || layers <= c->loop.start, "compose: a cut inside or after the loop");
+    const size_t per_layer = (c->matrix_count - 1 - !c->tied) / c->layers;
+    if (!c->tied) c->matrices[1 + layers * per_layer] = c->matrices[c->matrix_count - 1];
+    c->matrix_count = 1 + layers * per_layer + !c->tied;
+    unsigned a = 0;
+    while (a < c->run_count && c->run[a].layer < layers) ++a;
+    c->run_count = a;
+    for (unsigned l = layers; l < c->layers; ++l) {
+        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
+        free(c->bindings[l]);
+    }
+    c->layers = layers;
+}
+
+void composition_check_loop_passes(const struct composition *c, unsigned passes)
+{
+    if (!passes) return;
+    check(passes >= 2 && passes <= 4, "--loop-passes: expected 2, 3 or 4");
+    check(c->loop.passes >= 2 && c->loop.start < c->loop.end && c->loop.end <= c->layers,
+          "--loop-passes: the composition does not have a fixed loop with a learned transition");
+    const unsigned layers = c->loop.end - c->loop.start;
+    const unsigned second = c->loop.end;
+    check(c->run_count == c->layers + (c->loop.passes - 1) * layers, "--loop-passes: unexpected application layout");
+    for (unsigned l = 0; l < layers; ++l) {
+        const struct application *a = c->run + second + l;
+        const uint8_t control = l ? 0 : CONTROL_RESTART;
+        for (unsigned pass = 2; pass <= c->loop.passes; ++pass) {
+            const struct application *each = a + (pass - 2) * layers;
+            check(each->block == a->block && each->layer == c->loop.start + l && each->pass == pass && each->control == control,
+                  "--loop-passes: layer %u has a pass-specific transition", a->layer);
+        }
+        const struct block *b = c->blocks + a->block;
+        unsigned messages = 0;
+        for (unsigned j = 0; j < b->count; ++j) {
+            const struct op *o = b->ops + j;
+            if (o->tech != TECH_MESSAGE) continue;
+            ++messages;
+            const struct binding *q = op_binding(c, o, a->layer, SLOT_MESSAGE_QUERY);
+            unsigned rows = 0;
+            for (unsigned k = 0; k < b->count; ++k)
+                if (b->ops[k].tech == TECH_MESSAGE &&
+                    op_binding(c, b->ops + k, a->layer, SLOT_MESSAGE_QUERY)->tensor == q->tensor) ++rows;
+            check(q->tensor && q->source == SRC_PLAIN && !q->stride && rows && q->tensor->rank == 2
+                  && q->tensor->shape[0] == (uint64_t)layers * rows && q->tensor->shape[1] == c->width
+                  && q->row0 / rows == l,
+                  "--loop-passes: layer %u's %s has no shared per-layer message query", a->layer, o->label);
+        }
+        check(messages, "--loop-passes: layer %u has no learned message transition", a->layer);
+    }
+}
+
+void composition_set_loop_passes(struct composition *c, unsigned passes)
+{
+    composition_check_loop_passes(c, passes);
+    if (!passes || passes == c->loop.passes) return;
+    const unsigned layers = c->loop.end - c->loop.start;
+    const unsigned second = c->loop.end, after = second + (passes - 1) * layers;
+    const unsigned old_after = second + (c->loop.passes - 1) * layers, tail = c->run_count - old_after;
+    struct application *run = checked_malloc((after + tail) * sizeof(*run));
+    memcpy(run, c->run, second * sizeof(*run));
+    for (unsigned a = second; a < after; ++a) {
+        run[a] = c->run[second + (a - second) % layers];
+        run[a].pass = (uint16_t)(2 + (a - second) / layers);
+    }
+    memcpy(run + after, c->run + old_after, tail * sizeof(*run));
+    free(c->run);
+    c->run = run, c->run_count = after + tail, c->loop.passes = passes;
+}
+
+void composition_free(struct composition *c)
+{
+    if (!c) return;
+    for (unsigned b = 0; b < c->block_count; ++b) free(c->blocks[b].ops);
+    for (unsigned l = 0; l < c->layers; ++l) {
+        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
+        free(c->bindings[l]);
+    }
+    free(c->blocks), free(c->block_of), free(c->run), free(c->bindings), free(c->matrices), free(c);
+}
+
+static void print_op(FILE *out, const struct composition *c, const struct op *o, int layer)
+{
+    fprintf(out, "  %-9s %-10s", tech_name(o->tech), o->label);
+    const struct attention_p *a = &o->p.attention;
+    const struct moe_p *e = &o->p.moe;
+    switch (o->tech) {
+    case TECH_NORM: fprintf(out, " rms eps %g", o->p.norm.eps); break;
+    case TECH_ATTENTION:
+        fprintf(out, " gqa %u/%u, head %u, %u input%s", a->heads, a->kv_heads, a->head_dim, a->inputs, a->inputs > 1 ? "s" : "");
+        if (a->rope != ROPE_NONE) fprintf(out, ", rope %s theta %g", a->rope == ROPE_PLAIN ? "plain" : a->rope == ROPE_SCALED_LINEAR ? "linear" : "banded", a->theta);
+        if (a->yarn_original) fprintf(out, ", dynamic yarn past %g up to x%g", a->yarn_original, a->yarn_factor);
+        if (a->window) fprintf(out, ", window %u", a->window);
+        if (a->log_floor) fprintf(out, ", log scale %g/%g", a->log_floor, a->log_alpha);
+        break;
+    case TECH_CONV: fprintf(out, " %u channels, %u taps", o->p.conv.channels, o->p.conv.taps); break;
+    case TECH_FFN: fprintf(out, " swiglu %u", o->p.ffn.hidden); break;
+    case TECH_MOE:
+        fprintf(out, " %u experts, top %u, %s%s, swiglu %u", e->experts, e->top_k, e->score == SCORE_SOFTMAX ? "softmax" : "sigmoid",
+                e->renormalize ? " renormalized" : "", e->hidden);
+        if (e->scale != 1) fprintf(out, ", scale %g", e->scale);
+        if (e->gate_cap) fprintf(out, ", caps %g/%g", e->gate_cap, e->up_cap);
+        if (e->shared_hidden) fprintf(out, ", shared %u", e->shared_hidden);
+        break;
+    case TECH_READ: fprintf(out, " %u quer%s", o->p.read.queries, o->p.read.queries == 1 ? "y" : "ies"); break;
+    case TECH_WRITE: fprintf(out, " %s", c->residual.kind == RESIDUAL_SUM ? "sum" : o->p.write.partial ? "partial" : "block"); break;
+    case TECH_MESSAGE: fprintf(out, " gate %u, rank %u", o->p.message.index, o->p.message.rank); break;
+    default: break;
+    }
+    fputs("  [", out);
+    bool any = false;
+    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1] && layer >= -1; ++s) {
+        const struct binding *b = op_binding(c, o, layer, s);
+        if (!b->tensor) continue;
+        fprintf(out, "%s%s%s", any ? " " : "", slot_label(s), b->experts ? "[e]" : b->source == SRC_NVFP4 ? ":nvfp4" : b->source == SRC_MXFP8 ? ":mxfp8" : "");
+        any = true;
+    }
+    fputs("]\n", out);
+}
+
+void composition_print(FILE *out, const struct composition *c)
+{
+    fprintf(out, "composition  %s: width %u, vocab %u (readout %u), %u stored layers, %u applications, residual %s",
+            c->model_type, c->width, c->vocab, c->readout, c->layers, c->run_count,
+            c->residual.kind == RESIDUAL_SUM ? "sum" : "block attention");
+    if (c->residual.kind != RESIDUAL_SUM) fprintf(out, " (block %u)", c->residual.block);
+    if (c->loop.passes) fprintf(out, ", loop %u-%u x %u", c->loop.start, c->loop.end - 1, c->loop.passes);
+    if (c->logit_cap) fprintf(out, ", logit cap %g", c->logit_cap);
+    fprintf(out, "\nprologue\n");
+    for (unsigned i = 0; i < c->prologue_count; ++i) print_op(out, c, c->prologue + i, -1);
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        fprintf(out, "block %s, applications", c->blocks[b].name);
+        int layer = -2;
+        for (unsigned a = 0, first = 0; a <= c->run_count; ++a) {  // runs of consecutive layers
+            const bool in = a < c->run_count && c->run[a].block == b;
+            if (in && layer < 0) layer = c->run[a].layer;
+            if (in && (a == 0 || c->run[a - 1].block != b || c->run[a - 1].layer + 1 != c->run[a].layer)) first = a;
+            const bool ends = in && (a + 1 == c->run_count || c->run[a + 1].block != b || c->run[a + 1].layer != c->run[a].layer + 1);
+            if (ends) fprintf(out, a == first ? " %u" : " %u-%u", first, a);
+        }
+        fprintf(out, "\n");
+        for (unsigned i = 0; i < c->blocks[b].count; ++i) print_op(out, c, c->blocks[b].ops + i, layer < 0 ? -2 : layer);
+    }
+    fprintf(out, "epilogue\n");
+    for (unsigned i = 0; i < c->epilogue_count; ++i) print_op(out, c, c->epilogue + i, -1);
+    fprintf(out, "matrices     %zu: %s, %s ... %s; tensors bound %zu, ignored %zu\n", c->matrix_count, c->matrices[0].label,
+            c->matrices[1].label, c->matrices[c->matrix_count - 1].label, c->tensors_bound, c->tensors_ignored);
+}
+
+struct tech_caps tech_caps(const struct op *o)
+{
+    struct tech_caps k = {0, NULL, true, false, false, false};
+    switch (o->tech) {
+    case TECH_ATTENTION: {
+        const struct attention_p *a = &o->p.attention;
+        k.kv_formats = a->window ? 0x1 : 0x3f, k.state = a->window ? "window ring (FP16)" : "positional KV";
+        k.restart = !a->window && !a->taps, k.sme = true;
+        k.metal = !a->window && !a->taps && !a->d_rel && !a->qk_clip && !a->value_norm && a->rope != ROPE_NONE && a->inputs == 1;
+        break;
+    }
+    case TECH_CONV: k.state = "convolution ring", k.restart = false; break;
+    case TECH_FFN: k.sme = k.metal = true; break;
+    case TECH_MOE: k.sme = k.expert_tiers = true; break;
+    case TECH_MESSAGE: k.sme = true; break;
+    case TECH_NORM: case TECH_WRITE: case TECH_EMBED: case TECH_UNEMBED: k.metal = true; break;
+    default: break;
+    }
+    return k;
+}
+
+void composition_features(FILE *out, const struct composition *c)
+{
+    unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;
+    bool experts = false, attention = false;
+    const char *no_metal = metal ? NULL : "loop or block residual";
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *b = c->blocks + c->run[a].block;
+        for (unsigned i = 0; i < b->count; ++i) {
+            const struct tech_caps k = tech_caps(b->ops + i);
+            if (b->ops[i].tech == TECH_ATTENTION) {
+                attention = true;
+                if (k.kv_formats == 0x1) ++rings;
+                else formats |= k.kv_formats, ++positional;
+            }
+            restart &= k.restart, experts |= k.expert_tiers;
+            if (!k.metal && b->ops[i].tech != TECH_READ && !no_metal) no_metal = tech_name(b->ops[i].tech);
+        }
+    }
+    fprintf(out, "features\n");
+    if (positional) fprintf(out, "  kv formats      applies: 0x%x on %u positional states%s\n", formats, positional, rings ? "; window rings FP16" : "");
+    else fprintf(out, "  kv formats      refused: %s\n", attention ? "only window rings (FP16)" : "no attention");
+    fprintf(out, "  kivi default    %s\n", formats & 0x10 ? "applies: from 8,192 positions on SME targets" : "refused: no positional KV");
+    fprintf(out, "  prompt reuse    applies%s\n", restart ? "" : ": within the rings' margin of the last turn's end");
+    fprintf(out, "  sme prefill     applies: quantized and BF16 products%s\n", attention ? ", attention" : "");
+    fprintf(out, "  drafts          applies: every state rewinds by position\n");
+    fprintf(out, "  expert tiers    %s\n", experts ? "applies" : "refused: no MoE");
+    fprintf(out, "  metal           %s%s\n", no_metal ? "refused: " : "applies", no_metal ? no_metal : "");
+    fprintf(out, "  reconstruct     %s\n", experts || c->loop.passes || c->residual.kind != RESIDUAL_SUM ? "refused: experts, loop or block residual" : "applies");
+    fprintf(out, "  vocabulary      %s\n", experts || c->residual.kind != RESIDUAL_SUM ? "refused: MoE or the general driver" : "applies");
+}
