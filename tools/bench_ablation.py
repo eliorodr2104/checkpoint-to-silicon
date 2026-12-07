@@ -282,6 +282,10 @@ def describe(values):
 
 def run_ablation(args):
     cap = memory_bytes(args.memory)
+    second = memory_bytes(args.candidate_memory) if args.candidate_memory is not None else cap
+    if args.candidate_memory is not None and (second == cap or args.change or args.candidate):
+        raise ValueError("--candidate-memory must vary only the memory limit on one executable")
+    budgets = {"A": cap, "B": second}
     raw_ids = list(map(int, args.input.read_bytes().split()))
     if not raw_ids or raw_ids[0] != len(raw_ids) - 1 or any(i < 0 for i in raw_ids[1:]):
         raise ValueError("input must be a single COUNT ID ... row with valid nonnegative IDs")
@@ -302,6 +306,8 @@ def run_ablation(args):
             raise ValueError(f"{key} is controlled by this protocol")
         common[key] = value
     candidate = dict(common)
+    if args.candidate_memory is not None:
+        candidate["MODEL_MEMORY"] = args.candidate_memory
     if args.change:
         key, value = args.change
         if key not in VARIANT_SETTINGS or key not in common or common[key] == value:
@@ -349,7 +355,7 @@ def run_ablation(args):
         raise ValueError("this dense comparison has no expert sidecar")
 
     def trial(role, checksum=False):
-        run = measure(binaries[role], args, envs[role], request, cap, continuation, a["core"]["bytes"], checksum)
+        run = measure(binaries[role], args, envs[role], request, budgets[role], continuation, a["core"]["bytes"], checksum)
         return {"role": role, **run}
 
     proof = [trial(role, checksum=teacher) for role in "AB"]
@@ -372,7 +378,10 @@ def run_ablation(args):
         summary[tag] = {key: describe(r[key] for r in rows) for key in fields}
         for key in ("prefill_ms", "decode_ms", "peak_rss_bytes", "footprint_bytes", "memory_bytes", "kv_capacity_bytes"):
             summary[tag][key] = describe(r["native"].get(key) for r in rows)
-        summary[tag]["decode_expert_read_bytes"] = describe(r["native"].get("decode_experts", {}).get("read_bytes") for r in rows)
+        for phase in ("prefill", "decode"):
+            for counter in ("read_bytes", "wait_ms"):
+                summary[tag][f"{phase}_expert_{counter}"] = describe(
+                    r["native"].get(f"{phase}_experts", {}).get(counter) for r in rows)
     paired = {"prefill_ms": [], "decode_ms": [], "request_wall_ms": []}
     for start in range(0, len(samples), 4):
         group = samples[start:start + 4]
@@ -385,7 +394,8 @@ def run_ablation(args):
         "input": {"file": str(args.input.resolve()), "sha256": hashlib.sha256(request).hexdigest(),
                   "prompt_tokens": args.prompt, "continuation_tokens": continuation,
                   "generation_limit": None if teacher else args.tokens},
-        "artifacts": artifacts, "sidecar": experts, "controls": envs, "memory_budget_bytes": cap,
+        "artifacts": artifacts, "sidecar": experts, "controls": envs, "memory_budget_bytes": cap if cap == second else None,
+        "memory_budget_bytes_by_role": budgets,
         "repetitions": args.reps, "warmup_per_variant": args.warmup, "max_load": args.max_load,
         "timeout_seconds": args.timeout, "energy_meter": str(args.energy_meter) if args.energy_meter else None,
         "parity_checks": proof, "warmup": warmup, "samples": samples, "summary": summary,
@@ -404,6 +414,7 @@ def main(argv):
     parser.add_argument("--prompt", type=int, required=True, help="prompt token count")
     parser.add_argument("--tokens", type=int, help="generation limit in greedy mode")
     parser.add_argument("--memory", required=True, help="MODEL_MEMORY, such as 6G or 8G")
+    parser.add_argument("--candidate-memory", help="vary only the runtime memory budget for B on the same weights")
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--kv", type=int, choices=range(6), default=0)
     parser.add_argument("--control", type=setting, action="append", default=[], metavar="MODEL_NAME=VALUE")

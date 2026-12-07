@@ -33,7 +33,7 @@ if mode == "info":
 assert env.get("QWEN_MEMORY") is None and env.get("MODEL_MTP_DIR") is None
 assert env["MODEL_DRAFT"] == "0" and env["MODEL_REUSE"] == "0"
 assert env["MODEL_EXPERT_FILE"] == env["MOCK_EXPERTS"]
-assert env["MODEL_MEMORY"] == "64M" and env["MODEL_THREADS"] == "2" and env["MODEL_KV"] == "0"
+assert env["MODEL_MEMORY"] in ("64M", "96M") and env["MODEL_THREADS"] == "2" and env["MODEL_KV"] == "0"
 assert env["MODEL_PREFILL"] == "neon" and env["MODEL_DECODE"] == "cpu"
 ids = [int(x) for x in sys.stdin.read().split()]
 proof = env.get("MODEL_BENCH_VERIFY_CHECK") == "1"
@@ -49,7 +49,7 @@ else:
     assert mode == "bench" and sys.argv[2] == "4"
     assert ids == [6, 10, 11, 12, 13, 14, 15]
     steps = 2 if not env.get("MOCK_BAD_STEPS") else 0
-metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=64 * (1 << 20), weights_bytes=3,
+metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=int(env["MODEL_MEMORY"][:-1]) * (1 << 20), weights_bytes=3,
                decode_steps=steps, accepted_drafts=0, prefill_ms=12 - variant,
                decode_ms=20 - 2 * variant, peak_rss_bytes=200, memory_bytes=180, footprint_bytes=190,
                kv_capacity_bytes=50, decode_experts=dict(read_bytes=3 * steps))
@@ -83,7 +83,7 @@ class BenchAblation(unittest.TestCase):
 
     def args(self, **kw):
         data = dict(baseline=self.mock, candidate=None, experts=self.experts, input=self.ids, mode="teacher-forced",
-                    prompt=4, tokens=None, memory="64M", threads=2, kv=0, control=[("MODEL_UNIT_BYTES", "1")],
+                    prompt=4, tokens=None, memory="64M", candidate_memory=None, threads=2, kv=0, control=[("MODEL_UNIT_BYTES", "1")],
                     change=("MODEL_UNIT_BYTES", "2"), warmup=1, reps=2, max_load=None, timeout=5, energy_meter=None)
         return argparse.Namespace(**dict(data, **kw))
 
@@ -104,6 +104,16 @@ class BenchAblation(unittest.TestCase):
         self.assertIsNone(report["samples"][0]["energy"])
         self.assertIsNone(report["samples"][0]["output"]["bench_checksum"])
         self.assertTrue(report["parity_checks"][0]["output"]["bench_checksum"])
+
+    def test_cap_is_the_only_change_and_native_honors_each_cap(self):
+        report = ablation.run_ablation(self.args(change=None, candidate_memory="96M", reps=1, warmup=0))
+        budgets = [s["native"]["memory_budget_bytes"] >> 20 for s in report["samples"]]
+        self.assertEqual(budgets, [64, 96, 96, 64])
+        self.assertIsNone(report["memory_budget_bytes"])
+        self.assertEqual(report["memory_budget_bytes_by_role"]["B"], 96 << 20)
+        for args in (self.args(candidate_memory="96M"), self.args(candidate_memory="64M", change=None)):
+            with self.assertRaisesRegex(ValueError, "vary only the memory"):
+                ablation.run_ablation(args)
 
     def test_greedy_parity_and_first_token_latency(self):
         self.ids.write_text("4 10 11 12 13\n")
