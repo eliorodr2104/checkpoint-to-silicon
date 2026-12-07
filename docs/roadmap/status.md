@@ -8,7 +8,7 @@
 
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (13)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (15)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -19,12 +19,14 @@
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
 - [INK-BUILD](inkling.md#ink-build) · P0 · Reproducible 4 GiB host build
+- [INK-MTP](inkling.md#ink-mtp) · P1 · DSpark native validation
 - [MODEL-ABLATION](models.md#model-ablation) · P0 · Attribute gains with matched, paired runs
 - [MODEL-COMPARE](models.md#model-compare) · P0 · Idle-machine energy and quality comparison
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
+- [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
-## Implemented · Implementato · Implementado (16)
+## Implemented · Implementato · Implementado (15)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
@@ -35,7 +37,6 @@
 - [CTX-TRACE](models.md#ctx-trace) · P3 · Locality before SSD
 - [INK-DECODE](inkling.md#ink-decode) · P0 · Decode kernels and synchronization
 - [INK-LOOP](inkling.md#ink-loop) · P1 · Loop visits versus expert widths
-- [INK-MTP](inkling.md#ink-mtp) · P1 · DSpark native validation
 - [INK-PREFETCH](inkling.md#ink-prefetch) · P0 · Expert prefetch, slots and pressure
 - [INK-PREFILL](inkling.md#ink-prefill) · P0 · Fresh prefill, prefix reuse and hybrid Metal
 - [INK-VOCAB](inkling.md#ink-vocab) · P1 · Compact English/Italian readout
@@ -43,9 +44,9 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (1)
+## Planned · In programma · Previsto (0)
 
-- [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
+—
 
 ## Blocked · Bloccato · Bloqueado (0)
 
