@@ -14,6 +14,12 @@ What does a Mac gain when the compiler knows the model before a single token arr
 
 The Qwen2.5-0.5B comparison gives both sides of the argument. CPU decode without drafts reached 185–230 tokens/s against roughly 168–172 for Ollama on GPU. At 512 prompt tokens Ollama had the fastest prefill, while SME used less energy per prompt token than Metal in our binary. A second dense model compiled within its EN/IT quality limit. Larger routed models add expert I/O and, for Inkling, repeated layer visits. The chapters trace these findings from the weight file to the instructions and the evidence still needed to generalize them. [Read the thesis](docs/en/thesis/README.md) · [Results and conditions](docs/en/measurements/results.md)
 
+### Trace a learned weight into the binary
+
+Inkling stores 128 experts per layer. In the 10.91 GB build, expert 3 of layer 8 occupies a ternary block in the expert file. When the router selects it, the runtime expands that block in a slot and uses its three projections. Expert 31 in the same layer has no weight extent and is masked before selection. The generated driver visits layer 8 three times with shared coefficients and separate attention state.
+
+Follow the [annotated layer in English](docs/en/thesis/inkling.md), [in italiano](docs/it/thesis/inkling.md) or [en Español VE](docs/es-VE/thesis/inkling.md). The chapter connects entries from the generated headers to the C that writes and consumes them. The [measurement protocol](docs/en/measurements/protocol.md) explains how to tell weight error from an error in native execution.
+
 ## What happens to a model
 
 1. **Read its structure.** The frontend matches a supported recipe and binds the tensors to operations such as attention, normalization, expert routing and residual connections. The composition records which layers run, in which order, and which weights they share. Inkling, for example, stores 24 layers and applies them 48 times per token.

@@ -36,3 +36,11 @@ The linked records give the priority, dependencies, acceptance criteria and supp
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Generic Qwen4-35B-A3B](../../roadmap/models.md#model-qwen4) · [Optional MoE and Qwen4 features](../../roadmap/models.md#model-options) · [Energy and external comparisons](../../roadmap/models.md#model-compare)
 
 Update status and evidence in the [canonical records](../../roadmap/README.md).
+
+## Read a roadmap item as a testable question
+
+Take [the native Inkling gate](../../roadmap/inkling.md#ink-gate). The C search found +5.531% code perplexity for a specific candidate. The [linked width table](../../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) identifies which representation was emitted. The unresolved question is what the binary predicts on reserved texts in prefill and decode. Its answer belongs in the gate record, with the checkpoint, settings, evaluated rows and measured deltas. A faster kernel, a smaller file and an agreeing tiny fixture each answer a different question. [How to evaluate the binary](../measurements/protocol.md)
+
+---
+
+[Handbook](../README.md) · [Previous · CLI and chat](../interfaces/cli-and-chat.md)

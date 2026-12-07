@@ -36,3 +36,13 @@ Ogni scheda riporta priorità, dipendenze, criteri di accettazione in italiano e
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Qwen4-35B-A3B generico](../../roadmap/models.md#model-qwen4) · [Funzionalità opzionali MoE e Qwen4](../../roadmap/models.md#model-options) · [Energia e confronto esterno](../../roadmap/models.md#model-compare)
 
 Stato e prove si aggiornano nelle [schede condivise](../../roadmap/README.md).
+
+## Leggere una scheda come una domanda verificabile
+
+Prendi la [verifica nativa di Inkling](../../roadmap/inkling.md#ink-gate). La ricerca in C ha dato +5,531% di perplessità sul codice per un preciso candidato. La [tabella dei formati emessi](../../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) identifica che cosa è finito nel file.
+
+Resta da stabilire che cosa predice il binario su testi riservati in prefill e in decode. La risposta va nella scheda della verifica, con checkpoint, impostazioni, righe valutate e scarti misurati. Un kernel più veloce, un file più piccolo e un test tiny che concorda con il riferimento rispondono ciascuno a una domanda diversa. [Come valutare il binario](../measurements/protocol.md)
+
+---
+
+[Indice](../README.md) · [Prima · CLI e chat](../interfaces/cli-and-chat.md)

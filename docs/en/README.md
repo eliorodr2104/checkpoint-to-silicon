@@ -6,23 +6,16 @@
 
 On a Mac with unified memory, can the CPU generate tokens competitively while keeping model size, prediction error and energy in view? C2Si reads the checkpoint’s configuration and tensors, fits precision to the model, then emits a native execution schedule and packed weights. A dense model carries the core weights in its executable. A mixture-of-experts model adds an expert file that the runtime can read on demand. [Start with the thesis](thesis/README.md)
 
-## Read the project
+## Read the handbook
 
-- [Argument and evidence](thesis/README.md)
-- [How compilation works](compiler/pipeline.md)
-- [Mixed precision and the weight file](compiler/weights/mixed-precision.md)
-- [Ternary and pruned experts](compiler/weights/experts.md)
-- [Prefill, decode and speculative verification](runtime/decode-and-prefill.md)
-- [Context, KV and prefix reuse](runtime/context-and-cache.md)
-- [Execution units and dispatch](hardware/execution-units.md)
-- [Assembly instructions and C routines](hardware/assembly-and-c.md)
-- [RAM, disk and energy](hardware/memory-and-energy.md)
-- [Supported models and technologies](support/matrix.md)
-- [Compiler CLI, token protocol and chat](interfaces/cli-and-chat.md)
-- [How we measure](measurements/protocol.md)
-- [Measured results, including Ollama](measurements/results.md)
-- [Research questions and findings](research/README.md)
-- [Roadmap and completed work](roadmap/README.md)
+**First visit?** Start with [the thesis](thesis/README.md). It asks when specializing a checkpoint can repay compilation, and gives a counterexample for each major claim. Then [follow layer 8 of Inkling](thesis/inkling.md) from a pair of integers in a generated header to an expert read on the Mac.
+
+| Part | Question | Chapters in reading order |
+|---|---|---|
+| I. Represent the model | Which decisions are possible before a prompt arrives? | [From checkpoint to executable](compiler/pipeline.md) → [Fit a matrix](compiler/weights/mixed-precision.md) → [Allocate experts](compiler/weights/experts.md) → [Share or replace a matrix](compiler/weights/matrix-reuse.md) |
+| II. Execute a request | Where do the time and memory go once a token arrives? | [Prefill and decode](runtime/decode-and-prefill.md) → [Context, KV and prefix reuse](runtime/context-and-cache.md) → [Execution units](hardware/execution-units.md) → [Assembly and C](hardware/assembly-and-c.md) → [Memory and energy](hardware/memory-and-energy.md) |
+| III. Test the thesis | Which comparisons can support the claim? | [Protocol](measurements/protocol.md) → [Measured results and Ollama](measurements/results.md) → [Research decisions](research/README.md) |
+| IV. Use or extend C2Si | What does this checkout support? | [Supported compositions](support/matrix.md) → [Compiler and chat interface](interfaces/cli-and-chat.md) → [Roadmap with evidence](roadmap/README.md) |
 
 ## Try the local compiler
 

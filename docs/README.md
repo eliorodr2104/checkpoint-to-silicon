@@ -1,25 +1,19 @@
-# Checkpoint to Silicon — C2Si
+# Checkpoint to Silicon — C2Si handbook
 
-[English handbook](en/README.md) · [Manuale italiano](it/README.md) · [Manual en Español VE](es-VE/README.md)
+Read the handbook in [English](en/README.md), [Italiano](it/README.md) or [Español VE](es-VE/README.md). Each edition follows a checkpoint from learned tensors to a running token and then tests the result against the source model.
 
-Each edition has the same chapters on the thesis, compiler, runtime, hardware, interfaces, support and measurements. The thesis connects the transformation of a checkpoint to the execution costs on a particular Mac. Its chapters link to implementation, measurements and open questions. All editions share the same roadmap records.
-
-| | English | Italiano | Español VE |
+| Start here if you want to… | English | Italiano | Español VE |
 |---|---|---|---|
-| Thesis | [Read](en/thesis/README.md) | [Leggi](it/thesis/README.md) | [Leer](es-VE/thesis/README.md) |
-| Measurements | [Results](en/measurements/results.md) | [Risultati](it/measurements/results.md) | [Resultados](es-VE/measurements/results.md) |
-| Roadmap | [Work and evidence](en/roadmap/README.md) | [Attività e prove](it/roadmap/README.md) | [Trabajo y evidencia](es-VE/roadmap/README.md) |
+| Understand the claim and how it can fail | [The thesis](en/thesis/README.md) | [La tesi](it/thesis/README.md) | [La tesis](es-VE/thesis/README.md) |
+| Trace one real layer into the executable | [Inkling layer 8](en/thesis/inkling.md) | [Il layer 8 di Inkling](it/thesis/inkling.md) | [La capa 8 de Inkling](es-VE/thesis/inkling.md) |
+| Follow a coefficient through compression | [Mixed precision](en/compiler/weights/mixed-precision.md) | [Precisione mista](it/compiler/weights/mixed-precision.md) | [Precisión mixta](es-VE/compiler/weights/mixed-precision.md) |
+| Understand which matrix sharing is safe | [Matrix reuse](en/compiler/weights/matrix-reuse.md) | [Riuso delle matrici](it/compiler/weights/matrix-reuse.md) | [Reutilización de matrices](es-VE/compiler/weights/matrix-reuse.md) |
+| Judge an accuracy, speed or energy claim | [Experimental results](en/measurements/results.md) | [Risultati sperimentali](it/measurements/results.md) | [Resultados experimentales](es-VE/measurements/results.md) |
+| Use a binary or check ongoing work | [CLI](en/interfaces/cli-and-chat.md) · [Roadmap](en/roadmap/README.md) | [CLI](it/interfaces/cli-and-chat.md) · [Roadmap](it/roadmap/README.md) | [CLI](es-VE/interfaces/cli-and-chat.md) · [Hoja de ruta](es-VE/roadmap/README.md) |
 
-## Follow a model through the project
+## Implementation references
 
-| Question | Where to start |
-|---|---|
-| What does `compile` do to a checkpoint? | [Compiler pipeline](design/compiler-pipeline.md) follows the files from the original tensors to the executable, expert payload and quality report. |
-| Which coefficients change, and how is the precision chosen? | [Weight transformations](design/weight-transforms.md) describes mixed precision, rotation, GPTQ, ternary experts, pruning and the quality evidence for each. |
-| Where does native execution begin? | [Runtime](design/runtime.md) maps the generated driver to the CPU, SME and Metal implementations. |
-| What can I run and which files do I get? | [Compiler specification](spec.md) gives the commands, flags, inputs and outputs. The [project README](../README.md) includes a build and chat example. |
-| What was measured on a full model? | [Measurements](measurements/evidence.md) records the checkpoint, settings, test scope and results. The [feature coverage matrix](en/support/matrix.md) traces individual capabilities across dense, MoE and looped test cases. |
-| Which checks or optimizations are outstanding? | [Roadmap](en/roadmap/README.md) gives the priority order, evidence and acceptance conditions. |
+The localized chapters explain the reasoning. The [pipeline reference](design/compiler-pipeline.md), [weight formats](design/weight-transforms.md) and [runtime map](design/runtime.md) give the file layouts, switches and modules involved. For command syntax use the [CLI specification](spec.md). For numbers that appear in more than one chapter, use the [measurement record](measurements/evidence.md).
 
 ## Where to read the implementation
 

@@ -6,12 +6,12 @@
 
 ## INK-BUILD · Reproducible 4 GiB host build
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** active · **Tiny** verified · **Real** C-candidate search complete, native tuning started · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
+**Priority** P1 · **Models** Inkling 2 Mini · **Area** compiler · **Stage** active · **Tiny** verified · **Real** C-candidate search complete, KV tuning measured, final native checks pending · **Depends on** [CMP-MEMORY](compiler.md#cmp-memory)
 
 - **EN** Finish the real build within 4 GiB and retain `schedule.h`, `forward.h`, core weights and expert weights. Relink a runtime-only change and compare native scores on the same weights. Record C search, native search and sampled gate coverage separately.
 - **IT** Completa la build reale entro 4 GiB e conserva `schedule.h`, `forward.h`, pesi principali e pesi degli esperti. Ricollega una modifica al solo runtime e confronta gli score nativi sugli stessi pesi. Registra separatamente i pannelli C, quelli nativi e la copertura del gate a campione.
 - **ES-VE** Termina la compilación real dentro de 4 GiB y guarda `schedule.h`, `forward.h`, los pesos principales y los de los expertos. Vuelve a enlazar un cambio que solo afecte al runtime y compara los puntajes nativos con los mismos pesos. Anota por separado la búsqueda C, la nativa y la cobertura del gate por muestreo.
-- **Evidence** Tiny relink took 5.3 s and reproduced eight score rows. The resumed real run reused both teacher baselines, sensitivity and all calibrated segments. Its local log (`data/builds/inkling-4g/resume-score/compile.log`) records all 90 C-candidate search rows, 31.91 s for lowering, 10.3 s for the first link and the start of native tuning. [Run measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Retained artifacts and relink](../en/compiler/pipeline.md) · [Link regression](../../tests/link.sh)
+- **Evidence** Tiny relink took 5.3 s and reproduced eight score rows. The resumed real run reused both teacher baselines, sensitivity and all calibrated segments. Its local log (`data/builds/inkling-4g/resume-score/compile.log`) records all 90 C-candidate search rows, 31.91 s for lowering, 10.3 s for the first link and the initial native tuning. The KV comparison completed in 1,886.1 s, including 695.83 s for two quality score calls over 32,760 next-token positions. The [emitted expert formats](../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) give the actual P0/T1/2/3/4-bit allocation before final tuning. [Run measurements](../measurements/evidence.md#compilation-with-constrained-memory) · [Retained artifacts and relink](../en/compiler/pipeline.md) · [Link regression](../../tests/link.sh)
 
 <a id="ink-gate"></a>
 

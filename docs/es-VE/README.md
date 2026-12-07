@@ -6,23 +6,16 @@
 
 En una Mac con memoria unificada, ¿puede la CPU competir al generar tokens mientras se controlan el tamaño del modelo, el error de predicción y la energía? C2Si lee la configuración y los tensores del checkpoint, ajusta la precisión al modelo y genera un plan de ejecución nativo con los pesos empaquetados. En un modelo denso, el ejecutable incluye los pesos principales. Un modelo de mezcla de expertos añade un archivo que se lee por demanda. [Comienza por la tesis](thesis/README.md)
 
-## Guía de lectura
+## Cómo leer el manual
 
-- [Argumento y evidencia](thesis/README.md)
-- [Cómo funciona la compilación](compiler/pipeline.md)
-- [Precisión mixta y archivo de pesos](compiler/weights/mixed-precision.md)
-- [Expertos ternarios y poda](compiler/weights/experts.md)
-- [Prefill, decode y verificación de propuestas](runtime/decode-and-prefill.md)
-- [Contexto, caché KV y reutilización del prefijo](runtime/context-and-cache.md)
-- [Unidades de ejecución y criterios de selección](hardware/execution-units.md)
-- [Instrucciones en ensamblador y funciones en C](hardware/assembly-and-c.md)
-- [RAM, disco y energía](hardware/memory-and-energy.md)
-- [Modelos y tecnologías compatibles](support/matrix.md)
-- [CLI, protocolo de tokens y chat](interfaces/cli-and-chat.md)
-- [Cómo medimos](measurements/protocol.md)
-- [Resultados y comparación con Ollama](measurements/results.md)
-- [Preguntas y resultados de investigación](research/README.md)
-- [Hoja de ruta y trabajo terminado](roadmap/README.md)
+**¿Es tu primera visita?** Empieza por [la tesis](thesis/README.md). Relaciona el costo de compilar con la ganancia durante el uso e identifica los experimentos en los que esa ventaja desaparece. Después [sigue la capa 8 de Inkling](thesis/inkling.md), desde un par de números en el encabezado generado hasta la lectura de un experto en la Mac.
+
+| Parte | Pregunta | Capítulos en orden de lectura |
+|---|---|---|
+| I. Representar el modelo | ¿Qué decisiones pueden tomarse antes de recibir una entrada? | [Del checkpoint al ejecutable](compiler/pipeline.md) → [Ajustar una matriz](compiler/weights/mixed-precision.md) → [Asignar bits a los expertos](compiler/weights/experts.md) → [Compartir o sustituir una matriz](compiler/weights/matrix-reuse.md) |
+| II. Ejecutar una solicitud | ¿En qué se invierten tiempo y memoria al procesar un token? | [Prefill y decode](runtime/decode-and-prefill.md) → [Contexto, KV y reutilización del prefijo](runtime/context-and-cache.md) → [Unidades de ejecución](hardware/execution-units.md) → [Ensamblador y C](hardware/assembly-and-c.md) → [Memoria y energía](hardware/memory-and-energy.md) |
+| III. Poner a prueba la tesis | ¿Qué comparaciones permiten respaldarla? | [Protocolo](measurements/protocol.md) → [Resultados y comparación con Ollama](measurements/results.md) → [Decisiones de investigación](research/README.md) |
+| IV. Usar o ampliar C2Si | ¿Qué composiciones e interfaces están disponibles? | [Modelos y tecnologías compatibles](support/matrix.md) → [CLI y chat](interfaces/cli-and-chat.md) → [Hoja de ruta y evidencias](roadmap/README.md) |
 
 ## Prueba el compilador en tu equipo
 

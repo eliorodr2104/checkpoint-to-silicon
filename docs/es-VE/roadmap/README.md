@@ -36,3 +36,13 @@ Cada ficha incluye prioridad, dependencias, criterios de aceptación en español
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Qwen4-35B-A3B genérico](../../roadmap/models.md#model-qwen4) · [Funciones opcionales para MoE y Qwen4](../../roadmap/models.md#model-options) · [Energía y comparaciones externas](../../roadmap/models.md#model-compare)
 
 Los estados y las pruebas se actualizan en las [fichas compartidas](../../roadmap/README.md).
+
+## Leer una ficha como una pregunta que se puede comprobar
+
+Tomemos la [evaluación nativa de Inkling](../../roadmap/inkling.md#ink-gate). La búsqueda en C registró +5,531% de perplejidad en código para un candidato concreto. La [tabla de formatos emitidos](../../measurements/evidence.md#expert-widths-in-the-linked-inkling-build) identifica qué quedó en el archivo.
+
+Falta determinar qué predice el ejecutable sobre textos reservados en prefill y decode. La respuesta corresponde a la ficha de evaluación, con el checkpoint, la configuración, las filas evaluadas y las diferencias medidas. Un kernel más rápido, un archivo más pequeño y una prueba tiny que concuerda con la referencia responden preguntas distintas. [Cómo evaluar el ejecutable](../measurements/protocol.md)
+
+---
+
+[Índice](../README.md) · [Anterior · CLI y chat](../interfaces/cli-and-chat.md)

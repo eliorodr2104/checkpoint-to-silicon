@@ -2,29 +2,79 @@
 
 [English](../../en/measurements/results.md) · [Italiano](../../it/measurements/results.md) · **Español VE**
 
-## Compilaciones históricas de modelos densos
+Las pruebas usan un Apple M4 base con 16 GB de memoria unificada. Cada resultado identifica el checkpoint, la carga y la salida medida. Las compilaciones históricas y los modelos pequeños de prueba cubren partes distintas de la tesis. [Tesis](../thesis/README.md) · [Protocolo de medición](protocol.md) · [Registro de evidencia](../../measurements/evidence.md)
 
-| Modelo | Datos de los pesos | ΔPPL nativa EN / IT | Prefill (512) | Decode | Compilación |
-|---|---|---|---|---|---|
-| Qwen2.5-0.5B-Instruct | 296 MB | +3,26% / +3,72% | 2691 tok/s | 259 tok/s | 24 min |
-| Qwen2.5-1.5B-Instruct | 926 MB | +1,24% / +2,85% | 555 tok/s | 98 tok/s | 83 min |
+## ¿Puede el compilador comprimir y ejecutar dos modelos densos?
 
-## Comparación con Ollama en Qwen2.5-0.5B
+Las dos compilaciones históricas de Qwen2.5 buscaron reducir 70 % el tamaño frente a los pesos FP16. Ambas quedaron dentro del límite nativo de +5 % de perplejidad sobre los textos evaluados en inglés e italiano. El prefill usó entradas de 512 tokens. Los tiempos incluyen el trabajo del compilador en cada prueba. [Evidencia de modelos densos](../../measurements/evidence.md#dense-models) · [Flujo del compilador](../compiler/pipeline.md)
 
-Una prueba de laboratorio independiente comparó q70 de 296 MB, ya residente en memoria, con Q4_K_M de Ollama de 397 MB. Las velocidades se expresan en tokens/s. El intervalo de decode en CPU se midió sin propuestas especulativas. Con propuestas y selección greedy se alcanzaron 280 tokens/s en ocho entradas. Falta medir la calidad de Ollama en los mismos paneles.
+| Modelo | Pesos | ΔPPL nativa EN / IT | Prefill | Decode | Compilación |
+|---|---:|---|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | 296 MB | +3,26 % / +3,72 % | 2.691 tok/s | 259 tok/s | 24 min |
+| Qwen2.5-1.5B-Instruct | 926 MB | +1,24 % / +2,85 % | 555 tok/s | 98 tok/s | 83 min |
 
-| Configuración | Prefill (128) | Prefill (512) | Decode |
-|---|---|---|---|
-| q70 SME / CPU | 2312 | 2617 | 185–230 |
-| q70 Metal | 2026 | 2862 | 138 |
-| Ollama Q4_K_M GPU | 2125 | 3104 | ~168–172 |
+Para el 0.5B, el candidato en C llegó a +3,28 % EN y +3,19 % IT. La brecha NLL reportada entre el ejecutable y C fue de 0,0052 nats/token. La concordancia con el candidato en C mide fidelidad de la implementación. La columna de perplejidad nativa mide degradación frente al checkpoint. Los tiempos cubren checkpoints distintos y corresponden a observaciones individuales.
 
-## Resultados parciales en modelos MoE
+## ¿Dónde cambia la ventaja entre CPU y GPU?
 
-| Checkpoint | Pesos principales + expertos | Protocolo y resultado |
-|---|---|---|
-| Qwen3-30B-A3B | 12,61 GB | Sin ajuste en la máquina, con 6 GiB para los expertos. Prefill en inglés de 147–186 tokens/s con 1.024 tokens. Decode con continuación impuesta en inglés de 29,0–29,7. Los cinco paneles nativos de decode aprobaron. El prefill en código alcanzó +5,23 % de perplejidad frente a un límite de +5 %. |
-| Inkling 2 Mini | 13,99 GB | Plan uniforme de 4 bits con carga simultánea. Prefill de 21,5–27,4 tokens/s con 1.024 tokens. Decode greedy sin propuestas de 5,96 en inglés y 6,69 en italiano, con 6 GiB para los expertos. La comparación entre la ejecución nativa y la de C cubrió ocho secuencias cortas en inglés e italiano. |
-| Inkling 2 Mini | 10,90 GB | Precisión mixta a partir de 19,5 GB de pesos publicados ya empaquetados. Con una entrada de 26 tokens y 127 tokens de salida se midieron 14,5 tokens/s en modo greedy, sin propuestas y con `MODEL_MEMORY=8`. La perplejidad en código subió 5,53 % en los paneles de búsqueda del candidato en C. La verificación nativa completa de esa compilación quedó pendiente. |
+Una prueba aparte con el 0.5B residente y carga variable comparó q70 de 296 MB con Q4_K_M de Ollama de 397 MB. Con propuestas especulativas desactivadas, el decode de q70 en CPU llegó a 185–230 tok/s frente a unos 168–172 para Ollama GPU. El decode Metal de q70 llegó a 138 tok/s.
 
-Estas compilaciones difieren en la longitud de entrada, el enrutamiento, la carga y el manejo de memoria. En la continuación impuesta se suministra el token siguiente. En la generación libre el token elegido influye en el resto del recorrido. Cada comparación debe leerse con su protocolo. [Evidencia detallada](../../measurements/evidence.md) · [Protocolo de medición](protocol.md)
+En otra carga de ocho prompts, el modo greedy con propuestas especulativas llegó a 280 tok/s. El rendimiento especulativo depende de la aceptación y la secuencia generada. [Comparación con el modelo residente](../../measurements/evidence.md#resident-prefill-and-ollama) · [Herramienta de comparación](../../../tools/bench_compare.py)
+
+| Tokens del prompt | Prefill q70 SME, tok/s | Prefill q70 Metal, tok/s | Prefill Ollama GPU, tok/s | q70 SME / Metal / NEON, mJ/token de entrada |
+|---:|---:|---:|---:|---|
+| 128 | 2.312 | 2.026 | 2.125 | 2,6 / 3,1 / 12,2 |
+| 512 | 2.617 | 2.862 | 3.104 | 2,7 / 4,5 / 15,2 |
+| 1.024 | 2.510 | 2.953 | 3.204 | 3,0 / 4,9 / 18,2 |
+
+SME lideró a 128 tokens. Ollama GPU lideró a 512 y 1.024. Las columnas de energía cubren el proceso y la GPU de q70. En esta campaña, la perplejidad nativa de q70 subió +4,13 % EN y +4,23 % IT. Falta medir la calidad de Ollama sobre los mismos tokens. [Contadores de energía](../hardware/memory-and-energy.md)
+
+## ¿Cómo influyen los expertos residentes y los bucles aprendidos?
+
+El Qwen3-30B-A3B de precisiones mixtas y 12,61 GB, antes del ajuste al equipo, logró 147–186 tok/s en prefill EN de 1.024 tokens y 29,0–29,7 tok/s en decode EN con continuación impuesta, con un presupuesto de 6 GiB para expertos. Los cinco paneles nativos de decode pasaron. El prefill de código llegó a +5,23 % de perplejidad, frente al límite de +5 %. La calificación requiere las dos modalidades. [Evidencia de modelos con expertos](../../measurements/evidence.md#routed-weights-and-trained-loops)
+
+Otra prueba con Qwen3-30B-A3B uniforme a 4 bits (15,50 GB de expertos y 846,6 MB de ejecutable) varió el presupuesto de expertos en el orden 6/8/10/10/8/6 GiB, mientras la carga del sistema oscilaba entre 5 y 9,6. Con un prompt de 1.024 tokens y 256 tokens suministrados de continuación, el decode EN pasó de 20,1–20,2 tok/s a 6 GiB a 29,3–33,1 a 8 GiB.
+
+A 10 GiB cayó a 10,6–13,4 con esa carga concurrente. Ese presupuesto dio 99,4 % de aciertos de expertos, con presión sobre las páginas mapeadas. El ejecutable y la KV se suman al presupuesto de expertos. [Memoria de expertos](../compiler/weights/experts.md) · [Contexto y caché](../runtime/context-and-cache.md)
+
+Inkling 2 Mini hace 48 aplicaciones por token con 24 capas almacenadas. La compilación uniforme a 4 bits de 13,99 GB midió 21,5–27,4 tok/s en prefill a 1.024 tokens y 5,96 EN / 6,69 IT tok/s en decode greedy sin propuestas, con 6 GiB de expertos y carga concurrente. La brecha nativa/C de +0,0055 nats/token cubrió ocho filas EN/IT de 128 predicciones.
+
+La compilación histórica a precisión mixta de 10,90 GB partió de 26 tokens de entrada y generó 127 en greedy, sin propuestas y con `MODEL_MEMORY=8`. Logró 14,5 tok/s, con 49,3 ms en fases de los trabajadores y 19,4 ms de trabajo serial por token.
+
+Las dos mediciones de Inkling usan distintos prompts, configuraciones de memoria y cargas. La evaluación nativa completa de la compilación histórica mixta quedó diferida. [Mediciones y estado de la evaluación de Inkling](../../roadmap/inkling.md#ink-gate) · [Contadores del perfil](../../../runtime/native.c)
+
+## Compilación de Inkling real con tope de 4 GiB
+
+Esta campaña usó cuatro trabajadores del compilador, un hilo BLAS, 12.800 tokens de calibración y un presupuesto de 10,9 mil millones de bytes para los pesos. La referencia usó el checkpoint publicado, decodificado a partir de sus formatos. Tomó 1 h 32 min 20 s para 320 filas de evaluación y 34 min 28 s para 90 filas de búsqueda.
+
+Se reutilizó la tabla de sensibilidad. El monitor de RSS detuvo dos intentos cerca de 4.000 MiB. El primero conservó 20 de 24 capas calibradas y el segundo conservó las 24. [Evidencia con memoria limitada](../../measurements/evidence.md#compilation-with-constrained-memory) · [Criterios de reanudación](../../roadmap/compiler.md#cmp-memory)
+
+La ejecución reanudada cargó las 24 capas en 162,74 s, evaluó las 90 filas del candidato en C en 26 min 44 s con un pico RSS de 1,80 GiB, hizo lowering en 31,91 s y el primer enlace en 10,3 s.
+
+Los pesos principales y los expertos después del lowering sumaban 10.899.679.488 bytes. El ejecutable inicial con expertos ocupó 10.907.837.344 bytes. Los tiempos cubren las etapas de la reanudación. Los tamaños distinguen el presupuesto de pesos del total distribuible.
+
+| Búsqueda, 9.198 predicciones por grupo | EN | IT | Código | Matemática | Razonamiento |
+|---|---:|---:|---:|---:|---:|
+| NLL del checkpoint, nats/token | 2,168016 | 2,383075 | 1,028545 | 1,051392 | 1,547802 |
+| NLL del candidato en C, nats/token | 2,193731 | 2,422514 | 1,082381 | 1,065706 | 1,544760 |
+| ΔPPL | +2,605 % | +4,023 % | +5,531 % | +1,442 % | −0,304 % |
+| KL (primeros 16 de la referencia + masa restante), nats/token | 0,030510 | 0,044794 | 0,045970 | 0,016482 | 0,015006 |
+
+El código pasa de +5 % en la búsqueda en C. La tabla cubre el candidato previo a la evaluación nativa. El registro nativo describe la concordancia con C y la cobertura del contraste con el checkpoint. [Evaluación nativa](../../roadmap/inkling.md#ink-gate)
+
+## ¿Qué comprobaron las pruebas pequeñas?
+
+- **Reutilización en el compilador.** Una prueba emparejada de tiny Inkling con objetivo de 3 MB, dos trabajadores, un hilo BLAS y referencia de evaluación ya en caché tomó 127,74 s en frío y 39,25 s en caliente. La evaluación y las pruebas de rendimiento corrieron en ambos casos. Coincidieron por SHA-256 el ejecutable final, los expertos y los archivos de lowering, con estadísticas de evaluación idénticas. La comparación cubre un modelo de prueba y condiciones de caché emparejadas. [Requisitos de las cachés](../../roadmap/compiler.md#cmp-cache)
+- **Puntuación acotada y evaluación completa.** Una prueba integrada aparte de tiny duró 89,97 s con la referencia en caché. Otra con referencia recién calculada duró 108,05 s. Ambas usaron el mismo objetivo y límite de trabajadores, con pesos idénticos. La prueba integrada pasó los cinco paneles con 64 filas de prefill y 16 de decode por grupo, con brecha máxima nativa/C de 0,003369 nats/token. Los tiempos incluyen varias etapas y corresponden a un modelo de prueba. [Evidencia de pruebas pequeñas](../../measurements/evidence.md#small-fixtures-and-targeted-comparisons)
+- **Offload parcial a GPU.** En tiny Inkling con cinco grupos de operaciones en GPU, las puntuaciones por fila coincidieron en formatos KV 0, 4 y 5 con un presupuesto de un byte para expertos. A 512 tokens las medianas emparejadas fueron 35,24 ms en CPU y 150,83 ms en híbrido. A 1.037 tokens fueron 70,45 y 297,41 ms. El tiempo total incluye el despacho al dispositivo y la sincronización. [Prueba híbrida](../../../tests/check_hybrid.py) · [Calificación del prefill](../../roadmap/inkling.md#ink-prefill)
+- **Límite de la ventana deslizante.** Las filas nativas de tiny con 509–512 tokens se repitieron idénticas 20 veces con uno y cuatro hilos solicitados. Una prueba aparte de tiles de 252–255 posiciones concordó con el oráculo FP32 dentro de 2e−5. Las pruebas cubren el borde del anillo y los límites de la memoria de trabajo. [Prueba de regresión del anillo](../../../tests/test_sme_ring.c)
+
+## ¿Dónde perdió una optimización?
+
+Sustituir capas adyacentes de Qwen2.5-0.5B por pares compartidos elevó la perplejidad 81 % en inglés y 217 % en italiano después de dos millones de tokens de destilación. Las factorizaciones probadas también perdieron frente a la cuantización por matriz con igual cantidad de bytes. El checkpoint de la comparación se entrenó con capas independientes. El bucle aprendido de Inkling reutiliza pesos desde el modelo original. [Transformaciones de pesos](../../design/weight-transforms.md)
+
+En el ANE del M4, un producto de matrices con 256 posiciones llegó a 11,8 TFLOP/s equivalentes con pesos int8 por canal. Los formatos probados con grupos de 64 valores corrieron en CPU. La medición califica un operador y una distribución de pesos. [Pruebas Core ML](../../../bench/ane/) · [Resultados de investigación](../research/README.md)
+
+---
+
+[Índice](../README.md) · [Anterior · Protocolo de medición](protocol.md) · [Siguiente · Preguntas de investigación](../research/README.md)
