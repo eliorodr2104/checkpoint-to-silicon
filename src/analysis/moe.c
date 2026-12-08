@@ -722,7 +722,7 @@ static int ratio_order(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static void anchor_errors(struct moe_sensitivity *t, const enum source *source)
+static bool anchor_errors(struct moe_sensitivity *t, const enum source *source, bool strict)
 {
     const size_t count = (size_t)t->layers * t->experts;
     double *ratios = checked_malloc(count * sizeof(*ratios));
@@ -741,14 +741,27 @@ static void anchor_errors(struct moe_sensitivity *t, const enum source *source)
             for (size_t u = 0; u < count; ++u) {
                 double *error = t->errors + u * EXPERT_WIDTHS;
                 if (source[u / t->experts] != (enum source)format || !isnan(error[b])) continue;
-                check(isfinite(median) && median > 0 && isfinite(error[4]) && error[4] > 0,
-                      "MODELC_MOE_ANCHOR: no usable 4-bit ratio in format %d, width %u (run full sensitivity)", format, b);
+                if (!isfinite(median) || median <= 0 || !isfinite(error[4]) || error[4] <= 0) {
+                    if (strict)
+                        fail("MODELC_MOE_ANCHOR: no usable 4-bit ratio in format %d, width %u (run full sensitivity)", format, b);
+                    free(ratios);
+                    return false;
+                }
                 error[b] = error[4] * median;
                 ++estimated;
             }
         }
     fprintf(stderr, "experts: 4-bit anchors estimated %zu of %zu quantized expert widths\n", estimated, 4 * count);
     free(ratios);
+    return true;
+}
+
+static unsigned moe_probe_widths(const struct moe_sensitivity *t, unsigned *widths)
+{
+    for (unsigned a = 0; a < t->anchor_count; ++a) widths[t->anchors[a]] |= 1u << 3;
+    const unsigned check_layer = t->layers / 3;
+    widths[check_layer] |= 1u << 2 | 1u << WIDTH_TERNARY;
+    return check_layer;
 }
 
 static void moe_measure(const struct reference *r, struct rows c, struct rows held, unsigned weighting, double prior,
@@ -767,9 +780,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     unsigned *keep = calloc(L, sizeof(unsigned));
     uint8_t **kept = calloc(L * EXPERT_WIDTHS, sizeof(uint8_t *));
     check(keep && kept, "out of memory");
-    for (unsigned a = 0; a < t->anchor_count; ++a) keep[t->anchors[a]] |= 1u << 3;
-    const unsigned check_layer = (unsigned)(L / 3);  // an anchor
-    keep[check_layer] |= 1u << 2 | 1u << WIDTH_TERNARY;
+    const unsigned check_layer = moe_probe_widths(t, keep);
     double *head = checked_malloc(W * W * sizeof(double));
     const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1};
     if (r->inkling) {
@@ -777,7 +788,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         unsigned *wanted = t->anchor4 ? checked_malloc(L * sizeof(*wanted)) : NULL;
         if (wanted) anchor_widths(m->composition, check_layer, source, wanted);
         measure_applied_experts(r, c, wanted, t->errors, t->uses, keep, kept, t->residual, head, targets, domains);
-        if (source) anchor_errors(t, source);
+        if (source) anchor_errors(t, source, true);
         free(wanted), free(source);
     } else measure_routed_experts(r, c, &options, t->errors, targets, t->uses, keep, kept, t->residual, head, domains, NULL);
 
@@ -1012,9 +1023,40 @@ static bool matching_domain_errors(const struct moe_sensitivity *t, const struct
     return true;
 }
 
+// Reproduce just the local error measurements. Authenticate against the existing table before publishing a sidecar.
+static bool recover_domain_errors(const struct reference *r, struct rows c, const struct moe_sensitivity *t,
+                                  const struct expert_domains *domains)
+{
+    const size_t units = (size_t)t->layers * t->experts;
+    const size_t errors = units * EXPERT_WIDTHS * sizeof(double), uses = units * sizeof(uint32_t);
+    struct moe_sensitivity observed = {.layers = t->layers, .experts = t->experts,
+                                      .errors = checked_malloc(errors), .uses = calloc(units, sizeof(uint32_t))};
+    check(observed.uses, "out of memory");
+    double *residual = checked_malloc(t->layers * sizeof(*residual));
+    bool complete = true;
+    if (r->inkling) {
+        enum source *source = t->anchor4 ? checked_malloc(t->layers * sizeof(*source)) : NULL;
+        unsigned *wanted = t->anchor4 ? checked_malloc(t->layers * sizeof(*wanted)) : NULL;
+        if (wanted) {
+            anchor_widths(r->model->composition, t->layers / 3, source, wanted);
+            moe_probe_widths(t, wanted);  // widths the cold sweep also measures to retain codes for its probes
+        }
+        measure_applied_experts(r, c, wanted, observed.errors, observed.uses, NULL, NULL, residual, NULL, NULL, domains);
+        if (source) complete = anchor_errors(&observed, source, false);
+        free(wanted), free(source);
+    } else {
+        const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1};
+        measure_routed_experts(r, c, &options, observed.errors, NULL, observed.uses, NULL, NULL, residual, NULL, domains, NULL);
+    }
+    const bool match = complete && !memcmp(observed.uses, t->uses, uses) && !memcmp(observed.errors, t->errors, errors)
+                       && matching_domain_errors(t, domains);
+    free(residual), free(observed.uses), free(observed.errors);
+    return match;
+}
+
 size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *r, struct rows c,
                               struct rows held, unsigned weighting, double prior, bool anchor4, const uint8_t *language,
-                              struct sensitivity *s, float **targets)
+                              bool recover_domains, struct sensitivity *s, float **targets)
 {
     const struct model *m = r->model;
     check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
@@ -1050,6 +1092,15 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     const bool table = table_file && moe_load(table_file, table_key, s->moe);
     check(table || !calibrate_cache_only, "cache-only: missing or incompatible sensitivity table %s",
           table_file ? table_file : "(no --sensitivity file)");
+    char *domains_file = NULL;
+    if (language && table_file && modelc_reference_id) {
+        check(checkpoint, "experts: domain error cache needs checkpoint hashes");
+        domains_file = checked_malloc(strlen(table_file) + sizeof(".domain-errors"));
+        sprintf(domains_file, "%s.domain-errors", table_file);
+    }
+    const bool repair = recover_domains && table && domains_file && !calibrate_cache_only;
+    // Projection-only bits does not quantize or refit. A valid pooled table can serve it without opening targets.
+    if (repair) targets = NULL;
     // The legacy looped sidecar contains no logits. Keep its sensitivity table and generate the targets separately.
     if (file && targets) {
         path = checked_malloc(strlen(file) + 96);
@@ -1094,12 +1145,6 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         check(*targets != MAP_FAILED, "cannot map the router targets file");
     }
     const bool measure = !table || (!r->inkling && targets && !fresh);
-    char *domains_file = NULL;
-    if (language && table_file && modelc_reference_id) {
-        check(checkpoint, "experts: domain error cache needs checkpoint hashes");
-        domains_file = checked_malloc(strlen(table_file) + sizeof(".domain-errors"));
-        sprintf(domains_file, "%s.domain-errors", table_file);
-    }
     const size_t count = (size_t)m->layers * m->experts * LANGUAGES;
     const size_t domain_bytes = count * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double));
     uint64_t *data = language && (measure || domains_file) ? calloc(1, domain_bytes) : NULL;
@@ -1132,6 +1177,14 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         } else if (restored) {
             moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
             fprintf(stderr, "experts: reused measured domain errors from %s\n", domains_file);
+        } else if (repair) {
+            fprintf(stderr, "experts: recovering local domain errors without quality probes\n");
+            memset(data, 0, domain_bytes);  // an incompatible or damaged record may have populated the buffer
+            if (recover_domain_errors(r, c, s->moe, &domains)) {
+                domain_save(domains_file, domain_id, data, domain_bytes);
+                moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
+                fprintf(stderr, "experts: recovered and verified measured domain errors\n");
+            } else fprintf(stderr, "experts: recovered samples disagree with pooled errors or route counts\n");
         }
     }
     if (language && !s->moe->domains)

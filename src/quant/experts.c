@@ -1111,11 +1111,12 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         inkling_layer_close(&y);
         fprintf(stderr, "experts: layer %u measured over %u applications (%.0f s, %u workers)\n", l, count[l], seconds() - start, workers);
     }
-    float *final = inkling_finish(k, &state);
     if (head) {
+        float *final = inkling_finish(k, &state);
         memset(head, 0, W * W * sizeof(double));
         moment_add(head, final, T, W);
         moment_scale(head, W, T);
-    }
-    free(final), free(count), free(seen), free(xs);
+        free(final);
+    } else inkling_state_free(k, &state);
+    free(count), free(seen), free(xs);
 }

@@ -64,6 +64,7 @@ static int usage(bool help)
           "  Uses domain-local measurements when available, or pooled errors scaled by routing exposure.\n"
           "bits --domain-alloc candidates: emit distinct pooled and domain width plans under one budget, sharing sensitivity.\n"
           "--projection-candidates on also proposes equal-extent plans from measured domain sensitivity for search testing.\n"
+          "With a matching pooled table, it can recover missing domain samples without repeating the held-out probes.\n"
           "The report shows the proxy by domain. The gate continues to measure held-out perplexity. Default off.\n"
           "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
           "--memory: the RAM the compile may hold (GiB of footprint; compile, quantize, lower). More RAM buys time: experts,\n"
@@ -274,6 +275,7 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
     struct moe_setup moe;
     moe_setup_open(&moe, m, o->corpora, o->focus);
     moe.domain_errors = o->domain_alloc;
+    moe.recover_domains = projections && moe_projection_supported(m);
     struct reference r;
     reference_map(&r, m);
     struct sensitivity s = {0};

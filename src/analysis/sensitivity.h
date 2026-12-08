@@ -93,9 +93,11 @@ struct rows moe_calibration(const struct model *model, const char *corpora, cons
 // MOE_VERSION) and written there. Fills s and, when requested, maps the teacher router targets (returns its mapped
 // bytes for munmap): layers x tokens x experts for streamed models, applications x tokens x experts for looped models.
 // With language labels, record domain-local errors whenever the existing sensitivity pass is needed.
+// recover_domains is for plan-only callers: a valid pooled table can recover its missing domain measurements without
+// reopening targets or rerunning the held-out probes.
 size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *reference,
                               struct rows calibration, struct rows heldout, unsigned weighting, double prior, bool anchor4,
-                              const uint8_t *language, struct sensitivity *s, float **targets);
+                              const uint8_t *language, bool recover_domains, struct sensitivity *s, float **targets);
 enum { MOE_VERSION = 3 };
 // The bytes of a unit at a width (experts: their 16 KB extents in the expert file).
 double moe_unit_bytes(const struct model *model, size_t unit, unsigned bits);

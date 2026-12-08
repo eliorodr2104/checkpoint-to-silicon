@@ -59,7 +59,7 @@ struct moe_setup {
     unsigned boost_factor;
     float *targets;  // the FP router logits (moe_sensitivity_cached), mapped, targets_bytes
     size_t targets_bytes;
-    bool refit, domain_errors;
+    bool refit, domain_errors, recover_domains;
     struct expert_options options;  // bits: set per quantization (moe_options)
 };
 void moe_setup_open(struct moe_setup *setup, const struct model *model, const char *corpora, int focus);

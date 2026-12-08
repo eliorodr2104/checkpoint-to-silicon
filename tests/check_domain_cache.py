@@ -59,7 +59,7 @@ def check(compiler, model, corpora, tight_budget=None):
     print("domain routing cache: default stays off, valid key reuses counts, mismatched key re-profiles")
 
 
-def check_measured(compiler, model, corpora, anchor4, seed, budget):
+def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=False):
     settings = {k: v for k, v in os.environ.items() if not k.startswith("MODELC_MOE_")}
     settings.update(MODELC_THREADS="2", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
                     MODELC_MOE_REFIT="0", MODELC_MOE_ANCHOR="4" if anchor4 else "0")
@@ -74,9 +74,10 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget):
             table.write_bytes(previous.read_bytes())
             sidecar.write_bytes(Path(f"{previous}.domain-errors").read_bytes())
 
-        def bits():
+        def bits(projections=False):
+            options = ["--projection-candidates", "on"] if projections else []
             result = subprocess.run([compiler, "bits", model, "--corpora", corpora, "--memory", "1",
-                                     "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates"],
+                                     "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates", *options],
                                     env=settings, text=True, capture_output=True)
             assert result.returncode == 0, result.stderr
             return result.stdout, result.stderr
@@ -84,7 +85,7 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget):
         def provenance(report):
             return [c["plan"]["moe_sensitivity"]["domain_allocation"] for c in json.loads(report)["candidates"]]
 
-        report, log = bits()
+        report, log = bits(recovery)
         assert ("reused measured domain errors" if seed else "accumulated local errors by domain") in log
         width_stats = provenance(report)
         assert width_stats and all(c["measured_expert_widths"] > 0 for c in width_stats)
@@ -97,9 +98,10 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget):
                 assert c["proxy"] == ("domain-measured-local-error" if measured == total
                                       else "domain-measured-local-error-with-routing-fallback")
         pooled, record = table.read_bytes(), sidecar.read_bytes()
+        targets = {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")}
         assert len(record) > 130 and record[64] == record[129] == 0
         if not seed:
-            warm, log = bits()
+            warm, log = bits(recovery)
             assert warm == report and "reused measured domain errors" in log
             assert table.read_bytes() == pooled and sidecar.read_bytes() == record
         # A valid checksummed payload under the wrong identity must keep the pooled table and use routing exposure.
@@ -111,6 +113,28 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget):
         assert all(c["measured_expert_widths"] == 0 and c["proxy"] == "routing-frequency-scaled-local-error"
                    and all(d["measured_expert_widths"] == 0 for d in c["domains"].values())
                    for c in provenance(legacy))
+        if recovery:
+            no_probes = ("KL ", "accumulated local errors by domain", "extracting router targets")
+            recovered, log = bits(True)
+            assert recovered == report and "recovered and verified measured domain errors" in log
+            assert not any(marker in log for marker in no_probes), log
+            assert table.read_bytes() == pooled and sidecar.read_bytes() == record
+            assert {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")} == targets
+            warm, log = bits(True)
+            assert warm == report and "reused measured domain errors" in log
+            assert "recovering local domain errors" not in log and table.read_bytes() == pooled and sidecar.read_bytes() == record
+
+            changed = json.loads(pooled)
+            changed["layers"][0]["errors"][0] += 1
+            table.write_text(json.dumps(changed))
+            different = table.read_bytes()
+            sidecar.unlink()
+            rejected, log = bits(True)
+            assert "recovered samples disagree with pooled errors or route counts" in log
+            assert not any(marker in log for marker in no_probes), log
+            assert table.read_bytes() == different and not sidecar.exists()
+            assert {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")} == targets
+            assert all(c["measured_expert_widths"] == 0 for c in provenance(rejected))
     print("domain errors cache: measured widths, warm identity, and routing fallback on an identity mismatch")
 
 
@@ -122,6 +146,7 @@ if __name__ == "__main__":
         parser.add_argument("--budget", type=int, default=2_000_000_000, help="byte budget for the test checkpoint")
         parser.add_argument("--anchor4", action="store_true", help="use a looped tiny fixture with interpolated widths")
         parser.add_argument("--seed", help="reuse a sensitivity basename from the same compiler and calibration settings")
+        parser.add_argument("--recovery", action="store_true", help="verify projection candidates' opt-in domain-error recovery")
         check_measured(**vars(parser.parse_args(sys.argv[2:])))
     else:
         check(*sys.argv[1:])

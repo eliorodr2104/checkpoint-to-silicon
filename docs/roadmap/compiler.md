@@ -85,6 +85,8 @@
 - **Evidence** Ordered reductions and independent expert scheduling preserved tiny payload bytes. The real saved sensitivity matched the current input. The optional four-bit anchor estimates some widths from measured points and still needs an end-to-end real comparison. [Sensitivity and packed widths](../../src/analysis/moe.c) · [Calibrator](../../src/quant/calibrate.c) · [Expert tests](../../tests/test_moe_small.c)
 - **Implementation and next check** Compare the four-bit-anchor estimator against exhaustive measurement with the same corpus and memory cap. The exact expert schedule and the approximate estimator have separate acceptance criteria. The real five-domain gate is required for the estimator. [Domain calibration regression](../../tests/check_domain_cache.py)
 
+- **Previously cached pooled measurements.** With `bits --domain-alloc candidates --projection-candidates on`, a matching pooled table can supply its previous probe results. On a domain-cache miss the compiler replays only the local expert measurements on the original calibration inputs. It compares every pooled error and route count before saving the per-domain values. A mismatch keeps the existing table and uses the routing proxy. On the looped and split-projection tiny fixtures the repaired report and domain file matched the cold results byte for byte. The looped fixture also passed with four-bit anchors. The runtime of this recovery on a real model is still unmeasured. [Regression](../../tests/check_domain_cache.py)
+
 <a id="cmp-audit"></a>
 
 ## CMP-AUDIT · Exact compiler kernels and tiled factor option
