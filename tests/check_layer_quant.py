@@ -499,12 +499,39 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
                 native_scores["stepwise"] = score_summary(decode, 3, 21)
 
     widths["expert_projection_version"] = 1
-    widths["experts"][0][0] = {"gate": 2, "down": 3}
-    projected = scratch / "unsupported-projected-plan.json"
+    widths["experts"][0][0] = {"gate": 2, "up": 2, "down": 3}
+    projected = scratch / "projected-plan.json"
     projected.write_text(json.dumps(widths))
-    projection_args = stage_cmd("embed", "-", rejected)
-    projection_args[projection_args.index("--bits") + 1] = pinned(projected)
-    run(projection_args, row=IDS, error="projection version 1 needs a supported")
+    embed_dir, layer_dir = (scratch / "projected-embed"), (scratch / "projected-layer0")
+
+    def fit_projected(stage, previous, destination):
+        args = stage_cmd(stage, previous, destination)
+        args[args.index("--bits") + 1] = pinned(projected)
+        run(args, row=IDS)
+        return destination / "receipt.json"
+
+    projected_embed = fit_projected("embed", "-", embed_dir)
+    projected_first = fit_projected(0, pinned(projected_embed), layer_dir)
+    new = json.loads(projected_first.read_bytes())
+    original = json.loads(entries[1].read_bytes())
+    assert new["widths_sha256"] == digest(projected) and new["expert_uses"] == original["expert_uses"]
+    old_experts = next(span for span in original["codes"] if span["matrix"] == "0.experts")
+    new_experts = next(span for span in new["codes"] if span["matrix"] == "0.experts")
+    config = json.loads((source / "config.json").read_bytes())["text_config"]
+    width, hidden = config["hidden_size"], config["moe_intermediate_size"]
+    assert new_experts["bytes"] - old_experts["bytes"] == width * (hidden // 64) * 8
+    gate_up_bytes = 2 * hidden * (2 + width // 64 * (2 + 8 * 2))
+    old_codes = entries[1].with_name("codes.bin").read_bytes()
+    new_codes = projected_first.with_name("codes.bin").read_bytes()
+    a, b = old_experts["offset"], new_experts["offset"]
+    assert old_codes[a:a+gate_up_bytes] == new_codes[b:b+gate_up_bytes]
+
+    unequal = scratch / "unequal-gate-up-plan.json"
+    widths["experts"][0][0]["up"] = 4
+    unequal.write_text(json.dumps(widths))
+    rejected_args = stage_cmd("embed", "-", rejected)
+    rejected_args[rejected_args.index("--bits") + 1] = pinned(unequal)
+    run(rejected_args, row=IDS, error="with matching gate/up widths")
     assert not rejected.exists() and not list(scratch.glob("*.part.*"))
     output = {"eager": measure(eager), "stages": measurements, "lowered": packed["files"], "runtime_parity": link}
     if link:

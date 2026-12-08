@@ -336,15 +336,31 @@ static bool split_projection_source(const struct composition *c, const struct op
     return true;
 }
 
+static bool bound_projection_source(const struct composition *c, const struct op *moe, unsigned l)
+{
+    if (c->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || c->residual.kind != RESIDUAL_HYPER ||
+        c->loop.passes || c->run_count != c->layers || moe->p.moe.score != SCORE_SOFTMAX ||
+        moe->p.moe.gate_cap || moe->p.moe.up_cap || c->width % QUANT_GROUP || moe->p.moe.hidden % QUANT_GROUP)
+        return false;
+    const struct binding *gate = op_binding(c, moe, (int)l, SLOT_EXPERT_GATE_UP);
+    const struct binding *down = op_binding(c, moe, (int)l, SLOT_EXPERT_DOWN);
+    // The bound decoder fits and replays the routed collection separately from the fixed shared weights.
+    return gate->tensor && down->tensor && gate->source == SRC_PLAIN && down->source == SRC_PLAIN &&
+           !gate->stride && !down->stride && !gate->row0 && !down->row0 &&
+           gate->tensor->dtype == DTYPE_BF16 && down->tensor->dtype == DTYPE_BF16;
+}
+
 bool moe_projection_supported(const struct model *m)
 {
     const struct composition *c = m->composition;
     if (!m->experts) return false;
     for (unsigned l = 0; l < m->layers; ++l) {
         const struct op *moe;
-        if (calibrate_collection(c, l, &moe) == SIZE_MAX || moe->p.moe.shared_hidden
-            || moe->p.moe.experts != m->experts || moe->p.moe.hidden != m->expert_hidden) return false;
+        if (calibrate_collection(c, l, &moe) == SIZE_MAX ||
+            moe->p.moe.experts != m->experts || moe->p.moe.hidden != m->expert_hidden) return false;
         const bool stacked = op_binding(c, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor != NULL;
+        if (stacked && bound_projection_source(c, moe, l)) continue;
+        if (moe->p.moe.shared_hidden) return false;
         if (stacked) {
             if (c->checkpoint_layout != CHECKPOINT_LOOPED_TEXT_V1 || moe->p.moe.score != SCORE_SIGMOID) return false;
         } else if (c->checkpoint_layout != CHECKPOINT_ROLE_TAGGED || !split_projection_source(c, moe, l)) {
