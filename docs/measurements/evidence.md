@@ -175,3 +175,47 @@ A separate M4 relink at `8c5d1ac` reused the original 10.91 GB build’s core an
 | Vocabulary filtering | The real Inkling tokenizer retained 122,224 IDs using `--languages en,it`, including all 60 special IDs. | A tokenizer measurement. Whole-model size, speed and per-panel loss for that subset require a matching build. |
 
 The repository includes the [hybrid parity check](../../tests/check_hybrid.py), [ring regression](../../tests/test_sme_ring.c), [tiny Inkling generator](../../tools/make_tiny_inkling.py) and [checkpoint comparison tool](../../tools/check_inkling.py).
+
+### Synthetic Qwen4 compile at 512 positions
+
+The four-layer fixture ran the normal `c2si compile --verification search` path
+for the Apple M4 target. The two BF16 checkpoint shards use 2,450,384 bytes.
+Calibration used one 512-token input per domain and fixed mixed widths.
+The three DeltaNet layers use 4, 3, 2, 3 and 4 bits for QKV, Z, A, B and the
+output projection. C and native each scored 90 synthetic rows and 45,990
+next-token predictions, or 9,198 per domain. The native run used NEON, FP16
+KV, and one requested worker. [Fixture and commands](../../tests/check_qwen4_native.py)
+
+| Synthetic domain | BF16-input C NLL | Packed C NLL | Native NLL |
+|---|---:|---:|---:|
+| English | 5.771421 | 5.771620 | 5.771626 |
+| Italian | 5.769644 | 5.769917 | 5.769924 |
+| Code | 5.769081 | 5.769341 | 5.769342 |
+| Math | 5.768836 | 5.768979 | 5.768975 |
+| Reasoning | 5.768231 | 5.768365 | 5.768363 |
+
+The largest difference between the packed C and native scorers was 0.000007
+nat/token across domains. The separate native mode regression exceeded its
+2e-06 nat/token limit. Native prefill and tokenwise decode differed by
+2.95e-06 nat/token at the 512-position limit and by up to 1.79e-05
+on three short rows. Decode scores agreed with the raw incremental logits.
+Repeating the original prompt after an alternate suffix reproduced
+cold-process greedy output. The mapped core used
+1,118,768 bytes. The executable, expert file and PLE file used
+1,651,040, 262,144 and 32,832 bytes respectively.
+The receipt hashes those files, the C-equivalent packed operands, the exported
+tokenizer, and the source configuration. The independent gate and the real 35B
+checkpoint remain pending. [Hashes, settings and per-domain NLL](qwen4-tiny-compile.json)
+
+With the checkpoint generator's pinned Transformers implementation and CPU
+PyTorch available, reproduce the compile from the repository root. The test
+records a receipt before returning a failure if the separate native mode
+check exceeds its limit.
+
+```sh
+make -j1 build/c2si build/test_qwen4_native
+python3 tools/make_tiny_qwen4.py --indexer-budget 512 build/qwen4-fixture-512
+python3 tests/check_qwen4_native.py --fixture build/qwen4-fixture-512 \
+  --c2si build/c2si --peer build/test_qwen4_native --out build/qwen4-fixture-trial \
+  --entry compile --run
+```
