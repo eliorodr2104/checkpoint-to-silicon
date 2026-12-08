@@ -30,6 +30,8 @@ The detached command stages APFS clones of the executable and its weight sidecar
 
 Supply a Hugging Face model directory with `config.json`, safetensors weights (single file or indexed shards) and tokenizer metadata. The recipe validates tensor shapes against its operations. The corpus directory contains English and Italian splits, plus code, math and reasoning for MoE evaluation. See [supported checkpoints](en/support/matrix.md) and [corpus preparation](../tools/make_corpora.py).
 
+`extract-shard` writes one JSON receipt to standard output after publishing the fragment. It contains the pinned `source_sha256`, the `fragment_sha256` computed during writing and `fragment_bytes`. The fragment header records `c2si_source_shard` and `c2si_source_sha256` under `__metadata__`. Store the receipt with the shard's manifest entry at extraction time. A later reader must use that saved fragment digest to verify the file it receives.
+
 To select a separate local codec for a checkpoint, add `tokenizer-source.json` in the checkpoint directory:
 
 ```json

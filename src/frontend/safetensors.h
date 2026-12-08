@@ -14,5 +14,6 @@ size_t read_checkpoint_metadata(const char *directory, safetensors_metadata_fn v
 
 // Verify one indexed shard and publish a safetensors file of the selected tensors in request order.
 // The index and expected whole-file digest come from the caller's pinned checkpoint manifest.
-void extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
-                              char *const *names, size_t count);
+// Returns the new file's size and digest computed as the file was written.
+uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
+                                  char *const *names, size_t count, char fragment_sha[65]);

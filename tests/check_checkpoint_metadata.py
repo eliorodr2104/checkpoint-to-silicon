@@ -36,10 +36,13 @@ def check_shard_extract(cli, directory):
         return cli("extract-shard", index, a.name, digest, output, *names, error=error)
 
     assert not b.exists()
-    extract(gate, first)
+    receipt = json.loads(extract(gate, first))
     subset = output.read_bytes()
+    assert receipt == {"source_sha256": pinned, "fragment_sha256": sha256(subset).hexdigest(),
+                       "fragment_bytes": len(subset)}
     offset = 8 + struct.unpack("<Q", subset[:8])[0]
     descriptors = json.loads(subset[8:offset])
+    assert descriptors.pop("__metadata__") == {"c2si_source_shard": a.name, "c2si_source_sha256": pinned}
     assert list(descriptors) == [gate, first]
     assert descriptors[gate] == dict(layout[gate], data_offsets=[0, 8])
     assert descriptors[first] == dict(layout[first], data_offsets=[8, 16])
@@ -55,6 +58,15 @@ def check_shard_extract(cli, directory):
     safetensors(replacement, layout, b"\0" * len(payload))
     replacement.replace(a)
     extract(first, error="SHA-256 does not match")
+    alternate_pin = sha256(a.read_bytes()).hexdigest()
+    alternate = json.loads(extract(gate, first, digest=alternate_pin))
+    different = output.read_bytes()
+    assert len(different) == len(subset) and alternate["fragment_sha256"] == sha256(different).hexdigest()
+    assert alternate["fragment_sha256"] != receipt["fragment_sha256"]
+    alternate_descriptors = json.loads(different[8:offset])
+    assert alternate_descriptors.pop("__metadata__")["c2si_source_sha256"] == alternate_pin
+    assert alternate_descriptors == descriptors and different[offset:] == bytes(16)
+    output.unlink()
     safetensors(a, {**layout, extra: dict(layout[extra], data_offsets=[17, 21])}, payload + b"\0")
     extract(first, digest=sha256(a.read_bytes()).hexdigest(), error="gap or overlap in tensor extents")
     duplicate = json.dumps(layout)[:-1] + ", " + json.dumps({first: layout[first]})[1:]
@@ -72,10 +84,15 @@ def check_shard_extract(cli, directory):
     a.unlink()
     value = {"net.layers.0.value": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}
     safetensors(b, value, payload[:8])
-    cli("extract-shard", index, b.name, sha256(b.read_bytes()).hexdigest(), output, *value)
+    second_pin = sha256(b.read_bytes()).hexdigest()
+    last = json.loads(cli("extract-shard", index, b.name, second_pin, output, *value))
     selected = output.read_bytes()
+    assert last == {"source_sha256": second_pin, "fragment_sha256": sha256(selected).hexdigest(),
+                    "fragment_bytes": len(selected)}
     offset = 8 + struct.unpack("<Q", selected[:8])[0]
-    assert json.loads(selected[8:offset]) == value and selected[offset:] == payload[:8]
+    descriptors = json.loads(selected[8:offset])
+    assert descriptors.pop("__metadata__") == {"c2si_source_shard": b.name, "c2si_source_sha256": second_pin}
+    assert descriptors == value and selected[offset:] == payload[:8]
 
 
 def vendor_row_indices(tokens, eos, multipliers, sizes, offsets):

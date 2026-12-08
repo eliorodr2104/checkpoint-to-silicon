@@ -301,6 +301,13 @@ static void select_extent(void *context, const struct tensor *tensor, const char
         }
 }
 
+static void finish_digest(CC_SHA256_CTX *hash, char hex[65])
+{
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, hash);
+    for (unsigned i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+}
+
 static void shard_digest(int fd, uint64_t bytes, uint8_t *buffer, size_t capacity, char hex[65], const char *path)
 {
     CC_SHA256_CTX hash;
@@ -311,12 +318,10 @@ static void shard_digest(int fd, uint64_t bytes, uint8_t *buffer, size_t capacit
         CC_SHA256_Update(&hash, buffer, (CC_LONG)n);
         at += n;
     }
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &hash);
-    for (unsigned i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    finish_digest(&hash, hex);
 }
 
-static void write_tensor_name(FILE *header, const char *name)
+static void write_header_string(FILE *header, const char *name)
 {
     fputc('"', header);
     for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
@@ -329,17 +334,19 @@ static void write_tensor_name(FILE *header, const char *name)
     fputc('"', header);
 }
 
-static char *subset_header(const struct shard_selection *selection, size_t *bytes)
+static char *subset_header(const struct shard_selection *selection, const char *shard, const char *source, size_t *bytes)
 {
     char *text = NULL;
     FILE *header = open_memstream(&text, bytes);
     check(header, "cannot assemble a safetensors header");
-    fputc('{', header);
+    fputs("{\"__metadata__\":{\"c2si_source_shard\":", header);
+    write_header_string(header, shard);
+    fprintf(header, ",\"c2si_source_sha256\":\"%s\"}", source);
     uint64_t start = 0;
     for (size_t i = 0; i < selection->count; ++i) {
         const struct tensor *tensor = &selection->extents[i].tensor;
-        if (i) fputc(',', header);
-        write_tensor_name(header, tensor->name);
+        fputc(',', header);
+        write_header_string(header, tensor->name);
         fprintf(header, ":{\"dtype\":\"%s\",\"shape\":[", dtype_name(tensor->dtype));
         for (unsigned d = 0; d < tensor->rank; ++d)
             fprintf(header, "%s%" PRIu64, d ? "," : "", tensor->shape[d]);
@@ -351,21 +358,29 @@ static char *subset_header(const struct shard_selection *selection, size_t *byte
     return text;
 }
 
-static bool copy_extents(FILE *out, int fd, const struct shard_selection *selection, uint8_t *buffer, size_t capacity)
+static bool write_hashed(FILE *out, CC_SHA256_CTX *hash, const void *data, size_t bytes)
+{
+    if (fwrite(data, 1, bytes, out) != bytes) return false;
+    CC_SHA256_Update(hash, data, (CC_LONG)bytes);
+    return true;
+}
+
+static bool copy_extents(FILE *out, CC_SHA256_CTX *hash, int fd, const struct shard_selection *selection,
+                         uint8_t *buffer, size_t capacity)
 {
     for (size_t i = 0; i < selection->count; ++i) {
         const struct tensor_extent *e = selection->extents + i;
         for (uint64_t at = 0; at < e->tensor.bytes;) {
             const size_t n = e->tensor.bytes - at < capacity ? (size_t)(e->tensor.bytes - at) : capacity;
-            if (!read_bytes(fd, buffer, n, (off_t)(e->offset + at)) || fwrite(buffer, 1, n, out) != n) return false;
+            if (!read_bytes(fd, buffer, n, (off_t)(e->offset + at)) || !write_hashed(out, hash, buffer, n)) return false;
             at += n;
         }
     }
     return true;
 }
 
-void extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
-                              char *const *names, size_t count)
+uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
+                                  char *const *names, size_t count, char fragment_sha[65])
 {
     check(count && strlen(expected) == 64 && strspn(expected, "0123456789abcdef") == 64,
           "extract-shard: expected at least one tensor and a lowercase SHA-256");
@@ -397,7 +412,7 @@ void extract_checkpoint_shard(const char *index, const char *shard, const char *
         check(selection.extents[i].offset, "%s: missing requested tensor %s", path, names[i]);
     json_free(root);
     size_t bytes;
-    char *header = subset_header(&selection, &bytes);
+    char *header = subset_header(&selection, shard, expected, &bytes);
     const size_t pad = (8 - bytes % 8) % 8;
     uint8_t prefix[8];
     for (unsigned i = 0; i < sizeof(prefix); ++i) prefix[i] = (uint8_t)((uint64_t)(bytes + pad) >> (8 * i));
@@ -406,9 +421,13 @@ void extract_checkpoint_shard(const char *index, const char *shard, const char *
     sprintf(temporary, "%s.part.XXXXXX", output);
     const int staged = mkstemp(temporary);
     FILE *out = staged < 0 ? NULL : fdopen(staged, "wb");
-    bool ok = out && fwrite(prefix, 1, sizeof(prefix), out) == sizeof(prefix) &&
-              fwrite(header, 1, bytes, out) == bytes && fwrite("        ", 1, pad, out) == pad &&
-              copy_extents(out, fd, &selection, buffer, CHUNK) && !fflush(out) && !fsync(staged);
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    bool ok = out && write_hashed(out, &hash, prefix, sizeof(prefix)) &&
+              write_hashed(out, &hash, header, bytes) && write_hashed(out, &hash, "        ", pad) &&
+              copy_extents(out, &hash, fd, &selection, buffer, CHUNK) && !fflush(out) && !fsync(staged);
+    const off_t written = ok ? ftello(out) : -1;
+    ok = ok && written >= 0;
     if (out) ok = !fclose(out) && ok;
     else if (staged >= 0) close(staged);
     const bool unchanged = sha256_fd_cached(fd, hex, version) && sha256_file_cached(path, hex, version);
@@ -416,7 +435,9 @@ void extract_checkpoint_shard(const char *index, const char *shard, const char *
     if ((!ok || !unchanged) && staged >= 0) unlink(temporary);
     check(unchanged, "%s: source shard changed during extraction", path);
     check(ok, "extract-shard: cannot publish %s", output);
+    finish_digest(&hash, fragment_sha);
     file_hash_free(version);
     close(fd);
     free(temporary), free(header), free(selection.extents), free(buffer), free(path);
+    return (uint64_t)written;
 }

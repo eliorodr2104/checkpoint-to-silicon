@@ -622,7 +622,11 @@ int main(int argc, char **argv)
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
     if (!strcmp(argv[1], "extract-shard")) {
         if (argc < 7) return usage(false);
-        extract_checkpoint_shard(argv[2], argv[3], argv[4], argv[5], argv + 6, (size_t)(argc - 6));
+        char sha[65];
+        const uint64_t bytes = extract_checkpoint_shard(argv[2], argv[3], argv[4], argv[5], argv + 6, (size_t)(argc - 6), sha);
+        printf("{\"source_sha256\":\"%s\",\"fragment_sha256\":\"%s\",\"fragment_bytes\":%llu}\n",
+               argv[4], sha, (unsigned long long)bytes);
+        check(!fflush(stdout), "extract-shard: cannot write receipt");
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {
