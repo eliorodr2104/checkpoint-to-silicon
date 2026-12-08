@@ -4923,6 +4923,21 @@ int main(int argc, char **argv)
 #ifdef MODEL_EXPERT_PROJECTION_V1
         fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
 #endif
+        // The mask encoding matches search_cohort_hash in eval.c: LE32 version and vocabulary, then one byte per ID.
+        const uint32_t mask_header[] = {1, MODEL_VOCAB};
+        CC_SHA256_CTX mask_sha;
+        CC_SHA256_Init(&mask_sha);
+        CC_SHA256_Update(&mask_sha, mask_header, sizeof(mask_header));
+        uint8_t mask[4096], mask_hash[CC_SHA256_DIGEST_LENGTH];
+        for (size_t first = 0; first < MODEL_VOCAB; first += sizeof(mask)) {
+            const size_t remaining = MODEL_VOCAB - first, count = remaining < sizeof(mask) ? remaining : sizeof(mask);
+            for (size_t i = 0; i < count; ++i) mask[i] = row_of((unsigned)(first + i)) < MODEL_READOUT;
+            CC_SHA256_Update(&mask_sha, mask, (CC_LONG)count);
+        }
+        CC_SHA256_Final(mask_hash, &mask_sha);
+        fputs("\"readout_mask_sha256\":\"", stdout);
+        for (size_t i = 0; i < sizeof(mask_hash); ++i) printf("%02x", mask_hash[i]);
+        fputs("\",", stdout);
         fputs("\"stop_ids\":[", stdout);
         for (size_t j = 0; j < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++j)
             printf("%s%u", j ? "," : "", model_stop_ids[j]);

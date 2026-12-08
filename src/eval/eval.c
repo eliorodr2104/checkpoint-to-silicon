@@ -19,6 +19,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include "../common/json.h"
 #include "../common/util.h"
 #include "../frontend/corpus.h"
 
@@ -820,6 +821,44 @@ static bool teacher_write(FILE *file, CC_SHA256_CTX *sha, const void *data, size
     return true;
 }
 
+void checkpoint_index_hash(const struct model *m, char digest[65])
+{
+    char *source = path_join(m->directory, "model.safetensors");
+    const bool single = file_exists(source);
+    free(source);
+    if (single) {
+        digest[0] = '\0';
+        return;
+    }
+    source = path_join(m->directory, "model.safetensors.index.json");
+    sha256_file(source, digest);
+    free(source);
+}
+
+void gate_binding_json(FILE *out, const struct model *m, const char *binary, unsigned domains, size_t readout_rows,
+                       const char *readout_mask)
+{
+    char *text;
+    run_program((const char *const[]){binary, "info", NULL}, NULL, &text);
+    const char *error;
+    struct json *info = json_parse(text, &error);
+    check(info && info->type == JSON_OBJECT, "compile: invalid binary info: %s", error ? error : "expected an object");
+    const char *mask = json_string(info, "readout_mask_sha256", "");
+    if (*mask) {
+        const double context = json_number(info, "context_limit", 0);
+        check(context > 0 && context <= UINT32_MAX && context == floor(context) &&
+              json_number(info, "vocab_size", 0) == m->composition->readout &&
+              json_number(info, "readout_rows", 0) == readout_rows && !strcmp(mask, readout_mask),
+              "compile: linked context or readout does not match the candidate");
+        fprintf(out, ",\n \"gate_binding\": {\"version\":1,\"domain_mask\":%u,\"context_limit\":%u,"
+                     "\"source_readout\":%u,\"prefill_rows\":%u,\"decode_rows\":%u,\"tokens_per_row\":%u,"
+                     "\"reference_top\":%u}",
+                domains, (unsigned)context, m->composition->readout, GATE_ROWS, DECODE_ROWS, PANEL_LENGTH, REFERENCE_TOP);
+    }
+    json_free(info);
+    free(text);
+}
+
 void gate_teacher_export(const char *path, const struct gate *g, const struct panels *p, const struct reference *r,
                          const char (*checkpoint)[65], char digest[65])
 {
@@ -846,14 +885,7 @@ void gate_teacher_export(const char *path, const struct gate *g, const struct pa
     char *source = path_join(m->directory, "config.json");
     sha256_file(source, config);
     free(source);
-    source = path_join(m->directory, "model.safetensors");
-    const bool single = file_exists(source);
-    free(source);
-    if (!single) {
-        source = path_join(m->directory, "model.safetensors.index.json");
-        sha256_file(source, index);
-        free(source);
-    }
+    checkpoint_index_hash(m, index);
     if (m->tokenizer_source) memcpy(tokenizer, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
     else {
         source = path_join(m->directory, "tokenizer.json");

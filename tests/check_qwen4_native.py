@@ -157,7 +157,11 @@ def served(data):
     return replies
 
 
-def checked_compile_report(path, artifacts, source):
+def full_readout_digest():
+    return hashlib.sha256(struct.pack("<II", 1, VOCAB) + bytes([1]) * VOCAB).hexdigest()
+
+
+def checked_compile_report(path, artifacts, source, context):
     report = read_json(path)
     require(report["verification"] == dict(mode="search", full_gate="deferred", native_c_agrees=True),
             "compile did not record successful search-only agreement")
@@ -168,6 +172,14 @@ def checked_compile_report(path, artifacts, source):
         require(hashes[field] == artifacts[name]["sha256"], f"compile published a different digest for {field}")
     for name in METADATA:
         require(hashes[name] == source[name]["sha256"], f"compile recorded different input metadata for {name}")
+    require(hashes["checkpoint_index"] == source["model.safetensors.index.json"]["sha256"],
+            "compile recorded a different checkpoint index")
+    binding = report["gate_binding"]
+    require(binding["version"] == 1 and binding["prefill_rows"] == 64 and binding["decode_rows"] == 16
+            and binding["tokens_per_row"] == PANEL_LENGTH and binding["domain_mask"] == 31
+            and binding["source_readout"] == VOCAB and binding["context_limit"] == context
+            and report["search_cohort"]["readout_mask_sha256"] == full_readout_digest(),
+            "compile has a different native gate binding")
     require(report["ple_file_bytes"] == artifacts["bin.ple"]["bytes"], "compile report has a different PLE size")
     tokens = PANEL_ROWS * (PANEL_LENGTH - 1)
     for result in (report, report["native"]):
@@ -272,10 +284,11 @@ def execute(args, rows, oracle, context, identity):
             linked = file_identity(binary.with_suffix(f".{name}"))
             require(linked == identity[name], f"compiled {name} differs from checkpoint")
             artifacts[f"bin.{name}"] = linked
-        search = checked_compile_report(out / "compile.json", artifacts, identity)
+        search = checked_compile_report(out / "compile.json", artifacts, identity, context)
     info = json.loads(run("info", [binary, "info"]))
     require(info["context_limit"] == context and info["vocab_size"] == VOCAB and info["layers"] == 4,
             "native runtime reports different admitted geometry")
+    require(info["readout_mask_sha256"] == full_readout_digest(), "native reports a different effective logit mask")
     outside = ids_bytes(([rows[0][0]] * (context + 1),))
     run("context-overrun", [binary, "logits", "1"], outside, ok=False)
     require(b"expected a valid token count" in (out / "context-overrun.stderr").read_bytes(),

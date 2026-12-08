@@ -1228,6 +1228,7 @@ int compile_model(const struct compile_options *o)
         fputs(",\n ", out);
         gate_teacher_json(out, teacher);
     }
+    if (agrees) gate_binding_json(out, &m, o->output, served, keep ? kept_tokens : m.composition->readout, cohort.readout_mask);
     fputs(",\n \"target\": ", out);
     target_json(out, &target);
     fputs(",\n \"tuning\": ", out);
@@ -1236,6 +1237,9 @@ int compile_model(const struct compile_options *o)
     fputs(",\n \"sha256\": {\"checkpoint\": [", out);
     for (size_t i = 0; i < m.file_count; ++i) fprintf(out, "%s\"%s\"", i ? ", " : "", checkpoint_hash[i]);
     fputs("]", out);
+    char index_hash[65];
+    checkpoint_index_hash(&m, index_hash);
+    if (index_hash[0]) fprintf(out, ", \"checkpoint_index\": \"%s\"", index_hash);
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     if (producer) fprintf(out, ", \"teacher_producer\": \"%.64s\"", producer);
     model_metadata_artifacts(out, &m, agrees ? o->output : NULL);
