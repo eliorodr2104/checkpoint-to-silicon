@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Exercise the public C2Si CLI on the ≤2.5 MB vendor Qwen4 fixture."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import struct
+import subprocess
+import sys
+
+MODEL_LIMIT = 2_500_000
+VOCAB = 320
+PACKED_NLL_LIMIT = 0.025  # same per-token agreement limit as a compiler search
+NATIVE_MODE_LIMIT = 2e-6
+SETTINGS = dict(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
+                MODELC_MOE_REFIT="0", MODELC_METAL_HYBRID="0",
+                MODEL_THREADS="1", MODEL_PREFILL="neon", MODEL_DECODE="cpu", MODEL_SME_DECODE="0",
+                MODEL_KV="0", MODEL_DRAFT="0", MODEL_SKIP="0", MODEL_GENERATED_Q4="0",
+                MODEL_LOCK="0", MODEL_MEMORY="128M")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def inputs(path):
+    config = read_json(path / "config.json")["text_config"]
+    require(config["vocab_size"] == VOCAB and config["hidden_size"] == 128 and config["num_hidden_layers"] == 4
+            and config["layer_types"] == ["linear_attention"] * 3 + ["full_attention"]
+            and config["ple_layer_ids"] and config["num_experts"] == 4, "expected the vendor synthetic decoder shape")
+    index = read_json(path / "model.safetensors.index.json")
+    shards = sorted(set(index["weight_map"].values()))
+    require(shards and all(Path(name).name == name and name.endswith(".safetensors") for name in shards), "invalid fixture index")
+    weights = [path / name for name in shards]
+    sizes = {p.name: p.stat().st_size for p in weights}
+    require(sum(sizes.values()) <= MODEL_LIMIT, "refusing to run a checkpoint above 2.5 MB")
+    context = min(config["max_position_embeddings"], config["indexer_budget"])
+    oracle = read_json(path / "oracle.json")
+    rows = oracle["ids"]
+    require(4 <= len(rows) < context and all(0 <= token < VOCAB for token in rows)
+            and all(len(oracle[side]) == len(rows) and all(len(logits) == VOCAB and all(map(math.isfinite, logits))
+                                                           for logits in oracle[side]) for side in ("prefill", "decode")),
+            "vendor oracle does not cover the expected vocabulary and positions")
+    require(oracle["arithmetic"] == "FP32 CPU, BF16 checkpoint weights", "unexpected oracle arithmetic")
+    variant = rows[:-2] + [(rows[-2] + 1) % VOCAB, (rows[-1] + 3) % VOCAB]
+    binding = {p.name: dict(bytes=p.stat().st_size, sha256=digest(p))
+               for p in weights + [path / name for name in ("config.json", "model.safetensors.index.json", "oracle.json", "tokenizer.json")]}
+    return (rows, variant, rows), oracle, context, binding
+
+
+def corpora(path):
+    path.mkdir()
+    rng = random.Random(20261208)
+    alphabet = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    for domain in ("wiki", "it", "code", "math", "reasoning"):
+        for split in ("train", "valid", "test"):
+            # Italian training includes the reserved gate range. Its byte BPE must leave gaps outside that range.
+            count = 280000 if domain == "it" and split == "train" else 35000 if split == "test" else 8192
+            lines = ["".join(rng.choices(alphabet, k=min(128, count - i))) for i in range(0, count, 128)]
+            if domain == "it":
+                name = f"it-{'dev' if split == 'valid' else split}.conllu"
+                lines = [f"# text = {line}" for line in lines]
+            else:
+                name = f"{domain}-{split}.txt"
+            (path / name).write_text("\n".join(lines))
+
+
+def ids_bytes(rows):
+    return "".join(str(len(row)) + " " + " ".join(map(str, row)) + "\n" for row in rows).encode("ascii")
+
+
+def logits(raw, rows):
+    require(len(raw) == sum(map(len, rows)) * VOCAB * 4, "binary logits stream has an unexpected length")
+    data = struct.iter_unpack(f"<{VOCAB}f", raw)
+    result = [[next(data) for _ in row] for row in rows]
+    require(all(math.isfinite(x) for batch in result for row in batch for x in row), "nonfinite fixture logits")
+    return result
+
+
+def nll(predictions, ids):
+    scores = []
+    for row, token in zip(predictions, ids[1:]):
+        mx = max(row)
+        scores.append(mx + math.log(math.fsum(math.exp(x - mx) for x in row)) - row[token])
+    return math.fsum(scores)
+
+
+def compare(a, b, ids):
+    require(len(a) == len(b) == len(ids), "comparison lacks positions")
+    errors = [abs(x - y) for left, right in zip(a, b, strict=True) for x, y in zip(left, right, strict=True)]
+    return dict(max_abs=max(errors), rms=math.sqrt(math.fsum(x * x for x in errors) / len(errors)),
+                top1_matches=sum(max(range(VOCAB), key=x.__getitem__) == max(range(VOCAB), key=y.__getitem__)
+                                 for x, y in zip(a, b, strict=True)),
+                positions=len(ids), nll_change_per_token=(nll(a, ids) - nll(b, ids)) / (len(ids) - 1))
+
+
+def score_scores(data, rows):
+    lines = data.decode().splitlines()
+    got = [(float(f[1]), int(f[2])) for line in lines if line.startswith("ROW ") for f in (line.split(),)]
+    require(len(got) == len(rows)
+            and all(count == len(row) - 1 and math.isfinite(loss) and loss >= 0
+                    for (loss, count), row in zip(got, rows, strict=True)), "invalid native per-row scores")
+    sums = [f for line in lines if line.startswith("SCORE ") for f in (line.split(),)]
+    tokens = sum(count for _, count in got)
+    require(len(sums) == 1 and int(sums[0][2]) == tokens
+            and abs(float(sums[0][1]) - math.fsum(x for x, _ in got) / tokens) < 2e-12, "native SCORE does not match ROW sums")
+    return [loss for loss, _ in got]
+
+
+def served(data):
+    replies, tokens = [], []
+    for line in data.decode().splitlines():
+        if line.startswith("TOKEN "):
+            tokens.append(int(line.split()[1]))
+        elif line.startswith("METRICS "):
+            metrics = json.loads(line.removeprefix("METRICS "))
+            require(tokens and metrics["reused_tokens"] == metrics["accepted_drafts"] == 0,
+                    "recurrent serve unexpectedly reused or speculated")
+            replies.append(tokens)
+            tokens = []
+    require(not tokens, "incomplete serve reply")
+    return replies
+
+
+def execute(args, rows, oracle, context, identity):
+    out, checkpoint = args.out, args.fixture
+    c2si, peer = args.c2si, args.peer
+    out.mkdir()  # progress stays under this distinct trial directory on any failure
+    (out / "tmp").mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_", "MODELC_", "QWEN_", "VECLIB_"))}
+    env.update(SETTINGS, MODELC_TMPDIR=str(out / "tmp"))
+    if "MODELC_METAL" in os.environ:
+        env["MODELC_METAL"] = os.environ["MODELC_METAL"]
+
+    def run(label, command, stdin=None, ok=True, **settings):
+        with (out / f"{label}.stderr").open("xb") as err:
+            p = subprocess.run(list(map(str, command)), input=stdin, env=dict(env, **settings),
+                               stdout=subprocess.PIPE, stderr=err, timeout=600)
+        (out / f"{label}.stdout").write_bytes(p.stdout)
+        require((p.returncode == 0) == ok, f"{label} exited {p.returncode}; see {out}/{label}.stderr")
+        return p.stdout
+
+    corp = out / "corpora"
+    corpora(corp)
+    recipe = out / "widths.json"
+    recipe.write_bytes(run("plan", [peer, "plan", checkpoint]))
+    ids = out / "ids"
+    ids.write_bytes(ids_bytes(rows))
+    payload = out / "lowered"
+    reference = out / "peer"
+    reference.mkdir()
+    cache = out / "cache" if args.cache else None
+    if cache:
+        cache.mkdir()
+    flags = ["--corpora", corp, "--memory", "1", "--reconstruct", "off"]
+    if cache:
+        flags += ["--cache", cache]
+    binary = out / "bin"
+    if args.entry == "compile":
+        run("compile", [c2si, "compile", checkpoint, "-o", binary, "--bits", recipe, "--target", "m4",
+                        "--verification", "search", "--report", out / "compile.json", "--keep-build", payload, *flags])
+    else:
+        payload.mkdir()
+        run("lower", [c2si, "lower", checkpoint, recipe, "-o", payload, *flags])
+        run("link", [c2si, "link", payload / "schedule.h", payload / "weights.bin", binary])
+        if context < 512:
+            run("compile-context", [c2si, "compile", checkpoint, "-o", out / "outside", "--bits", recipe, "--verification", "search",
+                                    "--target", "m4", *flags], ok=False)
+            require(b"cannot score 512-token panels" in (out / "compile-context.stderr").read_bytes(),
+                    "short fixture was refused for the wrong compile reason")
+    run("peer", [peer, "peer", checkpoint, recipe, corp, cache or "-", ids, reference])
+    files = ("weights.bin", "weights.bin.experts", "weights.bin.ple", "schedule.h", "forward.h")
+    checksums = {name: digest(payload / name) for name in files}
+    for name in files:
+        if name == "schedule.h" and args.entry == "compile":
+            # A normal compile appends target tuning constants after lowering.
+            compiled = (payload / name).read_bytes()
+            lowered = (reference / name).read_bytes()
+            require(compiled.startswith(lowered) and compiled[len(lowered):]
+                    and all(line.startswith(b"#define TUNE_") for line in compiled[len(lowered):].splitlines()),
+                    "compile changed the schedule before tuning definitions")
+        else:
+            require(digest(reference / name) == checksums[name], f"CLI and packed reference disagree on {name}")
+    sys.path.insert(0, str(c2si.parent.parent))
+    from tools.bench_ablation import embedded_payload
+    require(embedded_payload(binary) == {"bytes": (payload / "weights.bin").stat().st_size, "sha256": checksums["weights.bin"]},
+            "linked core differs from lowering")
+    require(digest(binary.with_suffix(".experts")) == checksums["weights.bin.experts"]
+            and digest(binary.with_suffix(".ple")) == checksums["weights.bin.ple"], "linked sidecar differs from lowering")
+    info = json.loads(run("info", [binary, "info"]))
+    require(info["context_limit"] == context and info["vocab_size"] == VOCAB and info["layers"] == 4,
+            "native runtime reports different admitted geometry")
+    outside = ids_bytes(([rows[0][0]] * (context + 1),))
+    run("context-overrun", [binary, "logits", "1"], outside, ok=False)
+    require(b"expected a valid token count" in (out / "context-overrun.stderr").read_bytes(),
+            "native input beyond dense context failed for an unrelated reason")
+    c_teacher = logits((reference / "teacher.f32").read_bytes(), rows)
+    packed = logits((reference / "packed.f32").read_bytes(), rows)
+    native = [logits(run(f"logits-{i}", [binary, "logits", "1"], ids_bytes((row,))), (row,))[0] for i, row in enumerate(rows)]
+    require(native[0] == native[2] and packed[0] == packed[2], "identical fixture inputs produced different logits")
+    prefill = score_scores(run("score-prefill", [binary, "score"], ids.read_bytes()), rows)
+    decode = score_scores(run("score-decode", [binary, "score"], ids.read_bytes(), MODEL_SCORE_STEP="1"), rows)
+    require(prefill[0] == prefill[2] and decode[0] == decode[2], "native scoring depends on preceding requests")
+
+    commands = [b"generate 2\n" + ids_bytes((row,)) for row in rows]
+    actual = served(run("serve-rewind", [binary, "serve"], b"".join(commands), MODEL_REUSE="1"))
+    cold = [served(run(f"serve-cold-{i}", [binary, "serve"], command))[0] for i, command in enumerate(commands)]
+    require(actual == cold, "recurrent serve rewind disagrees with a cold process")
+
+    comparisons = []
+    for i, row in enumerate(rows):
+        count = len(row) - 1
+        native_nll, ref_nll = nll(native[i], row), nll(packed[i], row)
+        require(abs(prefill[i] - decode[i]) / count <= NATIVE_MODE_LIMIT and abs(decode[i] - native_nll) / count <= NATIVE_MODE_LIMIT,
+                "native prefill, decode and logit NLL consistency failed")
+        require(max(abs(x - ref_nll) for x in (prefill[i], decode[i], native_nll)) / count <= PACKED_NLL_LIMIT,
+                "native exceeds the fixed C agreement margin on identical packed codes")
+        comparisons.append(dict(native_vs_packed=compare(native[i], packed[i], row), native_prefill_nll=prefill[i],
+                                native_decode_nll=decode[i], packed_nll=ref_nll))
+
+    source = compare(c_teacher[0], oracle["prefill"], rows[0])
+    require(source["max_abs"] <= 2e-5, "unaltered C fixture prefill differs from the vendor BF16 oracle")
+    measurements = dict(schema=1, entry=args.entry, context=context, checkpoint=identity, lowered_sha256=checksums,
+                        settings=SETTINGS, packed_nll_limit=PACKED_NLL_LIMIT, native_mode_limit=NATIVE_MODE_LIMIT,
+                        per_row=comparisons, c_source_vs_vendor=source, packed_vs_vendor=compare(packed[0], oracle["prefill"], rows[0]),
+                        native_vs_vendor_decode=compare(native[0], oracle["decode"], rows[0]),
+                        recurrent_replay_matches_cold=True, note="synthetic fixture only")
+    (out / "result.json").write_text(json.dumps(measurements, indent=2, allow_nan=False) + "\n")
+    print(out / "result.json")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("fixture", "c2si", "peer", "out"):
+        parser.add_argument(f"--{name}", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--entry", choices=("lower", "compile"), default="lower")
+    parser.add_argument("--cache", action="store_true", help="reuse the CLI's authenticated calibration caches for the C peer")
+    parser.add_argument("--run", action="store_true", help="run the bounded fixture after confirming readiness")
+    args = parser.parse_args()
+    try:
+        rows, oracle, context, identity = inputs(args.fixture)
+        if args.entry == "compile":
+            require(context >= 512, "compile's fixed 512-token search panels need a vendor fixture with index budget ≥512")
+        if args.run:
+            execute(args, rows, oracle, context, identity)
+        else:
+            print(json.dumps(dict(context=context, entry=args.entry, fixture=identity, rows=[len(row) for row in rows]), indent=2))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f"Qwen4 native fixture: {error}")
+
+
+if __name__ == "__main__":
+    main()

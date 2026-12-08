@@ -832,7 +832,7 @@ struct tech_caps tech_caps(const struct op *o)
 void composition_features(FILE *out, const struct composition *c)
 {
     if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering unavailable\n", c->context);
+        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering CPU with dense-context attention\n", c->context);
         return;
     }
     unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;

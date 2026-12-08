@@ -75,8 +75,8 @@ def main():
         for command in [("compile", config_only, "-o", work / "bin"), ("bits", config_only),
                         ("quantize", config_only, work / "missing-bits"), ("lower", config_only, work / "missing-bits", "-o", work / "lowered")]:
             result = cli(*command)
-            assert result.returncode == 1 and "Native lowering is unavailable" in result.stderr, result
-        print("bound reference: build commands refuse the config before looking for weights")
+            assert result.returncode == 1 and "no model.safetensors or model.safetensors.index.json" in result.stderr, result
+        print("bound reference: build commands reject a checkpoint with missing weights")
         invalid = cli("hidden", checkpoint, hidden, ids=[vocab])
         assert invalid.returncode == 1 and "invalid token ID" in invalid.stderr
 

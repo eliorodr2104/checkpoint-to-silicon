@@ -361,7 +361,7 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
 static void bits(const struct compile_options *o, bool candidates, bool projections, bool require_pooled)
 {
     struct model m;
-    model_open_for_lowering(&m, o->model);
+    model_open(&m, o->model);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
@@ -405,7 +405,7 @@ static void cut_layers(struct model *m)
 static void quantize(const struct compile_options *o)
 {
     struct model m;
-    model_open_for_lowering(&m, o->model);
+    model_open(&m, o->model);
     cut_layers(&m);
     composition_check_loop_passes(m.composition, o->loop_passes);
     const unsigned checkpoint_passes = m.composition->loop.passes;
@@ -454,7 +454,7 @@ static void quantize(const struct compile_options *o)
 static void lower_command(const struct compile_options *o)
 {
     struct model m;
-    model_open_for_lowering(&m, o->model);
+    model_open(&m, o->model);
     cut_layers(&m);
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = read_widths(&m, o->bits);

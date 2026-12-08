@@ -266,7 +266,7 @@ static void bound_model_fields(struct model *m)
         }
 }
 
-static void model_open_mode(struct model *model, const char *directory, bool lowering)
+void model_open(struct model *model, const char *directory)
 {
     memset(model, 0, sizeof(*model));
     model->directory = checked_strdup(directory);
@@ -277,8 +277,6 @@ static void model_open_mode(struct model *model, const char *directory, bool low
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
     const struct recipe *recipe = mixer_recipe(config);
     if (!recipe) recipe = recipe_for_type(json_string(config, "model_type", ""));
-    check(!lowering || recipe->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1,
-          "lower: %s supports reference execution. Native lowering is unavailable", recipe->model_type);
     read_config(model, recipe, config, path);
     model->tokenizer_source = tokenizer_source_load(directory);
     read_checkpoint(model);
@@ -299,16 +297,6 @@ static void model_open_mode(struct model *model, const char *directory, bool low
     json_free(config);
     free(text);
     free(path);
-}
-
-void model_open(struct model *model, const char *directory)
-{
-    model_open_mode(model, directory, false);
-}
-
-void model_open_for_lowering(struct model *model, const char *directory)
-{
-    model_open_mode(model, directory, true);
 }
 
 void model_drop_pages(const struct model *model)
