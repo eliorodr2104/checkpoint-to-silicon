@@ -150,9 +150,10 @@ def checked_compile_report(path, artifacts, source):
     hashes = report["sha256"]
     require(sorted(hashes["checkpoint"]) == sorted(value["sha256"] for key, value in source.items() if key.endswith(".safetensors")),
             "compile report names different checkpoint weights")
-    for field, name in (("payload", "weights.bin"), ("experts", "bin.experts"), ("binary", "bin"),
-                        *((name, f"bin.{name}") for name in METADATA)):
+    for field, name in (("payload", "weights.bin"), ("experts", "bin.experts"), ("binary", "bin")):
         require(hashes[field] == artifacts[name]["sha256"], f"compile published a different digest for {field}")
+    for name in METADATA:
+        require(hashes[name] == source[name]["sha256"], f"compile recorded different input metadata for {name}")
     require(report["ple_file_bytes"] == artifacts["bin.ple"]["bytes"], "compile report has a different PLE size")
     tokens = PANEL_ROWS * (PANEL_LENGTH - 1)
     for result in (report, report["native"]):
@@ -251,7 +252,9 @@ def execute(args, rows, oracle, context, identity):
         artifacts[f"bin.{suffix}"] = linked
     search = None
     if args.entry == "compile":
-        for name in METADATA:
+        # Legacy checkpoints export the tokenizer JSON. The declared codec also exports both configs.
+        exported = METADATA if (checkpoint / "tokenizer-source.json").is_file() else ("tokenizer.json",)
+        for name in exported:
             linked = file_identity(binary.with_suffix(f".{name}"))
             require(linked == identity[name], f"compiled {name} differs from checkpoint")
             artifacts[f"bin.{name}"] = linked
@@ -281,23 +284,26 @@ def execute(args, rows, oracle, context, identity):
     decode_boundary = score_scores(run("score-decode-boundary", [binary, "score"], ids_bytes(boundary),
                                        MODEL_SCORE_STEP="1"), boundary)[0]
     boundary_gap = abs(prefill_boundary - decode_boundary) / (context - 1)
-    require(boundary_gap <= NATIVE_MODE_LIMIT, "native prefill and decode differ at the admitted context boundary")
 
     comparisons = []
     for i, row in enumerate(rows):
         count = len(row) - 1
         native_nll, ref_nll = nll(native[i], row), nll(packed[i], row)
-        require(abs(prefill[i] - decode[i]) / count <= NATIVE_MODE_LIMIT and abs(decode[i] - native_nll) / count <= NATIVE_MODE_LIMIT,
-                "native prefill, decode and logit NLL consistency failed")
+        require(abs(decode[i] - native_nll) / count <= NATIVE_MODE_LIMIT, "native decode and incremental logits disagree")
         require(max(abs(x - ref_nll) for x in (prefill[i], decode[i], native_nll)) / count <= PACKED_NLL_LIMIT,
                 "native exceeds the fixed C agreement margin on identical packed codes")
         comparisons.append(dict(native_vs_packed=compare(native[i], packed[i], row), native_prefill_nll=prefill[i],
-                                native_decode_nll=decode[i], packed_nll=ref_nll))
+                                native_decode_nll=decode[i], packed_nll=ref_nll,
+                                native_prefill_decode_gap=abs(prefill[i] - decode[i]) / count,
+                                native_decode_logits_gap=abs(decode[i] - native_nll) / count))
 
     source = compare(c_teacher[0], oracle["prefill"], rows[0])
     require(source["max_abs"] <= 2e-5, "unaltered C fixture prefill differs from the vendor BF16 oracle")
+    short_gap = max(row["native_prefill_decode_gap"] for row in comparisons)
+    mode_agrees = max(boundary_gap, short_gap) <= NATIVE_MODE_LIMIT
     measurements = dict(schema=2, entry=args.entry, context=context, checkpoint=identity, artifacts=artifacts, search=search,
-                        boundary_prefill_decode_gap=boundary_gap,
+                        boundary_prefill_decode_gap=boundary_gap, short_prefill_decode_gap=short_gap,
+                        native_modes_within_limit=mode_agrees,
                         settings=SETTINGS, packed_nll_limit=PACKED_NLL_LIMIT, native_mode_limit=NATIVE_MODE_LIMIT,
                         per_row=comparisons, c_source_vs_vendor=source, packed_vs_vendor=compare(packed[0], oracle["prefill"], rows[0]),
                         native_vs_vendor_decode=compare(native[0], oracle["decode"], rows[0]),
@@ -306,6 +312,7 @@ def execute(args, rows, oracle, context, identity):
     receipt.write_text(json.dumps(measurements, indent=2, allow_nan=False) + "\n")
     receipt.replace(out / "result.json")
     print(out / "result.json")
+    require(mode_agrees, "native prefill and decode exceed the fixture NLL tolerance; see result.json")
 
 
 def main():
