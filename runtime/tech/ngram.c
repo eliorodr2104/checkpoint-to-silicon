@@ -2,7 +2,7 @@
 // Read rows with pread and F_NOCACHE on the global queue, as for streamed experts. Duplicate rows within a
 // prompt are read once. The service does not keep a persistent row cache.
 #include "ngram.h"
-#include "ngram_sidecar.h"
+#include "ngram_compact.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -35,11 +35,12 @@ static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, con
 }
 
 static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_part *parts, unsigned count,
-                                     unsigned row_bytes, unsigned align, unsigned round)
+                                     unsigned row_bytes, unsigned align, unsigned round, unsigned format)
 {
     memset(t, 0, sizeof(*t));
     size_t block_bytes;
-    if (!parts || !count || !row_bytes || !align || align % row_bytes || align % 4096 || !round ||
+    if (!parts || !count || !ngram_record_bytes(format, row_bytes) || !align || align % 4096 || !round ||
+        (format == NGRAM_PLE_BF16 ? align % row_bytes != 0 : align != NGRAM_FILE_BLOCK) ||
         round > NGRAM_ROUND || __builtin_mul_overflow((size_t)round, (size_t)align, &block_bytes)) return false;
     t->extents = calloc(count, sizeof(*t->extents));
     if (!t->extents) return false;
@@ -54,13 +55,14 @@ static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_p
         if (fd < 0) return ngram_close(t), false;
         t->extents[t->extent_count++] = (struct ngram_extent){fd, owns_fd, part->offset, t->rows, t->rows + part->rows};
         struct stat st;
+        const uint64_t bytes = ngram_extent_bytes(format, part->rows, row_bytes);
         // This bound keeps row offsets and read sizes representable before converting to off_t.
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || part->offset > st.st_size ||
-            part->rows > (uint64_t)(st.st_size - part->offset) / row_bytes || (owns_fd && fcntl(fd, F_NOCACHE, 1)))
+        if (!bytes || fstat(fd, &st) || !S_ISREG(st.st_mode) || part->offset > st.st_size ||
+            bytes > (uint64_t)(st.st_size - part->offset) || (owns_fd && fcntl(fd, F_NOCACHE, 1)))
             return ngram_close(t), false;
         t->rows += part->rows;
     }
-    t->row_bytes = row_bytes, t->align = align, t->round = round;
+    t->row_bytes = row_bytes, t->align = align, t->round = round, t->format = format;
     void *blocks = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (blocks == MAP_FAILED) return ngram_close(t), false;
     t->blocks = blocks;
@@ -74,28 +76,35 @@ static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_p
 static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
                              unsigned align)
 {
-    return ngram_open_parts_batched(t, parts, count, row_bytes, align, NGRAM_ROUND);
+    return ngram_open_parts_batched(t, parts, count, row_bytes, align, NGRAM_ROUND, NGRAM_PLE_BF16);
 }
 
-static bool ngram_open_published(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
-                                 unsigned round, uint64_t payload, const unsigned char expected[NGRAM_DIGEST_BYTES])
+static bool ngram_open_published_format(struct ngram_table *t, const struct ngram_part *parts, unsigned count,
+                                       unsigned row_bytes, unsigned round, uint64_t payload,
+                                       const unsigned char expected[NGRAM_DIGEST_BYTES], unsigned format)
 {
     const size_t index = ngram_index_bytes(payload);
-    if (!index || !ngram_open_parts_batched(t, parts, count, row_bytes, NGRAM_FILE_BLOCK, round)) return false;
+    if (!index || !ngram_open_parts_batched(t, parts, count, row_bytes, NGRAM_FILE_BLOCK, round, format)) return false;
     const int fd = t->extents[0].fd;
     if (!ngram_file_size(fd, payload, index)) return ngram_close(t), false;
     uint64_t end = 0;
     for (unsigned i = 0; i < count; ++i) {
         const struct ngram_extent *e = &t->extents[i];
-        if (e->fd != fd || (uint64_t)e->offset != end || end >= payload ||
-            e->end - e->first > (payload - end) / row_bytes) return ngram_close(t), false;
-        const uint64_t bytes = (e->end - e->first) * row_bytes;
+        const uint64_t bytes = ngram_extent_bytes(format, e->end - e->first, row_bytes);
+        if (e->fd != fd || (uint64_t)e->offset != end || end >= payload || !bytes || bytes > payload - end)
+            return ngram_close(t), false;
         end += (bytes + NGRAM_FILE_BLOCK - 1) / NGRAM_FILE_BLOCK * NGRAM_FILE_BLOCK;
     }
     if (end != payload) return ngram_close(t), false;
     t->digests = malloc(index);
     if (!t->digests || !ngram_read_index(fd, payload, index, expected, t->digests)) return ngram_close(t), false;
     return true;
+}
+
+static bool ngram_open_published(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
+                                 unsigned round, uint64_t payload, const unsigned char expected[NGRAM_DIGEST_BYTES])
+{
+    return ngram_open_published_format(t, parts, count, row_bytes, round, payload, expected, NGRAM_PLE_BF16);
 }
 
 static bool ngram_open(struct ngram_table *t, const char *path, off_t base, uint64_t rows, unsigned row_bytes,
@@ -126,10 +135,15 @@ static int entry_order(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
+static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out, bool compact)
 {
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!t->extent_count || (size_t)n > SIZE_MAX / t->row_bytes) return false;
+    if (!t->extent_count || compact != (t->format != NGRAM_PLE_BF16)) return false;
+    const unsigned record = ngram_record_bytes(t->format, t->row_bytes);
+    const unsigned slots = (t->align - (compact ? NGRAM_COMPACT_TAG_BYTES : 0)) / record;
+    const unsigned width = t->row_bytes / sizeof(uint16_t);
+    const size_t out_bytes = compact ? (size_t)width * sizeof(float) : t->row_bytes;
+    if ((size_t)n > SIZE_MAX / out_bytes) return false;
     for (unsigned r0 = 0; r0 < n;) {
         const unsigned m = n - r0 < t->round ? n - r0 : t->round;
         struct ngram_entry *e = t->entries;
@@ -146,17 +160,17 @@ static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n,
                 previous_block = UINT64_MAX;
             }
             const struct ngram_extent *extent = &t->extents[extent_index];
-            const uint64_t at = (e[i].row - extent->first) * t->row_bytes;
-            const uint64_t block = at / t->align;
+            const uint64_t row = e[i].row - extent->first;
+            const uint64_t block = row / slots;
             if (block != previous_block) {
                 const uint64_t start = block * t->align;
-                const uint64_t available = (extent->end - extent->first) * t->row_bytes - start;
+                const uint64_t available = compact ? t->align : (extent->end - extent->first) * t->row_bytes - start;
                 t->reads[blocks++] = (struct ngram_read){extent->fd, extent->offset + (off_t)start,
                     available < t->align ? (unsigned)available : t->align};
                 previous_block = block;
             }
             e[i].slot = blocks - 1;
-            e[i].offset = (unsigned)(at % t->align);
+            e[i].offset = (unsigned)(row % slots) * record;
         }
         unsigned char *buffer = t->blocks;
         const unsigned align = t->align;
@@ -176,17 +190,34 @@ static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n,
         });
         for (unsigned i = 0; i < blocks; ++i) {
             if (got[i] != reads[i].bytes) return false;
+            if (compact) {
+                unsigned char tag[NGRAM_COMPACT_TAG_BYTES];
+                ngram_compact_block_tag(t->format, width, tag);
+                if (memcmp(buffer + (size_t)(i + 1) * align - sizeof(tag), tag, sizeof(tag))) return false;
+            }
             ++t->stats.reads, t->stats.bytes += reads[i].bytes;
         }
         for (unsigned i = 0; i < m; ++i) {
-            memcpy((unsigned char *)out + (size_t)e[i].index * t->row_bytes,
-                   t->blocks + (size_t)e[i].slot * t->align + e[i].offset,
-                   t->row_bytes);
+            const unsigned char *source = t->blocks + (size_t)e[i].slot * t->align + e[i].offset;
+            unsigned char *dest = (unsigned char *)out + (size_t)e[i].index * out_bytes;
+            if (compact) {
+                if (!ngram_unpack_row(source, t->format, width, (float *)dest)) return false;
+            } else memcpy(dest, source, out_bytes);
         }
         r0 += m;
     }
     t->stats.rows += n, t->stats.ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6;
     return true;
+}
+
+static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
+{
+    return ngram_fetch_rows(t, rows, n, out, false);
+}
+
+static bool ngram_fetch_compact(struct ngram_table *t, const uint64_t *rows, unsigned n, float *out)
+{
+    return ngram_fetch_rows(t, rows, n, out, true);
 }
 
 static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)

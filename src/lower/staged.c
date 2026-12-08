@@ -35,7 +35,8 @@ static void discard_lower(void)
     free(pending_lower), pending_lower = NULL;
 }
 
-static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *request, const char *path, char digest[65])
+static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *request, const char *path, char digest[65],
+                                           struct ple_bundle *compact)
 {
     const struct pinned_layer_options *o = request->options;
     if (!o->published_ple) return NULL;
@@ -45,12 +46,21 @@ static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *re
     struct stage_file source = {.path = checked_strdup(o->ple_bundle)};
     memcpy(digest, stage_digest(receipt, "file_sha256"), 65);
     stage_file_open(&source, source.path, digest, stage_size(receipt, "file_bytes"));
-    check(!fclonefileat(source.file.fd, AT_FDCWD, path, 0),
-          "lower-stages: PLE bundle and output must support APFS cloning on the same volume: %s", strerror(errno));
-    check(!chmod(path, 0600), "lower-stages: cannot set permissions on the published PLE clone");
+    struct ple_bundle_reader *reader;
+    if (o->ple_bits) {
+        reader = ple_bundle_reader_open(request->model->ple, o->ple_bundle, o->ple_receipt, o->ple_receipt_pin, request->manifest);
+        *compact = compact_ple_bundle(ple_bundle_reader_layout(reader), source.file.fd, path, o->ple_bits, digest);
+        ple_bundle_reader_close(reader);
+        reader = NULL;
+    } else {
+        check(!fclonefileat(source.file.fd, AT_FDCWD, path, 0),
+              "lower-stages: PLE bundle and output must support APFS cloning on the same volume: %s", strerror(errno));
+        check(!chmod(path, 0600), "lower-stages: cannot set permissions on the published PLE clone");
+        reader = ple_bundle_reader_open(request->model->ple, path, o->ple_receipt, o->ple_receipt_pin, request->manifest);
+    }
     stage_file_close(&source);
     json_free(receipt);
-    return ple_bundle_reader_open(request->model->ple, path, o->ple_receipt, o->ple_receipt_pin, request->manifest);
+    return reader;
 }
 
 static void publish_lower(const struct staged_lower_request *r, const struct stage_cohort *cohort,
@@ -74,14 +84,18 @@ static void publish_lower(const struct staged_lower_request *r, const struct sta
         char *path = path_join(pending_lower, output_names[i]);
         struct mapped output = map_file(path);
         char digest[65];
-        if (i == 4 && *ple_digest) memcpy(digest, ple_digest, sizeof(digest));  // exact clone from the verified descriptor
+        if (i == 4 && *ple_digest) memcpy(digest, ple_digest, sizeof(digest));  // recorded during verified clone or compact export
         else sha256_mapped(output, digest);
         const int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         check(fd >= 0 && !fsync(fd) && !close(fd), "lower-stages: cannot sync %s", path);
         fprintf(record, "%s\"%s\":{\"sha256\":\"%s\",\"bytes\":%zu}", i ? "," : "", output_names[i], digest, output.size);
         unmap_file(output), free(path);
     }
-    fputs("}}\n", record);
+    fputs("}", record);
+    if (r->options->ple_bits)
+        fprintf(record, ",\"ple_bits\":%u,\"bf16_ple_receipt_sha256\":\"%s\"",
+                r->options->ple_bits, r->options->ple_receipt_pin);
+    fputs("}\n", record);
     check(!ferror(record) && !fclose(record), "lower-stages: cannot finish receipt");
     char *path = path_join(pending_lower, "receipt.json");
     FILE *file = fopen(path, "wx");
@@ -134,8 +148,10 @@ void write_staged_lower(const struct staged_lower_request *r)
     char *schedule = path_join(pending_lower, "schedule.h"), *weights = path_join(pending_lower, "weights.bin");
     char *ple_path = path_join(pending_lower, "weights.bin.ple");
     char ple_digest[65] = {0};
-    struct ple_bundle_reader *ple = stage_ple(r, ple_path, ple_digest);
-    lower_staged_payload(q, schedule, weights, ple_bundle_reader_layout(ple));
+    struct ple_bundle compact = {0};
+    struct ple_bundle_reader *ple = stage_ple(r, ple_path, ple_digest, &compact);
+    lower_staged_payload(q, schedule, weights, compact.format ? &compact : ple_bundle_reader_layout(ple));
+    free(compact.layers);
     ple_bundle_reader_close(ple);
     stage_reader_free(&reader);
     for (size_t i = 0; i < count; ++i) stage_file_close(stages + i);

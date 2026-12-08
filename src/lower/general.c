@@ -742,9 +742,9 @@ static void emit_ple(FILE *out, const struct model *m, const char *weights_path,
         bundle = export_ple_bundle(m, path, ple_hash);
         free(path);
     }
-    fprintf(out, "#define MODEL_PLE_FORMAT 1\n#define MODEL_PLE_LAYERS %u\n#define MODEL_PLE_ROW_BYTES %u\n"
+    fprintf(out, "#define MODEL_PLE_FORMAT %u\n#define MODEL_PLE_LAYERS %u\n#define MODEL_PLE_ROW_BYTES %u\n"
                  "#define MODEL_PLE_PAYLOAD_BYTES %llu\n#define MODEL_PLE_FILE_BYTES %zu\n#define MODEL_PLE_INDEX_SHA256 \"",
-            bundle.layer_count, bundle.row_bytes, (unsigned long long)bundle.payload, bundle.bytes);
+            bundle.format, bundle.layer_count, bundle.row_bytes, (unsigned long long)bundle.payload, bundle.bytes);
     for (unsigned i = 0; i < sizeof(bundle.digest); ++i) fprintf(out, "%02x", bundle.digest[i]);
     fputs("\"\nstatic const struct ple_layer_desc model_ple_layers[] = {\n", out);
     for (unsigned l = 0; l < bundle.layer_count; ++l) {

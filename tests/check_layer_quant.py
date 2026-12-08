@@ -13,6 +13,7 @@ import tempfile
 from unittest.mock import patch
 
 from check_layer_ple import digest, extract, layout_for, run
+from check_link_staged import export_fixture_teacher, gate_run
 
 
 IDS = b"8 19 7 11 1 4 19 11 23\n8 1 4 11 7 19 23 37 9\n8 23 7 83 11 19 7 1 23\n"
@@ -126,7 +127,89 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
                 **score_summary(scores, len(rows), len(rows) * (SEARCH_LENGTH - 1)))
 
 
-def test(cli, peer, source, scratch, link, search, retain_link):
+def compact_oracle(source, receipt, bits):
+    # Compute packed bytes from the BF16 source using Python's independent bit-stream and half-float codecs.
+    block, tag = 16384, {8: 2, 4: 3, 6: 4}[bits]
+    width = receipt["row_bytes"] // 2
+    limit = (1 << (bits - 1)) - 1
+    stride = 2 + width * bits // 8
+    slots = (block - 4) // stride
+    assert source.stat().st_size < 1 << 20
+    bfloat = source.read_bytes()
+    payload, index = bytearray(), bytearray()
+
+    for layer in receipt["layers"]:
+        for first in range(0, layer["rows"], slots):
+            page = bytearray()
+            for row in range(first, min(first + slots, layer["rows"])):
+                offset = layer["offset"] + row * receipt["row_bytes"]
+                data = bfloat[offset:offset + receipt["row_bytes"]]
+                values = struct.unpack(f"<{width}f", b"".join(b"\0\0" + data[i:i+2] for i in range(0, len(data), 2)))
+                peak = max(map(abs, values))
+                half = struct.pack("<e", max(peak / limit, 2**-24) if peak else 0)
+                scale = struct.unpack("<e", half)[0]
+                word = 0
+                for i, value in enumerate(values):
+                    q = max(-limit, min(limit, round(value / scale))) if scale else 0
+                    word |= (q & ((1 << bits) - 1)) << (i * bits)
+                page.extend(half + word.to_bytes(stride - 2, "little"))
+            page.extend(bytes(block - len(page) - 4))
+            page.extend(b"PL" + bytes((tag, width)))
+            payload.extend(page)
+            index.extend(sha256(page).digest())
+    return payload + index
+
+
+def check_compact_ple(cli, source, scratch, layout, manifest, plan, ordered, ple, fragments, staged):
+    # All four packages share one fit, one fixed BF16 teacher and the same gate cohort.
+    case = scratch / "compact-ple"
+    case.mkdir()
+    domains = ("code", "math", "reasoning")
+    languages = ",".join(domains)
+    modes = dict(os.environ, MODEL_THREADS="1", MODEL_DRAFT="0", MODEL_REUSE="0", MODEL_PREFILL="neon",
+                 MODEL_DECODE="cpu", MODEL_KV="0", MODELC_METAL_HYBRID="0")
+    origin = json.loads(ple[2].read_bytes())
+    bf16_pin = digest(ple[3])
+    results = {}
+    teacher = baseline = None
+    for bits in (0, 4, 6, 8):
+        lower = staged if bits == 0 else case / f"lower-{bits}"
+        if bits:
+            argv = [cli, "lower-stages", layout, manifest, "--bits", pinned(plan), lower, *ple]
+            record = json.loads(run([*argv, "--ple-bits", str(bits), *fragments], row=ordered))
+            assert record["ple_bits"] == bits and record["bf16_ple_receipt_sha256"] == digest(ple[2])
+            assert record["files"]["weights.bin.ple"]["sha256"] == digest(lower / "weights.bin.ple")
+            for name in ("weights.bin", "weights.bin.experts", "forward.h"):
+                assert (lower / name).read_bytes() == (staged / name).read_bytes(), name
+            assert (lower / "weights.bin.ple").read_bytes() == compact_oracle(ple[3], origin, bits)
+            assert digest(ple[3]) == bf16_pin
+        out = case / f"package-{bits}"
+        argv = [cli, "link-staged", layout, manifest, pinned(lower / "receipt.json"), out, "--target", "m4", "--languages", languages]
+        with patch.dict(os.environ, modes):
+            run(argv)
+            info = json.loads(run([out / "model", "info"]))
+        assert info.get("ple_bits", 0) == bits and info["ple_file_bytes"] == (out / "model.ple").stat().st_size
+        if not bits:
+            teacher, baseline = export_fixture_teacher(cli, source, domains, languages, out / "model", case, modes, {})
+        moved = case / f"moved-{bits}"
+        out.rename(moved)
+        status, gate = gate_run([cli, "gate", "--teacher", teacher, moved / "model", "--candidate-report",
+                                 pinned(moved / "model.json"), "--memory", "1"], case, modes)
+        gate.pop("gate_provenance")
+        gate.pop("gate_teacher")
+        if not bits:
+            ordinary_status, ordinary = baseline
+            ordinary.pop("gate_teacher")
+            assert status == ordinary_status and gate == ordinary
+            cohort = gate["gate_input_ids_sha256"]
+        assert gate["gate_input_ids_sha256"] == cohort
+        assert all(gate["gate"][mode][domain]["tokens"] == rows * 511
+                   for mode, rows in (("prefill", 64), ("decode", 16)) for domain in domains)
+        results[str(bits or 16)] = {"ple_bytes": info["ple_file_bytes"], "gate_exit": status, "gate": gate["gate"]}
+    return dict(teacher_sha256=teacher.split(":", 1)[0], cohort_sha256=cohort, results=results)
+
+
+def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
     plan = scratch / "widths.json"
     widths = json.loads(run([peer, "plan", source]))
     assert {2, 3, 4} <= set(widths["bits"].values())
@@ -368,12 +451,28 @@ def test(cli, peer, source, scratch, link, search, retain_link):
         output["native_scores"] = native_scores
     if search:
         output["packed_search"] = check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, search_rows)
+    if compact_ple:
+        output["compact_ple"] = check_compact_ple(cli, source, scratch, layout, manifest, plan, ordered, ple, operands, staged)
     if retain_link:
         retain_link.mkdir()
         shutil.copytree(layout, retain_link / "layout")
         (retain_link / "lower").mkdir()
         for name in (*packed["files"], "receipt.json"):
             shutil.copyfile(staged / name, retain_link / "lower" / name)
+        if compact_ple:
+            for path in (plan, bundle, ple_receipt):
+                shutil.copyfile(path, retain_link / path.name)
+            (retain_link / "calibration.ids").write_bytes(IDS)
+            if search:
+                shutil.copyfile(heldout, retain_link / "search.ids")
+            for entry in entries:
+                package = retain_link / entry.parent.name
+                package.mkdir()
+                for path in (entry, entry.with_name("codes.bin")):
+                    shutil.copyfile(path, package / path.name)
+            for bits in (0, 4, 6, 8):
+                package = scratch / "compact-ple" / f"moved-{bits}"
+                shutil.copytree(package, retain_link / package.name)
     print(json.dumps(output))
 
 
@@ -386,9 +485,10 @@ if __name__ == "__main__":
     parser.add_argument("--link", action="store_true", help="also link both tiny payloads and compare native scores")
     parser.add_argument("--search", action="store_true", help="exercise the complete packed search protocol on the 512-position fixture")
     parser.add_argument("--retain-link", type=Path, help="retain the verified tiny layout and lowered link inputs after success")
+    parser.add_argument("--compact-ple", action="store_true", help="compare BF16 and INT4/6/8 from one fit against one tiny teacher")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-quant.") as directory:
         os.environ.update(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_WEIGHTING="2",
                           MODELC_MOE_PRIOR="64", MODELC_TMPDIR=directory)
         test(args.c2si.resolve(), args.peer.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve(),
-             args.link, args.search, args.retain_link)
+             args.link, args.search, args.retain_link, args.compact_ple)

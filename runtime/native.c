@@ -91,7 +91,7 @@ struct ahead { unsigned count, rows[4], cols; struct weight weight[4]; bool gate
 #ifndef MODEL_PLE_FORMAT
 #define MODEL_PLE_FORMAT 0
 #endif
-#if MODEL_PLE_FORMAT && MODEL_PLE_FORMAT != 1
+#if MODEL_PLE_FORMAT < 0 || MODEL_PLE_FORMAT > 4
 #error Unsupported PLE sidecar format
 #endif
 
@@ -4919,6 +4919,9 @@ int main(int argc, char **argv)
 #if MODEL_PLE_FORMAT
         printf("\"ple_file_bytes\":%zu,\"ple_layers\":%u,\"ple_index_sha256\":\"%s\",",
                (size_t)MODEL_PLE_FILE_BYTES, (unsigned)MODEL_PLE_LAYERS, MODEL_PLE_INDEX_SHA256);
+#if MODEL_PLE_FORMAT != 1
+        printf("\"ple_bits\":%u,", ngram_packed_bits(MODEL_PLE_FORMAT));
+#endif
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
         fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);

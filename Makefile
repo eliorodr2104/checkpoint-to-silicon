@@ -42,6 +42,9 @@ build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
+build/test_ple_compact: CFLAGS += -fblocks
+build/test_ple_compact: $(wildcard runtime/tech/ngram*)
+
 # PLE_TINY is the local vendor tiny checkpoint directory including oracle-carries.f32.
 .PHONY: test-ple-native
 build/make_ple_fixture: tests/make_ple_fixture.c $(OBJECTS) $(HEADERS) $(wildcard runtime/tech/ngram*) | build

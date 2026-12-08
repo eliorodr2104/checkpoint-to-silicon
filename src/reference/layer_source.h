@@ -5,6 +5,7 @@
 
 struct pinned_layer_options {
     bool scored_prefix, calibrate, published_ple, packed;
+    unsigned ple_bits;
     unsigned gate_languages;
     const char *gate_rows;
     const char *previous_receipt;

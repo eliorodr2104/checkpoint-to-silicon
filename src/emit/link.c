@@ -179,7 +179,11 @@ static bool ple_link_digest(const char *schedule, size_t *payload, unsigned char
     if (hex) hex += sizeof(prefix) - 1;
     const char *end = hex ? strchr(hex, '"') : NULL;
     size_t format;
-    check(schedule_dimension(schedule, "MODEL_PLE_FORMAT", UINT_MAX, &format) && format == 1 &&
+    size_t row_bytes;
+    check(schedule_dimension(schedule, "MODEL_PLE_FORMAT", UINT_MAX, &format) &&
+          (format == NGRAM_PLE_BF16 ||
+           (ngram_packed_bits((unsigned)format) && schedule_dimension(schedule, "MODEL_PLE_ROW_BYTES", UINT_MAX, &row_bytes) &&
+            ngram_record_bytes((unsigned)format, (unsigned)row_bytes))) &&
           schedule_dimension(schedule, "MODEL_PLE_PAYLOAD_BYTES", SIZE_MAX, payload) && ngram_index_bytes(*payload) &&
           end && end - hex == 2 * NGRAM_DIGEST_BYTES && ngram_decode_digest(hex, digest),
           "link: invalid PLE bundle descriptor");

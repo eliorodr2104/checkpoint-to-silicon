@@ -37,7 +37,7 @@ void ple_manifest_free(struct ple_manifest *manifest);
 struct ple_bundle {
     size_t bytes;
     uint64_t payload;
-    unsigned row_bytes, layer_count;
+    unsigned row_bytes, layer_count, format;
     struct ple_bundle_layer { unsigned layer; uint64_t offset, rows; } *layers;
     unsigned char digest[32];
 };
@@ -49,6 +49,9 @@ struct ple_bundle describe_ple_bundle(const struct ple_manifest *manifest);
 size_t ple_bundle_bytes(const struct ple_manifest *manifest);
 // With file_hash, also return the digest of the complete published file. The caller frees it.
 struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash);
+// Re-encode an already authenticated canonical BF16 sidecar on the supplied descriptor.
+struct ple_bundle compact_ple_bundle(const struct ple_bundle *source, int fd, const char *output,
+                                     unsigned bits, char file_sha256[65]);
 // Source root NULL lists the table shards. Optionally keep durable state and resume from a pinned checkpoint or "-".
 void export_ple_progressive(const char *layout, const char *pin, const char *source, const char *output,
                             const char *state, const char *from);

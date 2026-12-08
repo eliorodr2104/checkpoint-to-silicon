@@ -15,6 +15,52 @@
 #define NGRAM_DIGEST_BYTES CC_SHA256_DIGEST_LENGTH
 #define NGRAM_PUBLISHED_ROUND 64
 #define NGRAM_PUBLISHED_TOKENS 16
+#define NGRAM_PLE_BF16 1
+#define NGRAM_PLE_INT8 2
+#define NGRAM_PLE_INT4 3
+#define NGRAM_PLE_INT6 4
+#define NGRAM_COMPACT_MAX_WIDTH 128
+#define NGRAM_COMPACT_TAG_BYTES 4
+
+static inline unsigned ngram_packed_bits(unsigned format)
+{
+    switch (format) {
+    case NGRAM_PLE_INT8: return 8;
+    case NGRAM_PLE_INT6: return 6;
+    case NGRAM_PLE_INT4: return 4;
+    default: return 0;
+    }
+}
+
+static inline unsigned ngram_format_from_bits(unsigned bits)
+{
+    switch (bits) {
+    case 8: return NGRAM_PLE_INT8;
+    case 6: return NGRAM_PLE_INT6;
+    case 4: return NGRAM_PLE_INT4;
+    default: return 0;
+    }
+}
+
+// The compact formats store a two-byte FP16 scale followed by signed samples.
+static inline unsigned ngram_record_bytes(unsigned format, unsigned row_bytes)
+{
+    if (format == NGRAM_PLE_BF16) return row_bytes;
+    const unsigned bits = ngram_packed_bits(format);
+    if (!bits || !row_bytes || row_bytes > NGRAM_COMPACT_MAX_WIDTH * sizeof(uint16_t) ||
+        row_bytes % (4 * sizeof(uint16_t))) return 0;
+    return 2 + (row_bytes / sizeof(uint16_t)) * bits / 8;
+}
+
+static inline uint64_t ngram_extent_bytes(unsigned format, uint64_t rows, unsigned row_bytes)
+{
+    const unsigned record = ngram_record_bytes(format, row_bytes);
+    if (!record) return 0;
+    if (format == NGRAM_PLE_BF16) return rows <= INT64_MAX / record ? rows * record : 0;
+    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / record;
+    const uint64_t blocks = rows / slots + (rows % slots != 0);
+    return blocks <= INT64_MAX / NGRAM_FILE_BLOCK ? blocks * NGRAM_FILE_BLOCK : 0;
+}
 
 static inline size_t ngram_index_bytes(uint64_t payload)
 {

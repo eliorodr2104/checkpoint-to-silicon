@@ -46,7 +46,7 @@ static int usage(bool help)
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --deps [--ple-bundle]\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-uniform 2|3|4\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
-          "                         [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
+          "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8]] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
@@ -668,6 +668,12 @@ static size_t parse_memory_gib(const char *text)
     return (size_t)bytes;
 }
 
+static unsigned parse_ple_bits(const char *text)
+{
+    check(!strcmp(text, "4") || !strcmp(text, "6") || !strcmp(text, "8"), "PLE bits must be 4, 6 or 8");
+    return (unsigned)(*text - '0');
+}
+
 static unsigned parse_loop_passes(const char *text)
 {
     check(text[0] >= '2' && text[0] <= '4' && !text[1], "--loop-passes: expected 2, 3 or 4");
@@ -733,6 +739,11 @@ int main(int argc, char **argv)
             options.ple_receipt = argv[fragments + 2];
             options.ple_bundle = argv[fragments + 3];
             fragments += 4;
+        }
+        if (fragments < argc && !strcmp(argv[fragments], "--ple-bits")) {
+            check(options.published_ple && argc - fragments >= 2, "lower-stages: --ple-bits requires a sealed --ple-bundle");
+            options.ple_bits = parse_ple_bits(argv[fragments + 1]);
+            fragments += 2;
         }
         if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
         run_lower_stages(argv[2], argv[3], argv[5], argv[6], argv + fragments,

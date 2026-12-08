@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #include "../../runtime/tech/ngram_hash.h"
-#include "../../runtime/tech/ngram_sidecar.h"
+#include "../../runtime/tech/ngram_compact.h"
 #include "../common/json.h"
 
 enum { PLE_MULTIPLIERS, PLE_SIZES, PLE_OFFSETS, PLE_HASH_ARRAYS };
@@ -411,7 +411,7 @@ static bool export_ple_pages(int output, struct ple_bundle *bundle, ple_page_sou
     bool ok = true;
     for (unsigned l = 0; l < bundle->layer_count && ok; ++l) {
         const struct ple_bundle_layer *layer = bundle->layers + l;
-        const size_t bytes = (size_t)layer->rows * bundle->row_bytes;
+        const size_t bytes = (size_t)ngram_extent_bytes(bundle->format, layer->rows, bundle->row_bytes);
         for (size_t at = 0; at < bytes && ok;) {
             const size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
             const uint64_t pos = layer->offset + at;
@@ -493,10 +493,70 @@ struct ple_bundle describe_ple_bundle(const struct ple_manifest *manifest)
 {
     if (!manifest || !manifest->layer_count) return (struct ple_bundle){0};
     struct ple_bundle bundle = {.row_bytes = manifest->row_bytes, .layer_count = (unsigned)manifest->layer_count,
+                                .format = NGRAM_PLE_BF16,
                                 .layers = checked_malloc(manifest->layer_count * sizeof(*bundle.layers))};
     bundle.payload = ple_layout(manifest, bundle.layers);
     bundle.bytes = ple_file_bytes(bundle.payload);
     return bundle;
+}
+
+struct compact_ple_pages {
+    const struct ple_bundle *source, *target;
+    unsigned layer, stride, slots;
+    int fd;
+    uint16_t *rows;
+};
+
+static bool read_compact_ple_page(void *context, unsigned char *buffer, size_t bytes, uint64_t offset)
+{
+    struct compact_ple_pages *p = context;
+    const struct ple_bundle *target = p->target;
+    while (p->layer + 1 < target->layer_count && offset >= target->layers[p->layer + 1].offset) ++p->layer;
+    const struct ple_bundle_layer *layer = &target->layers[p->layer];
+    const uint64_t source_offset = p->source->layers[p->layer].offset;
+    const unsigned width = target->row_bytes / sizeof(*p->rows);
+    memset(buffer, 0, bytes);
+    for (size_t at = 0; at < bytes; at += NGRAM_FILE_BLOCK) {
+        const uint64_t first = (offset + at - layer->offset) / NGRAM_FILE_BLOCK * p->slots;
+        const unsigned n = layer->rows - first < p->slots ? (unsigned)(layer->rows - first) : p->slots;
+        if (!ngram_read_all(p->fd, p->rows, (size_t)n * target->row_bytes,
+                            (off_t)(source_offset + first * target->row_bytes))) return false;
+        for (unsigned i = 0; i < n; ++i)
+            if (!ngram_pack_row(p->rows + (size_t)i * width, target->format, width,
+                                buffer + at + (size_t)i * p->stride)) return false;
+        ngram_compact_block_tag(target->format, width, buffer + at + NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES);
+    }
+    return true;
+}
+
+struct ple_bundle compact_ple_bundle(const struct ple_bundle *source, int fd, const char *output,
+                                     unsigned bits, char file_sha256[65])
+{
+    const unsigned format = ngram_format_from_bits(bits);
+    const unsigned stride = ngram_record_bytes(format, source->row_bytes);
+    check(stride && source->format == NGRAM_PLE_BF16 && source->layer_count &&
+          ngram_file_size(fd, source->payload, ngram_index_bytes(source->payload)),
+          "PLE: compact export requires a sealed BF16 source, rows of 4 to 128 values in groups of four, and 4, 6 or 8 bits");
+    struct ple_bundle target = {.row_bytes = source->row_bytes, .layer_count = source->layer_count, .format = format,
+        .layers = checked_malloc((size_t)source->layer_count * sizeof(*target.layers))};
+    for (unsigned l = 0; l < target.layer_count; ++l) {
+        const struct ple_bundle_layer *src = &source->layers[l];
+        const uint64_t extent = ngram_extent_bytes(format, src->rows, target.row_bytes);
+        check(extent && extent <= INT64_MAX - target.payload, "PLE: compact table too large");
+        target.layers[l] = (struct ple_bundle_layer){src->layer, target.payload, src->rows};
+        target.payload += extent;
+    }
+    target.bytes = ple_file_bytes(target.payload);
+    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / stride;
+    struct compact_ple_pages pages = {source, &target, 0, stride, slots, fd, checked_malloc((size_t)slots * target.row_bytes)};
+    const int out = open(output, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    check(out >= 0, "PLE: cannot stage compact table %s: %s", output, strerror(errno));
+    const bool ok = !ftruncate(out, (off_t)target.bytes) &&
+                    export_ple_pages(out, &target, read_compact_ple_page, &pages, true, true, file_sha256) && !fsync(out);
+    free(pages.rows);
+    const int closed = close(out);
+    check(ok && !closed, "PLE: cannot encode compact table %s (unreadable source, write failure or value outside the codec range)", output);
+    return target;
 }
 
 struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash)
