@@ -8,6 +8,7 @@
 #include "interpret.h"
 #include "tech_hyper.h"
 #include "tech_ngram.h"
+#include "../quant/sequential.h"
 
 const struct tensor *bound_text_head(const struct model *m)
 {
@@ -65,66 +66,165 @@ static float *ple_embeddings(const struct model *m, unsigned layer, const uint32
     return features;
 }
 
-static void bound_application(const struct model *m, const struct application *a, const uint32_t *ids, struct carry *carry)
+struct bound_text_layer {
+    const struct reference *reference;
+    const struct application *application;
+    struct matrix *slot;
+    float **owned;
+    struct stacked_expert_source source;
+    const uint8_t *codes;
+    const unsigned *widths;
+    struct rotation gate_rotation, down_rotation;
+};
+
+static struct matrix bound_weight(const struct reference *r, const struct binding *binding, size_t i, float **owned)
 {
-    const struct composition *c = m->composition;
+    const struct tensor *t = binding->tensor;
+    if (!r->packed || !r->packed[i]) return read_weight(t, owned);
+    check(t && t->rank == 2, "reference: expected a bound matrix");
+    const size_t rows = t->shape[0], columns = t->shape[1];
+    struct rotation rotation = rotation_make(columns);
+    *owned = checked_malloc(rows * columns * sizeof(float));
+    unpack_matrix(r->packed[i], rows, columns, r->bits[i], &rotation, *owned);
+    rotation_free(&rotation);
+    return (struct matrix){*owned, rows, columns};
+}
+
+static struct matrix bound_expert(const void *context, unsigned expert, int which, float *out)
+{
+    const struct bound_text_layer *layer = context;
+    if (!layer->codes) return reference_stacked_expert(&layer->source, expert, which, out);
+    const struct model *m = layer->reference->model;
+    const size_t W = m->width, F = m->expert_hidden;
+    const unsigned format = layer->widths[expert], gate = expert_gate_width(format);
+    check(format != WIDTH_PRUNED && which >= 0 && which < 3, "reference: invalid bound packed expert request");
+    const uint8_t *at = layer->codes;
+    for (unsigned e = 0; e < expert; ++e) at += expert_bytes(m, layer->widths[e]);
+    at += (size_t)which * pack_bytes(F, W, gate);
+    const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
+    unpack_matrix(at, rows, columns, which == 2 ? expert_down_width(format) : gate,
+                  which == 2 ? &layer->down_rotation : &layer->gate_rotation, out);
+    return (struct matrix){out, rows, columns};
+}
+
+struct bound_text_layer *bound_text_layer_open(const struct reference *r, const struct application *a)
+{
+    const struct composition *c = r->model->composition;
     const struct block *b = c->blocks + a->block;
-    struct matrix *slot = calloc(b->bindings, sizeof(*slot));
-    float **owned = calloc(b->bindings, sizeof(*owned));
-    check(slot && owned, "reference: cannot allocate layer bindings");
-    struct stacked_expert_source expert = {0};
+    struct bound_text_layer *layer = checked_malloc(sizeof(*layer));
+    *layer = (struct bound_text_layer){.reference = r, .application = a,
+        .slot = calloc(b->bindings, sizeof(*layer->slot)), .owned = calloc(b->bindings, sizeof(*layer->owned))};
+    check(layer->slot && layer->owned, "reference: cannot allocate layer bindings");
+    const size_t first = composition_matrix_begin(c, a->layer), end = composition_matrix_begin(c, a->layer + 1);
     for (unsigned i = 0; i < b->count; ++i) {
         const struct op *o = b->ops + i;
         for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
             const unsigned at = o->first + s - slot_first[o->tech];
             const struct binding *binding = c->bindings[a->layer] + at;
-            if (s == SLOT_EXPERT_GATE_UP) expert.gate_up = binding->tensor;
-            else if (s == SLOT_EXPERT_DOWN) expert.down = binding->tensor;
-            else if (binding->tensor && !slot[at].data) {
+            if (s == SLOT_EXPERT_GATE_UP) layer->source.gate_up = binding->tensor;
+            else if (s == SLOT_EXPERT_DOWN) layer->source.down = binding->tensor;
+            else if (binding->tensor && !layer->slot[at].data) {
                 check(!binding->row0 && !binding->stride && !binding->experts && binding->source == SRC_PLAIN,
                       "reference: unsupported bound tensor layout %s", binding->tensor->name);
-                slot[at] = read_weight(binding->tensor, owned + at);
+                size_t k = first;
+                while (k < end && c->matrices[k].binding != binding) ++k;
+                layer->slot[at] = k < end ? bound_weight(r, binding, k, layer->owned + at)
+                                         : read_weight(binding->tensor, layer->owned + at);
             }
         }
     }
-    float *embedding = c->ngram_layer && c->ngram_layer[a->layer]
-                      ? ple_embeddings(m, a->layer, ids, (unsigned)carry->T) : NULL;
-    const struct layer_weights weights = {.slot = slot, .expert = reference_stacked_expert, .context = &expert,
-                                          .ngram_embeddings = embedding};
-    interpret_application(c, a, &weights, carry, NULL, false);
-    free(embedding);
-    for (unsigned i = 0; i < b->bindings; ++i) free(owned[i]);
-    free(owned), free(slot);
+    const struct op *moe;
+    const size_t i = r->packed ? calibrate_collection(c, a->layer, &moe) : SIZE_MAX;
+    if (i != SIZE_MAX && r->packed[i]) {
+        check(r->expert_bits, "reference: missing bound expert widths");
+        layer->codes = r->packed[i];
+        layer->widths = r->expert_bits + (size_t)a->layer * r->model->experts;
+        layer->gate_rotation = rotation_make(c->width);
+        layer->down_rotation = rotation_make(r->model->expert_hidden);
+    }
+    return layer;
 }
 
-void bound_text_forward(const struct model *m, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)
+void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
+                      const struct interpret_taps *taps)
+{
+    const struct model *m = layer->reference->model;
+    const struct composition *c = m->composition;
+    const unsigned l = layer->application->layer;
+    float *embedding = c->ngram_layer && c->ngram_layer[l] ? ple_embeddings(m, l, ids, tokens) : NULL;
+    const struct layer_weights weights = {.slot = layer->slot, .expert = bound_expert, .context = layer,
+                                          .widths = layer->widths, .ngram_embeddings = embedding};
+    struct carry carry = {.T = tokens, .L = tokens, .h = row};
+    if (taps) interpret_moe_inputs(c, layer->application, &weights, &carry, taps);
+    else interpret_application(c, layer->application, &weights, &carry, NULL, false);
+    free(embedding);
+}
+
+void bound_text_layer_close(struct bound_text_layer *layer)
+{
+    const struct block *b = layer->reference->model->composition->blocks + layer->application->block;
+    if (layer->codes) rotation_free(&layer->gate_rotation), rotation_free(&layer->down_rotation);
+    for (unsigned i = 0; i < b->bindings; ++i) free(layer->owned[i]);
+    free(layer->owned), free(layer->slot), free(layer);
+}
+
+void bound_text_embed(const struct reference *r, const uint32_t *ids, unsigned tokens, float *carry, float *row)
+{
+    const struct composition *c = r->model->composition;
+    const struct op *embed = c->prologue, *merge = c->epilogue;
+    const size_t index = c->tied ? 0 : c->matrix_count - 1;
+    const struct tensor *embedding = op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)->tensor;
+    const bool packed = r->packed && r->packed[index];
+    struct rotation rotation;
+    if (packed) rotation = rotation_make(c->width);
+    for (unsigned t = 0; t < tokens; ++t)
+        check(ids[t] < c->vocab, "reference: invalid token ID %u at position %u", ids[t], t);
+    for (unsigned t = 0; t < tokens; ++t) {
+        float *out = row + (size_t)t * c->width;
+        if (packed) unpack_rows(r->packed[index], ids[t], 1, c->width, r->bits[index], &rotation, out);
+        else reference_widen(embedding, (size_t)ids[t] * c->width, c->width, out);
+    }
+    if (packed) rotation_free(&rotation);
+    const struct hyper_shape shape = {c->residual.streams, c->width, merge->p.hyper.rank, merge->p.hyper.eps};
+    reference_hyper_expand(&shape, row, tokens, carry);
+}
+
+void bound_text_merge(const struct model *m, unsigned tokens, const float *carry, float *merged)
 {
     const struct composition *c = m->composition;
-    check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER && !c->loop.passes,
-          "reference: unsupported bound decoder");
-    check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position dense scope", tokens, c->context);
-    const struct tensor *embedding = op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT)->tensor;
-    for (unsigned t = 0; t < tokens; ++t) {
-        check(ids[t] < c->vocab, "reference: invalid token ID %u at position %u", ids[t], t);
-        reference_widen(embedding, (size_t)ids[t] * c->width, c->width, merged + (size_t)t * c->width);
-    }
     const struct op *merge = c->epilogue;
     check(merge->tech == TECH_HYPER_READ, "reference: missing final hyper read");
-    const struct hyper_shape shape = {c->residual.streams, c->width, merge->p.hyper.rank, merge->p.hyper.eps};
-    const size_t floats = (size_t)tokens * shape.width * shape.streams;
-    struct carry s = {.T = tokens, .L = tokens, .h = checked_malloc(floats * sizeof(float))};
-    reference_hyper_expand(&shape, merged, tokens, s.h);
-    for (unsigned j = 0; j < c->run_count; ++j) {
-        bound_application(m, c->run + j, ids, &s);
-        check(!trace || fwrite(s.h, sizeof(float), floats, trace) == floats, "reference: cannot write hyper carry");
-    }
     struct matrix weights[4] = {0};
     float *owned[4] = {0};
     for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
         const unsigned at = slot - SLOT_HYPER_NORM;
         weights[at] = read_weight(op_binding(c, merge, -1, slot)->tensor, owned + at);
     }
-    interpret_hyper_read(&merge->p.hyper, weights, s.h, c->width, tokens, merged, NULL);
+    interpret_hyper_read(&merge->p.hyper, weights, carry, c->width, tokens, merged, NULL);
     for (unsigned i = 0; i < 4; ++i) free(owned[i]);
-    free(s.h);
+}
+
+void bound_text_reference_forward(const struct reference *r, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)
+{
+    const struct composition *c = r->model->composition;
+    check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER && !c->loop.passes,
+          "reference: unsupported bound decoder");
+    check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position dense scope", tokens, c->context);
+    const size_t floats = (size_t)tokens * c->width * c->residual.streams;
+    float *carry = checked_malloc(floats * sizeof(float));
+    bound_text_embed(r, ids, tokens, carry, merged);
+    for (unsigned j = 0; j < c->run_count; ++j) {
+        struct bound_text_layer *layer = bound_text_layer_open(r, c->run + j);
+        bound_text_apply(layer, ids, tokens, carry, NULL);
+        bound_text_layer_close(layer);
+        check(!trace || fwrite(carry, sizeof(float), floats, trace) == floats, "reference: cannot write hyper carry");
+    }
+    bound_text_merge(r->model, tokens, carry, merged);
+    free(carry);
+}
+
+void bound_text_forward(const struct model *m, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)
+{
+    const struct reference source = {.model = m};
+    bound_text_reference_forward(&source, ids, tokens, merged, trace);
 }

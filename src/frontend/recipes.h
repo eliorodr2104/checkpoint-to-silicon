@@ -56,7 +56,8 @@ struct recipe {
     const char *ignored[4];                 // name prefixes no op binds (a vision tower)
     const char *external[8];                // named metadata, table parts or weights outside the bounded forward
     const char *companions[4];              // suffixes of tensors stored with a bound one (block scales)
-    struct recipe_matrix matrices[8];
+    struct recipe_matrix matrices[12];
+    unsigned matrix_blocks[12];            // allowed block indices for a matrix entry; zero means every block
     enum residual residual;
     enum checkpoint_layout checkpoint_layout;
 };

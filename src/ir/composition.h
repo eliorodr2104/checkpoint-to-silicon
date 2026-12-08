@@ -151,6 +151,8 @@ struct composition {
 };
 
 void composition_free(struct composition *composition);
+// Entries of stored layer l are [begin(l), begin(l+1)); model-level entries are outside this range.
+size_t composition_matrix_begin(const struct composition *composition, unsigned layer);
 // The first `layers` stored layers only (a cut of a model, MODELC_LAYERS): their applications and matrices, the
 // model-level ones kept. Not inside or after a loop.
 void composition_cut(struct composition *composition, unsigned layers);

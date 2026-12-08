@@ -1,6 +1,7 @@
 // Gated DeltaNet, FP32 reference (tech_deltanet.h). BLAS for the projections, plain loops for the rest.
 #define ACCELERATE_NEW_LAPACK
 #include "tech_deltanet.h"
+#include "interpret.h"
 
 #include <Accelerate/Accelerate.h>
 #include <math.h>
@@ -88,8 +89,8 @@ void reference_deltanet_scan(const struct deltanet_shape *s, const float *qkv, c
     free(delta);
 }
 
-void reference_deltanet(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
-                        float *state, float *ring, float *y)
+void reference_deltanet_tapped(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
+                               float *state, float *ring, float *y, const struct interpret_taps *taps)
 {
     const unsigned C = deltanet_channels(s), V = s->v_heads * s->dv, W = s->width;
     float *mixed = malloc((size_t)T * C * sizeof(float)), *qkv = malloc((size_t)T * C * sizeof(float));
@@ -113,7 +114,14 @@ void reference_deltanet(const struct deltanet_shape *s, const struct deltanet_we
         for (unsigned j = 0; j < s->dv; ++j)
             h[j] = h[j] * inverse * w->norm[j] * (s->sigmoid_gate ? sigmoid(gate[j]) : gate[j] * sigmoid(gate[j]));
     }
+    if (taps && taps->tap) taps->tap(taps->context, TAP_O, o, T, V);
     linear(o, T, V, w->out, W, y);
     if (!state) free(S);
     free(mixed), free(qkv), free(z), free(o), free(a), free(b), free(g), free(beta);
+}
+
+void reference_deltanet(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
+                        float *state, float *ring, float *y)
+{
+    reference_deltanet_tapped(s, w, x, T, state, ring, y, NULL);
 }

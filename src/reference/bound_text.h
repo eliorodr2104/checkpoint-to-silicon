@@ -5,8 +5,20 @@
 
 struct model;
 struct tensor;
+struct reference;
+struct application;
+struct interpret_taps;
+struct bound_text_layer;
 
 const struct tensor *bound_text_head(const struct model *model);
 // Runs a single contiguous sequence from position zero. If provided, trace receives the
 // concatenated hyper streams after each stored-layer application.
 void bound_text_forward(const struct model *model, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace);
+void bound_text_reference_forward(const struct reference *reference, const uint32_t *ids, unsigned tokens,
+                                   float *merged, FILE *trace);
+void bound_text_embed(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry, float *row);
+void bound_text_merge(const struct model *model, unsigned tokens, const float *carry, float *merged);
+struct bound_text_layer *bound_text_layer_open(const struct reference *reference, const struct application *application);
+void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
+                      const struct interpret_taps *taps);
+void bound_text_layer_close(struct bound_text_layer *layer);

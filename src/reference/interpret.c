@@ -95,7 +95,7 @@ void interpret_hyper_read(const struct hyper_connection_p *p, const struct matri
 }
 
 static void interpret_delta(const struct delta_p *p, const struct matrix *slot, const float *input, unsigned width,
-                            size_t tokens, unsigned length, float *out)
+                            size_t tokens, unsigned length, float *out, const struct interpret_taps *taps)
 {
     const struct deltanet_shape shape = {width, p->qk_heads, p->v_heads, p->key_width, p->value_width, p->taps,
                                         p->eps, p->sigmoid_gate};
@@ -103,7 +103,7 @@ static void interpret_delta(const struct delta_p *p, const struct matrix *slot, 
     const struct deltanet_weights w = {D(QKV), D(Z), D(B), D(A), D(CONV), D(A_LOG), D(DT_BIAS), D(NORM), D(OUT)};
 #undef D
     for (size_t first = 0; first < tokens; first += length)
-        reference_deltanet(&shape, &w, input + first * width, length, NULL, NULL, out + first * width);
+        reference_deltanet_tapped(&shape, &w, input + first * width, length, NULL, NULL, out + first * width, taps);
 }
 
 static void interpret_ngram(const struct op *o, const struct matrix *slot, const struct composition *c,
@@ -123,8 +123,8 @@ static void interpret_ngram(const struct op *o, const struct matrix *slot, const
         reference_ngram(&shape, &w, s->h + first * W, embeddings + first * p->embed, (unsigned)s->L, NULL);
 }
 
-void interpret_application(const struct composition *c, const struct application *a, const struct layer_weights *w,
-                           struct carry *s, const struct interpret_taps *taps, bool vendor)
+static void interpret_block(const struct composition *c, const struct application *a, const struct layer_weights *w,
+                  struct carry *s, const struct interpret_taps *taps, bool vendor, bool stop_at_moe)
 {
     const struct block *b = c->blocks + a->block;
     const size_t W = c->width, T = s->T, L = s->L;
@@ -172,7 +172,8 @@ void interpret_application(const struct composition *c, const struct application
             break;
         case TECH_DELTANET:
             check(L && L <= UINT_MAX && T % L == 0, "reference: DeltaNet needs complete independent rows");
-            interpret_delta(&o->p.delta, x, in, c->width, T, (unsigned)L, out);
+            if (tap) tap(taps->context, TAP_Q, in, T, W);
+            interpret_delta(&o->p.delta, x, in, c->width, T, (unsigned)L, out, taps);
             break;
         case TECH_HYPER_READ:
             check(hyper && in == s->h && out != s->h && streams == o->p.hyper.streams,
@@ -199,6 +200,7 @@ void interpret_application(const struct composition *c, const struct application
             break;
         case TECH_MOE: {
             if (tap) tap(taps->context, TAP_MLP, in, T, W);
+            if (stop_at_moe) { i = b->count; break; }
             const bool nvfp4 = op_binding(c, o, a->layer, SLOT_EXPERT_GATE_UP)->source == SRC_NVFP4;
             tech_moe(&o->p.moe, x, w, vendor, nvfp4, in, T, out, taps);
             break;
@@ -245,6 +247,19 @@ void interpret_application(const struct composition *c, const struct application
     for (int i = 1; i < BUFFERS; ++i) carry_buffer_free(s, buffer[i]);
     if (c->loop.passes && a->layer + 1 == c->loop.end) ++s->pass;
 }
+
+void interpret_application(const struct composition *c, const struct application *a, const struct layer_weights *w,
+                           struct carry *s, const struct interpret_taps *taps, bool vendor)
+{
+    interpret_block(c, a, w, s, taps, vendor, false);
+}
+
+void interpret_moe_inputs(const struct composition *c, const struct application *a, const struct layer_weights *w,
+                           struct carry *s, const struct interpret_taps *taps)
+{
+    interpret_block(c, a, w, s, taps, false, true);
+}
+
 
 void carry_copy(struct carry *to, const struct carry *from, size_t width, unsigned layers)
 {

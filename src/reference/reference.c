@@ -652,14 +652,20 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         check(count <= r->model->context, "reference: row exceeds the %u-position dense scope", r->model->context);
         const size_t T = count - 1;
         float *hidden = checked_malloc(T * width * sizeof(float));
-        struct matrix head = r->head.data ? r->head : widen_matrix(bound_text_head(r->model));
+        struct matrix head = r->head;
+        if (r->packed && r->packed[0]) {
+            head.data = checked_malloc(head.rows * head.columns * sizeof(float));
+            struct rotation rotation = rotation_make(head.columns);
+            unpack_matrix(r->packed[0], head.rows, head.columns, r->bits[0], &rotation, head.data);
+            rotation_free(&rotation);
+        } else if (!head.data) head = widen_matrix(bound_text_head(r->model));
         for (size_t j = 0; j < rows; ++j) {
             const size_t at = j * T * REFERENCE_TOP;
-            bound_text_forward(r->model, ids + j * count, (unsigned)T, hidden, NULL);
+            bound_text_reference_forward(r, ids + j * count, (unsigned)T, hidden, NULL);
             scores[j] = score_hidden(&head, -1, hidden, ids + j * count, count, top ? top + at : NULL, logp ? logp + at : NULL,
                                      ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL, 0, keep);
         }
-        if (!r->head.data) free(head.data);
+        if (head.data != r->head.data) free(head.data);
         free(hidden);
         return;
     }

@@ -140,6 +140,13 @@ static const struct recipe qwen4_text_mixers = {
         Q4L "self_attn.indexer.index_qk_proj.weight", Q4L "self_attn.indexer.q_layernorm.weight",
         Q4L "self_attn.indexer.k_layernorm.weight",
     },
+    .matrices = {
+        {"qkv", "delta", SLOT_DELTA_QKV}, {"z", "delta", SLOT_DELTA_Z},
+        {"a", "delta", SLOT_DELTA_A}, {"b", "delta", SLOT_DELTA_B}, {"o", "delta", SLOT_DELTA_OUT},
+        {"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"o", "attn", SLOT_O},
+        {"experts", "mlp", SLOT_EXPERT_GATE_UP},
+    },
+    .matrix_blocks = {1, 1, 1, 1, 1, 2, 2, 2, 2},
     .residual = RESIDUAL_HYPER, .checkpoint_layout = CHECKPOINT_BOUND_TEXT_V1,
 };
 

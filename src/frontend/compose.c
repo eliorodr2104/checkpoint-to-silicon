@@ -613,35 +613,48 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
 
     // The quantizable matrices: the unembedding, each layer's, the embedding when untied.
     size_t per_layer = 0;
-    while (per_layer < 8 && r->matrices[per_layer].name) ++per_layer;
-    c->matrix_count = 1 + c->layers * per_layer + !c->tied;
-    c->matrices = calloc(c->matrix_count, sizeof(*c->matrices));
+    while (per_layer < sizeof(r->matrices) / sizeof(*r->matrices) && r->matrices[per_layer].name) ++per_layer;
+    c->matrix_count = 1;
+    c->matrices = calloc(1 + c->layers * per_layer + !c->tied, sizeof(*c->matrices));
     check(c->matrices, "out of memory");
     c->matrices[0] = (struct matrix_entry){"", -1, word};
     snprintf(c->matrices[0].label, 16, c->tied ? "word" : "head");
     for (unsigned l = 0; l < c->layers; ++l)
         for (size_t k = 0; k < per_layer; ++k) {
-            struct matrix_entry *e = c->matrices + 1 + l * per_layer + k;
+            const unsigned block = c->block_of[l];
+            if (r->matrix_blocks[k] && !(r->matrix_blocks[k] & (1u << block))) continue;
             const struct recipe_matrix *x = r->matrices + k;
-            const struct op *o = labelled(c->blocks[c->block_of[l]].ops, c->blocks[c->block_of[l]].count, x->label);
+            const struct op *o = labelled(c->blocks[block].ops, c->blocks[block].count, x->label);
+            struct matrix_entry *e = c->matrices + c->matrix_count++;
             check(o, "compose: no op %s for matrix %s", x->label, x->name);
             snprintf(e->label, 16, "%u.%s", l, x->name);
             e->layer = (int)l, e->binding = op_binding(c, o, (int)l, x->slot);
         }
     if (!c->tied) {
-        struct matrix_entry *e = c->matrices + c->matrix_count - 1;
+        struct matrix_entry *e = c->matrices + c->matrix_count++;
         *e = (struct matrix_entry){"embedding", -1, op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)};
     }
     return c;
+}
+
+size_t composition_matrix_begin(const struct composition *c, unsigned layer)
+{
+    size_t lo = 1, hi = c->matrix_count - !c->tied;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (c->matrices[mid].layer < (int)layer) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
 }
 
 void composition_cut(struct composition *c, unsigned layers)
 {
     if (layers >= c->layers) return;
     check(!c->loop.passes || layers <= c->loop.start, "compose: a cut inside or after the loop");
-    const size_t per_layer = (c->matrix_count - 1 - !c->tied) / c->layers;
-    if (!c->tied) c->matrices[1 + layers * per_layer] = c->matrices[c->matrix_count - 1];
-    c->matrix_count = 1 + layers * per_layer + !c->tied;
+    const size_t end = composition_matrix_begin(c, layers);
+    if (!c->tied) c->matrices[end] = c->matrices[c->matrix_count - 1];
+    c->matrix_count = end + !c->tied;
     unsigned a = 0;
     while (a < c->run_count && c->run[a].layer < layers) ++a;
     c->run_count = a;

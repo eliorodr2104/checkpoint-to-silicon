@@ -244,6 +244,7 @@ static void route(const struct model *m, const float *router, const float *x, si
 struct experts_job {
     const struct model *m;
     const struct reference_layer *y;
+    const struct stacked_expert_source *stacked;
     const struct expert_options *o;
     const float *x, *weight;
     const uint32_t *chosen;
@@ -303,6 +304,12 @@ static void commit_out(void *context, unsigned worker, size_t e)
         for (size_t k = 0; k < W; ++k) j->out[w->index[t] * W + k] += w->ye[t * W + k] * w->gate[t];
 }
 
+static void fitting_weight(const struct experts_job *j, unsigned e, int which, float *into)
+{
+    if (j->stacked) reference_stacked_expert(j->stacked, e, which, into);
+    else reference_expert(j->m, j->y, e, which, into);
+}
+
 // Quantize, pass 1: gate and up against the expert's input moment shrunk toward the pool, then the moment of down's
 // inputs through them.
 static void quantize_gate_up(void *context, unsigned worker, size_t item)
@@ -323,7 +330,7 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
     struct prepared p;
     prepare_moment(w->h, W, &p);
     uint8_t *codes = j->codes + j->offset[e];
-    reference_expert(m, j->y, e, 0, w->wg), reference_expert(m, j->y, e, 1, w->wu);
+    fitting_weight(j, e, 0, w->wg), fitting_weight(j, e, 1, w->wu);
     const unsigned gate = expert_gate_width(bits);
     quantize_prepared(w->wg, F, &p, gate, w->vg, codes);
     quantize_prepared(w->wu, F, &p, gate, w->vu, codes + pack_bytes(F, W, gate));
@@ -351,9 +358,10 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     uint8_t *codes = j->codes + j->offset[e];
     const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
     const size_t gate_bytes = pack_bytes(F, W, gate);
-    reference_expert(m, j->y, e, 2, w->wd);
+    fitting_weight(j, e, 2, w->wd);
     quantize_prepared(w->wd, W, &p, down, w->vd, codes + 2 * gate_bytes);
     quant_prepared_free(&p);
+    if (!j->out) return;  // the bound decoder advances with its own complete block, including shared experts
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
     if (!n) return;
     unpack_matrix(codes, F, W, gate, j->rotation, w->vg);  // quantize_prepared's values, bit for bit
@@ -362,12 +370,72 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     product(w->d, n, w->vd, W, F, w->ye);
 }
 
+static void fit_experts(struct quantized_model *q, unsigned l, const struct stream *stream, struct rows c,
+                        const struct expert_options *o, const struct op *moe, size_t slot, const struct reference_layer *y,
+                        const struct stacked_expert_source *stacked, const float *router, const float *x, const double *pool)
+{
+    const struct model *m = q->values.model;
+    const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
+    const unsigned *bits = q->expert_bits + (size_t)l * E;
+    float *logits = checked_malloc(N * E * sizeof(float)), *weight = checked_malloc(N * K * sizeof(float));
+    uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
+    if (stream) route(m, router, x, N, bits, chosen, weight, logits);
+    else {
+        product(x, N, router, E, W, logits);
+        moe_route_softmax(logits, N, E, K, moe->p.moe.renormalize, bits, chosen, weight);
+    }
+    free(logits);
+    const size_t most = most_routed(chosen, N, K, E);
+    const size_t fixed = (N * W + E * F * F) * sizeof(float), each = work_bytes(most, W, F, false);
+    const unsigned workers = stream ? memory_workers(fixed, each, (unsigned)E)
+                                    : resident_memory_workers(fixed, each, (unsigned)E);
+    struct expert_work *work = checked_malloc(workers * sizeof(*work));
+    for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, false);
+
+    // Pass 1, expert by expert: gate and up, then the moments of down's inputs through them. Pass 2: down against its
+    // moment shrunk toward their pool, and the expert's output. Several experts at once within the memory budget, the
+    // sums in expert order.
+    if (q->codes) q->packed[slot] = q->codes + q->codes_offset[slot];
+    q->packed_bytes[slot] = layer_expert_bytes(m, bits, 0);
+    if (!q->packed[slot]) q->packed[slot] = checked_malloc(q->packed_bytes[slot]);
+    size_t *offset = checked_malloc(E * sizeof(size_t));
+    for (size_t e = 0, at = 0; e < E; at += expert_bytes(m, bits[e]), ++e) offset[e] = at;
+    struct rotation rotation = rotation_make(W);
+    struct experts_job job = {.m = m, .y = y, .stacked = stacked, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
+                              .pool = pool, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
+                              .down_moments = checked_malloc(E * F * F * sizeof(float)), .bits = bits,
+                              .codes = q->packed[slot], .offset = offset, .rotation = &rotation};
+    ordered_for(E, workers, &job, quantize_gate_up, commit_down);
+    if (job.pairs) moment_scale(job.down_pool, F, job.pairs);
+    if (stream) {
+        job.out = calloc(N * W, sizeof(float));
+        check(job.out != NULL, "out of memory");
+    }
+    ordered_for(E, workers, &job, quantize_down, stream ? commit_out : NULL);
+    rotation_free(&rotation);
+    // The layer's output, and the routing counts of the quantized model (the hot-first order of the expert file).
+    float *row = stream ? checked_malloc(c.length * W * sizeof(float)) : NULL;
+    for (size_t r = 0; r < c.count; ++r) {
+        if (stream) {
+            stream_read(stream, r, 1, row);
+            for (size_t i = 0; i < c.length * W; ++i) row[i] += job.out[r * c.length * W + i];
+            stream_write(stream, r, 1, row);
+        }
+        if (o->focus >= 0 && o->language && o->language[r] != o->focus) continue;
+        for (size_t i = r * c.length * K; i < (r + 1) * c.length * K; ++i) ++q->expert_uses[(size_t)l * E + chosen[i]];
+    }
+    for (unsigned i = 0; i < workers; ++i) work_close(work + i);
+    free(work), free(row), free(job.out), free(offset), free(job.down_moments), free(job.samples), free(job.down_pool);
+    free(chosen), free(weight);
+    model_drop_pages(m);
+}
+
 void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct stream *stream, struct rows c,
                              const struct expert_options *o)
 {
     struct reference_layer *y = reference_layer(&q->values, l);
     const struct model *m = q->values.model;
-    const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
+    const size_t W = m->width, E = m->experts, N = c.count * c.length;
     const struct op *moe;
     const size_t slot = calibrate_collection(m->composition, l, &moe);
     check(slot != SIZE_MAX, "quantize: missing expert collection for layer %u", l);
@@ -389,49 +457,41 @@ void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct
     } else {
         for (size_t i = 0; i < E * W; ++i) y->router.data[i] = (float)(_Float16)y->router.data[i];
     }
-    float *logits = checked_malloc(N * E * sizeof(float)), *weight = checked_malloc(N * K * sizeof(float));
-    uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
-    route(m, y->router.data, x, N, bits, chosen, weight, logits);
-    free(logits);
-    const size_t most = most_routed(chosen, N, K, E);
-    const unsigned workers = memory_workers((N * W + E * F * F) * sizeof(float), work_bytes(most, W, F, false), (unsigned)E);
-    struct expert_work *work = checked_malloc(workers * sizeof(*work));
-    for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, false);
+    fit_experts(q, l, stream, c, o, moe, slot, y, NULL, y->router.data, x, pool);
+    y->packed = q->packed[slot], y->bits = bits[0], y->expert_bits = bits;
+    free(x), free(pool);
+}
 
-    // Pass 1, expert by expert: gate and up, then the moments of down's inputs through them. Pass 2: down against its
-    // moment shrunk toward their pool, and the expert's output. Several experts at once within the memory budget, the
-    // sums in expert order.
-    if (q->codes) q->packed[slot] = q->codes + q->codes_offset[slot];
-    q->packed_bytes[slot] = layer_expert_bytes(m, bits, 0);
-    if (!q->packed[slot]) q->packed[slot] = checked_malloc(q->packed_bytes[slot]);
-    size_t *offset = checked_malloc(E * sizeof(size_t));
-    for (size_t e = 0, at = 0; e < E; at += expert_bytes(m, bits[e]), ++e) offset[e] = at;
-    struct rotation rotation = rotation_make(W);
-    struct experts_job job = {.m = m, .y = y, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
-                              .pool = pool, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
-                              .down_moments = checked_malloc(E * F * F * sizeof(float)), .bits = bits,
-                              .codes = q->packed[slot], .offset = offset, .rotation = &rotation};
-    ordered_for(E, workers, &job, quantize_gate_up, commit_down);
-    if (job.pairs) moment_scale(job.down_pool, F, job.pairs);
-    job.out = calloc(N * W, sizeof(float));
-    check(job.out != NULL, "out of memory");
-    ordered_for(E, workers, &job, quantize_down, commit_out);
-    rotation_free(&rotation);
-    y->packed = q->packed[slot], y->bits = bits[0], y->expert_bits = bits;  // the C model reads the codes from now on
-
-    // The layer's output, and the routing counts of the quantized model (the hot-first order of the expert file).
-    float *row = checked_malloc(c.length * W * sizeof(float));
-    for (size_t r = 0; r < c.count; ++r) {
-        stream_read(stream, r, 1, row);
-        for (size_t i = 0; i < c.length * W; ++i) row[i] += job.out[r * c.length * W + i];
-        stream_write(stream, r, 1, row);
-        if (o->focus >= 0 && o->language && o->language[r] != o->focus) continue;
-        for (size_t i = r * c.length * K; i < (r + 1) * c.length * K; ++i) ++q->expert_uses[(size_t)l * E + chosen[i]];
+void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c, const struct expert_options *o,
+                             const float *x)
+{
+    const struct model *m = q->values.model;
+    const struct composition *com = m->composition;
+    const struct op *moe;
+    const size_t slot = calibrate_collection(com, l, &moe), W = m->width;
+    check(slot != SIZE_MAX && moe->p.moe.score == SCORE_SOFTMAX && !o->targets && m->expert_hidden % QUANT_GROUP == 0,
+          "calibrate: unsupported bound expert geometry, score or router targets");
+    const unsigned *width = q->expert_bits + (size_t)l * m->experts;
+    unsigned active = 0;
+    for (unsigned e = 0; e < m->experts; ++e) {
+        const unsigned k = width[e];
+        const unsigned gate = expert_gate_width(k), down = expert_down_width(k);
+        const bool projected = gate >= 2 && gate <= 4 && down >= 2 && down <= 4 && k == expert_projection_v1(gate, down);
+        check(k <= 6 || k == 8 || projected, "calibrate: unsupported bound expert width %u", k);
+        active += k != WIDTH_PRUNED;
     }
-    for (unsigned i = 0; i < workers; ++i) work_close(work + i);
-    free(work), free(row), free(job.out), free(offset), free(job.down_moments), free(job.samples), free(job.down_pool);
-    free(x), free(pool), free(chosen), free(weight);
-    model_drop_pages(m);
+    check(active >= moe->p.moe.top_k, "calibrate: insufficient active experts in bound layer %u", l);
+    const struct binding *gate = op_binding(com, moe, (int)l, SLOT_EXPERT_GATE_UP);
+    const struct binding *down = op_binding(com, moe, (int)l, SLOT_EXPERT_DOWN);
+    const struct tensor *router = op_binding(com, moe, (int)l, SLOT_ROUTER)->tensor;
+    check(gate->tensor && down->tensor && gate->source == SRC_PLAIN && down->source == SRC_PLAIN,
+          "calibrate: bound experts require plain stacked gate/up and down tensors");
+    const struct stacked_expert_source stacked = {gate->tensor, down->tensor};
+    float *raw = checked_malloc((size_t)m->experts * W * sizeof(float));
+    reference_widen(router, 0, (size_t)m->experts * W, raw);
+    double *pool = pooled_moment(x, c.count * c.length, W);
+    fit_experts(q, l, NULL, c, o, moe, slot, NULL, &stacked, raw, x, pool);
+    free(raw), free(pool);
 }
 
 // The expert that replaces another of token i's experts when that one is pruned (the router's next choice; the same

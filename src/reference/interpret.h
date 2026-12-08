@@ -55,6 +55,9 @@ struct interpret_taps {
 // the checkpoint's vendor does (moe_quantize_input).
 void interpret_application(const struct composition *c, const struct application *a, const struct layer_weights *w,
                            struct carry *carry, const struct interpret_taps *taps, bool vendor);
+// Apply the prefix of the block through TAP_MLP and stop before the MoE computation.
+void interpret_moe_inputs(const struct composition *c, const struct application *a, const struct layer_weights *w,
+                           struct carry *carry, const struct interpret_taps *taps);
 void carry_copy(struct carry *to, const struct carry *from, size_t width, unsigned layers);
 float *carry_buffer(const struct carry *carry, size_t width);
 void carry_park(struct carry *carry);  // drop the process mappings of an idle carry

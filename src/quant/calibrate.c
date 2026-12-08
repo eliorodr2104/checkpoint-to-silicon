@@ -29,6 +29,7 @@
 
 #include "../common/util.h"
 #include "../frontend/nvfp4.h"
+#include "../reference/bound_text.h"
 #include "../reference/inkling.h"
 #include "sequential.h"
 
@@ -139,7 +140,8 @@ static int input_of(enum slot slot, bool alias)
     case SLOT_Q: case SLOT_GATE: return TAP_Q;
     case SLOT_K: return alias ? TAP_Q : TAP_K;
     case SLOT_V: return alias ? TAP_Q : TAP_V;
-    case SLOT_O: return TAP_O;
+    case SLOT_DELTA_QKV: case SLOT_DELTA_Z: case SLOT_DELTA_A: case SLOT_DELTA_B: return TAP_Q;
+    case SLOT_O: case SLOT_DELTA_OUT: return TAP_O;
     case SLOT_FFN_GATE: case SLOT_FFN_UP: return TAP_MLP;
     case SLOT_FFN_DOWN: return TAP_DOWN;
     default: return -1;
@@ -161,8 +163,7 @@ int matrix_input(const struct model *m, size_t i, enum slot *slot)
 // Matrix entries of stored layer l: [first, end).
 static void layer_entries(const struct composition *c, unsigned l, size_t *first, size_t *end)
 {
-    const size_t per_layer = (c->matrix_count - 1 - !c->tied) / c->layers;
-    *first = 1 + l * per_layer, *end = *first + per_layer;
+    *first = composition_matrix_begin(c, l), *end = composition_matrix_begin(c, l + 1);
 }
 
 // The MoE op of layer l, or NULL.
@@ -1562,6 +1563,149 @@ static void head_join(struct head_thread *h, struct calibration *x)
     head_done(x, h->word);
 }
 
+// ---- Bound hyper decoder ----
+
+// Store independent calibration rows so the resident hyper carry is one row, even when a layer reads multiple
+// inputs in separate passes. The head's teacher and the quantized sweep use this same execution geometry.
+static struct stream bound_rows(struct calibration *x, float *row, float *embedding, size_t L)
+{
+    struct stream stream = stream_open(L * x->c->residual.streams * x->m->width * sizeof(float));
+    for (size_t r = 0; r < x->rows.count; ++r) {
+        bound_text_embed(x->fp, x->rows.ids + r * L, (unsigned)L, row, embedding);
+        stream_write(&stream, r, 1, row);
+    }
+    return stream;
+}
+
+struct bound_tap {
+    float *inputs;
+    double *moment;
+    size_t tokens, columns;
+    int slot;
+    bool seen;
+};
+
+static void collect_bound_tap(void *context, int slot, const float *in, size_t tokens, size_t columns)
+{
+    struct bound_tap *tap = context;
+    if (slot != tap->slot) return;
+    check(!tap->seen && tokens == tap->tokens && columns == tap->columns, "calibrate: wrong bound input tap shape");
+    tap->seen = true;
+    if (tap->moment) moment_add(tap->moment, in, tokens, columns);
+    else memcpy(tap->inputs, in, tokens * columns * sizeof(float));
+}
+
+static void bound_pass(struct calibration *x, struct stream *stream, const struct application *a, float *row,
+                       int slot, size_t columns, double *moment, float *inputs)
+{
+    const size_t L = x->rows.length;
+    struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
+    struct bound_tap tap = {inputs, moment, L, columns, slot, false};
+    const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap, .attention_only = slot != TAP_MLP};
+    for (size_t r = 0; r < x->rows.count; ++r) {
+        stream_read(stream, r, 1, row);
+        tap.seen = false;
+        if (inputs) tap.inputs = inputs + r * L * columns;
+        bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL);
+        if (slot < 0) stream_write(stream, r, 1, row);
+        else check(tap.seen, "calibrate: missing bound input tap %d in layer %u", slot, a->layer);
+    }
+    bound_text_layer_close(layer);
+    model_drop_pages(x->m);
+}
+
+static float *bound_final(struct calibration *x)
+{
+    const size_t L = x->rows.length, W = x->m->width;
+    float *out = checked_malloc(x->rows.count * L * W * sizeof(float));
+    float *row = checked_malloc(L * W * x->c->residual.streams * sizeof(float));
+    struct stream stream = bound_rows(x, row, out, L);
+    for (unsigned j = 0; j < x->c->run_count; ++j)
+        bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL);
+    for (size_t r = 0; r < x->rows.count; ++r) {
+        stream_read(&stream, r, 1, row);
+        bound_text_merge(x->m, (unsigned)L, row, out + r * L * W);
+    }
+    stream_close(&stream);
+    free(row);
+    return out;
+}
+
+static const struct store bound_store = {.final = bound_final};
+
+static void bound_projection_pass(struct calibration *x, struct stream *stream, const struct application *a, float *row,
+                                  int tap)
+{
+    size_t first, end, columns = 0;
+    layer_entries(x->c, a->layer, &first, &end);
+    for (size_t i = first; i < end; ++i) {
+        enum slot slot;
+        if (matrix_input(x->m, i, &slot) != tap) continue;
+        const struct tensor *t = x->c->matrices[i].binding->tensor;
+        check(t && t->rank == 2 && (!columns || columns == t->shape[1]),
+              "calibrate: incompatible bound projection in layer %u", a->layer);
+        columns = t->shape[1];
+    }
+    check(columns && columns % QUANT_GROUP == 0, "calibrate: unsupported bound projection input width %zu", columns);
+    double *moment = moment_new(columns);
+    bound_pass(x, stream, a, row, tap, columns, moment, NULL);
+    moment_scale(moment, columns, x->rows.count * x->rows.length);
+    struct prepared prepared;
+    prepare(moment, columns, &prepared);
+    for (size_t i = first; i < end; ++i) {
+        enum slot slot;
+        if (matrix_input(x->m, i, &slot) != tap) continue;
+        const struct tensor *t = x->c->matrices[i].binding->tensor;
+        const struct matrix m = {NULL, t->shape[0], columns};
+        quantize_one(&m, t, &prepared, x->q, i, false, 0);
+        quantized_release(x->q, i);
+    }
+    quant_prepared_free(&prepared);
+}
+
+static void quantize_bound(struct calibration *x, struct word_cache *cache, const struct expert_options *options)
+{
+    const struct composition *c = x->c;
+    const size_t L = x->rows.length, W = x->m->width, N = x->rows.count * L;
+    check(x->q->values.mapped && c->residual.kind == RESIDUAL_HYPER && c->run_count == c->layers
+          && !c->loop.passes && x->rows.ids && L && N && L <= c->context,
+          "calibrate: expected mapped hyper blocks and complete rows within dense scope");
+    check(options && !options->targets, "calibrate: bound decoder requires routed expert fitting without router refit");
+    check(!calibrate_cache && !calibrate_cache_only, "calibrate: persistent bound decoder records are unavailable");
+    for (size_t i = 0; i < x->q->count; ++i) {
+        const struct matrix_entry *e = c->matrices + i;
+        const struct tensor *t = e->binding->tensor;
+        if (t && t->rank == 3) continue;  // the expert fitter validates its collection
+        check(t && t->rank == 2 && t->shape[0] % 4 == 0 && t->shape[1] % QUANT_GROUP == 0
+              && ((x->q->bits[i] >= 2 && x->q->bits[i] <= 6) || x->q->bits[i] == 8),
+              "calibrate: unsupported bound matrix shape or width for %s", e->label);
+    }
+    x->store = &bound_store;
+    head_done(x, head_codes(x, cache));
+    if (!c->tied) embedding_matrix(x);
+
+    float *row = checked_malloc(L * W * c->residual.streams * sizeof(float));
+    float *inputs = checked_malloc(N * W * sizeof(float));
+    struct stream stream = bound_rows(x, row, inputs, L);
+    for (unsigned j = 0; j < c->run_count; ++j) {
+        const struct application *a = c->run + j;
+        const double start = seconds();
+        bound_projection_pass(x, &stream, a, row, TAP_Q);
+        bound_projection_pass(x, &stream, a, row, TAP_O);
+        bound_pass(x, &stream, a, row, TAP_MLP, W, NULL, inputs);
+        quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
+        bound_pass(x, &stream, a, row, -1, 0, NULL, NULL);
+        for (size_t i = composition_matrix_begin(c, a->layer); i < composition_matrix_begin(c, a->layer + 1); ++i) {
+            check(x->q->packed[i], "calibrate: missing codes for %s", c->matrices[i].label);
+            quantized_release(x->q, i);
+        }
+        fprintf(stderr, "quantize: bound layer %u (%.1f s)\n", a->layer, seconds() - start);
+    }
+    stream_close(&stream);
+    free(inputs), free(row);
+    timers_report("quantize");
+}
+
 // ---- The loop ----
 
 void quantize_model(struct reference *reference, struct rows calibration, const unsigned *bits, struct quantized_model *q,
@@ -1627,6 +1771,10 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     } else if (mapped) {
         q->values.packed = q->packed, q->values.bits = q->bits;
         if (memory_budget) q->values.code_owner = q;
+    }
+    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        quantize_bound(&x, cache, experts);
+        return;
     }
     if (calibrate_cache) {
         if (!calibrate_cache_only)

@@ -37,6 +37,11 @@ static inline unsigned deltanet_channels(const struct deltanet_shape *s)
 void reference_deltanet(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
                         float *state, float *ring, float *y);
 
+struct interpret_taps;
+// Also exposes the gated, normalized mixer product before the output projection.
+void reference_deltanet_tapped(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
+                               float *state, float *ring, float *y, const struct interpret_taps *taps);
+
 // The parts, for the kernel tests. Convolution with SiLU: in, out [T][channels].
 void reference_deltanet_conv(const struct deltanet_shape *s, const float *conv, const float *in, unsigned T, float *ring,
                              float *out);

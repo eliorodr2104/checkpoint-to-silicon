@@ -104,6 +104,10 @@ size_t layer_expert_bytes(const struct model *model, const unsigned *bits, unsig
 void quantize_routed_experts(struct quantized_model *quantized, unsigned layer, const struct stream *stream,
                              struct rows calibration, const struct expert_options *options);
 
+// The same routed fitter for a bound softmax MoE; inputs are already tapped and its router is BF16.
+void quantize_bound_experts(struct quantized_model *quantized, unsigned layer, struct rows calibration,
+                             const struct expert_options *options, const float *inputs);
+
 // The expert part of the MoE sensitivity (analysis/moe.c), on the FP reference's own stream: per layer and expert the
 // output error of the expert quantized as quantize_routed_experts would, at widths 1 (ternary), 2, 3 and 4, and of the
 // expert pruned (width 0: the change of the layer's output when the router falls through to the next expert, the
