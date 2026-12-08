@@ -123,6 +123,11 @@ class BenchAblation(unittest.TestCase):
             ablation.run_ablation(self.args(control=[("MODEL_BLOCK_PROGRAM", "0")], change=("MODEL_BLOCK_PROGRAM", "1")))
         self.assertFalse(self.log.exists())
 
+    def test_old_binary_cannot_silently_ignore_workspace_switch(self):
+        with self.assertRaisesRegex(ValueError, "no switchable block workspace plan"):
+            ablation.run_ablation(self.args(control=[("MODEL_REUSE_WORKSPACE", "0")], change=("MODEL_REUSE_WORKSPACE", "1")))
+        self.assertFalse(self.log.exists())
+
     def test_prefetch_ablation_requires_and_retains_native_counts(self):
         controls = [("MODEL_UNIT_BYTES", "1"), ("MODEL_ATTN_TOP_PAGES", "1"), ("MODEL_ATTN_PREFETCH", "0")]
         args = self.args(control=controls, change=("MODEL_ATTN_PREFETCH", "1"), warmup=0, reps=1)

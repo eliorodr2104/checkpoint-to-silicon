@@ -39,7 +39,7 @@ VARIANT_SETTINGS = {
     "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CAPPED", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
     "MODEL_SME_FUSED", "MODEL_SME_INT16", "MODEL_SME_INT8_FROM", "MODEL_SME_LUTI", "MODEL_SME_TABLES",
     "MODEL_SME_TOKENS", "MODEL_SME_UNITS", "MODEL_SME_WIDE", "MODEL_SPIN_US", "MODEL_SPLIT_TOKENS",
-    "MODEL_THREADS", "MODEL_UNIT_BYTES",
+    "MODEL_THREADS", "MODEL_UNIT_BYTES", "MODEL_REUSE_WORKSPACE",
 }
 
 
@@ -455,6 +455,8 @@ def run_ablation(args, *, receipts=None, row=None):
     for tag, artifact in artifacts.items():
         if envs[tag].get("MODEL_BLOCK_PROGRAM") == "1" and artifact["info"].get("block_program_available") is not True:
             raise ValueError(f"{artifact['path']} has no interpreted block program")
+        if "MODEL_REUSE_WORKSPACE" in envs[tag] and artifact["info"].get("workspace_plan_available") is not True:
+            raise ValueError(f"{artifact['path']} has no switchable block workspace plan")
         if not numbers(artifact["info"], "kv_formats") & (1 << args.kv):
             raise ValueError(f"{artifact['path']} does not support requested KV format {args.kv}")
     shape = a["info"]

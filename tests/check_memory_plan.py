@@ -1,4 +1,4 @@
-"""Relink one tiny lowered driver with and without workspace reuse."""
+"""Compare workspace modes on one tiny lowered driver."""
 import json
 import os
 from pathlib import Path
@@ -8,47 +8,85 @@ import sys
 import tempfile
 
 
-def check_general(binaries, settings, schedule, info):
+def check_general(binaries, settings, schedule, info, draft_prompt):
     ring = int(re.search(r"(?m)^#define MODEL_RING_SLOTS (\d+)$", schedule)[1])
     prompt = 2 * ring + 7
     assert ring and prompt + 11 < info["context_limit"]
     ids = [7 + (j * 171 + j // 3) % (info["vocab_size"] - 7) for j in range(prompt + 11)]
+    switchable = info.get("workspace_plan_available", False)
+    modes = (0, 1) if info.get("block_program_available", False) else (0,)
 
     def request(tokens):
         return f"{len(tokens)} " + " ".join(map(str, tokens)) + "\n"
 
-    def run(binary, args, data):
-        result = subprocess.run([binary, *args], input=data, capture_output=True, check=True, env=settings)
+    def run_mode(workspace, program, args, data):
+        controls = dict(settings, MODEL_BLOCK_PROGRAM=str(program))
+        if switchable:
+            controls["MODEL_REUSE_WORKSPACE"] = str(workspace)
+        binary = binaries[0] if switchable else binaries[workspace]
+        result = subprocess.run([binary, *args], input=data, capture_output=True, check=True, env=controls)
         pools = [tuple(map(int, row)) for row in re.findall(rb"(?m)^ROW_POOL (\d+) (\d+)$", result.stderr)]
         assert pools and pools == sorted(pools), pools
         metrics = [json.loads(line[8:]) for line in result.stdout.splitlines() if line.startswith(b"METRICS ")]
         return result.stdout, metrics, pools[-1]
 
-    traces = [run(bin, ["logits", "17"], request(ids).encode()) for bin in binaries]
+    def tokens(output):
+        return [line for line in output.splitlines() if line.startswith(b"TOKEN ")]
+
+    def compare(result):
+        _, records, _ = result
+        keys = ("prompt_tokens", "reused_tokens", "decode_steps", "bench_checksum", "accepted_drafts")
+        return [tuple(row.get(key) for key in keys) for row in records]
+
+    def run(args, data):
+        results = []
+        for workspace in (0, 1):
+            direct, *interpreted = (run_mode(workspace, program, args, data) for program in modes)
+            if interpreted:
+                program, = interpreted
+                assert direct[2] == program[2], (args, workspace, direct[2], program[2])
+                if args[0] == "logits":
+                    assert direct[0] == program[0]
+                else:
+                    assert compare(direct) == compare(program) and tokens(direct[0]) == tokens(program[0])
+            results.append(direct)
+        return results
+
+    traces = run(["logits", "17"], request(ids).encode())
     assert traces[0][0] and traces[0][0] == traces[1][0]
     for step in (1, 7):
         settings["MODEL_BENCH_STEP"] = str(step)
-        results = [run(bin, ["bench", str(prompt)], request(ids).encode()) for bin in binaries]
+        results = run(["bench", str(prompt)], request(ids).encode())
         a, b = [m[0] for _, m, _ in results]
         assert a["decode_steps"] == b["decode_steps"] > 0 and a["bench_checksum"] == b["bench_checksum"]
         assert a["prefill_experts"]["misses"] and b["prefill_experts"]["misses"], "expected a streamed prompt"
-        assert results[1][2][0] < results[0][2][0] and results[1][2][1] < results[0][2][1], results
         old, new = (v[2] for v in results)
+        assert new[0] < old[0] and new[1] < old[1], results
         print(f"row pool after {prompt} prefill tokens, decode batch {step}: {old[0]} -> {new[0]} buffers, {old[1] - new[1]} allocated bytes saved")
 
     first = ids[:prompt]
     alternate = first[:-2] + [1 + (first[-2] % (info["vocab_size"] - 1)), first[-1]]
     commands = "".join("generate 5 " + request(seq) for seq in (first, alternate)).encode()
-    served = [run(bin, ["serve"], commands) for bin in binaries]
+    served = run(["serve"], commands)
     for _, metrics, _ in served:
         assert [m["reused_tokens"] for m in metrics] == [0, prompt - 2], metrics
-    tokens = [[line for line in output.splitlines() if line.startswith(b"TOKEN ")] for output, _, _ in served]
-    assert tokens[0] and tokens[0] == tokens[1]
+    assert tokens(served[0][0]) and tokens(served[0][0]) == tokens(served[1][0])
+
+    if switchable and draft_prompt.is_file():
+        data = draft_prompt.read_bytes()
+        cold = run(["generate", "24"], data)
+        del settings["MODEL_DRAFT"]  # adaptive prompt lookup, as in test_inkling_native
+        drafted = run(["generate", "24"], data)
+        settings["MODEL_DRAFT"] = "0"
+        assert drafted[0][1][0]["accepted_drafts"] == drafted[1][1][0]["accepted_drafts"] > 0
+        assert tokens(cold[0][0]) and all(tokens(result[0]) == tokens(cold[0][0]) for result in cold + drafted)
 
     settings["MODEL_SKIP"] = "0.25"
-    skipped = [run(bin, ["logits", "17"], request(ids).encode()) for bin in binaries]
+    skipped = run(["logits", "17"], request(ids).encode())
     assert skipped[0][0] == skipped[1][0] and skipped[0][2] == skipped[1][2]
     print("general workspace: exact logits, streamed prefill and decode checksums, greedy output after ring rewind, and skip fallback")
+    if len(modes) == 2:
+        print("block interpreter: both workspace modes match direct outputs and row pool allocations in one binary")
 
 
 def check(compiler, lowered):
@@ -88,17 +126,20 @@ def check(compiler, lowered):
         settings["TMPDIR"] = str(path)
         (path / "schedule.h").write_text(schedule)
         binaries = []
-        for enabled in (0, 1):
+        switchable = "#define MODEL_HAS_WORKSPACE_PLAN MODEL_REUSE_WORKSPACE" in forward
+        for enabled in ((1,) if switchable else (0, 1)):
             (path / "forward.h").write_text(override.sub(f"#define MODEL_REUSE_WORKSPACE {enabled}", forward))
             binary = path / f"reuse-{enabled}"
             subprocess.run([compiler, "link", path / "schedule.h", weights, binary], env=settings, check=True)
             binaries.append(binary)
-        info, reused_info = (json.loads(run(bin, ["info"])) for bin in binaries)
-        assert info["weights_bytes"] == reused_info["weights_bytes"] == weights.stat().st_size
-        assert info["expert_file_bytes"] == reused_info["expert_file_bytes"]
+        infos = [json.loads(run(bin, ["info"])) for bin in binaries]
+        info = infos[0]
+        assert all(record["weights_bytes"] == weights.stat().st_size for record in infos)
+        assert all(record["expert_file_bytes"] == info["expert_file_bytes"] for record in infos)
+        assert info.get("workspace_plan_available", False) == switchable
         if general:
             settings["MODEL_MEMORY"] = "1"
-            check_general(binaries, settings, schedule, info)
+            check_general(binaries, settings, schedule, info, lowered / "prompt")
             return
         assert run(binaries[0], ["logits", "10"], request(13)) == run(binaries[1], ["logits", "10"], request(13))
         for step in (1, 7):

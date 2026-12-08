@@ -4,23 +4,39 @@ static __attribute__((noinline)) void interpret_block(struct carry *s, const str
                                                        const unsigned char *weights)
 {
     row_t *b[PROGRAM_BUFFERS] = {s->h};
+    row_t *scratch[PROGRAM_BUFFERS];
+    unsigned slots = 0;
+#if MODEL_HAS_WORKSPACE_PLAN
+    if (count && workspace_plan_selected()) slots = op->scratch;
+#endif
+    for (unsigned j = 0; j < slots; ++j) scratch[j] = take();
     float *conv = conv_state + r->conv * CONV_RING;
     for (unsigned i = 0; i < count; ++i, ++op) {
         const unsigned char *w = weights + op->field[0];
         const unsigned char *in = op->in, *out = op->out;
         const bool swap = op->code == BC_CONV && in[0] == out[0];
-        if (op->code != BC_WRITE && !swap)
-            for (unsigned j = 0; j < 3; ++j)
-                if (out[j] && !b[out[j]]) b[out[j]] = take();
+        if (!swap) {
+            if (slots) {
+                for (unsigned j = 0; j < 3; ++j)
+                    if (op->slot[j]) b[out[j]] = scratch[op->slot[j] - 1];
+            } else if (op->code != BC_WRITE) {
+                for (unsigned j = 0; j < 3; ++j)
+                    if (out[j] && !b[out[j]]) b[out[j]] = take();
+            }
+        }
         switch (op->code) {
         case BC_READ:
             residual_read(s, b[in[0]], *(const size_t *)w, op->arg, 0, T, (row_t *const[]){b[out[0]], b[out[1]], b[out[2]]});
             break;
         case BC_NORM: PROGRAM_NORM(b[in[0]], *(const size_t *)w, op->eps, T, b[out[0]]); break;
         case BC_CONV: {
-            row_t *y = swap ? take() : b[out[0]];
+            row_t *y = b[out[0]];
+            if (swap) y = slots ? scratch[op->slot[0] - 1] : take();
             conv_rows(b[in[0]], conv + op->ring * CONV_RING, *(const size_t *)w, op->arg, T, position, y);
-            if (swap) { give(b[in[0]]); b[out[0]] = y; }
+            if (swap) {
+                if (!slots) give(b[in[0]]);
+                b[out[0]] = y;
+            }
             break;
         }
         case BC_MESSAGE:
@@ -51,5 +67,8 @@ static __attribute__((noinline)) void interpret_block(struct carry *s, const str
         }
     }
     s->h = b[0];
-    for (unsigned j = 1; j < PROGRAM_BUFFERS; ++j) give(b[j]);
+    if (slots)
+        for (unsigned j = 0; j < slots; ++j) give(scratch[j]);
+    else
+        for (unsigned j = 1; j < PROGRAM_BUFFERS; ++j) give(b[j]);
 }

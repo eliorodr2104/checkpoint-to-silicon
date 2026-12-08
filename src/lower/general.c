@@ -342,7 +342,8 @@ static void emit_dspark(FILE *out, const struct model *m)
     dspark_checkpoint_close(&d);
 }
 
-static void emit_block_program(FILE *f, const struct composition *c, const struct block *k, const uint8_t *calls)
+static void emit_block_program(FILE *f, const struct composition *c, const struct block *k, const uint8_t *calls,
+                               const struct row_step *steps, unsigned slots)
 {
     char name[96];
     c_name(name, sizeof(name), k->name, NULL);
@@ -373,6 +374,11 @@ static void emit_block_program(FILE *f, const struct composition *c, const struc
         }
         fprintf(f, "    {.code=BC_%s,.in={%u,%u,%u},.out={%u,%u,%u},.arg=%u,.eps=%.9ef,.ring=%zu,.plan=%u",
                 code, in[0], in[1], in[2], out[0], out[1], out[2], arg, eps, ring, plan);
+        if (slots) {
+            const struct row_step *step = steps + i;
+            fprintf(f, ",.slot={%u,%u,%u}", step->slot[out[0]], step->slot[out[1]], step->slot[out[2]]);
+            if (!i) fprintf(f, ",.scratch=%u", slots);
+        }
         if (o->tech == TECH_WRITE) fprintf(f, ",.partial=%u", (unsigned)o->p.write.partial);
         else {
             fputs(",.field={", f);
@@ -740,6 +746,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     fputs("struct run_entry { unsigned block, row, layer, control, state, plan; size_t conv; const struct moe_w *next; unsigned next_layer; };\n"
           "static float conv_state[MODEL_CONV_FLOATS], moe_hidden[BLOCK][MODEL_HIDDEN], moe_up[BLOCK][MODEL_HIDDEN];\n", f);
     bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
+    bool any_planned = false;
     for (unsigned b = 0; b < c->block_count; ++b) {
         const struct block *original = c->blocks + b;
         struct op *rewritten = coalesce_norm && original->count ? checked_malloc(original->count * sizeof(*rewritten)) : NULL;
@@ -751,10 +758,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         check(steps || !reuse || !k->count, "lower: out of memory planning row buffers");
         unsigned baseline = 0;
         const unsigned slots = steps ? block_row_slots(k, bound_multi_reads, calls, steps, &baseline) : 0;
-        if (program) emit_block_program(f, c, k, calls);
+        if (program) emit_block_program(f, c, k, calls, steps, slots);
         emit_block(f, c, k, norm, calls, NULL, 0, 0);
         planned_blocks[b] = slots != 0;
         if (slots) {
+            any_planned = true;
             fputs("#if MODEL_REUSE_WORKSPACE\n", f);
             emit_block(f, c, k, norm, calls, steps, slots, baseline);
             fputs("#endif\n", f);
@@ -762,6 +770,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         free(calls), free(rewritten);
         free(steps);
     }
+    if (any_planned) fputs("#define MODEL_HAS_WORKSPACE_PLAN MODEL_REUSE_WORKSPACE\n", f);
     fprintf(f, "\n#define MODEL_RUN %u\nstatic const struct run_entry model_run[MODEL_RUN] = {\n", c->run_count);
     for (unsigned a = 0; a < c->run_count; ++a) {
         unsigned next = a + 1;
@@ -806,21 +815,19 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         unsigned used = 0;
         for (unsigned a = 0; a < c->run_count; ++a) used += c->run[a].block == b;
         if (!used) continue;
-        if (program) {
-            fprintf(f, "        case %u:\n            if (use_block_program) interpret_block(&s, r, model, T, position,"
-                       " program_%s, sizeof(program_%s) / sizeof(*program_%s), (const unsigned char *)(blocks_%s + r->row));\n"
-                       "            else block_%s(&s, r, model, T, position);\n            break;\n",
-                    b, name, name, name, name, name);
-            continue;
-        }
+        fprintf(f, "        case %u:\n", b);
+        if (program)
+            fprintf(f, "            if (use_block_program) {\n"
+                       "                interpret_block(&s, r, model, T, position, program_%s,"
+                       " sizeof(program_%s) / sizeof(*program_%s), (const unsigned char *)(blocks_%s + r->row));\n"
+                       "                break;\n"
+                       "            }\n", name, name, name, name);
         if (planned_blocks[b]) {
-            fprintf(f, "        case %u:\n#if MODEL_REUSE_WORKSPACE\n"
-                       "#ifdef MODEL_EXPERTS\n"
-                       "            if (!(tier.skip > 0))\n"
-                       "#endif\n"
-                       "            { planned_block_%s(&s, r, model, T, position); break; }\n"
-                       "#endif\n            block_%s(&s, r, model, T, position); break;\n", b, name, name);
-        } else fprintf(f, "        case %u: block_%s(&s, r, model, T, position); break;\n", b, name);
+            fprintf(f, "#if MODEL_REUSE_WORKSPACE\n"
+                       "            if (workspace_plan_selected()) { planned_block_%s(&s, r, model, T, position); break; }\n"
+                       "#endif\n", name);
+        }
+        fprintf(f, "            block_%s(&s, r, model, T, position); break;\n", name);
     }
     free(planned_blocks);
     fputs("        }\n    }\n    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"

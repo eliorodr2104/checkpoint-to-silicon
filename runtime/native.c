@@ -3293,6 +3293,7 @@ enum block_code { BC_READ, BC_NORM, BC_CONV, BC_MESSAGE, BC_TRIPLET, BC_WRITE, B
 struct block_op {
     enum block_code code;
     unsigned char in[3], out[3];
+    unsigned char slot[3], scratch;  // 1-based output slots, total scratch rows on the first instruction
     size_t field[3], ring;
     unsigned plan, arg;
     float eps;
@@ -3304,7 +3305,19 @@ static bool use_block_program;
 static void interpret_block(struct carry *, const struct run_entry *, struct compiled_model *, unsigned, unsigned,
                             const struct block_op *, unsigned, const unsigned char *);
 #endif
+static bool use_workspace_plan = true;
+static inline __attribute__((unused)) bool workspace_plan_selected(void)
+{
+#ifdef MODEL_EXPERTS
+    return use_workspace_plan && !(tier.skip > 0);
+#else
+    return use_workspace_plan;
+#endif
+}
 #include "forward.h"  // lower's driver: block_step for the model's composition, the Metal layer table
+#ifndef MODEL_HAS_WORKSPACE_PLAN
+#define MODEL_HAS_WORKSPACE_PLAN 0
+#endif
 #if MODEL_HAS_BLOCK_PROGRAM
 #include "tech/block_program.c"
 #endif
@@ -4749,6 +4762,12 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 
 int main(int argc, char **argv)
 {
+    const char *workspace = SETTING("REUSE_WORKSPACE");
+    if (workspace) {
+        check(!strcmp(workspace, "0") || !strcmp(workspace, "1"), "MODEL_REUSE_WORKSPACE: expected 0 or 1");
+        check(MODEL_HAS_WORKSPACE_PLAN, "runtime has no switchable block workspace plan");
+        use_workspace_plan = *workspace == '1';
+    }
     if (SETTING("BLOCK_PROGRAM")) {
         const char *value = SETTING("BLOCK_PROGRAM");
         check(!strcmp(value, "0") || !strcmp(value, "1"), "MODEL_BLOCK_PROGRAM: expected 0 or 1");
@@ -4795,6 +4814,8 @@ int main(int argc, char **argv)
              "For exact MoE decode, adapt expert read-ahead to the available expert bytes, pressure and completed reads.\n"
              "An explicit MODEL_PREFETCH sets the adaptive depth ceiling.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
+             "MODEL_REUSE_WORKSPACE=0 uses the row pool without planning when info's workspace_plan_available is true.\n"
+             "Default 1 uses the generated workspace plan where supported. MODEL_SKIP disables the plan.\n"
              "MODEL_GENERATED_Q4=0 uses the generic Q4 kernel. Default 1 uses generated kernels where available.\n"
              "MODEL_ATTN_TOP_PAGES=N: experimental FP16 dense selection on MODEL_ATTN_PAGE_LAYER (1-based, default last).\n"
              "Only NEON/CPU one-token steps with MODEL_DRAFT=0. MODEL_ATTN_MIN_TOKENS (default 2048),\n"
@@ -4837,6 +4858,7 @@ int main(int argc, char **argv)
 #else
         fputs("{\"block_program_available\":false,", stdout);
 #endif
+        printf("\"workspace_plan_available\":%s,", MODEL_HAS_WORKSPACE_PLAN ? "true" : "false");
 #ifdef MODEL_EXPERT_PROJECTION_V1
         fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
 #endif
