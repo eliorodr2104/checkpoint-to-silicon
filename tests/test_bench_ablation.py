@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_ablation as ablation
-from pareto import archive
+from pareto import archive, paired_receipt
 from test_pareto import report as compile_report
 
 
@@ -276,6 +276,50 @@ class BenchAblation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different checkpoint, target or search cohorts"):
                 ablation.run_ablation(args)
         self.assertEqual(len(self.calls()), 12)
+
+    def test_attested_runtime_pair_is_checked_but_cannot_rank_compile_reports(self):
+        candidate = self.root / "candidate"
+        candidate.write_bytes(self.mock.read_bytes() + b"\n")
+        candidate.chmod(0o700)
+        self.core.side_effect = lambda binary: {"bytes": 3, "sha256": ("a" if binary == self.mock else "b") * 64}
+        evidence = {"paired_search_sha256": "1" * 64, "independent_gate_report_sha256": {"A": "2" * 64, "B": "3" * 64}}
+        attestation = {"evidence": evidence, "artifacts": {}}
+        for role, binary in zip("AB", (self.mock, candidate), strict=True):
+            side = binary.with_suffix(".experts")
+            side.write_bytes(role.encode())
+            attestation["artifacts"][role] = dict(binary=ablation.file_identity(binary), core=ablation.embedded_payload(binary),
+                                                   experts=ablation.file_identity(side))
+        args = self.args(candidate=candidate, change=None, experts=None, reps=2, warmup=0)
+        with patch.dict(os.environ, {"MOCK_PLAN_PAIR": "1", "MOCK_DIVERGE": "1"}), \
+             patch.object(ablation, "plan_hardware", return_value={"model": "Mac16,1", "cpu": "Apple M4"}):
+            report = ablation.run_ablation(args, plan_attestation=attestation)
+            self.assertEqual(report["comparison"], "attested-equal-weight-plans")
+            self.assertEqual(report["plan_evidence"], evidence)
+            self.assertFalse(report["cross_plan_logit_checksum_equal"])
+            self.assertEqual([x["role"] for x in report["samples"]], list("ABBAABBA"))
+            receipt = self.root / "receipt.json"
+            receipt.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "expected one qualified --plan-reports"):
+                paired_receipt(receipt, {}, "decode")
+            calls = len(self.calls())
+            with patch.dict(evidence, {"paired_search_sha256": "missing"}), self.assertRaisesRegex(ValueError, "digests"):
+                ablation.run_ablation(args, plan_attestation=attestation)
+            with patch.dict(evidence, {"independent_gate_report_sha256": {"A": "2" * 64}}), self.assertRaisesRegex(ValueError, "digests"):
+                ablation.run_ablation(args, plan_attestation=attestation)
+            art = attestation["artifacts"]["B"]
+            binary = art["binary"]
+            art["binary"] = dict(binary, sha256="4" * 64)
+            with self.assertRaisesRegex(ValueError, "differs from the plan attestation"):
+                ablation.run_ablation(args, plan_attestation=attestation)
+            art["binary"] = binary
+            side.write_bytes(b"X")
+            with self.assertRaisesRegex(ValueError, "differs from the plan attestation"):
+                ablation.run_ablation(args, plan_attestation=attestation)
+            side.write_bytes(b"BB")
+            art["experts"] = ablation.file_identity(side)
+            with patch.dict(os.environ, {"MOCK_MORE_EXPERTS": "1"}), self.assertRaisesRegex(ValueError, "equal actual weight"):
+                ablation.run_ablation(args, plan_attestation=attestation)
+            self.assertEqual(len(self.calls()), calls)
 
     def test_reject_bad_checksum_workload_or_control(self):
         with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):

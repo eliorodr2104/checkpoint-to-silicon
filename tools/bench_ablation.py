@@ -384,6 +384,32 @@ def verify_plan_pair(paths, artifacts, receipts):
     return operand_sizes[0]
 
 
+def verify_plan_attestation(attestation, artifacts):
+    # The caller verifies the sealed experiment receipts. Always verify the files opened by this benchmark.
+    expected = attestation["artifacts"]
+    evidence = attestation["evidence"]
+    gates = evidence.get("independent_gate_report_sha256", {}) if isinstance(evidence, dict) else {}
+    if (expected.keys() != artifacts.keys() or not isinstance(gates, dict) or set(gates) != {"A", "B"}
+            or any(not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin)
+                   for pin in (evidence.get("paired_search_sha256"), *gates.values()))):
+        raise ValueError("a plan attestation requires the paired search and independent gate digests for both arms")
+    for role, artifact in artifacts.items():
+        if artifact["info"].get("ple_file_bytes", 0):
+            raise ValueError("an external PLE table requires its own artifact attestation")
+        sidecar = artifact["sidecar"]
+        experts = {key: sidecar[key] for key in ("bytes", "sha256")} if sidecar is not None else None
+        actual = dict(binary=artifact["binary"], core=artifact["core"], experts=experts)
+        if actual != expected[role]:
+            raise ValueError(f"{role} binary, core or expert sidecar differs from the plan attestation")
+        expert_bytes = experts["bytes"] if experts is not None else 0
+        artifact["weight_payload_bytes"] = artifact["core"]["bytes"] + expert_bytes
+        artifact["distribution_bytes"] = artifact["binary"]["bytes"] + expert_bytes
+    a, b = (artifacts[role]["weight_payload_bytes"] for role in ("A", "B"))
+    if a != b:
+        raise ValueError("plan comparison requires equal actual weight payload bytes")
+    return a
+
+
 def request_ids(path):
     row = list(map(int, path.read_bytes().split()))
     if not row or row[0] != len(row) - 1 or any(i < 0 for i in row[1:]):
@@ -391,7 +417,7 @@ def request_ids(path):
     return row
 
 
-def run_ablation(args, *, receipts=None, row=None):
+def run_ablation(args, *, receipts=None, row=None, plan_attestation=None):
     cap = memory_bytes(args.memory)
     second = memory_bytes(args.candidate_memory) if args.candidate_memory is not None else cap
     if args.candidate_memory is not None and (second == cap or args.change or args.candidate):
@@ -401,9 +427,12 @@ def run_ablation(args, *, receipts=None, row=None):
     continuation = raw_ids[0] - args.prompt
     teacher = args.mode == "teacher-forced"
     plan_reports = getattr(args, "plan_reports", None)
-    if plan_reports and (not teacher or not args.candidate or args.experts or args.change or args.candidate_memory):
-        raise ValueError("--plan-reports requires two executables with their own sidecars, teacher-forced input and common controls")
-    local_receipts = plan_reports and receipts is None
+    if plan_reports and plan_attestation is not None:
+        raise ValueError("choose compile reports or a verified plan attestation")
+    plan_comparison = bool(plan_reports) or plan_attestation is not None
+    if plan_comparison and (not teacher or not args.candidate or args.experts or args.change or args.candidate_memory):
+        raise ValueError("plan comparison requires two executables with their own sidecars, teacher-forced input and common controls")
+    local_receipts = plan_comparison and receipts is None
     if local_receipts:
         receipts = {}
     if not (continuation > 0 if teacher else continuation == 0):
@@ -420,9 +449,9 @@ def run_ablation(args, *, receipts=None, row=None):
         if key in fixed:
             raise ValueError(f"{key} is controlled by this protocol")
         common[key] = value
-    if plan_reports:
+    if plan_comparison:
         if common["MODEL_PREFILL"] != "neon" or common["MODEL_DECODE"] != "cpu" or common.get("MODEL_SME_DECODE", "0") != "0":
-            raise ValueError("--plan-reports requires NEON prefill and decode")
+            raise ValueError("plan comparison requires NEON prefill and decode")
         common["MODEL_SME_DECODE"] = "0"
     candidate = dict(common)
     if args.candidate_memory is not None:
@@ -454,12 +483,12 @@ def run_ablation(args, *, receipts=None, row=None):
             continue
         artifacts[tag] = dict(identify(binary, lambda: binary_identity(binary), receipts))
     a, b = artifacts["A"], artifacts["B"]
-    if not plan_reports and a["core"] != b["core"]:
+    if not plan_comparison and a["core"] != b["core"]:
         raise ValueError("the executables do not share an identical embedded weight payload")
-    if not plan_reports and a["binary"] == b["binary"] and common == candidate:
+    if not plan_comparison and a["binary"] == b["binary"] and common == candidate:
         raise ValueError("A and B are identical; select a distinct executable or use --change")
     fields = ("vocab_size", "readout_rows", "layers", "context_limit")
-    if not plan_reports:
+    if not plan_comparison:
         fields += ("weights_bytes", "expert_file_bytes")
     for field in fields:
         if a["info"][field] != b["info"][field]:
@@ -475,7 +504,7 @@ def run_ablation(args, *, receipts=None, row=None):
     if max(raw_ids[1:]) >= shape["vocab_size"] or raw_ids[0] + (0 if teacher else args.tokens) > shape["context_limit"]:
         raise ValueError("input IDs or total context exceed the binary's supported range")
     experts = None
-    if plan_reports:
+    if plan_comparison:
         for tag, artifact in artifacts.items():
             declared = numbers(artifact["info"], "expert_file_bytes")
             path = Path(artifact["path"] + ".experts").resolve()
@@ -485,7 +514,10 @@ def run_ablation(args, *, receipts=None, row=None):
             artifact["sidecar"] = sidecar
             if sidecar is not None:
                 envs[tag]["MODEL_EXPERT_FILE"] = str(path)
-        weight_payload_bytes = verify_plan_pair(plan_reports, artifacts, receipts)
+        if plan_reports:
+            weight_payload_bytes = verify_plan_pair(plan_reports, artifacts, receipts)
+        else:
+            weight_payload_bytes = verify_plan_attestation(plan_attestation, artifacts)
         if a["core"] == b["core"] and (
                 (a["sidecar"] or {}).get("sha256") == (b["sidecar"] or {}).get("sha256")):
             raise ValueError("plan comparison requires distinct weight payloads")
@@ -514,7 +546,7 @@ def run_ablation(args, *, receipts=None, row=None):
                            "controls": envs, "parity_checks": proof, "unqualified_samples": samples})
 
     expected = proof[0]["output"]
-    if not plan_reports and proof[1]["output"] != expected:
+    if not plan_comparison and proof[1]["output"] != expected:
         raise parity_error("A and B failed native output parity on the fixed workload")
     warmup = [trial(role) for role in "AB" * args.warmup]
     samples = [dict(trial(role), block=rep + 1, position=position)
@@ -556,11 +588,14 @@ def run_ablation(args, *, receipts=None, row=None):
         "warmup": warmup, "samples": samples, "summary": summary,
         "paired_delta_b_minus_a": {key: {"blocks": values, "summary": describe(values)} for key, values in paired.items()},
     }
-    if plan_reports:
+    if plan_comparison:
         result["host"]["hardware"] = plan_hardware()
-        result.update(comparison="equal-weight-plans", weight_payload_bytes=weight_payload_bytes,
+        comparison = "equal-weight-plans" if plan_reports else "attested-equal-weight-plans"
+        result.update(comparison=comparison, weight_payload_bytes=weight_payload_bytes,
                       cross_plan_logit_checksum_equal=outputs["A"] == outputs["B"],
                       repeatability_checks=proof, independent_full_gate_required=True)
+        if plan_attestation is not None:
+            result["plan_evidence"] = plan_attestation["evidence"]
     else:
         result["parity_checks"] = proof
     if local_receipts:
