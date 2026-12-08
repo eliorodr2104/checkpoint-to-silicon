@@ -32,7 +32,8 @@ static int usage(bool help)
           "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
-          "       c2si tokenize MODEL_DIR [FILE]\n"
+          "       c2si tokenize TOKENIZER_DIR [--ordinary] [FILE]\n"
+          "       c2si tokenize TOKENIZER_DIR --segments FILE\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE [--trace-ids ROWS]]\n"
@@ -92,6 +93,8 @@ static int usage(bool help)
           "the model as a composition of technologies (blocks of ops, the layer applications, the matrices).\n"
           "  --metadata-only validates safetensors headers and any shard index without loading tensor data or a recipe.\n"
           "tokenize: UTF-8 text (FILE or stdin) to \"COUNT ID ID ...\", the input format of compiled binaries.\n"
+          "  --ordinary passes the entire input through the ordinary BPE rules without recognizing added tokens.\n"
+          "  --segments reads a JSON array with text strings and explicit control booleans. Each segment is encoded separately.\n"
           "score: FP32 reference NLL of token sequences (\"COUNT ID ...\", repeated) as \"SCORE NLL TOKENS HITS\",\n"
           "the same line compiled binaries print for `score`.\n"
           "hidden: FP32 reference of one sequence into FILE as raw float32: the residual stream after each layer\n"
@@ -114,7 +117,14 @@ static int usage(bool help)
     return help ? 0 : 2;
 }
 
-static void tokenize(const char *directory, const char *file)
+static void print_token_ids(const uint32_t *ids, size_t count)
+{
+    printf("%zu", count);
+    for (size_t i = 0; i < count; ++i) printf(" %u", ids[i]);
+    putchar('\n');
+}
+
+static void tokenize(const char *directory, const char *file, bool allow_added)
 {
     size_t length = 0, capacity = 1 << 16;
     char *text;
@@ -127,13 +137,36 @@ static void tokenize(const char *directory, const char *file)
     }
     struct tokenizer *t = tokenizer_open(directory);
     uint32_t *ids;
-    size_t count = tokenizer_encode(t, text, length, &ids);
-    printf("%zu", count);
-    for (size_t i = 0; i < count; ++i) printf(" %u", ids[i]);
-    putchar('\n');
+    const struct tokenizer_segment segment = {text, length, allow_added};
+    size_t count = tokenizer_encode_segments(t, &segment, 1, &ids);
+    print_token_ids(ids, count);
     free(ids);
     free(text);
     tokenizer_close(t);
+}
+
+static void tokenize_segments_file(const char *directory, const char *file)
+{
+    char *text = read_text(file, NULL);
+    const char *error = NULL;
+    struct json *root = json_parse(text, &error);
+    check(root && root->type == JSON_ARRAY, "%s: expected a segment array (%s)", file, error ? error : "wrong JSON type");
+    check(root->count <= SIZE_MAX / sizeof(struct tokenizer_segment), "%s: too many segments", file);
+    struct tokenizer_segment *segments = checked_malloc(root->count * sizeof(*segments));
+    for (size_t i = 0; i < root->count; ++i) {
+        const struct json *entry = root->items + i;
+        const struct json *part = json_get(entry, "text"), *control = json_get(entry, "control");
+        check(entry->count == 2 && part && part->type == JSON_STRING && control && control->type == JSON_BOOL,
+              "%s: segment %zu needs a text string and a control boolean", file, i);
+        segments[i] = (struct tokenizer_segment){part->string, part->count, control->boolean};
+    }
+    struct tokenizer *t = tokenizer_open(directory);
+    uint32_t *ids;
+    const size_t count = tokenizer_encode_segments(t, segments, root->count, &ids);
+    print_token_ids(ids, count);
+    tokenizer_close(t);
+    free(ids), free(segments), free(text);
+    json_free(root);
 }
 
 static void score(const char *directory)
@@ -543,8 +576,16 @@ int main(int argc, char **argv)
         route(argv[2], corpora, split, (size_t)tokens, trace, trace_ids);
         return 0;
     }
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "tokenize")) {
-        tokenize(argv[2], argc == 4 ? argv[3] : NULL);
+    if (argc >= 3 && !strcmp(argv[1], "tokenize")) {
+        if (argc > 3 && !strcmp(argv[3], "--segments")) {
+            if (argc != 5) return usage(false);
+            tokenize_segments_file(argv[2], argv[4]);
+            return 0;
+        }
+        const bool ordinary = argc > 3 && !strcmp(argv[3], "--ordinary");
+        const int file = 3 + ordinary;
+        if (argc > file + 1) return usage(false);
+        tokenize(argv[2], argc > file ? argv[file] : NULL, !ordinary);
         return 0;
     }
     const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");

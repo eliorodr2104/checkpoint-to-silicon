@@ -17,6 +17,10 @@ build/qwen info
 
 Usa `build/c2si inspect "$MODEL_DIR" --metadata-only` per controllare gli header safetensors e, nei checkpoint suddivisi, l’indice dei pesi. Il comando individua shard mancanti, header malformati e file troncati anche prima che sia disponibile una ricetta. Il risultato riguarda lo schema del checkpoint. Forward e lowering restano da verificare.
 
+Se il checkpoint fornisce il tokenizer in una directory separata, indica quella directory. Ad esempio, `build/c2si tokenize "$MODEL_DIR/tokenizer-compat" --ordinary < input.txt` legge il `tokenizer.json` locale e tratta le stringhe dei token aggiunti come testo ordinario. L’export del tokenizer definisce gli ID di controllo dichiarati. Verifica a parte la codifica chat del fornitore.
+
+Per un prompt già formattato usa `build/c2si tokenize TOKENIZER_DIR --segments segments.json`. Il file contiene un array di oggetti con una stringa `text` e un booleano `control`. Usa `true` per i delimitatori fidati e `false` per il contenuto dell’utente. Il tokenizer codifica ogni segmento separatamente e concatena gli ID.
+
 - `inspect` mostra la composizione riconosciuta. `tokenize` trasforma il testo in `COUNT ID ...`. Il comando `score` del compilatore valuta quegli ID con il riferimento C originale.
 - `compile` cerca un candidato che rispetti la qualità richiesta per i modelli densi compatibili. Per MoE, specifica `--budget` o `--reduction`, oppure un piano di larghezze con `--bits FILE`. `--quality` imposta l’aumento di perplexity consentito. `--target host` misura su questo Mac le opzioni del runtime applicabili. Un profilo noto o salvato fornisce le impostazioni del target senza quella fase di tuning.
 - `--memory GIB` assegna il budget a compilazione e valutazione nativa. `--cache DIR` riusa segmenti di calibrazione compatibili. `--sensitivity FILE` conserva le misure di sensibilità. Puoi usare gli stadi `bits`, `quantize`, `lower` e `link` separatamente. `--keep-build DIR` conserva `schedule.h`, `forward.h`, `weights.bin` e l’eventuale payload degli esperti per rifare il link. `gate` valuta un eseguibile esistente. `link` usa il piano e i pesi salvati per ricompilare il solo runtime.

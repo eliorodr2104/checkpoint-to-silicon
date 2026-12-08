@@ -13,6 +13,10 @@ void tokenizer_close(struct tokenizer *tokenizer);
 
 // Token ids of text (UTF-8, length bytes) in a malloc'd array; returns the count.
 size_t tokenizer_encode(struct tokenizer *tokenizer, const char *text, size_t length, uint32_t **ids);
+// Encode each segment separately. Only segments with allow_added recognize the declared added tokens.
+struct tokenizer_segment { const char *text; size_t length; bool allow_added; };
+size_t tokenizer_encode_segments(struct tokenizer *tokenizer, const struct tokenizer_segment *segments, size_t count,
+                                 uint32_t **ids);
 // The UTF-8 text of ids, malloc'd and NUL-terminated; *length gets its size.
 char *tokenizer_decode(const struct tokenizer *tokenizer, const uint32_t *ids, size_t count, size_t *length);
 size_t tokenizer_vocabulary(const struct tokenizer *tokenizer);

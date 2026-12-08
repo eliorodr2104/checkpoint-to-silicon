@@ -132,6 +132,7 @@ test: test-planning runtime-check build/test_message_schedule build/test_expert_
 	python3 -I tests/test_dspark_schema.py build/test_inkling
 	python3 -I tests/check_checkpoint_metadata.py build/modelc build/test_tech
 	build/test_json
+	build/test_tokenizer --synthetic build build/modelc
 	build/test_quant
 	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin
 	@for t in $(MODEL_TESTS); do $(with_model) build/$$t "$(MODEL)" || exit 1; done

@@ -13,6 +13,7 @@
 // The pre-split patterns we implement by hand. Qwen2 and Llama 3 differ only in how many digits a number piece takes;
 // O200K (Inkling 2, GPT-4o style) splits letters by case and attaches contractions to the word before them.
 static const char QWEN2_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+static const char LETTER_MARK_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char LLAMA3_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char O200K_PATTERN[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
@@ -26,7 +27,7 @@ struct tokenizer {
     size_t *lengths, count;
     struct added *added;  // longest first
     size_t added_count;
-    bool added_first[256], nfc, o200k, ignore_merges;  // ignore_merges: a piece in the vocabulary is one token
+    bool added_first[256], nfc, o200k, word_marks, ignore_merges;  // ignore_merges: a piece in the vocabulary is one token
     unsigned digits;      // most digits per number piece
     char byte_char[256][3];  // byte -> UTF-8 of its byte-level character
     uint8_t byte_length[256];
@@ -51,6 +52,8 @@ static bool is_letter(uint32_t cp) { return in_ranges(unicode_letter_ranges, COU
 static bool is_number(uint32_t cp) { return in_ranges(unicode_number_ranges, COUNT(unicode_number_ranges), cp); }
 static bool is_upper(uint32_t cp) { return in_ranges(unicode_upper_ranges, COUNT(unicode_upper_ranges), cp); }
 static bool is_lower(uint32_t cp) { return in_ranges(unicode_lower_ranges, COUNT(unicode_lower_ranges), cp); }
+// The upper ranges already contain all marks alongside a subset of letters.
+static bool is_word(uint32_t cp, bool marks) { return is_letter(cp) || (marks && is_upper(cp)); }
 static bool is_newline(uint32_t cp) { return cp == '\r' || cp == '\n'; }
 // \s: the Unicode White_Space characters.
 static bool is_space(uint32_t cp)
@@ -59,7 +62,7 @@ static bool is_space(uint32_t cp)
            || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F
            || cp == 0x3000;
 }
-static bool is_symbol(uint32_t cp) { return !is_space(cp) && !is_letter(cp) && !is_number(cp); }
+static bool is_symbol(uint32_t cp, bool marks) { return !is_space(cp) && !is_word(cp, marks) && !is_number(cp); }
 
 // Simple case folding for the contraction letters (s also matches U+017F, as in the regex engines).
 static bool folds_to(uint32_t cp, char letter)
@@ -93,14 +96,14 @@ static size_t space_run(const uint32_t *cps, size_t n, size_t i)
 }
 
 // End of the regex match starting at code point i of cps[0..n), or i when nothing matches.
-static size_t match(const uint32_t *cps, size_t n, size_t i, unsigned digits)
+static size_t match(const uint32_t *cps, size_t n, size_t i, unsigned digits, bool marks)
 {
     const uint32_t c = cps[i];
     if (contraction(cps, n, i) > i) return contraction(cps, n, i);
-    size_t k = i;  // [^\r\n\p{L}\p{N}]?\p{L}+
-    if (!is_letter(c) && !is_number(c) && !is_newline(c) && i + 1 < n && is_letter(cps[i + 1])) k = i + 1;
-    if (is_letter(cps[k])) {
-        while (k < n && is_letter(cps[k])) ++k;
+    size_t k = i;  // The optional prefix excludes letters, numbers and line breaks in both patterns.
+    if (!is_letter(c) && !is_number(c) && !is_newline(c) && i + 1 < n && is_word(cps[i + 1], marks)) k = i + 1;
+    if (is_word(cps[k], marks)) {
+        while (k < n && is_word(cps[k], marks)) ++k;
         return k;
     }
     if (is_number(c)) {  // \p{N} or \p{N}{1,digits}
@@ -108,9 +111,9 @@ static size_t match(const uint32_t *cps, size_t n, size_t i, unsigned digits)
         while (k < n && k - i < digits && is_number(cps[k])) ++k;
         return k;
     }
-    k = c == ' ' && i + 1 < n && is_symbol(cps[i + 1]) ? i + 1 : i;  // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
-    if (is_symbol(cps[k])) {
-        while (k < n && is_symbol(cps[k])) ++k;
+    k = c == ' ' && i + 1 < n && is_symbol(cps[i + 1], marks) ? i + 1 : i;
+    if (is_symbol(cps[k], marks)) {
+        while (k < n && is_symbol(cps[k], marks)) ++k;
         while (k < n && is_newline(cps[k])) ++k;
         return k;
     }
@@ -146,9 +149,9 @@ static size_t match_o200k(const uint32_t *cps, size_t n, size_t i)
         while (end < n && end - i < 3 && is_number(cps[end])) ++end;
         return end;
     }
-    size_t k = cps[i] == ' ' && i + 1 < n && is_symbol(cps[i + 1]) ? i + 1 : i;  // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
-    if (is_symbol(cps[k])) {
-        while (k < n && is_symbol(cps[k])) ++k;
+    size_t k = cps[i] == ' ' && i + 1 < n && is_symbol(cps[i + 1], false) ? i + 1 : i;  // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+    if (is_symbol(cps[k], false)) {
+        while (k < n && is_symbol(cps[k], false)) ++k;
         while (k < n && (is_newline(cps[k]) || cps[k] == '/')) ++k;
         return k;
     }
@@ -196,9 +199,10 @@ struct tokenizer *tokenizer_open(const char *model_directory)
     expect(steps->items + 0, "behavior", "Isolated", "split behavior");
     check(!json_bool(steps->items + 0, "invert", false), "tokenizer.json: inverted split");
     const char *pattern = json_string(json_get(steps->items + 0, "pattern"), "Regex", "");
-    check(!strcmp(pattern, QWEN2_PATTERN) || !strcmp(pattern, LLAMA3_PATTERN) || !strcmp(pattern, O200K_PATTERN),
+    t->word_marks = !strcmp(pattern, LETTER_MARK_PATTERN);
+    check(t->word_marks || !strcmp(pattern, QWEN2_PATTERN) || !strcmp(pattern, LLAMA3_PATTERN) || !strcmp(pattern, O200K_PATTERN),
           "tokenizer.json: unsupported split pattern %s", pattern);
-    t->digits = strcmp(pattern, QWEN2_PATTERN) ? 3 : 1;
+    t->digits = t->word_marks || !strcmp(pattern, QWEN2_PATTERN) ? 1 : 3;
     t->o200k = !strcmp(pattern, O200K_PATTERN);
     expect(steps->items + 1, "type", "ByteLevel", "pre_tokenizer step");
     check(!json_bool(steps->items + 1, "add_prefix_space", false) && !json_bool(steps->items + 1, "use_regex", true),
@@ -429,7 +433,7 @@ static void encode_text(struct tokenizer *t, const char *text, size_t length, st
     size_t *offsets = checked_malloc((normal_length + 1) * sizeof(*offsets));
     size_t n = decode_utf8(s, normal_length, cps, offsets);
     for (size_t i = 0; i < n;) {
-        size_t end = t->o200k ? match_o200k(cps, n, i) : match(cps, n, i, t->digits);
+        size_t end = t->o200k ? match_o200k(cps, n, i) : match(cps, n, i, t->digits, t->word_marks);
         if (end == i) end = i + 1;  // unmatched text is its own piece
         encode_piece(t, s + offsets[i], offsets[end] - offsets[i], out);
         i = end;
@@ -439,9 +443,8 @@ static void encode_text(struct tokenizer *t, const char *text, size_t length, st
     free(normal);
 }
 
-size_t tokenizer_encode(struct tokenizer *t, const char *text, size_t length, uint32_t **ids)
+static void encode_with_added(struct tokenizer *t, const char *text, size_t length, struct output *out)
 {
-    struct output out = {NULL, 0, 0};
     size_t from = 0;
     for (size_t i = 0; i < length;) {  // added tokens split the text first and are never normalized
         const struct added *hit = NULL;
@@ -449,14 +452,31 @@ size_t tokenizer_encode(struct tokenizer *t, const char *text, size_t length, ui
             for (size_t a = 0; a < t->added_count && !hit; ++a)
                 if (t->added[a].length <= length - i && !memcmp(text + i, t->added[a].text, t->added[a].length)) hit = t->added + a;
         if (!hit) { ++i; continue; }
-        if (i > from) encode_text(t, text + from, i - from, &out);
-        emit(&out, hit->id);
+        if (i > from) encode_text(t, text + from, i - from, out);
+        emit(out, hit->id);
         i += hit->length;
         from = i;
     }
-    if (length > from) encode_text(t, text + from, length - from, &out);
+    if (length > from) encode_text(t, text + from, length - from, out);
+}
+
+size_t tokenizer_encode_segments(struct tokenizer *t, const struct tokenizer_segment *segments, size_t count, uint32_t **ids)
+{
+    struct output out = {0};
+    for (size_t i = 0; i < count; ++i) {
+        const struct tokenizer_segment *s = segments + i;
+        if (!s->length) continue;
+        if (s->allow_added) encode_with_added(t, s->text, s->length, &out);
+        else encode_text(t, s->text, s->length, &out);
+    }
     *ids = out.ids;
     return out.count;
+}
+
+size_t tokenizer_encode(struct tokenizer *t, const char *text, size_t length, uint32_t **ids)
+{
+    const struct tokenizer_segment segment = {text, length, true};
+    return tokenizer_encode_segments(t, &segment, 1, ids);
 }
 
 char *tokenizer_decode(const struct tokenizer *t, const uint32_t *ids, size_t count, size_t *length)
