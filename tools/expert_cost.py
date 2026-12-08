@@ -15,7 +15,11 @@ and MODEL_PREFETCH=0, MODEL_DECAY=0 and MODEL_SKIP=0. Bench must use
 the exact token IDs from that trace row. The fit allows FP teacher routes to
 approximate routes in the quantized binary. Held-out counter errors quantify
 this approximation. Rows that choose a pruned expert require an active routing
-trace. Mixed gate/up and down widths need their own calibrated compute class.
+trace. For a plan's native choices, list the captures made by expert_trace.py
+under its native_traces.train and native_traces.valid keys. Use the same JSON
+captures as benchmark paths. The trace runs separately from the timed bench.
+Both flows use the global route --trace-ids rows as the common input cohort.
+Mixed gate/up and down widths need their own calibrated compute class.
 With --frontier, selection.max_peak_rss_bytes optionally bounds observed RSS
 on all held-out trace rows at the requested expert budget.
 """
@@ -27,6 +31,7 @@ from pathlib import Path
 import statistics
 
 from bench_ablation import file_identity
+from expert_trace import decode_capture, identity as capture_identity, metrics, read_capture
 from pareto import digest, frontier, json_object, load_report, number
 from routing_locality import Trace
 from simulate_tiers import MixedSchedule, PrunedRouteError, replay_mixed, width_spec
@@ -141,10 +146,9 @@ def features(trace, layout, sample, prompt, slots, prefix):
 
 
 def measure(data, trace, layout, sample, prompt, qualify=False):
-    runs = [json.loads(line[8:], object_pairs_hook=json_object) for line in data.splitlines() if line.startswith("METRICS ")]
-    if len(runs) != 1:
-        raise ValueError("each benchmark must contain one native METRICS line")
-    m, = runs
+    m = metrics(data) if isinstance(data, str) else data
+    if m.get("experimental_route_trace"):
+        raise ValueError("an instrumented route capture cannot be used as timing evidence")
     n = trace.T - prompt
     if (m["prompt_tokens"], m["decode_steps"], m["reused_tokens"], m["accepted_drafts"]) != (prompt, n, 0, 0):
         raise ValueError("benchmark must use a fresh, teacher-forced trace row")
@@ -160,6 +164,12 @@ def measure(data, trace, layout, sample, prompt, qualify=False):
     if sum(stats[field] for field in ("hits", "slot_hits", "misses")) != n * len(layout.visits) * layout.top_k:
         raise ValueError("benchmark expert uses disagree with the scheduled decode applications")
     out = features(trace, layout, sample, prompt, slots, prefix)
+    if isinstance(trace, NativeRoutes):
+        names = {"hits": "prefix_hits", "slot_hits": "slot_hits", "misses": "misses", "read_bytes": "read_bytes"}
+        if (stats["rounds"] != round(out["io"][1] * n) or any(
+                stats[key] != round(n * sum(rate[feature + "_per_token"] for rate in out["formats"].values()))
+                for key, feature in names.items())):
+            raise ValueError("native route replay disagrees with observed decode expert counters")
     out.update(wall=number(m["decode_ms"], "decode_ms", 1e-9) / n, read=number(stats["read_ms"], "read_ms", 0) / n,
                read_mb=number(stats["read_bytes"], "read_bytes", 0, integer=True) / (1e6 * n),
                rounds=number(stats["rounds"], "rounds", 0, integer=True) / n, point=sample["benchmark"])
@@ -222,6 +232,46 @@ def request(path, split, language, row):
     return rows[indices[row]].decode("ascii").rstrip("\n")
 
 
+class NativeRoutes:
+    """Same row and visit geometry as the common cohort, backed by the compiled choices."""
+    def __init__(self, trace):
+        self.T, self.E, self.K = trace.T, trace.E, trace.K
+        self.layers, self.visits, self.groups = trace.layers, trace.visits, trace.groups
+        self.rows, self.benchmarks = {}, {}
+
+    def choice(self, row, visit, t):
+        if row not in self.rows:
+            raise ValueError("missing native capture for a common cohort row")
+        return self.rows[row][visit][t]
+
+
+def load_native(root, plan, layout, traces, input_rows, prompt, workload):
+    if not all(input_rows.values()):
+        raise ValueError("native route captures require checked input rows for both splits")
+    _, hashes, _ = capture_identity(root, plan)
+    all_routes = {}
+    for split, trace in traces.items():
+        routes = NativeRoutes(trace)
+        if (trace.layers, trace.E, trace.K) != (layout.visits, layout.experts, layout.top_k):
+            raise ValueError("common cohort geometry disagrees with the retained MoE plan")
+        for name in plan["native_traces"][split]:
+            path = (root / name).resolve()
+            capture = read_capture(path)
+            scope = capture["scope"]
+            language, row = scope["language"], scope["row"]
+            if not isinstance(row, int) or isinstance(row, bool) or not 0 <= row < len(trace.groups[language]):
+                raise ValueError("native capture row is outside the common cohort")
+            index = trace.groups[language][row]
+            choices, benchmark = decode_capture(capture, input_rows[split][index], layout, prompt,
+                dict(plan=plan["id"], split=split, language=language, row=row), hashes, workload)
+            if index in routes.rows and choices != routes.rows[index]:
+                raise ValueError("native captures disagree on the same input row")
+            routes.rows[index] = choices
+            routes.benchmarks[path] = (language, row, benchmark)
+        all_routes[split] = routes
+    return all_routes
+
+
 def study(path, *, include_frontier=False):
     config = json.loads(path.read_text(), object_pairs_hook=json_object)
     root = path.parent
@@ -246,6 +296,7 @@ def study(path, *, include_frontier=False):
         raise ValueError("fit and validation need distinct trace bytes or checked native rows")
 
     plans, cohort, shape, core_widths, report_paths = {}, None, None, None, set()
+    native_routes = {}
     for p in config["plans"]:
         report_path = root / p["report"]
         key, record, report = load_report(report_path, panel_consensus=include_frontier)
@@ -280,6 +331,8 @@ def study(path, *, include_frontier=False):
                     raise ValueError("retained expert payload does not match the report's digest")
             record["expert_payload_identity"] = "sha256-checked" if expert_hash is not None else "length-only"
         plans[p["id"]] = layout, record, p["schedule"]
+        if "native_traces" in p:
+            native_routes[p["id"]] = load_native(root, p, layout, traces, trace_rows, prompt, workload)
 
     fit_samples, validation = config["fit"], config["validate"]
     used = [{(root / sample["benchmark"]).resolve() for sample in samples} for samples in (fit_samples, validation)]
@@ -294,9 +347,20 @@ def study(path, *, include_frontier=False):
         samples = []
         for p in points:
             try:
-                samples.append(measure((root / p["benchmark"]).read_text(), traces[split], plans[p["plan"]][0],
-                                       p, prompt, include_frontier))
+                native = native_routes.get(p["plan"])
+                path = (root / p["benchmark"]).resolve()
+                if native:
+                    trace = native[split]
+                    binding = trace.benchmarks.get(path)
+                    if not binding or binding[:2] != (p["language"], p["row"]):
+                        raise ValueError("native timing point must name a capture of the same plan, split and row")
+                    data = binding[2]
+                else:
+                    data, trace = path.read_text(), traces[split]
+                samples.append(measure(data, trace, plans[p["plan"]][0], p, prompt, include_frontier))
             except PrunedRouteError as error:
+                if native:
+                    raise ValueError("native capture selects a pruned expert") from error
                 rejected.append({"split": split, "plan": p["plan"], "benchmark": p["benchmark"], "reason": str(error)})
         if not samples:
             raise ValueError(f"no compatible benchmark rows remain for {split}: {rejected[-1]['reason']}")
@@ -330,6 +394,10 @@ def study(path, *, include_frontier=False):
         item = {"id": identity, "schedule": schedule, **report}
         candidates.append(item)
         try:
+            route = native_routes[identity]["valid"] if identity in native_routes else valid
+            item["routing_source"] = "native-capture" if identity in native_routes else "reference-approximation"
+            if include_frontier and (prompt > 1 or native_routes) and identity not in native_routes:
+                raise ValueError("a native capture is needed to verify the effective prefill block and route for this plan")
             if include_frontier:
                 observations = [row for row in validation_rows if row["plan"] == identity and row["expert_budget"] == budget]
                 measured = [row for row in observations if row["rss"] is not None]
@@ -349,7 +417,7 @@ def study(path, *, include_frontier=False):
             if layout.weight_bytes > cap or any(quality[name] > number(limit, f"{name} limit") for name, limit in limits.items()):
                 raise ValueError("weight or search quality cap exceeded")
             slots, prefix = layout.placement(budget)
-            samples = [features(valid, layout, {"language": language, "row": row}, prompt, slots, prefix)
+            samples = [features(route, layout, {"language": language, "row": row}, prompt, slots, prefix)
                        for language, indices in valid.groups.items() for row in range(len(indices))]
             predicted = [predict(model, row) for row in samples]
             if any(value > model["max_io_per_token"][key] for row in samples for key, value in zip(IO, row["io"])):
@@ -389,7 +457,9 @@ def study(path, *, include_frontier=False):
               "candidates": candidates, "rejected_benchmark_rows": rejected}
     if include_frontier:
         blocker, width_reports = None, []
-        if base is None:
+        if (prompt > 1 or native_routes) and any(row["plan"] not in native_routes for row in fit_rows + validation_rows):
+            blocker = "fit and held-out timing need matching native captures to verify the effective prefill block and route"
+        elif base is None:
             blocker = "baseline is outside the calibrated and feasible set"
         elif worst_relative > tolerance:
             blocker = "held-out error exceeds the configured tolerance"
@@ -409,7 +479,8 @@ def study(path, *, include_frontier=False):
             "baseline": baseline, "max_heldout_absolute_error_ms_per_token": bound,
             "observed_memory_budget_bytes": next(iter(memories)), "cost": "predicted decode time",
             "max_observed_peak_rss_bytes": rss_cap, "trace_domains": sorted(valid.groups),
-            "trace_input_rows": "sha256-checked" if all(trace_rows.values()) else "declared-by-study",
+            "trace_input_rows": "native-payload-and-request-checked" if native_routes and not blocker else
+                                "sha256-checked" if all(trace_rows.values()) else "declared-by-study",
             "conditions": ["retained core digests, expert file lengths and native byte counters checked",
                            "expert payload digests verified when present in the compile reports",
                            "benchmark token IDs, host, backend and runtime controls attested by study"],

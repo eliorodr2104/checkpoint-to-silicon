@@ -462,6 +462,15 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             else ++expert_stats.skipped;
         for (unsigned k = 0; K < c->top_k && k < K; ++k) r->weight[k] /= kept;
     }
+    if (bench_routes) {
+        const uint32_t header[] = {plan, layer, T, K};
+        bench_route_write(header, sizeof(header));
+        uint8_t chosen[MOE_K];
+        for (unsigned t = 0; t < T; ++t) {
+            for (unsigned k = 0; k < K; ++k) chosen[k] = (uint8_t)routes[t].expert[k];
+            bench_route_write(chosen, K);
+        }
+    }
     memset(out, 0, (size_t)T * MODEL_WIDTH * sizeof(float));
     unsigned tokens[MODEL_EXPERTS] = {0}, used[MODEL_EXPERTS], count = 0, loaded = 0;
     struct weight where[MODEL_EXPERTS];

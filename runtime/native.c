@@ -2,6 +2,7 @@
 // every operand) and a read-only __MODEL,__weights payload of 4-row quantized tiles and FP16 vectors. A MoE model's
 // experts are in a file next to the binary (OUTPUT.experts).
 #include <arm_neon.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2986,6 +2987,35 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
     }
 }
 
+// The dedicated route capture performs file I/O. Its timings must never enter calibration.
+enum { BENCH_ROUTE_MAX_TOKENS = 512, BENCH_ROUTE_MAX_BYTES = 4 << 20 };
+static FILE *bench_routes;
+static size_t bench_route_bytes;
+
+static void bench_route_write(const void *p, size_t n)
+{
+    check(n <= BENCH_ROUTE_MAX_BYTES - bench_route_bytes &&
+          fwrite(p, 1, n, bench_routes) == n, "MODEL_BENCH_ROUTES: trace exceeds its limit or cannot be written");
+    bench_route_bytes += n;
+}
+
+static void bench_route_open(const char *path, const unsigned *ids, unsigned count, unsigned prompt)
+{
+    check(count <= BENCH_ROUTE_MAX_TOKENS && MODEL_EXPERTS <= 256 && MODEL_EXPERT_COLLECTIONS == 1,
+          "MODEL_BENCH_ROUTES: needs at most 512 tokens and one collection of up to 256 experts");
+    check(tier.prefetch == 0 && tier.skip == 0 && tier.decay == 0 && !adaptive_experts.enabled,
+          "MODEL_BENCH_ROUTES: requires LRU with prefetch, expert skipping and adaptation disabled");
+    bench_routes = fopen(path, "wbx");
+    check(bench_routes, "MODEL_BENCH_ROUTES: cannot create the route file");
+    const uint32_t shape[] = {count, prompt};
+    uint8_t input_hash[CC_SHA256_DIGEST_LENGTH];
+    // Both the native input words and trace POD fields use little-endian uint32 on the Apple arm64 target.
+    CC_SHA256(ids, count * sizeof(*ids), input_hash);
+    bench_route_write("C2ROUTE1", 8);
+    bench_route_write(shape, sizeof(shape));
+    bench_route_write(input_hash, sizeof(input_hash));
+}
+
 #include "tech/moe.c"
 #endif
 
@@ -4393,6 +4423,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     unsigned count = read_ids(ids);
     check(count && limit && (bench ? limit < count : limit <= MODEL_CONTEXT - count), "invalid context");
     const unsigned prompt = bench ? limit : count;
+#ifdef MODEL_EXPERTS
+    const char *route_path = getenv("MODEL_BENCH_ROUTES");
+    if (route_path) bench_route_open(route_path, ids, count, prompt);
+#endif
     // A chat's next turn skips its shared prefix and prefills at least its final token. Identical requests with an
     // exact boundary can skip the whole prompt. bench never reuses or keeps prompt state.
     const char *drafts = !bench ? SETTING("DRAFT") : NULL;
@@ -4466,6 +4500,12 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     adaptive_cpu_prefill = choice.cpu;
 #endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
+#ifdef MODEL_EXPERTS
+    if (bench_routes) {
+        const uint32_t end_prefill[4] = {UINT32_MAX, 0, 0, 0};
+        bench_route_write(end_prefill, sizeof(end_prefill));
+    }
+#endif
 #if GPU_PREFILL
     adaptive_cpu_prefill = false;
 #endif
@@ -4605,6 +4645,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     }
     double decode = milliseconds() - start;
 #ifdef MODEL_EXPERTS
+    if (bench_routes) {
+        check(!fclose(bench_routes), "MODEL_BENCH_ROUTES: could not close trace");
+        bench_routes = NULL;
+    }
     const uint64_t expert_decoded = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
 #endif
     if (verify_step && verify_prefix_safe(model, prompt, count)) {
@@ -4654,6 +4698,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         profile_vm("decode", decode_tokens, &after_prefill, &u);
     }
 #ifdef MODEL_EXPERTS
+    if (route_path) fputs(",\"experimental_route_trace\":true", stdout);
     // Expert uses of the prefill (one per expert, layer and block) and of the decode (one per expert, layer and token).
     // rounds: batches of parallel reads (a decode layer with at least one miss is one).
     // Attribute each continuous busy interval to the phase in which its last read completes. An interval can span
@@ -4717,6 +4762,7 @@ int main(int argc, char **argv)
         puts("qwen score | generate MAX_TOKENS [TEMPERATURE TOP_K TOP_P SEED] | bench PREFILL_TOKENS"
              " | logits PREFIX_TOKENS | attention-trace LAYER | serve | info\n"
              "stdin: token count followed by token IDs. score accepts multiple sequences.\n"
+             "MODEL_BENCH_ROUTES=FILE: capture expert choices in a dedicated NEON bench, up to 512 tokens.\n"
              "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
              "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
              "\"generate MAX_TOKENS\" or \"bench PREFILL_TOKENS\" followed by its token count and IDs; every\n"
@@ -4839,6 +4885,15 @@ int main(int argc, char **argv)
     bool serve = !strcmp(argv[1], "serve");
     check(((score || serve) && argc == 2) || ((bench || generate || logits || attn_trace) && argc == 3) || (generate && argc == 7),
           "see qwen --help");
+    if (getenv("MODEL_BENCH_ROUTES")) {
+#ifdef MODEL_EXPERTS
+        const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *step = SETTING("BENCH_STEP");
+        check(bench && prefill && !strcmp(prefill, "neon") && decode && !strcmp(decode, "cpu") &&
+              (!step || !strcmp(step, "1")), "MODEL_BENCH_ROUTES: requires direct bench with NEON prefill and CPU stepwise decode");
+#else
+        check(false, "MODEL_BENCH_ROUTES: requires a compiled MoE model");
+#endif
+    }
     if (attn_trace) {
 #if defined(MODEL_RUN) || defined(MODEL_EXPERTS)
         check(false, "attention-trace: requires the simple dense driver");

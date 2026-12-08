@@ -101,6 +101,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan 
 	python3 -B tests/test_pareto.py
 	python3 -B tests/test_routing_locality.py
 	python3 -B tests/test_expert_cost.py
+	python3 -B tests/test_expert_trace.py
 	python3 -B tests/test_context_select.py
 	python3 -B tests/test_chat_run.py
 	python3 -B tests/test_moe_matrix.py
