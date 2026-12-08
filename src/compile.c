@@ -613,10 +613,17 @@ static unsigned fitted_router_count(const struct quantized_model *q)
     return fitted;
 }
 
-int gate_binary(const struct compile_options *o, const char *binary)
+static int gate_command(const struct compile_options *o, const char *binary, const char *export_path)
 {
+    if (export_path) {
+        struct stat st;
+        check(lstat(export_path, &st) < 0 && errno == ENOENT, "gate-teacher: %s must be a new file", export_path);
+        check(!getenv("MODELC_REFERENCE_CACHE_FROM"), "gate-teacher: export requires a fresh checkpoint reference");
+    }
     struct model m;
     model_open(&m, o->model);
+    check(!export_path || !m.context || m.context >= PANEL_LENGTH,
+          "gate-teacher: checkpoint context is shorter than the full gate rows");
     const unsigned served = languages_served(&m, o->languages);
     check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
     struct panels panels;
@@ -631,11 +638,25 @@ int gate_binary(const struct compile_options *o, const char *binary)
     if (!o->gate_rows) panels_open_model(&panels, &m, o->corpora, served, true);
     const struct tokenizer_profile codec = m.tokenizer_source ? m.tokenizer_source->profile : (struct tokenizer_profile){0};
     struct gate *gate = checked_malloc(sizeof(*gate));
-    char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
-    const struct gate_teacher teacher = gate_reference(gate, &panels, &r, (const char (*)[65])hash, RUNTIME_DIR "/../build/cache");
+    const char (*identity)[65] = (const char (*)[65])hash;
+    const struct gate_teacher teacher = gate_reference(gate, &panels, &r, identity,
+                                                       export_path ? NULL : RUNTIME_DIR "/../build/cache");
+    if (export_path) {
+        char digest[65];
+        gate_teacher_export(export_path, gate, &panels, &r, identity, digest);
+        printf("{\"teacher_sha256\":\"%s\",\"teacher_rows_scored_per_language\":%zu}\n",
+               digest, teacher.rows_scored_per_language);
+    }
     reference_close(&r);
     model_close(&m);
+    free(hash);
+    if (export_path) {
+        panels_close(&panels);
+        free(gate);
+        return 0;
+    }
+    char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     const int fd = mkstemp(scratch);
     check(fd >= 0, "gate: cannot make a scratch file");
     close(fd);
@@ -671,9 +692,19 @@ int gate_binary(const struct compile_options *o, const char *binary)
     }
     fputs("}\n", stdout);
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
-    remove(scratch), free(scratch), free(gate), free(hash);
+    remove(scratch), free(scratch), free(gate);
     panels_close(&panels);
     return passed ? 0 : 2;
+}
+
+int gate_binary(const struct compile_options *o, const char *binary)
+{
+    return gate_command(o, binary, NULL);
+}
+
+int gate_export_teacher(const struct compile_options *o, const char *path)
+{
+    return gate_command(o, NULL, path);
 }
 
 // Wall time includes waits, so a slow calibration or gate is visible in a monitored build.

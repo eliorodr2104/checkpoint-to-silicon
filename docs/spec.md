@@ -18,6 +18,7 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | `c2si probe [-o PROFILE.json] [--ssd DIR\|off]` | Measure a machine profile. The optional SSD test creates a temporary 2 GiB file. |
 | `c2si compile MODEL_DIR -o OUTPUT` | Run allocation, calibration, evaluation, lowering and linking. On a host target, tune supported execution choices. Record the validation verdict and measurements. |
 | `c2si gate MODEL_DIR BINARY` | Evaluate an existing native executable on held-out prefill and decode panels against the original checkpoint. |
+| `c2si gate-teacher MODEL_DIR OUT` | Export a fresh original-checkpoint reference for the full gate and print its SHA-256. Accepts the same corpora or frozen gate IDs, languages and memory budget as `gate`. |
 
 ## Inputs and outputs
 

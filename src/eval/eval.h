@@ -105,6 +105,9 @@ struct gate_teacher gate_reference(struct gate *gate, const struct panels *panel
 // First gate row per language. On a miss, score and save the complete first batch of each language.
 struct gate_teacher gate_sample_reference(struct gate *gate, const struct panels *panels, const struct reference *reference,
                                           const char (*checkpoint)[65], const char *directory);
+// Publish a newly scored, complete teacher and its exact IDs. The caller retains the returned SHA-256 separately.
+void gate_teacher_export(const char *path, const struct gate *gate, const struct panels *panels,
+                         const struct reference *reference, const char (*checkpoint)[65], char digest[65]);
 // side: GATE_PREFILL or GATE_DECODE. grouped requires a runtime with MODELC_SCORE_GROUP_ROWS.
 void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped);
 void gate_sample_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side);

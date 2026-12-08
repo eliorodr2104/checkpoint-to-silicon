@@ -3,6 +3,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
@@ -379,11 +380,21 @@ void producer_reference_id(const char *pinned, char id[65])
     free(image);
 }
 
-static bool reference_key(const struct reference *r, const struct panels *p, const char (*checkpoint)[65], const uint32_t *ids,
-                          size_t rows, const char *producer, char key[65])
+static bool local_reference_id(char id[65])
 {
     char executable[PATH_MAX];
     uint32_t size = sizeof(executable);
+    if (modelc_reference_id) memcpy(id, modelc_reference_id, 65);
+    else {
+        if (_NSGetExecutablePath(executable, &size)) return false;
+        sha256_file(executable, id);
+    }
+    return true;
+}
+
+static bool reference_key(const struct reference *r, const struct panels *p, const char (*checkpoint)[65], const uint32_t *ids,
+                          size_t rows, const char *producer, char key[65])
+{
     struct utsname host = {0};
     if (uname(&host)) return false;
     const struct model *m = r->model;
@@ -395,11 +406,7 @@ static bool reference_key(const struct reference *r, const struct panels *p, con
     sha256_file(config, inputs[0]);
     free(config);
     if (producer) producer_reference_id(producer, inputs[1]);
-    else if (modelc_reference_id) memcpy(inputs[1], modelc_reference_id, sizeof(inputs[1]));
-    else {
-        if (_NSGetExecutablePath(executable, &size)) return false;
-        sha256_file(executable, inputs[1]);
-    }
+    else if (!local_reference_id(inputs[1])) return false;
     sha256_bytes((const uint8_t *)ids, rows * PANEL_LENGTH * sizeof(*ids), inputs[2]);
     if (r->folds) sha256_bytes((const uint8_t *)r->folds, m->layers * 2 * sizeof(*r->folds), inputs[3]);
     else memset(inputs[3], 0, sizeof(inputs[3]));
@@ -804,6 +811,107 @@ struct gate_teacher gate_sample_reference(struct gate *g, const struct panels *p
                                           const char (*checkpoint)[65], const char *directory)
 {
     return gate_reference_mode(g, p, reference, checkpoint, directory, true);
+}
+
+static bool teacher_write(FILE *file, CC_SHA256_CTX *sha, const void *data, size_t bytes)
+{
+    if (fwrite(data, 1, bytes, file) != bytes) return false;
+    CC_SHA256_Update(sha, data, (CC_LONG)bytes);
+    return true;
+}
+
+void gate_teacher_export(const char *path, const struct gate *g, const struct panels *p, const struct reference *r,
+                         const char (*checkpoint)[65], char digest[65])
+{
+    const struct model *m = r->model;
+    const uint32_t readout = m->composition->readout;
+    check(p->mask && g->mask == p->mask && !(p->mask >> LANGUAGES) && m->file_count &&
+          readout && readout <= m->vocab && r->mapped && !r->packed && !r->folds && !p->keep,
+          "gate-teacher: expected a complete original-checkpoint teacher");
+    int order[LANGUAGES], n = 0;
+    for (int lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(p->mask >> lang & 1)) continue;
+        check(p->gate[lang], "gate-teacher: missing rows for %s", language_names[lang]);
+        for (unsigned row = 0; row < GATE_ROWS; ++row)
+            check(g->tokens[lang][row] == PANEL_LENGTH - 1 && isfinite(g->nll[lang][row][GATE_REFERENCE]),
+                  "gate-teacher: invalid or incomplete scores for %s", language_names[lang]);
+        order[n++] = lang;
+    }
+    uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(*ids));
+    gate_ids(ids, p, order, n, 0, GATE_ROWS);
+    char key[65], reference[65], config[65], tokenizer[65], index[65] = {0};
+    check(reference_key(r, p, checkpoint, ids, (size_t)n * GATE_ROWS, NULL, key) && local_reference_id(reference),
+          "gate-teacher: cannot identify the original teacher");
+    free(ids);
+    char *source = path_join(m->directory, "config.json");
+    sha256_file(source, config);
+    free(source);
+    source = path_join(m->directory, "model.safetensors");
+    const bool single = file_exists(source);
+    free(source);
+    if (!single) {
+        source = path_join(m->directory, "model.safetensors.index.json");
+        sha256_file(source, index);
+        free(source);
+    }
+    if (m->tokenizer_source) memcpy(tokenizer, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
+    else {
+        source = path_join(m->directory, "tokenizer.json");
+        sha256_file(source, tokenizer);
+        free(source);
+    }
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(p, (struct rows){0}, NULL, &cohorts);
+    char *manifest = NULL;
+    size_t length;
+    FILE *header = open_memstream(&manifest, &length);
+    check(header, "gate-teacher: cannot allocate metadata");
+    fprintf(header, "{\"format\":\"c2si-gate-teacher-v1\",\"gate_ids_sha256\":\"%s\","
+                    "\"reference_key\":\"%s\",\"reference_id\":\"%s\",\"config_sha256\":\"%s\","
+                    "\"index_sha256\":\"%s\",\"tokenizer_json_sha256\":\"%s\","
+                    "\"tokenizer_fingerprint_sha256\":\"%s\",\"vocabulary\":%u,\"source_readout\":%u,"
+                    "\"domain_mask\":%u,\"prefill_rows\":%u,\"decode_rows\":%u,\"tokens_per_row\":%u,"
+                    "\"reference_top\":%u,\"reference_batch_rows\":%zu,\"checkpoint_sha256\":[",
+            cohorts.gate, key, reference, config, index, tokenizer,
+            m->tokenizer_source ? m->tokenizer_source->profile.fingerprint : "", m->vocab, readout,
+            p->mask, GATE_ROWS, DECODE_ROWS, PANEL_LENGTH, REFERENCE_TOP, reference_score_batch(r, PANEL_LENGTH - 1));
+    for (size_t i = 0; i < m->file_count; ++i) fprintf(header, "%s\"%s\"", i ? "," : "", checkpoint[i]);
+    fputs("]}\n", header);
+    const bool rendered = !ferror(header);
+    check(!fclose(header) && rendered && length <= UINT32_MAX, "gate-teacher: cannot render metadata");
+
+    char *temp = checked_malloc(strlen(path) + sizeof(".XXXXXX"));
+    sprintf(temp, "%s.XXXXXX", path);
+    const int fd = mkstemp(temp);
+    check(fd >= 0, "gate-teacher: cannot create %s: %s", temp, strerror(errno));
+    FILE *file = fdopen(fd, "wb");
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+    const uint32_t bytes = OSSwapHostToLittleInt32((uint32_t)length);
+    bool ok = file && teacher_write(file, &sha, &bytes, sizeof(bytes)) && teacher_write(file, &sha, manifest, length);
+    // Per served language in canonical order: IDs, FP64 NLLs and counts, then top IDs and FP32 log probabilities.
+    // The target is little-endian arm64. Serialize only the teacher arrays, with no C struct padding.
+    for (int i = 0; i < n && ok; ++i) {
+        const int lang = order[i];
+        double nll[GATE_ROWS];
+        for (unsigned row = 0; row < GATE_ROWS; ++row) nll[row] = g->nll[lang][row][GATE_REFERENCE];
+        ok = teacher_write(file, &sha, p->gate[lang], (size_t)GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t)) &&
+             teacher_write(file, &sha, nll, sizeof(nll)) &&
+             teacher_write(file, &sha, g->tokens[lang], sizeof(g->tokens[lang])) &&
+             teacher_write(file, &sha, g->top[lang], sizeof(g->top[lang])) &&
+             teacher_write(file, &sha, g->logp[lang], sizeof(g->logp[lang]));
+    }
+    free(manifest);
+    ok = ok && fflush(file) == 0 && fsync(fd) == 0;
+    ok = (file ? fclose(file) : close(fd)) == 0 && ok;
+    if (ok) ok = renamex_np(temp, path, RENAME_EXCL) == 0;
+    if (!ok) {
+        const int saved = errno;
+        unlink(temp);
+        check(false, "gate-teacher: cannot publish %s: %s", path, strerror(saved));
+    }
+    free(temp);
+    workload_digest(&sha, digest);
 }
 
 static size_t side_rows(const struct gate *g, int side)

@@ -45,6 +45,7 @@ static int usage(bool help)
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
           "       c2si gate MODEL_DIR BINARY [--corpora DIR | --gate-rows DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
+          "       c2si gate-teacher MODEL_DIR OUT [--corpora DIR | --gate-rows DIR] [--languages ...] [--memory GIB]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
@@ -665,7 +666,8 @@ int main(int argc, char **argv)
     }
     const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");
     bool candidates = false, projections = false, require_pooled = false, corpora_selected = false;
-    const bool gate_command = !strcmp(argv[1], "gate");
+    const bool teacher_command = !strcmp(argv[1], "gate-teacher");
+    const bool gate_command = teacher_command || !strcmp(argv[1], "gate");
     const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
     if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
         struct compile_options o = {
@@ -674,10 +676,13 @@ int main(int argc, char **argv)
         int i = 3;
         if (quantize_command || gate_command) {
             if (argc < 4) return usage(false);
-            o.bits = argv[i++];  // gate: the binary
+            o.bits = argv[i++];  // gate: binary; gate-teacher: output artifact
         }
         for (; i < argc; i += 2) {
             check(i + 1 < argc, "%s: %s needs a value", argv[1], argv[i]);
+            check(!teacher_command || !strcmp(argv[i], "--corpora") || !strcmp(argv[i], "--gate-rows") ||
+                  !strcmp(argv[i], "--languages") || !strcmp(argv[i], "--memory"),
+                  "gate-teacher: unsupported option %s", argv[i]);
             if (!strcmp(argv[i], "--corpora")) {
                 check(!o.gate_rows, "--gate-rows cannot be combined with --corpora");
                 o.corpora = argv[i + 1];
@@ -751,6 +756,7 @@ int main(int argc, char **argv)
         check(!require_pooled || (projections && o.sensitivity), "--require-pooled on needs --projection-candidates on and --sensitivity");
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
+        if (teacher_command) return gate_export_teacher(&o, o.bits);
         if (gate_command) return gate_binary(&o, o.bits);
         if (bits_command) bits(&o, candidates, projections, require_pooled);
         else if (lower_stage) {

@@ -37,6 +37,8 @@ Mean next-token negative log-likelihood (NLL) is measured in nats on the same ta
 
 The full gate is sensitive to the input split, vocabulary mask, prefill path and decode settings. Record all four and keep the raw report. The format-sensitivity and native/C thresholds answer different questions from checkpoint quality after linking. [Evaluation code](../../../src/eval/eval.c) · [Gate regression](../../../tests/test_gate.c) · [Reduced checks](../../roadmap/compiler.md#cmp-sample)
 
+To preserve the original checkpoint’s answers for a full gate, run `c2si gate-teacher MODEL_DIR OUT --gate-rows DIR --memory 4`. The output contains ordered token IDs, next-token loss sums and prediction counts for each row and top-16 log probabilities for each evaluated domain. Record its SHA-256 alongside the checkpoint identity. Keep the artifact with the evaluation data because it contains the held-out token IDs. This command measures the original reference. The native candidate still needs its own evaluation with `c2si gate`.
+
 ## Measure work and energy by phase
 
 | Workload | Record |

@@ -41,6 +41,8 @@ Reporta cada idioma y panel de tarea evaluado. La KL resume cuánto se mueven la
 
 La evaluación depende de la partición de los textos, la máscara del vocabulario y la configuración de prefill y decode. Registra los cuatro elementos y conserva el reporte original. La sensibilidad y la concordancia nativa/C tienen umbrales distintos al de calidad frente al checkpoint. [Código de evaluación](../../../src/eval/eval.c) · [Prueba de regresión](../../../tests/test_gate.c) · [Verificaciones breves](../../roadmap/compiler.md#cmp-sample)
 
+Para conservar la referencia del checkpoint original, ejecuta `c2si gate-teacher MODEL_DIR OUT --gate-rows DIR --memory 4`. El archivo guarda los ID en orden, la suma de las pérdidas y la cantidad de predicciones de cada fila y los logaritmos de las probabilidades de los 16 tokens más probables en cada dominio evaluado. Registra su SHA-256 junto con la identidad del checkpoint. Guarda el archivo con los datos de evaluación porque contiene los ID de los textos reservados. El comando mide la referencia original. El candidato nativo requiere su propia evaluación con `c2si gate`.
+
 ## Medir trabajo y energía por fase
 
 | Carga | Qué registrar |

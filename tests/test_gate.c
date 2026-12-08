@@ -300,6 +300,93 @@ static void synthetic_gate(struct model *m, struct panels *p, float *embedding)
     }
 }
 
+static void check_teacher_bytes(FILE *file, const void *expected, size_t length)
+{
+    uint8_t bytes[4096];
+    for (size_t at = 0; at < length; at += sizeof(bytes)) {
+        const size_t count = length - at < sizeof(bytes) ? length - at : sizeof(bytes);
+        assert(fread(bytes, 1, count, file) == count && !memcmp(bytes, (const uint8_t *)expected + at, count));
+    }
+}
+
+static void test_gate_teacher_export(void)
+{
+    char directory[] = "build/gate-export.XXXXXX";
+    assert(mkdtemp(directory));
+    char *config = path_join(directory, "config.json"), *tokenizer = path_join(directory, "tokenizer.json");
+    char *index = path_join(directory, "model.safetensors.index.json"), *path = path_join(directory, "teacher.bin");
+    const char *files[] = {config, tokenizer, index};
+    for (unsigned i = 0; i < 3; ++i) {
+        FILE *file = fopen(files[i], "w");
+        assert(file && fprintf(file, "{\"test\":%u}", i) > 0 && !fclose(file));
+    }
+    struct composition c = {.width = 1, .vocab = REFERENCE_TOP, .readout = REFERENCE_TOP};
+    struct model m = {.directory = directory, .width = 1, .vocab = REFERENCE_TOP, .file_count = 2,
+                      .norm_eps = 1e-5f, .composition = &c};
+    float embedding[REFERENCE_TOP] = {1}, head[REFERENCE_TOP] = {0, 4}, norm = 1;
+    struct reference r = {.model = &m, .embedding = embedding, .head = {head, REFERENCE_TOP, 1},
+                          .final_norm = &norm, .mapped = true};
+    char checkpoint[2][65];
+    sha256_bytes((const uint8_t *)"shard-one", 9, checkpoint[0]);
+    sha256_bytes((const uint8_t *)"shard-two", 9, checkpoint[1]);
+    const char (*identity)[65] = (const char (*)[65])checkpoint;
+    struct panels p = {0};
+    synthetic_gate(&m, &p, embedding);
+    struct gate *g = checked_malloc(sizeof(*g));
+    check_teacher(gate_reference(g, &p, &r, identity, NULL), "scored", GATE_ROWS);
+    char digest[65], actual[65];
+    gate_teacher_export(path, g, &p, &r, identity, digest);
+    sha256_file(path, actual);
+    assert(!strcmp(digest, actual));
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(&p, (struct rows){0}, NULL, &cohorts);
+    FILE *file = fopen(path, "rb");
+    char manifest[4096];
+    uint32_t length;
+    assert(file && fread(&length, sizeof(length), 1, file) == 1 && length < sizeof(manifest) &&
+           fread(manifest, 1, length, file) == length);
+    manifest[length] = '\0';
+    const char *error;
+    struct json *record = json_parse(manifest, &error);
+    assert(record && !strcmp(json_string(record, "format", ""), "c2si-gate-teacher-v1") &&
+           !strcmp(json_string(record, "gate_ids_sha256", ""), cohorts.gate) &&
+           json_number(record, "domain_mask", 0) == p.mask &&
+           json_number(record, "prefill_rows", 0) == GATE_ROWS && json_number(record, "decode_rows", 0) == DECODE_ROWS &&
+           json_number(record, "reference_batch_rows", 0) == reference_score_batch(&r, PANEL_LENGTH - 1));
+    const struct json *shards = json_get(record, "checkpoint_sha256");
+    assert(shards && shards->type == JSON_ARRAY && shards->count == 2 &&
+           !strcmp(shards->items[0].string, checkpoint[0]) && !strcmp(shards->items[1].string, checkpoint[1]));
+    json_free(record);
+    for (int lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(p.mask >> lang & 1)) continue;
+        check_teacher_bytes(file, p.gate[lang], (size_t)GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (unsigned row = 0; row < GATE_ROWS; ++row)
+            check_teacher_bytes(file, &g->nll[lang][row][GATE_REFERENCE], sizeof(double));
+        check_teacher_bytes(file, g->tokens[lang], sizeof(g->tokens[lang]));
+        check_teacher_bytes(file, g->top[lang], sizeof(g->top[lang]));
+        check_teacher_bytes(file, g->logp[lang], sizeof(g->logp[lang]));
+    }
+    assert(fgetc(file) == EOF && !ferror(file) && !fclose(file));
+    fflush(NULL);
+    for (unsigned incomplete = 0; incomplete <= 1; ++incomplete) {
+        const pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            if (incomplete) g->tokens[0][GATE_ROWS - 1] = 0;
+            gate_teacher_export(path, g, &p, &r, identity, actual);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+        sha256_file(path, actual);
+        assert(!strcmp(actual, digest));
+    }
+    panels_close(&p);
+    free(g);
+    assert(!unlink(path) && !unlink(config) && !unlink(tokenizer) && !unlink(index) && !rmdir(directory));
+    free(path), free(config), free(tokenizer), free(index);
+}
+
 static char *gate_path(DIR *dir, const char *directory, bool partial)
 {
     rewinddir(dir);
@@ -737,6 +824,11 @@ int main(int argc, char **argv)
         test_gate_ids();
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "gate-teacher")) {
+        test_gate_teacher_export();
+        puts("test_gate: exported IDs, NLLs and distributions match the full checkpoint gate byte for byte");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "search-cohort")) {
         test_search_cohort();
         test_workload_cohorts();
@@ -770,6 +862,7 @@ int main(int argc, char **argv)
     test_search_only_panels();
     test_checkpoint_codec();
     test_gate_ids();
+    test_gate_teacher_export();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;
 }
