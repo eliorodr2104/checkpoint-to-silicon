@@ -140,6 +140,11 @@ size_t reference_score_batch(const struct reference *reference, size_t tokens);
 // logp (NULL to skip) rows x (count - 1) x REFERENCE_TOP. Equal to reference_score_top row by row.
 void reference_score_rows(const struct reference *reference, const uint32_t *ids, size_t rows, size_t count,
                           struct score *scores, uint32_t *top, float *logp);
+// Score final bound-text carries with the same merge and readout as reference_score_rows. Each reader call supplies
+// (rows.length - 1) x residual.streams x width floats. The last ID is a target, as in the original scorer.
+void reference_score_bound_carry(const struct reference *reference, struct rows rows,
+                                 void (*read_carry)(void *context, size_t row, float *carry), void *context,
+                                 struct score *scores, uint32_t *top, float *logp, const bool *keep);
 // reference_score_rows, and per row the KL(reference || this model) summed over its positions, from the reference's top
 // tokens and log-probabilities (as reference_score_rows gave them; NULL: kl 0): those tokens plus one bin for the rest,
 // as the binaries' `score` with MODEL_SCORE_TOP.

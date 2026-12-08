@@ -675,6 +675,48 @@ static struct stream bound_head(const struct reference *r, struct matrix *head)
     return file;
 }
 
+static void read_carry_stream(void *context, size_t row, float *carry)
+{
+    stream_read(context, row, 1, carry);
+}
+
+static void score_bound(const struct reference *r, struct rows ids,
+                        void (*read_carry)(void *, size_t, float *), void *context,
+                        struct score *scores, uint32_t *top, float *logp,
+                        const uint32_t *ref_top, const float *ref_logp, const bool *keep)
+{
+    const struct composition *c = r->model->composition;
+    const size_t T = ids.length - 1, W = c->width;
+    float *hidden = checked_malloc(T * W * sizeof(float));
+    float *carry = read_carry ? checked_malloc(T * W * c->residual.streams * sizeof(float)) : NULL;
+    struct matrix head;
+    struct stream weights = bound_head(r, &head);
+    for (size_t j = 0; j < ids.count; ++j) {
+        const uint32_t *row = ids.ids + j * ids.length;
+        const size_t at = j * T * REFERENCE_TOP;
+        if (read_carry) {
+            read_carry(context, j, carry);
+            bound_text_merge(r->model, (unsigned)T, carry, hidden);
+        } else bound_text_reference_forward(r, row, (unsigned)T, hidden, NULL);
+        scores[j] = score_hidden(&head, weights.fd, hidden, row, ids.length, top ? top + at : NULL, logp ? logp + at : NULL,
+                                 ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL, 0, keep);
+    }
+    if (head.data != r->head.data) free(head.data);
+    if (weights.fd >= 0) stream_close(&weights);
+    free(carry), free(hidden);
+}
+
+void reference_score_bound_carry(const struct reference *r, struct rows ids,
+                                 void (*read_carry)(void *, size_t, float *), void *context,
+                                 struct score *scores, uint32_t *top, float *logp, const bool *keep)
+{
+    const struct composition *c = r->model->composition;
+    check(read_carry && ids.length >= 2 && ids.length <= c->context &&
+          c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER,
+          "reference: invalid bound carry scoring geometry");
+    score_bound(r, ids, read_carry, context, scores, top, logp, NULL, NULL, keep);
+}
+
 static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                       uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep)
 {
@@ -682,27 +724,11 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
     if (r->model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
         const struct composition *c = r->model->composition;
         check(count <= c->context, "reference: row exceeds the %u-position dense scope", c->context);
-        const size_t T = count - 1, W = c->width;
-        float *hidden = checked_malloc(T * W * sizeof(float));
-        float *carry = rows > 1 ? checked_malloc(T * W * c->residual.streams * sizeof(float)) : NULL;
-        struct stream carries = carry ? bound_text_sweep(r, (struct rows){ids, rows, T}, count, NULL, NULL)
-                                      : (struct stream){.fd = -1};
-        struct matrix head;
-        struct stream weights = bound_head(r, &head);
-        for (size_t j = 0; j < rows; ++j) {
-            const size_t at = j * T * REFERENCE_TOP;
-            if (carry) {
-                stream_read(&carries, j, 1, carry);
-                bound_text_merge(r->model, (unsigned)T, carry, hidden);
-            } else bound_text_reference_forward(r, ids + j * count, (unsigned)T, hidden, NULL);
-            scores[j] = score_hidden(&head, weights.fd, hidden, ids + j * count, count,
-                                     top ? top + at : NULL, logp ? logp + at : NULL,
-                                     ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL, 0, keep);
-        }
-        if (head.data != r->head.data) free(head.data);
-        if (weights.fd >= 0) stream_close(&weights);
-        if (carry) stream_close(&carries);
-        free(carry), free(hidden);
+        struct stream carries = rows > 1 ? bound_text_sweep(r, (struct rows){ids, rows, count - 1}, count, NULL, NULL)
+                                         : (struct stream){.fd = -1};
+        score_bound(r, (struct rows){ids, rows, count}, rows > 1 ? read_carry_stream : NULL, &carries,
+                    scores, top, logp, ref_top, ref_logp, keep);
+        if (rows > 1) stream_close(&carries);
         return;
     }
     if (r->inkling) {  // layer-major over chunks of rows, then the head as the dense path reads it, softcapped

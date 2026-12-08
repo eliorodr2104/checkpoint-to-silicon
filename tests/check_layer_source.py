@@ -56,8 +56,11 @@ def test(cli, checkpoint, scratch):
     pinned = layout / "shards.json"
     pinned.write_text(json.dumps(manifest))
     pin = digest(pinned)
+    extracted = {}
 
     def dependencies(stage):
+        if stage in extracted:
+            return extracted[stage]
         command = ("apply-layer", layout, pin, str(stage))
         pairs = run(*command, "--deps").decode().split("\0")
         assert not pairs.pop()
@@ -72,7 +75,8 @@ def test(cli, checkpoint, scratch):
             receipt = json.loads(run("extract-shard", index, shard, origin, subset, *tensors))
             assert receipt["source_sha256"] == origin
             fragments.extend((shard, receipt["fragment_sha256"], subset))
-        return command, needed, fragments
+        extracted[stage] = (command, needed, fragments)
+        return extracted[stage]
 
     command, needed, fragments = dependencies(layer)
     assert len(needed) == 2, needed
@@ -191,10 +195,15 @@ def test(cli, checkpoint, scratch):
     assert single_outputs[0] == single_outputs[2] != single_outputs[1]
     batch_seed, batch_out = scratch / "seed-batch.f32", scratch / "out-batch.f32"
     batch_rows = b"".join(ordered)
-    seed_batch = json.loads(run(*embed, "--score", "-", batch_seed, *embedding, row=batch_rows))
+    seed_batch_output = run(*embed, "--score", "-", batch_seed, *embedding, row=batch_rows)
+    seed_batch = json.loads(seed_batch_output)
     assert batch_seed.read_bytes() == b"".join(single_inputs) and seed_batch["carry_bytes_read"] == 0
     expected_pin = f"{seed_batch['carry_sha256']}:{batch_seed}"
-    batch = json.loads(run(*layer_zero, "--score", expected_pin, batch_out, *fragments_zero, row=batch_rows))
+    batch_previous = scratch / "batch-previous.json"
+    batch_previous.write_bytes(seed_batch_output)
+    embed_receipt_pin = f"{digest(batch_previous)}:{batch_previous}"
+    batch_output = run(*layer_zero, "--score", expected_pin, batch_out, "--after", embed_receipt_pin, *fragments_zero, row=batch_rows)
+    batch = json.loads(batch_output)
     assert batch_out.read_bytes() == b"".join(single_outputs)
     ordered_ids = [token for item in ordered for token in map(int, item.split()[1:])]
     digest_ids = sha256(struct.pack(f"<{len(ordered_ids)}I", *ordered_ids)).hexdigest()
@@ -213,7 +222,52 @@ def test(cli, checkpoint, scratch):
     run(*layer_zero, "--score", expected_pin, batch_out, *fragments_zero, row=ids + prefix.encode(),
         error="scored rows must have the same token count")
     assert batch_out.read_bytes() == unchanged and not list(scratch.glob("*.part.*"))
-    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero, batch=batch)))
+
+    final_carry = batch_out
+    batch_previous.write_bytes(batch_output)
+    for l in range(1, model["num_hidden_layers"]):
+        if l == layer:
+            apply, weights = command, fragments
+        else:
+            apply, _, weights = dependencies(l)
+        after = scratch / f"after-{l}.f32"
+        receipt_bytes = run(*apply, "--score", f"{digest(final_carry)}:{final_carry}", after,
+                            "--after", f"{digest(batch_previous)}:{batch_previous}", *weights, row=batch_rows)
+        receipt = json.loads(receipt_bytes)
+        assert receipt["ids_sha256"] == digest_ids and receipt["carry_sha256"] == digest(after)
+        batch_previous.write_bytes(receipt_bytes)
+        final_carry = after
+
+    epilogue, _, head = dependencies("readout")
+    scores = scratch / "scores.txt"
+    final_pin = f"{digest(final_carry)}:{final_carry}"
+    final_receipt = f"{digest(batch_previous)}:{batch_previous}"
+    readout = json.loads(run(*epilogue, "--score", final_pin, scores, "--after", final_receipt, *head, row=batch_rows))
+    lines = scores.read_bytes().splitlines(keepends=True)
+    assert len(lines) == len(ordered) + 1 and readout["stage"] == "readout"
+    for line, sequence in zip(lines[:-1], ordered, strict=True):
+        row, nll, count, hits = line.decode().split()
+        assert row == "ROW" and int(count) == row_count - 1
+        expected = f"SCORE {float(nll) / int(count):.12f} {count} {hits}\n".encode()
+        assert run("score", checkpoint, row=sequence) == expected
+    assert lines[-1] == run("score", checkpoint, row=batch_rows)
+    assert readout["scores_sha256"] == digest(scores) and readout["score_bytes_written"] == scores.stat().st_size
+    assert readout["carry_bytes_written"] == 0 and readout["carry_bytes_read"] == final_carry.stat().st_size
+    assert readout["carry_input_sha256"] == digest(final_carry) and readout["ids_sha256"] == digest_ids
+    assert readout["chain_steps"] == model["num_hidden_layers"] + 1
+    assert readout["previous_receipt_sha256"] == digest(batch_previous)
+
+    wrong_stage = scratch / "wrong-stage.json"
+    wrong_stage.write_bytes(seed_batch_output)
+    run(*epilogue, "--score", final_pin, scores, "--after", f"{digest(wrong_stage)}:{wrong_stage}", *head,
+        row=batch_rows, error="does not continue the embedding and layer sequence")
+    final_bytes = final_carry.read_bytes()
+    final_carry.write_bytes(final_bytes[:-1] + bytes([final_bytes[-1] ^ 1]))
+    run(*epilogue, "--score", final_pin, scores, *head, row=batch_rows, error="SHA-256 mismatch for carry")
+    final_carry.write_bytes(final_bytes[:-1])
+    run(*epilogue, "--score", final_pin, scores, *head, row=batch_rows, error="must have")
+    assert scores.read_bytes().splitlines(keepends=True) == lines and not list(scratch.glob("*.part.*"))
+    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero, batch=batch, readout=readout)))
 
 
 if __name__ == "__main__":
