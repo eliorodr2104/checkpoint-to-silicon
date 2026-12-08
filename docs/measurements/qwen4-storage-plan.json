@@ -57,7 +57,7 @@
     }
   },
   "layer_streaming_experiment": {
-    "status": "metadata forecast with implementation and measurement pending",
+    "status": "Pre-implementation forecast. See streaming_build for the integrated compiler dependency inventory.",
     "recorded_source_headers_sha256": "7a8ba4477def33199c25222fd58522b18e32256730fa79b3d869a8e02ec42e1d",
     "preload_text_shards": [
       31,
@@ -115,5 +115,47 @@
       "Remeasure actual APFS free space after any authorized cleanup. APFS clones do not count as releasable physical copies. The direct-from-Inkling route skips Qwen3 staging. The older post-Qwen3 cases are retained for comparison."
     ],
     "exclusions": "The phase sums cover listed payloads and carry files only. Extra activation and readout spills, final core alignment, filesystem metadata, optional calibration caches, parallel candidate builds, APFS snapshot effects and download retries require separate accounting. Recompute the timeline from the selected widths and enforce phase limits before admission."
+  },
+  "streaming_build": {
+    "accounting_slack_bytes": 2000000000,
+    "basis": "metadata estimate for this staged implementation; excludes retries and APFS snapshots",
+    "builder_sha256": "3023e529ee6f12c6147fe820a8740aa2ba680dc44ef1d5b1d1fc2433a237f28c",
+    "compiler_sources": {
+      "revision": "95039b5d6d53c62436afbd986e9eab763dd6c9f2",
+      "runtime": "9ddc8d8d1bfcd476d10caec3c9ef81b4acf89f8b",
+      "src": "8b38efe7b5972c1afcaff2815aa216107c290969"
+    },
+    "dependencies_sha256": "882e623ebdbd6da3701fc8481e89193f40cf3290b62ce1e46b31fb6c089f2ec0",
+    "fresh_campaign_projected_requirement_bytes": 98291183104,
+    "mixed_ple_text_shards": [
+      "model-00011-of-00033.safetensors"
+    ],
+    "one_visit_basis": "largest overlap of raw or output carry with already published fragments, PLE and estimated codes",
+    "one_visit_bound_bytes": 102784669976,
+    "one_visit_peak_before_reserves_bytes": 85784669976,
+    "one_visit_planned_transfer_bytes": 113646722552,
+    "packed_fit": {
+      "peak_window_bytes": 13057850496,
+      "retained_lower_fragment_bytes": 1027266072,
+      "transfer_bytes": 75245842872
+    },
+    "planned_transfer_bytes": 188892565424,
+    "projected_peak_by_phase_bytes": {
+      "bf16_reference": 71487932608,
+      "linked_candidate_and_retained_codes": 81291183104,
+      "lower": 80067037464,
+      "packed_fit_and_c_search": 79444336256,
+      "ple_export": 44618780560
+    },
+    "reference": {
+      "peak_window_bytes": 13515291072,
+      "retained_lower_fragment_bytes": 0,
+      "transfer_bytes": 71587979816
+    },
+    "reserve_bytes": 15000000000,
+    "source_manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+    "units": "physical filesystem capacity and estimated file storage, in bytes",
+    "status": "Projection from the integrated compiler dependency inventory, before the 35B run.",
+    "fresh_campaign_projected_requirement_bytes_note": "Two-visit route. Both route estimates include the 15 GB host reserve and the 2 GB workspace margin."
   }
 }
