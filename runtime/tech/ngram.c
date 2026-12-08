@@ -3,10 +3,12 @@
 // prompt are read once. The service does not keep a persistent row cache.
 #include "ngram.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,36 +33,63 @@ static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, con
     }
 }
 
+static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
+                             unsigned align)
+{
+    memset(t, 0, sizeof(*t));
+    size_t block_bytes;
+    if (!parts || !count || !row_bytes || !align || align % row_bytes || align % 4096 ||
+        __builtin_mul_overflow((size_t)NGRAM_ROUND, (size_t)align, &block_bytes)) return false;
+    t->extents = calloc(count, sizeof(*t->extents));
+    if (!t->extents) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct ngram_part *part = &parts[i];
+        if (!part->path || part->offset < 0 || !part->rows || part->rows > UINT64_MAX - t->rows)
+            return ngram_close(t), false;
+        unsigned prior = 0;
+        while (prior < i && strcmp(parts[prior].path, part->path)) ++prior;
+        const bool owns_fd = prior == i;
+        const int fd = owns_fd ? open(part->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : t->extents[prior].fd;
+        if (fd < 0) return ngram_close(t), false;
+        t->extents[t->extent_count++] = (struct ngram_extent){fd, owns_fd, part->offset, t->rows, t->rows + part->rows};
+        struct stat st;
+        // This bound keeps row offsets and read sizes representable before converting to off_t.
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || part->offset > st.st_size ||
+            part->rows > (uint64_t)(st.st_size - part->offset) / row_bytes || (owns_fd && fcntl(fd, F_NOCACHE, 1)))
+            return ngram_close(t), false;
+        t->rows += part->rows;
+    }
+    t->row_bytes = row_bytes, t->align = align;
+    void *blocks = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (blocks == MAP_FAILED) return ngram_close(t), false;
+    t->blocks = blocks;
+    t->entries = malloc(NGRAM_ROUND * sizeof(*t->entries)), t->reads = malloc(NGRAM_ROUND * sizeof(*t->reads));
+    t->got = malloc(NGRAM_ROUND * sizeof(*t->got));
+    t->group = dispatch_group_create();
+    if (!t->entries || !t->reads || !t->got || !t->group) return ngram_close(t), false;
+    return true;
+}
+
 static bool ngram_open(struct ngram_table *t, const char *path, off_t base, uint64_t rows, unsigned row_bytes,
                        unsigned align)
 {
-    memset(t, 0, sizeof(*t));
-    t->fd = -1;
-    if (!row_bytes || align % row_bytes || align % 4096 || base % align) return false;
-    t->fd = open(path, O_RDONLY);
-    if (t->fd < 0 || fcntl(t->fd, F_NOCACHE, 1) || lseek(t->fd, 0, SEEK_END) < base + (off_t)(rows * row_bytes)) {
-        if (t->fd >= 0) close(t->fd);
-        t->fd = -1;
-        return false;
-    }
-    t->base = base, t->rows = rows, t->row_bytes = row_bytes, t->align = align;
-    void *blocks = mmap(NULL, (size_t)NGRAM_ROUND * align, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    t->entries = malloc(NGRAM_ROUND * sizeof(*t->entries)), t->block_of = malloc(NGRAM_ROUND * sizeof(*t->block_of));
-    t->got = malloc(NGRAM_ROUND * sizeof(*t->got));
-    t->group = dispatch_group_create();
-    if (blocks == MAP_FAILED || !t->entries || !t->block_of || !t->got) return ngram_close(t), false;
-    t->blocks = blocks;
-    return true;
+    const struct ngram_part part = {path, base, rows};
+    return ngram_open_parts(t, &part, 1, row_bytes, align);
 }
 
 static void ngram_close(struct ngram_table *t)
 {
-    if (t->group) dispatch_group_wait(t->group, DISPATCH_TIME_FOREVER);
+    if (t->group) {
+        dispatch_group_wait(t->group, DISPATCH_TIME_FOREVER);
+#if !OS_OBJECT_USE_OBJC
+        dispatch_release(t->group);
+#endif
+    }
     if (t->blocks) munmap(t->blocks, (size_t)NGRAM_ROUND * t->align);
-    if (t->fd >= 0) close(t->fd);
-    free(t->entries), free(t->block_of), free(t->got), free(t->pending);
+    for (unsigned i = 0; i < t->extent_count; ++i)
+        if (t->extents[i].owns_fd) close(t->extents[i].fd);
+    free(t->extents), free(t->entries), free(t->reads), free(t->got), free(t->pending);
     memset(t, 0, sizeof(*t));
-    t->fd = -1;
 }
 
 static int entry_order(const void *a, const void *b)
@@ -72,36 +101,54 @@ static int entry_order(const void *a, const void *b)
 static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
 {
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    for (unsigned r0 = 0; r0 < n; r0 += NGRAM_ROUND) {
+    if (!t->extent_count || (size_t)n > SIZE_MAX / t->row_bytes) return false;
+    for (unsigned r0 = 0; r0 < n;) {
         const unsigned m = n - r0 < NGRAM_ROUND ? n - r0 : NGRAM_ROUND;
         struct ngram_entry *e = t->entries;
         for (unsigned i = 0; i < m; ++i) {
             if (rows[r0 + i] >= t->rows) return false;
-            e[i] = (struct ngram_entry){rows[r0 + i], r0 + i, 0};
+            e[i] = (struct ngram_entry){.row = rows[r0 + i], .index = r0 + i};
         }
         qsort(e, m, sizeof(*e), entry_order);
-        unsigned blocks = 0;
+        unsigned blocks = 0, extent_index = 0;
+        uint64_t previous_block = UINT64_MAX;
         for (unsigned i = 0; i < m; ++i) {
-            const uint64_t block = ((uint64_t)t->base + e[i].row * t->row_bytes) / t->align;
-            if (!blocks || t->block_of[blocks - 1] != block) t->block_of[blocks++] = block;
+            while (e[i].row >= t->extents[extent_index].end) {
+                ++extent_index;
+                previous_block = UINT64_MAX;
+            }
+            const struct ngram_extent *extent = &t->extents[extent_index];
+            const uint64_t at = (e[i].row - extent->first) * t->row_bytes;
+            const uint64_t block = at / t->align;
+            if (block != previous_block) {
+                const uint64_t start = block * t->align;
+                const uint64_t available = (extent->end - extent->first) * t->row_bytes - start;
+                t->reads[blocks++] = (struct ngram_read){extent->fd, extent->offset + (off_t)start,
+                    available < t->align ? (unsigned)available : t->align};
+                previous_block = block;
+            }
             e[i].slot = blocks - 1;
+            e[i].offset = (unsigned)(at % t->align);
         }
-        // The blocks are 16 KB-page aligned buffers; reads past the end of the file come back short (checked below).
         unsigned char *buffer = t->blocks;
-        const int fd = t->fd;
         const unsigned align = t->align;
-        uint64_t *block_of = t->block_of;
+        const struct ngram_read *reads = t->reads;
         ssize_t *got = t->got;
         dispatch_apply(blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
-            got[i] = pread(fd, buffer + i * align, align, (off_t)(block_of[i] * align));
+            const struct ngram_read *read = &reads[i];
+            do got[i] = pread(read->fd, buffer + i * align, read->bytes, read->offset);
+            while (got[i] < 0 && errno == EINTR);
         });
+        for (unsigned i = 0; i < blocks; ++i) {
+            if (got[i] != reads[i].bytes) return false;
+            ++t->stats.reads, t->stats.bytes += reads[i].bytes;
+        }
         for (unsigned i = 0; i < m; ++i) {
-            const uint64_t at = (uint64_t)t->base + e[i].row * t->row_bytes - t->block_of[e[i].slot] * t->align;
-            if (t->got[e[i].slot] < (ssize_t)(at + t->row_bytes)) return false;
-            memcpy((unsigned char *)out + (size_t)e[i].index * t->row_bytes, t->blocks + (size_t)e[i].slot * t->align + at,
+            memcpy((unsigned char *)out + (size_t)e[i].index * t->row_bytes,
+                   t->blocks + (size_t)e[i].slot * t->align + e[i].offset,
                    t->row_bytes);
         }
-        t->stats.reads += blocks, t->stats.bytes += (uint64_t)blocks * t->align;
+        r0 += m;
     }
     t->stats.rows += n, t->stats.ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6;
     return true;

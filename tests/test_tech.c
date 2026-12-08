@@ -7,6 +7,8 @@
 //      FILE expf`: all 2.25 G of them).
 #define ACCELERATE_NEW_LAPACK
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <math.h>
 #include <stdio.h>
@@ -330,6 +332,74 @@ static void row_service(void)
     free(data), free(want), free(out), free(out2);
 }
 
+static void row_extents(void)
+{
+    enum { ROW = 256, ALIGN = 4096, A0 = 91, B0 = 53, A1 = A0 + 17 * ROW + 20 };
+    const char *scratch = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    char a[1024], b[1024];
+    snprintf(a, sizeof(a), "%s/test_ngram_a.XXXXXX", scratch);
+    snprintf(b, sizeof(b), "%s/test_ngram_b.XXXXXX", scratch);
+    const int fa = mkstemp(a), fb = mkstemp(b);
+    assert(fa >= 0 && fb >= 0);
+    unsigned char file_a[A1 + 5 * ROW + 63], file_b[B0 + 3 * ROW + 25];
+    memset(file_a, 0x7f, sizeof(file_a)), memset(file_b, 0x7f, sizeof(file_b));
+    for (unsigned r = 0; r < 17; ++r) memset(file_a + A0 + r * ROW, r, ROW);
+    for (unsigned r = 0; r < 3; ++r) memset(file_b + B0 + r * ROW, 17 + r, ROW);
+    for (unsigned r = 0; r < 5; ++r) memset(file_a + A1 + r * ROW, 20 + r, ROW);
+    assert(write(fa, file_a, sizeof(file_a)) == (ssize_t)sizeof(file_a));
+    assert(write(fb, file_b, sizeof(file_b)) == (ssize_t)sizeof(file_b));
+    char same_path[sizeof(a)];
+    strcpy(same_path, a);
+    const struct ngram_part parts[] = {{a, A0, 17}, {b, B0, 3}, {same_path, A1, 2}, {a, A1 + 2 * ROW, 3}};
+    const struct ngram_part overflow[] = {{a, A0, 17}, {b, B0, UINT64_MAX}};
+    const struct ngram_part bad_new[] = {{a, A0, 17}, {same_path, A1, 2}, {b, INT64_MAX, 1}};
+    const struct ngram_part bad_shared[] = {{a, A0, 17}, {b, B0, 3}, {same_path, A1, INT64_MAX / ROW}};
+    int fd_slots[] = {dup(fa), dup(fa), dup(fa)};
+    for (unsigned i = 0; i < 3; ++i) assert(fd_slots[i] >= 0);
+    for (unsigned i = 0; i < 3; ++i) assert(!close(fd_slots[i]));
+    struct ngram_table t;
+    assert(!ngram_open_parts(&t, parts, 4, ROW, 0));
+    assert(!ngram_open_parts(&t, overflow, 2, ROW, ALIGN));
+    assert(!ngram_open(&t, a, -1, 17, ROW, ALIGN));
+    assert(!ngram_open_parts(&t, bad_new, 3, ROW, ALIGN));
+    for (unsigned i = 0; i < 3; ++i) assert(fcntl(fd_slots[i], F_GETFD) == -1 && errno == EBADF);
+    assert(!ngram_open_parts(&t, bad_shared, 3, ROW, ALIGN));
+    for (unsigned i = 0; i < 3; ++i) assert(fcntl(fd_slots[i], F_GETFD) == -1 && errno == EBADF);
+    const uint64_t tail = 2;
+    unsigned char single[ROW];
+    assert(ngram_open(&t, b, B0, 3, ROW, ALIGN));
+    assert(ngram_fetch(&t, &tail, 1, single) && !memcmp(single, file_b + B0 + tail * ROW, ROW));
+    assert(t.stats.reads == 1 && t.stats.bytes == 3 * ROW);
+    ngram_close(&t);
+    assert(ngram_open_parts(&t, parts, 4, ROW, ALIGN));
+    assert(t.extents[0].owns_fd && t.extents[1].owns_fd && !t.extents[2].owns_fd && !t.extents[3].owns_fd);
+    assert(t.extents[0].fd == t.extents[2].fd && t.extents[0].fd == t.extents[3].fd);
+    const int fd_a = t.extents[0].fd, fd_b = t.extents[1].fd;
+    assert(fd_a != fd_b && fcntl(fd_slots[2], F_GETFD) == -1 && errno == EBADF);
+    assert(!unlink(a) && !unlink(b));  // the opened file descriptors own the backing objects
+    const uint64_t expected[] = {24, 17, 0, 16, 16, 20, 19, 15, 24};
+    uint64_t rows[sizeof(expected) / sizeof(*expected)];
+    unsigned char gathered[sizeof(expected) / sizeof(*expected)][ROW];
+    const unsigned n = sizeof(rows) / sizeof(*rows);
+    memcpy(rows, expected, sizeof(rows));
+    ngram_fetch_async(&t, rows, n, gathered);
+    memset(rows, 0, sizeof(rows));
+    assert(ngram_wait(&t));
+    for (unsigned i = 0; i < n; ++i)
+        for (unsigned j = 0; j < ROW; ++j) assert(gathered[i][j] == expected[i]);
+    assert(t.stats.rows == n && t.stats.reads == 5 && t.stats.bytes == 25 * ROW);
+    const uint64_t outside = 25, truncated = 19;
+    assert(!ngram_fetch(&t, &outside, 1, gathered));
+    assert(!ftruncate(fb, B0 + 3 * ROW - 1));
+    assert(!ngram_fetch(&t, &truncated, 1, gathered));
+    ngram_close(&t);
+    assert(fcntl(fd_a, F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(fd_b, F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(fa, F_GETFD) >= 0 && fcntl(fb, F_GETFD) >= 0);
+    close(fa), close(fb);
+    puts("test_tech: n-gram extents reuse and close descriptors, preserve ordered rows, and reject truncation");
+}
+
 // ---------------------------------------------------------------- microbenchmarks
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
@@ -501,8 +571,13 @@ int main(int argc, char **argv)
         dspark_reference();
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--ngram-rows")) {
+        row_extents();
+        return 0;
+    }
     if (argc < 2) {
-        fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark  (RECORDS: tools/check_tech.py's output)\n");
+        fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark | --ngram-rows\n"
+                        "  RECORDS: tools/check_tech.py's output\n");
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -526,6 +601,7 @@ int main(int argc, char **argv)
     dspark_reference();
     kernels_against_reference();
     row_service();
+    row_extents();
     expf_against_libm(7);
     printf("test_tech: %s\n", failed ? "FAILED" : "ok");
     return failed;

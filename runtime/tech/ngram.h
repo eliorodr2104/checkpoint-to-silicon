@@ -22,25 +22,27 @@ struct ngram_hash_p {
 static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, const uint32_t *ids, unsigned T,
                             uint64_t *rows);
 
-// The row service: rows of row_bytes at `base` (a multiple of align) in a file read with pread and F_NOCACHE in blocks
-// of `align` bytes (a multiple of row_bytes and of the device's 4 KB; buffers page-aligned): a batch of rows is sorted,
-// rows sharing a block cost one read, the reads run on the global concurrent queue (the SSD wants queue depth), at most
-// NGRAM_ROUND rows per round.
+// The row service concatenates consecutive logical row ranges without copying their files and opens each pathname
+// once. Read blocks are aligned relative to each extent, and a final partial block stops at its boundary. `align`
+// is a multiple of row_bytes and 4096. Rows sharing a block cost one pread per round of at most NGRAM_ROUND rows.
 #define NGRAM_ROUND 4096
+struct ngram_part { const char *path; off_t offset; uint64_t rows; };
 struct ngram_table {
-    int fd;
-    off_t base;
+    struct ngram_extent { int fd; bool owns_fd; off_t offset; uint64_t first, end; } *extents;
+    unsigned extent_count;
     uint64_t rows;
     unsigned row_bytes, align;
     unsigned char *blocks;                   // NGRAM_ROUND blocks of align bytes
-    struct ngram_entry { uint64_t row; uint32_t index, slot; } *entries;
-    uint64_t *block_of;                      // per slot: the block read into it
+    struct ngram_entry { uint64_t row; uint32_t index, slot, offset; } *entries;
+    struct ngram_read { int fd; off_t offset; unsigned bytes; } *reads;
     ssize_t *got;                            // per slot: the bytes read
     dispatch_group_t group;                  // ngram_fetch_async
     uint64_t *pending;                       // its copy of the row ids
     _Atomic int failed;
     struct { uint64_t rows, reads, bytes; double ms; } stats;
 };
+static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
+                             unsigned align);
 static bool ngram_open(struct ngram_table *t, const char *path, off_t base, uint64_t rows, unsigned row_bytes,
                        unsigned align);
 static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out);  // out [n][row_bytes]
