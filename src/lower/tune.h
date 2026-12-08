@@ -53,6 +53,7 @@ struct tuning {
 // Inputs that identify the model and its measured runtime choices.
 struct tune_inputs {
     const char *schedule, *weights, *runtime_id;
+    const char *metallib;  // compiled library passed to the linker, NULL for CPU-only builds
     struct file_hash **payload_hash, **experts_hash;
 };
 

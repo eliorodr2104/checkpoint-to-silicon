@@ -170,6 +170,13 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
     static const char version[] = "modelc tune sweeps v7";
     CC_SHA256_Update(&digest, version, sizeof(version));
     CC_SHA256_Update(&digest, r->runtime_id, 64);
+    if (r->metallib) {
+        // The same staged library is embedded in the starter and final links. Key on its bytes, not the tool path.
+        struct stat library;
+        if (stat(r->metallib, &library) || !S_ISREG(library.st_mode) || library.st_size <= 0 || access(r->metallib, R_OK)) return false;
+        CC_SHA256_Update(&digest, "linked-metallib", sizeof("linked-metallib"));
+        hash_file(&digest, r->metallib);
+    }
     CC_SHA256_Update(&digest, &host, sizeof(host));
     // The host profile's identities and capabilities, without the noisy measured rates.
     CC_SHA256_Update(&digest, target, offsetof(struct target, smopa));

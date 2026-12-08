@@ -26,7 +26,10 @@ void drop_pages(struct mapped file);
 // The same for the pages of [offset, offset + length) only.
 void drop_range(struct mapped file, size_t offset, size_t length);
 
-// A stream on disk: rows of row_bytes in an unlinked file in $TMPDIR (else /tmp), read and written whole rows at a
+// Compiler-owned temporary files: MODELC_TMPDIR, then TMPDIR, then /tmp. Child tools inherit the original environment.
+const char *compiler_tmpdir(void);
+
+// A stream on disk: rows of row_bytes in an unlinked temporary file, read and written whole rows at a
 // time. The residual streams of layer-major sweeps live here, so memory holds one row (or chunk) at a time.
 struct stream { int fd; size_t row_bytes; };
 struct stream stream_open(size_t row_bytes);
@@ -59,7 +62,7 @@ void sha256_mapped(struct mapped file, char hex[65]);
 
 // body(context, begin, end) over consecutive ranges of [0, count), chunk items each, on dispatch workers. Only for
 // loops whose iterations share no sum: then the result does not depend on the split or the thread.
-void *scratch_map(size_t bytes);  // file-backed (unlinked, TMPDIR), outside the footprint; free with scratch_unmap
+void *scratch_map(size_t bytes);  // file-backed (unlinked), outside the footprint; free with scratch_unmap
 void scratch_unmap(void *p, size_t bytes);
 size_t thread_cap(void);  // MODELC_THREADS, SIZE_MAX when unset
 extern _Thread_local bool serial_apply;  // outer workers use the same chunk order without a nested dispatch pool

@@ -299,12 +299,20 @@ void drop_pages(struct mapped file)
     drop_range(file, 0, file.size);
 }
 
+const char *compiler_tmpdir(void)
+{
+    const char *directory = getenv("MODELC_TMPDIR");
+    if (directory && *directory) return directory;
+    directory = getenv("TMPDIR");
+    return directory && *directory ? directory : "/tmp";
+}
+
 // Scratch memory backed by an unlinked file in TMPDIR (MAP_SHARED): its pages are the file's, outside the process
 // footprint, and the system writes them out rather than swapping when memory is short. For bulky data that stays cold
 // for a while (codes kept for later probes).
 void *scratch_map(size_t bytes)
 {
-    const char *directory = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *directory = compiler_tmpdir();
     char *path = path_join(directory, "modelc-scratch-XXXXXX");
     const int fd = mkstemp(path);
     check(fd >= 0 && unlink(path) == 0 && ftruncate(fd, (off_t)bytes) == 0, "cannot create scratch in %s: %s", directory,
@@ -323,7 +331,7 @@ void scratch_unmap(void *p, size_t bytes)
 
 struct stream stream_open(size_t row_bytes)
 {
-    const char *directory = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *directory = compiler_tmpdir();
     char *path = path_join(directory, "modelc-stream-XXXXXX");
     const int fd = mkstemp(path);
     check(fd >= 0, "cannot create a stream in %s: %s", directory, strerror(errno));

@@ -307,6 +307,36 @@ static void check_protocol(const char *directory)
     assert(loaded.threads == 6 && loaded.sme_units == 1);
     assert(!read_sweep_cache(cache, key, 1, NULL, &loaded, NULL));
 
+    // The override is harmless for CPU builds. For Metal builds only the embedded library's content matters.
+    char source_id[65], override_id[65], metal_key[65];
+    const char *metal = getenv("MODELC_METAL");
+    char *original_metal = metal ? checked_strdup(metal) : NULL;
+    assert(tuning_runtime_id(source_id) && setenv("MODELC_METAL", "/fixture/metal", 1) == 0);
+    assert(tuning_runtime_id(override_id) && !strcmp(source_id, override_id));
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && !strcmp(key, other));
+    char *library = path_join(directory, "first.metallib"), *sibling = path_join(directory, "second.metallib");
+    put(library, "compiled shader one");
+    put(sibling, "compiled shader one");
+    inputs.metallib = library;
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, metal_key) && strcmp(key, metal_key));
+    assert(!read_sweep_cache(cache, metal_key, formats, NULL, &loaded, NULL));
+    write_sweep_cache(cache, metal_key, &stored, NULL);
+    inputs.metallib = sibling;
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && !strcmp(metal_key, other));
+    assert(read_sweep_cache(cache, other, formats, NULL, &loaded, NULL));
+    put(sibling, "compiled shader two");
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && strcmp(metal_key, other));
+    assert(!read_sweep_cache(cache, other, formats, NULL, &loaded, NULL));
+    put(sibling, "");
+    assert(!sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other));
+    assert(unlink(sibling) == 0 && !sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other));
+    assert(unlink(library) == 0);
+    inputs.metallib = NULL;
+    if (original_metal) assert(setenv("MODELC_METAL", original_metal, 1) == 0);
+    else assert(unsetenv("MODELC_METAL") == 0);
+    free(original_metal), free(library), free(sibling);
+    write_sweep_cache(cache, key, &stored, NULL);
+
     // Same-size changes within the linked inputs cannot reuse the previous choices.
     put(weights, "weights two");
     assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && strcmp(key, other));

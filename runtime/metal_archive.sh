@@ -2,7 +2,12 @@
 # Keep the portable AIR and the native pipelines in the same embedded Metal library.
 set -eu
 input=$1 output=$2 arch=$3
-metal=$(xcrun --find metal)
+metal=${4:-${MODELC_METAL:-}}
+if [ -z "$metal" ]; then metal=$(xcrun --find metal); fi
+case "$metal" in
+    /*) ;;
+    *) printf '%s\n' 'metal_archive: expected an absolute Metal compiler path' >&2; exit 1 ;;
+esac
 tools=$(dirname "$metal")
 sdk=$(xcrun --sdk macosx --show-sdk-version)
 temp=$(mktemp -d "$(dirname "$output")/.metal-archive.XXXXXX")

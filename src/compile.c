@@ -604,7 +604,7 @@ int gate_binary(const struct compile_options *o, const char *binary)
     struct panels panels;
     panels_open(&panels, o->model, o->corpora, served);
     struct gate *gate = checked_malloc(sizeof(*gate));
-    char *scratch = path_join(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", "modelc-gate-XXXXXX");
+    char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
     const struct gate_teacher teacher = gate_reference(gate, &panels, &r, (const char (*)[65])hash, RUNTIME_DIR "/../build/cache");
     reference_close(&r);
@@ -934,7 +934,7 @@ int compile_model(const struct compile_options *o)
             if (host) {
                 runtime_link(&runtime, schedule, weights, o->output);
                 const struct tune_inputs inputs = {
-                    .schedule = schedule, .weights = weights, .runtime_id = cache_tune ? runtime_id : NULL,
+                    .schedule = schedule, .weights = weights, .runtime_id = cache_tune ? runtime_id : NULL, .metallib = runtime.metallib,
                     .payload_hash = &payload_hash, .experts_hash = &experts_hash
                 };
                 tune(o->output, &target, &panels, &inputs, &tuning, &tune_cache);

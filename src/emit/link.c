@@ -93,9 +93,25 @@ static void copy_forward(const char *schedule_copy, const char *schedule, const 
 #define RUNTIME_FLAGS(mcpu) "xcrun", "clang", "-arch", "arm64", mcpu, "-O3", "-fblocks", "-ffp-contract=off", "-Wall", \
     "-Wextra", "-Werror", "-Wno-unused-function", "-DGPU_PREFILL=1", "-fobjc-arc"
 
+static char *metal_compiler(void)
+{
+    const char *configured = getenv("MODELC_METAL");
+    char *tool;
+    if (configured && *configured) tool = checked_strdup(configured);
+    else {
+        run_program((const char *const[]){"xcrun", "--find", "metal", NULL}, NULL, &tool);
+        const size_t length = strlen(tool);
+        if (length && tool[length - 1] == '\n') tool[length - 1] = '\0';
+    }
+    struct stat status;
+    check(tool[0] == '/' && !strchr(tool, '\n') && !stat(tool, &status) && S_ISREG(status.st_mode) && !access(tool, X_OK),
+          "link: expected an executable Metal compiler from xcrun --find metal or MODELC_METAL");
+    return tool;
+}
+
 void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
 {
-    const char *base = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *base = compiler_tmpdir();
     r->scratch = path_join(base, "modelc.XXXXXX");
     check(mkdtemp(r->scratch), "mkdtemp: %s", strerror(errno));
     r->metallib = path_join(r->scratch, "prefill.metallib"), r->metal_object = path_join(r->scratch, "metal.o");
@@ -125,8 +141,9 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
     free(text);
 
     const double start = seconds();
-    const char *metal[12] = {"xcrun", "metal", "-O3", "-std=metal3.1"};
-    size_t option = 4;
+    char *compiler = metal_compiler();
+    const char *metal[11] = {compiler, "-O3", "-std=metal3.1"};
+    size_t option = 3;
     if (!dense) {
         metal[option++] = "-fno-fast-math";
         metal[option++] = "-ffp-contract=off";
@@ -139,9 +156,10 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
     run_program(metal, NULL, NULL);
     const char *arch = getenv("MODELC_METAL_ARCH");
     if (arch && *arch) {
-        const char *pack[] = {"/bin/sh", RUNTIME_DIR "/metal_archive.sh", r->metallib, r->metallib, arch, NULL};
+        const char *pack[] = {"/bin/sh", RUNTIME_DIR "/metal_archive.sh", r->metallib, r->metallib, arch, compiler, NULL};
         run_program(pack, NULL, NULL);
     }
+    free(compiler);
     const double metal_seconds = seconds() - start;
     const char *object[] = {RUNTIME_FLAGS(r->mcpu), arch && *arch ? "-DMODELC_METAL_ARCHIVE=1" : "-DMODELC_METAL_ARCHIVE=0",
                             "-c", RUNTIME_DIR "/metal.m", "-o", r->metal_object, NULL};

@@ -78,6 +78,8 @@ static int usage(bool help)
           "Stops on a miss before calibrating or lowering. Use --cache DIR. Default off.\n"
           "--keep-build: keep the chosen schedule.h, forward.h and weights.bin (plus weights.bin.experts for MoE)\n"
           "in a new DIR, for c2si link DIR/schedule.h DIR/weights.bin OUTPUT.\n"
+          "MODELC_TMPDIR: keep compiler scratch in an existing directory while Apple tools inherit TMPDIR.\n"
+          "MODELC_METAL: absolute path to the installed Metal compiler when xcrun cannot locate it.\n"
           "--verification: full (default) runs the full native gate. sample checks native/C agreement and scores the\n"
           "first gate row per language in prefill and decode. Its report leaves the full gate deferred. In sample mode\n"
           "an observational threshold miss is recorded in the report, and native/C disagreement exits 2.\n"
@@ -598,7 +600,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "probe")) {
-        const char *output = NULL, *ssd = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+        const char *output = NULL, *ssd = compiler_tmpdir();
         for (int i = 2; i < argc; i += 2) {
             check(i + 1 < argc, "probe: %s needs a value", argv[i]);
             if (!strcmp(argv[i], "-o")) output = argv[i + 1];
