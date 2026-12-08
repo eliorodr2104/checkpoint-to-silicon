@@ -16,6 +16,7 @@
 #include "../frontend/corpus.h"
 #include "../lower/lower.h"
 #include "../quant/sequential.h"
+#include "../reference/bound_text.h"
 #include "../reference/inkling.h"
 
 static void take(const uint32_t *ids, size_t first, size_t n, size_t length, uint32_t *out)
@@ -159,6 +160,11 @@ static void count_domain_routes(void *context, const uint32_t *chosen, size_t to
 static void domain_routes(const struct reference *r, struct rows c, const uint8_t *language, uint64_t *counts)
 {
     const struct model *m = r->model;
+    if (m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        struct stream stream = bound_text_sweep(r, c, c.length, language, counts);
+        stream_close(&stream);
+        return;
+    }
     if (!r->inkling) {
         const size_t bytes = c.length * m->width * sizeof(float);
         struct stream stream = stream_open(bytes);
@@ -1196,8 +1202,8 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     const struct model *m = r->model;
     check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
     if (m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
-        check(!targets && !language && !recover_domains && (!file || checkpoint),
-              "experts: bound sensitivity requires source hashes for caching and supports pooled measurements only");
+        check(!targets && (!file || checkpoint),
+              "experts: bound sensitivity requires source hashes for caching and keeps the checkpoint router");
     moe_allocate_table(m, s);
     s->moe->anchor4 = anchor4;
     s->moe->weighting = weighting, s->moe->prior = prior;

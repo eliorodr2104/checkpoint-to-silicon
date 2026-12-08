@@ -1644,7 +1644,7 @@ static void bound_pass(struct calibration *x, struct stream *stream, const struc
         stream_read(stream, r, 1, row);
         tap.seen = false;
         if (inputs) tap.inputs = inputs + r * L * columns;
-        bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL);
+        bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL, slot >= 0);
         if (slot < 0) stream_write(stream, r, 1, row);
         else check(tap.seen, "calibrate: missing bound input tap %d in layer %u", slot, a->layer);
     }

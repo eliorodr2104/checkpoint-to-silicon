@@ -148,7 +148,7 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
 }
 
 void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
-                      const struct interpret_taps *taps)
+                      const struct interpret_taps *taps, bool inputs_only)
 {
     const struct model *m = layer->reference->model;
     const struct composition *c = m->composition;
@@ -157,8 +157,8 @@ void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids,
     const struct layer_weights weights = {.slot = layer->slot, .expert = bound_expert, .context = layer,
                                           .widths = layer->widths, .ngram_embeddings = embedding};
     struct carry carry = {.T = tokens, .L = tokens, .h = row};
-    if (taps) interpret_moe_inputs(c, layer->application, &weights, &carry, taps);
-    else interpret_application(c, layer->application, &weights, &carry, NULL, false);
+    if (inputs_only) interpret_moe_inputs(c, layer->application, &weights, &carry, taps);
+    else interpret_application(c, layer->application, &weights, &carry, taps, false);
     free(embedding);
 }
 
@@ -217,7 +217,7 @@ void bound_text_reference_forward(const struct reference *r, const uint32_t *ids
     bound_text_embed(r, ids, tokens, carry, merged);
     for (unsigned j = 0; j < c->run_count; ++j) {
         struct bound_text_layer *layer = bound_text_layer_open(r, c->run + j);
-        bound_text_apply(layer, ids, tokens, carry, NULL);
+        bound_text_apply(layer, ids, tokens, carry, NULL, false);
         bound_text_layer_close(layer);
         if (memory_budget) {
             model_drop_pages(r->model);
@@ -229,6 +229,50 @@ void bound_text_reference_forward(const struct reference *r, const uint32_t *ids
     }
     bound_text_merge(r->model, tokens, carry, merged);
     free(carry);
+}
+
+struct bound_route { uint64_t *counts; unsigned experts_per_token; };
+
+static void count_bound_route(void *context, const uint32_t *chosen, size_t tokens)
+{
+    const struct bound_route *r = context;
+    for (size_t j = 0; j < tokens * r->experts_per_token; ++j) ++r->counts[chosen[j]];
+}
+
+struct stream bound_text_sweep(const struct reference *r, struct rows rows, size_t stride,
+                                const uint8_t *groups, uint64_t *counts)
+{
+    const struct composition *c = r->model->composition;
+    check(rows.count && rows.length && rows.length <= c->context && stride >= rows.length && !!groups == !!counts,
+          "reference: invalid bound sweep geometry");
+    const unsigned T = (unsigned)rows.length, W = c->width, E = r->model->experts;
+    struct stream stream = stream_open((size_t)T * W * c->residual.streams * sizeof(float));
+    float *carry = checked_malloc(stream.row_bytes), *hidden = checked_malloc((size_t)T * W * sizeof(float));
+    for (size_t j = 0; j < rows.count; ++j) {
+        bound_text_embed(r, rows.ids + j * stride, T, carry, hidden);
+        stream_write(&stream, j, 1, carry);
+    }
+    free(hidden);
+    struct bound_route route = {.experts_per_token = r->model->experts_per_token};
+    struct interpret_taps taps = {.route = count_bound_route, .context = &route};
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        struct bound_text_layer *layer = bound_text_layer_open(r, c->run + a);
+        for (size_t j = 0; j < rows.count; ++j) {
+            stream_read(&stream, j, 1, carry);
+            if (counts) route.counts = counts + ((size_t)groups[j] * c->layers + c->run[a].layer) * E;
+            bound_text_apply(layer, rows.ids + j * stride, T, carry, counts ? &taps : NULL, false);
+            stream_write(&stream, j, 1, carry);
+        }
+        bound_text_layer_close(layer);
+        if (memory_budget) {
+            model_drop_pages(r->model);
+            for (size_t i = composition_matrix_begin(c, c->run[a].layer);
+                 r->code_owner && i < composition_matrix_begin(c, c->run[a].layer + 1); ++i)
+                quantized_release(r->code_owner, i);
+        }
+    }
+    free(carry);
+    return stream;
 }
 
 void bound_text_forward(const struct model *m, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)

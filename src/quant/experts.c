@@ -818,7 +818,7 @@ static void measure_bound_inputs(const struct bound_text_layer *layer, const str
     for (size_t k = 0; k < c.count; ++k) {
         stream_read(stream, k, 1, carry);
         tap.seen = false, tap.out = x + k * L * width;
-        bound_text_apply(layer, c.ids + k * L, (unsigned)L, carry, &taps);
+        bound_text_apply(layer, c.ids + k * L, (unsigned)L, carry, &taps, true);
         check(tap.seen, "experts: missing bound MoE input");
     }
 }
@@ -936,7 +936,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         for (size_t k = 0; k < c.count; ++k) {
             stream_read(&stream, k, 1, row);
             if (bound) {
-                bound_text_apply(layer, c.ids + k * L, (unsigned)L, row, NULL);
+                bound_text_apply(layer, c.ids + k * L, (unsigned)L, row, NULL, false);
                 for (size_t i = 0; i < L * carry_width; ++i) square += (double)row[i] * row[i];
             } else for (size_t i = 0; i < L * W; ++i) row[i] += out[k * L * W + i], square += (double)row[i] * row[i];
             stream_write(&stream, k, 1, row);

@@ -643,35 +643,6 @@ static size_t paired_batch_room(bool serial_sample)
     return used < memory_budget - reserve ? memory_budget - reserve - used : 0;
 }
 
-// Keep the GEMM row geometry used by bound_text_reference_forward, but widen each layer once across the rows.
-static struct stream bound_carries(const struct reference *r, const uint32_t *ids, size_t rows, size_t count,
-                                   float *carry, float *hidden)
-{
-    const struct composition *c = r->model->composition;
-    const unsigned T = (unsigned)(count - 1);
-    struct stream stream = stream_open((size_t)T * c->width * c->residual.streams * sizeof(float));
-    for (size_t j = 0; j < rows; ++j) {
-        bound_text_embed(r, ids + j * count, T, carry, hidden);
-        stream_write(&stream, j, 1, carry);
-    }
-    for (unsigned a = 0; a < c->run_count; ++a) {
-        struct bound_text_layer *layer = bound_text_layer_open(r, c->run + a);
-        for (size_t j = 0; j < rows; ++j) {
-            stream_read(&stream, j, 1, carry);
-            bound_text_apply(layer, ids + j * count, T, carry, NULL);
-            stream_write(&stream, j, 1, carry);
-        }
-        bound_text_layer_close(layer);
-        if (memory_budget) {
-            model_drop_pages(r->model);
-            for (size_t i = composition_matrix_begin(c, c->run[a].layer);
-                 r->code_owner && i < composition_matrix_begin(c, c->run[a].layer + 1); ++i)
-                quantized_release(r->code_owner, i);
-        }
-    }
-    return stream;
-}
-
 static struct stream bound_head(const struct reference *r, struct matrix *head)
 {
     *head = r->head;
@@ -714,7 +685,8 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         const size_t T = count - 1, W = c->width;
         float *hidden = checked_malloc(T * W * sizeof(float));
         float *carry = rows > 1 ? checked_malloc(T * W * c->residual.streams * sizeof(float)) : NULL;
-        struct stream carries = carry ? bound_carries(r, ids, rows, count, carry, hidden) : (struct stream){.fd = -1};
+        struct stream carries = carry ? bound_text_sweep(r, (struct rows){ids, rows, T}, count, NULL, NULL)
+                                      : (struct stream){.fd = -1};
         struct matrix head;
         struct stream weights = bound_head(r, &head);
         for (size_t j = 0; j < rows; ++j) {

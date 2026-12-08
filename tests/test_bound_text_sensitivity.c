@@ -16,7 +16,10 @@ int main(int argc, char **argv)
     enum { T = 8 };
     const uint32_t ids[] = {7, 13, 30, 12, 88, 52, 140, 271,
                             2, 45, 80, 146, 41, 58, 38, 35,
-                            31, 51, 84, 31, 52, 172, 238, 31};
+                            31, 51, 84, 31, 52, 172, 238, 31,
+                            16, 48, 19, 53, 58, 31, 140, 271,
+                            29, 61, 190, 18, 19, 52, 68, 23};
+    const uint8_t groups[] = {0, 1, 2, 3, 4};
     const uint32_t audit[] = {19, 51, 37, 1, 23, 54, 68, 23,
                               9, 47, 12, 2, 60, 53, 12, 41};
     const struct rows calibration = {ids, sizeof(ids) / sizeof(*ids) / T, T};
@@ -33,10 +36,14 @@ int main(int argc, char **argv)
 
     char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
     for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
-    struct sensitivity measured = {0}, reused = {0};
+    struct sensitivity measured = {0}, reused = {0}, exposure = {0};
     const char (*identity)[65] = (const char (*)[65])hash;
-    moe_sensitivity_cached(argv[2], identity, &fp, calibration, held, 1, 8, false, NULL, false, false, &measured, NULL);
-    moe_sensitivity_cached(argv[2], identity, &fp, calibration, held, 1, 8, false, NULL, false, true, &reused, NULL);
+    moe_sensitivity_cached(argv[2], identity, &fp, calibration, held, 1, 8, false, groups, false, false, &measured, NULL);
+    moe_sensitivity_cached(argv[2], identity, &fp, calibration, held, 1, 8, false, groups, false, true, &reused, NULL);
+    moe_sensitivity_cached(argv[2], identity, &fp, calibration, held, 1, 8, false, NULL, false, true, &exposure, NULL);
+    assert(measured.moe->domains && reused.moe->domains && !exposure.moe->domains);
+    moe_domain_profile(exposure.moe, &fp, calibration, groups, NULL, NULL);
+    assert(exposure.moe->domains);
 
     const size_t count = (size_t)m.layers * m.experts;
     assert(measured.moe->probes > 4 && measured.count == matrix_count(&m) + count);
@@ -52,10 +59,17 @@ int main(int argc, char **argv)
     double lo, hi;
     moe_range(&measured, &lo, &hi);
     assert(hi >= lo);
-    unsigned *widths = moe_allocate(&measured, hi);
+    unsigned *plans = checked_malloc(6 * measured.count * sizeof(unsigned));
+    unsigned *warm_plans = checked_malloc(6 * measured.count * sizeof(unsigned));
+    unsigned *widths = moe_allocate_candidates(&measured, hi, plans);
+    unsigned *warm_widths = moe_allocate_candidates(&reused, hi, warm_plans);
     assert(isfinite(moe_predicted(&measured, widths)));
+    assert(!memcmp(widths, warm_widths, measured.count * sizeof(*widths)));
+    assert(!memcmp(plans, warm_plans, 6 * measured.count * sizeof(*plans)));
+    free(plans), free(warm_plans), free(warm_widths);
     printf("bound sensitivity: %zu expert routes, %d KL probes, feasible budget %.0f-%.0f bytes\n",
            routes, measured.moe->probes, lo, hi);
     free(widths), free(hash), sensitivity_free(&measured), sensitivity_free(&reused);
+    sensitivity_free(&exposure);
     reference_close(&fp), model_close(&m);
 }

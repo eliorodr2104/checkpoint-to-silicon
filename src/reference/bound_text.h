@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -8,6 +9,8 @@ struct tensor;
 struct reference;
 struct application;
 struct interpret_taps;
+struct rows;
+struct stream;
 struct bound_text_layer;
 
 const struct tensor *bound_text_head(const struct model *model);
@@ -22,5 +25,8 @@ float *bound_text_ple_inputs(const struct model *model, unsigned layer, const ui
 void bound_text_merge(const struct model *model, unsigned tokens, const float *carry, float *merged);
 struct bound_text_layer *bound_text_layer_open(const struct reference *reference, const struct application *application);
 void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
-                      const struct interpret_taps *taps);
+                      const struct interpret_taps *taps, bool inputs_only);
+// Forward independent rows with one weight load per layer. With groups, add route counts to [group, layer, expert].
+struct stream bound_text_sweep(const struct reference *reference, struct rows rows, size_t stride,
+                                const uint8_t *groups, uint64_t *counts);
 void bound_text_layer_close(struct bound_text_layer *layer);
