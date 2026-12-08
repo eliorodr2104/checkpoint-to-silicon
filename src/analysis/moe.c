@@ -780,6 +780,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
 {
     const struct model *m = r->model;
     struct moe_sensitivity *t = s->moe;
+    const bool spill = memory_budget && m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
     const size_t C = matrix_count(m), E = m->experts, L = m->layers, W = m->width, T = held.length - 1;
     // The teacher: the FP reference's top tokens on the held-out rows.
     uint32_t *top = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(uint32_t));
@@ -816,6 +817,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         for (size_t e = 0; e < E; ++e) sum += t->errors[(l * E + e) * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS];
         packed[slot] = kept[l * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS], bits[slot] = 3;
         const double kl = moe_probe(m, packed, bits, NULL, held, top, logp);
+        if (spill) scratch_drop(packed[slot]);
         packed[slot] = NULL;
         anchor_kappa[a] = kl / sum;
         snprintf(t->probe[t->probes].what, 48, "layer %u, all experts at 3 bits", l);
@@ -857,6 +859,8 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
                 if (bytes) memcpy(mixed + at, kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] + e * bytes, bytes), at += bytes;
                 predicted += t->kappa[l] * t->errors[(l * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS];
             }
+            if (spill)
+                for (unsigned b = WIDTH_TERNARY; b <= 4; ++b) scratch_drop(kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS]);
             packed[slot] = mixed, bits[slot] = 3;
             const double kl = moe_probe(m, packed, bits, expert_bits, held, top, logp);
             packed[slot] = NULL;
@@ -883,7 +887,9 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
             (which ? t->embedding_kl : t->head_kl)[b - 3] = kl;
             fprintf(stderr, "experts: %s at %u bits: KL %.6f nat\n", which ? "embedding" : "head", b, kl);
         }
-    for (size_t i = 0; i < L * EXPERT_WIDTHS; ++i) scratch_unmap(kept[i], layer_expert_bytes(m, NULL, i % EXPERT_WIDTHS + EXPERT_MIN_BITS));
+    for (size_t i = 0; i < L * EXPERT_WIDTHS; ++i)
+        if (spill) scratch_unmap_reclaimable(kept[i]);
+        else scratch_unmap(kept[i], layer_expert_bytes(m, NULL, i % EXPERT_WIDTHS + EXPERT_MIN_BITS));
     free(kept), free(keep), free(packed), free(bits), free(expert_bits), free(head), free(top), free(logp);
 }
 

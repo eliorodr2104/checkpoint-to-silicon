@@ -1725,7 +1725,8 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
     float *row = NULL, *inputs = NULL;
     if (!calibrate_cache_only) {
         row = checked_malloc(L * W * c->residual.streams * sizeof(float));
-        inputs = checked_malloc(N * W * sizeof(float));
+        const size_t bytes = N * W * sizeof(float);
+        inputs = memory_budget ? scratch_map_reclaimable(bytes) : checked_malloc(bytes);
         x->stream = bound_rows(x, row, inputs, L);
     }
     if (calibrate_cache) chain_start(x);
@@ -1746,6 +1747,7 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
         bound_projection_pass(x, &x->stream, a, row, TAP_O);
         bound_pass(x, &x->stream, a, row, TAP_MLP, W, NULL, inputs);
         quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
+        if (memory_budget) scratch_drop(inputs);
         bound_pass(x, &x->stream, a, row, -1, 0, NULL, NULL);
         for (size_t i = composition_matrix_begin(c, a->layer); i < composition_matrix_begin(c, a->layer + 1); ++i) {
             check(x->q->packed[i], "calibrate: missing codes for %s", c->matrices[i].label);
@@ -1756,7 +1758,9 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
     }
     if (calibrate_cache_only) fprintf(stderr, "cache-only: skipped %zu bytes of bound calibration carry\n", x->cached_carry_bytes);
     else stream_close(&x->stream);
-    free(inputs), free(row);
+    if (memory_budget) scratch_unmap_reclaimable(inputs);
+    else free(inputs);
+    free(row);
     timers_report("quantize");
 }
 

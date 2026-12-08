@@ -487,7 +487,7 @@ void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c
     const struct tensor *router = op_binding(com, moe, (int)l, SLOT_ROUTER)->tensor;
     check(gate->tensor && down->tensor && gate->source == SRC_PLAIN && down->source == SRC_PLAIN,
           "calibrate: bound experts require plain stacked gate/up and down tensors");
-    const struct stacked_expert_source stacked = {gate->tensor, down->tensor};
+    const struct stacked_expert_source stacked = {gate->tensor, down->tensor, m};
     float *raw = checked_malloc((size_t)m->experts * W * sizeof(float));
     reference_widen(router, 0, (size_t)m->experts * W, raw);
     double *pool = pooled_moment(x, c.count * c.length, W);
@@ -838,20 +838,25 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const struct composition *com = m->composition;
     const bool bound = com->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
     const size_t carry_width = W * (bound ? com->residual.streams : 1);
+    const bool spill = bound && memory_budget;
+    const size_t input_bytes = N * W * sizeof(float), down_bytes = E * F * F * sizeof(float);
+    const size_t fall_bytes = N * W * sizeof(_Float16);
     check(!bound || (!r->packed && !targets && !merges && !com->loop.passes && com->run_count == m->layers
                     && L && L <= com->context && K < E && F % QUANT_GROUP == 0),
           "experts: incompatible bound sensitivity geometry or options");
     struct stream stream = stream_open(L * carry_width * sizeof(float));
-    float *row = checked_malloc(stream.row_bytes), *x = checked_malloc(N * W * sizeof(float));
+    float *row = checked_malloc(stream.row_bytes);
+    float *x = spill ? scratch_map_reclaimable(input_bytes) : checked_malloc(input_bytes);
     for (size_t k = 0; k < c.count; ++k) {
         if (bound) bound_text_embed(r, c.ids + k * L, (unsigned)L, row, x);
         else reference_embed(r, NULL, c.ids + k * L, L, row);
         stream_write(&stream, k, 1, row);
     }
-    float *weight = checked_malloc(N * K * sizeof(float)), *down_moments = checked_malloc(E * F * F * sizeof(float));
+    float *weight = checked_malloc(N * K * sizeof(float));
+    float *down_moments = spill ? scratch_map_reclaimable(down_bytes) : checked_malloc(down_bytes);
     uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
     double *samples = checked_malloc(E * sizeof(double));
-    float *out = checked_malloc(N * W * sizeof(float));
+    float *out = spill ? scratch_map_reclaimable(input_bytes) : checked_malloc(input_bytes);
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     const unsigned wanted = o->widths ? o->widths & all : all;
     check(!domains || domains->language, "experts: errors by domain need the rows' domains");
@@ -859,7 +864,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         const double start = seconds();
         const bool restored = resume && resume->restored[l];
         struct bound_text_layer *layer = NULL;
-        struct stacked_expert_source source = {0};
+        struct stacked_expert_source source = {.model = m};
         struct reference_layer bound_weights = {0};
         const struct reference_layer *y;
         if (bound) {
@@ -893,7 +898,8 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         uint32_t *fall = NULL;
         _Float16 *fall_out = NULL;  // FP16: it enters only the pruned width's error (half the 30B's 671 MB)
         if (measured & 1u << WIDTH_PRUNED) {
-            fall = checked_malloc(N * sizeof(uint32_t)), fall_out = checked_malloc(N * W * sizeof(_Float16));
+            fall = checked_malloc(N * sizeof(uint32_t));
+            fall_out = spill ? scratch_map_reclaimable(fall_bytes) : checked_malloc(fall_bytes);
             unsigned *mask = checked_malloc(E * sizeof(unsigned));
             float *buffer = checked_malloc(E * sizeof(float)), *w2 = checked_malloc(K * sizeof(float));
             uint32_t *again = checked_malloc(K * sizeof(uint32_t));
@@ -907,12 +913,17 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         size_t kept_bytes = 0;
         for (unsigned b = EXPERT_MIN_BITS; keep && b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b)
             if (keep[l] >> b & 1 && b != WIDTH_PRUNED) {
-                kept_bytes += layer_expert_bytes(m, NULL, b);
-                codes[b - EXPERT_MIN_BITS] = kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] = scratch_map(layer_expert_bytes(m, NULL, b));
+                const size_t bytes = layer_expert_bytes(m, NULL, b);
+                kept_bytes += bytes;
+                codes[b - EXPERT_MIN_BITS] = kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS]
+                                            = spill ? scratch_map_reclaimable(bytes) : scratch_map(bytes);
             }
         size_t most = most_routed(chosen, N, K, E);
         if (keep && keep[l] & MERGE_ANALYSIS && most < MERGE_SAMPLE) most = MERGE_SAMPLE;
-        const unsigned workers = memory_workers(kept_bytes, work_bytes(most, W, F, true), (unsigned)E);
+        const size_t each = work_bytes(most, W, F, true);
+        const size_t upcoming = kept_bytes + input_bytes + down_bytes + (fall_out ? fall_bytes : 0);
+        const unsigned workers = spill ? resident_memory_workers(upcoming, each, (unsigned)E)
+                                       : memory_workers(kept_bytes, each, (unsigned)E);
         struct expert_work *work = checked_malloc(workers * sizeof(*work));
         for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, true);
         memset(out, 0, N * W * sizeof(float));
@@ -927,10 +938,25 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         ordered_for(E, workers, &job, measure_outputs, restored ? commit_out : commit_outputs);
         if (!restored) {
             if (job.pairs) moment_scale(down_pool, F, job.pairs);
+            if (spill) {
+                scratch_drop(out);
+                scratch_drop(fall_out);
+                scratch_drop(down_moments);
+            }
             ordered_for(E, workers, &job, measure_widths, NULL);
             if (resume) resume->save(resume->context, l);
         }
         if (merges && keep && keep[l] & MERGE_ANALYSIS) job.merges = merges, measure_merges(&job, workers);
+        for (unsigned i = 0; i < workers; ++i) work_close(work + i);
+        free(work), free(pool), free(down_pool), free(fall);
+        if (!targets) free(logits);
+        if (spill) {
+            for (size_t i = 0; i < EXPERT_WIDTHS; ++i) scratch_drop(codes[i]);
+            scratch_drop(x);
+            scratch_drop(out);
+            scratch_drop(down_moments);
+            scratch_unmap_reclaimable(fall_out);
+        } else free(fall_out);
         // The layer's output into the stream; its mean square per token.
         double square = 0;
         for (size_t k = 0; k < c.count; ++k) {
@@ -942,9 +968,6 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             stream_write(&stream, k, 1, row);
         }
         residual[l] = square / N;
-        for (unsigned i = 0; i < workers; ++i) work_close(work + i);
-        free(work), free(pool), free(down_pool), free(fall), free(fall_out);
-        if (!targets) free(logits);
         if (bound) {
             bound_text_layer_close(layer);
             free(bound_weights.router.data);
@@ -963,7 +986,9 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         }
         moment_scale(head, W, N);
     }
-    free(row), free(x), free(weight), free(down_moments), free(chosen), free(samples), free(out);
+    if (spill) scratch_unmap_reclaimable(x), scratch_unmap_reclaimable(down_moments), scratch_unmap_reclaimable(out);
+    else free(x), free(down_moments), free(out);
+    free(row), free(weight), free(chosen), free(samples);
     stream_close(&stream);
 }
 

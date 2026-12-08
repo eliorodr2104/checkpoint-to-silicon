@@ -24,7 +24,10 @@ struct carry {
 // An application's weights: slot[op->first + s - slot_first[op->tech]] widened (data NULL: absent; vectors rows x 1).
 // expert(context, e, which, into): expert e's gate (which 0), up (1) or down (2), or gate | up rows then down (3), widened
 // into `into` unless it is already (the returned matrix says where).
-struct stacked_expert_source { const struct tensor *gate_up, *down; };
+struct stacked_expert_source {
+    const struct tensor *gate_up, *down;
+    const struct model *model;  // eligible to reclaim mapped BF16 source pages under a memory limit
+};
 struct matrix reference_stacked_expert(const void *source, unsigned expert, int which, float *into);
 
 struct layer_weights {

@@ -45,7 +45,15 @@ int main(int argc, char **argv)
     moe_domain_profile(exposure.moe, &fp, calibration, groups, NULL, NULL);
     assert(exposure.moe->domains);
 
+    struct sensitivity bounded = {0};
+    memory_budget = (size_t)4 << 30;
+    moe_sensitivity_cached(NULL, NULL, &fp, calibration, held, 1, 8, false, groups, false, false, &bounded, NULL);
+    memory_budget = 0;
     const size_t count = (size_t)m.layers * m.experts;
+    assert(!memcmp(measured.moe->errors, bounded.moe->errors, count * EXPERT_WIDTHS * sizeof(double)));
+    assert(!memcmp(measured.moe->uses, bounded.moe->uses, count * sizeof(*measured.moe->uses)));
+    assert(!memcmp(measured.moe->residual, bounded.moe->residual, m.layers * sizeof(double)));
+    assert(!memcmp(measured.moe->head_kl, bounded.moe->head_kl, sizeof(measured.moe->head_kl)));
     assert(measured.moe->probes > 4 && measured.count == matrix_count(&m) + count);
     assert(!memcmp(measured.moe->errors, reused.moe->errors, count * EXPERT_WIDTHS * sizeof(double)));
     assert(!memcmp(measured.moe->uses, reused.moe->uses, count * sizeof(*measured.moe->uses)));
@@ -70,6 +78,6 @@ int main(int argc, char **argv)
     printf("bound sensitivity: %zu expert routes, %d KL probes, feasible budget %.0f-%.0f bytes\n",
            routes, measured.moe->probes, lo, hi);
     free(widths), free(hash), sensitivity_free(&measured), sensitivity_free(&reused);
-    sensitivity_free(&exposure);
+    sensitivity_free(&exposure), sensitivity_free(&bounded);
     reference_close(&fp), model_close(&m);
 }

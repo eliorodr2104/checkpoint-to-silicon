@@ -115,7 +115,7 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
     const struct composition *c = r->model->composition;
     const struct block *b = c->blocks + a->block;
     struct bound_text_layer *layer = checked_malloc(sizeof(*layer));
-    *layer = (struct bound_text_layer){.reference = r, .application = a,
+    *layer = (struct bound_text_layer){.reference = r, .application = a, .source.model = r->model,
         .slot = calloc(b->bindings, sizeof(*layer->slot)), .owned = calloc(b->bindings, sizeof(*layer->owned))};
     check(layer->slot && layer->owned, "reference: cannot allocate layer bindings");
     const size_t first = composition_matrix_begin(c, a->layer), end = composition_matrix_begin(c, a->layer + 1);

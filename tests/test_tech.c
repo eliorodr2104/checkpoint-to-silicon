@@ -215,8 +215,8 @@ static void decoder_composition_against_python(bool omit_ple)
                 if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
             }
             const struct stacked_expert_source source = {
-                op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
-                op_binding(c, moe, a->layer, SLOT_EXPERT_DOWN)->tensor,
+                .gate_up = op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
+                .down = op_binding(c, moe, a->layer, SLOT_EXPERT_DOWN)->tensor,
             };
             const struct layer_weights weights = {.slot = slots, .expert = reference_stacked_expert, .context = &source,
                                                   .ngram_embeddings = omit_ple ? NULL : F("mp.e")};
