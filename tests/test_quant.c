@@ -1,6 +1,7 @@
 // Quantization without a model: the rotation is orthogonal and matches its Hessian form, GPTQ with an uncorrelated
 // input is round-to-nearest and with a correlated one beats it, the allocation respects the budget.
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -568,8 +569,57 @@ static void bench_cholesky(size_t n)
     free(work), free(h);
 }
 
+static void test_identity_repair(void)
+{
+    const unsigned widths[] = {WIDTH_TERNARY, 2, 3, 4, 6, 8};
+    const size_t rows = 68;  // one full repair chunk and the smallest packed-row tail
+    for (size_t n = 2 * QUANT_GROUP; n <= 3 * QUANT_GROUP; n += QUANT_GROUP) {
+        struct rotation rotation = rotation_make(n);
+        double *h = identity_moment(n);
+        struct prepared identity;
+        // The applied expert down path prepares a rotated identity, including block 128's nonexact normalization.
+        quant_prepare(h, n, &rotation, &identity);
+        free(h);
+        assert(identity.repair_identity);
+        struct prepared dense = identity;
+        dense.repair_identity = false;
+        const size_t bytes = rows * n * sizeof(float), max_packed = pack_bytes(rows, n, 8);
+        float *w = malloc(bytes), *a = malloc(bytes), *b = malloc(bytes), *va = malloc(bytes), *vb = malloc(bytes);
+        uint8_t *pa = malloc(max_packed), *pb = malloc(max_packed);
+        for (size_t i = 0; i < rows * n; ++i)
+            w[i] = (float)((i * 73 + i / n * 79) % 991) / 991.0f - 0.5f;
+        w[0] = -0.0f;
+        w[1] = FLT_TRUE_MIN;
+        w[2] = -FLT_TRUE_MIN;
+        for (size_t i = 0; i < sizeof(widths) / sizeof(*widths); ++i) {
+            const unsigned width = widths[i];
+            memcpy(a, w, bytes);
+            memcpy(b, w, bytes);
+            quantize_prepared(a, rows, &identity, width, va, pa);
+            quantize_prepared(b, rows, &dense, width, vb, pb);
+            assert(!memcmp(va, vb, bytes));
+            assert(!memcmp(pa, pb, pack_bytes(rows, n, width)));
+        }
+        quant_prepared_free(&identity);
+
+        h = identity_moment(n);
+        h[QUANT_GROUP] = h[QUANT_GROUP * n] = 0x1p-12;
+        quant_prepare(h, n, &rotation, &dense);
+        assert(!dense.repair_identity);
+        quant_prepared_free(&dense);
+        free(h);
+        rotation_free(&rotation);
+        free(w), free(a), free(b), free(va), free(vb), free(pa), free(pb);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--repair-identity")) {
+        test_identity_repair();
+        puts("test_quant: identity repair matches the dense path");
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--bench-cholesky")) {
         char *end;
         const size_t n = strtoul(argv[2], &end, 10);
@@ -589,6 +639,7 @@ int main(int argc, char **argv)
     test_allocate();
     test_hessian_bits();
     test_prepared();
+    test_identity_repair();
     test_tiled_cholesky();
     puts("test_quant: ok");
     return 0;

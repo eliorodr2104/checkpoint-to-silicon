@@ -448,7 +448,7 @@ static void gptq(float *w, size_t rows, size_t n, const float *u, unsigned bits,
 enum { REPAIR_ROWS = 64 };
 
 struct repair_job {
-    const float *w, *h, *u;  // u: n x G, u[i][b] = sum of H[i][j] over the columns j of group b (prepared->sums)
+    const float *u;          // n x G, u[i][b] = sum of H[i][j] over the columns j of group b (prepared->sums)
     const double *oo;        // G x G, the offset-offset block of M^T H M (the same for every row)
     const float *t, *g;      // this chunk: t[b] = H[:, group b] Q[group b, rows] (n x R each), g = H W^T (n x R)
     size_t n, r0, R;
@@ -534,14 +534,28 @@ static double descend(const double *a, const double *b, float u, double *theta, 
     return f;
 }
 
-// Row r0 + k of the chunk. Plain C in a fixed order, so the result does not depend on the thread.
-static void repair_row(void *context, size_t k)
+// For exact identity tables, H Q returns the integer codes unchanged. Only the matching scale-scale and scale-offset
+// groups have nonzero terms. Keep the separately accumulated FP64 offset block from the prepared Hessian.
+static void repair_identity_matrix(const struct repair_job *job, const uint8_t *code, double *a)
 {
-    const struct repair_job *job = context;
+    const size_t G = job->n / QUANT_GROUP, P = 2 * G;
+    memset(a, 0, P * P * sizeof(double));
+    for (size_t g = 0; g < G; ++g) {
+        double ss = 0, so = 0;
+        for (size_t i = g * QUANT_GROUP; i < (g + 1) * QUANT_GROUP; ++i) {
+            const double c = code[i];
+            ss += c * c;
+            so += c;
+        }
+        a[g * P + g] = ss;
+        a[g * P + G + g] = a[(G + g) * P + g] = so;
+        memcpy(a + (G + g) * P + G, job->oo + g * G, G * sizeof(double));
+    }
+}
+
+static void repair_dense_matrix(const struct repair_job *job, const uint8_t *code, size_t k, double *a)
+{
     const size_t n = job->n, G = n / QUANT_GROUP, P = 2 * G, R = job->R;
-    const uint8_t *code = job->codes + (job->r0 + k) * n;
-    double *a = checked_malloc(2 * P * P * sizeof(double)), *solved = a + P * P;
-    double b[2 * QUANT_MAX_GROUPS], theta[2 * QUANT_MAX_GROUPS], old[2 * QUANT_MAX_GROUPS];
     double ss[QUANT_MAX_GROUPS], so[QUANT_MAX_GROUPS];
     float *tk = checked_malloc(n * G * sizeof(float));  // this row's t, input-major: tk[i * G + gb]
     for (size_t gb = 0; gb < G; ++gb)
@@ -559,13 +573,27 @@ static void repair_row(void *context, size_t k)
             a[(G + gb) * P + ga] = so[gb];
             a[(G + ga) * P + G + gb] = job->oo[ga * G + gb];
         }
+    }
+    free(tk);
+}
+
+// Row r0 + k of the chunk. Plain C in a fixed order, so the result does not depend on the thread.
+static void repair_row(void *context, size_t k)
+{
+    const struct repair_job *job = context;
+    const size_t n = job->n, G = n / QUANT_GROUP, P = 2 * G, R = job->R;
+    const uint8_t *code = job->codes + (job->r0 + k) * n;
+    double *a = checked_malloc(2 * P * P * sizeof(double)), *solved = a + P * P;
+    double b[2 * QUANT_MAX_GROUPS], theta[2 * QUANT_MAX_GROUPS], old[2 * QUANT_MAX_GROUPS];
+    if (job->t) repair_dense_matrix(job, code, k, a);
+    else repair_identity_matrix(job, code, a);
+    for (size_t ga = 0; ga < G; ++ga) {
         b[ga] = b[G + ga] = 0;
         for (size_t i = ga * QUANT_GROUP; i < (ga + 1) * QUANT_GROUP; ++i) {
             b[ga] += code[i] * (double)job->g[i * R + k];
             b[G + ga] += job->g[i * R + k];
         }
     }
-    free(tk);
     double trace = 0;
     for (size_t i = 0; i < P; ++i) trace += a[i * P + i];
     memcpy(solved, a, P * P * sizeof(double));
@@ -628,8 +656,8 @@ static void repair_row(void *context, size_t k)
     free(a);
 }
 
-// The products of one chunk of rows: t's group gb (gb < G) or g (gb == G), each one single-threaded product into its
-// own slice, so they run side by side with the bits of one call each.
+// The products of one chunk of rows: t's group gb (gb < G) or g (gb == G, or the only product when t is NULL).
+// Each single-threaded call writes its own slice.
 struct products_job { const float *w, *hf, *cross; const uint8_t *codes; size_t n, r0, R; float *q, *t, *g; };
 
 static void repair_products(void *context, size_t gb)
@@ -637,7 +665,7 @@ static void repair_products(void *context, size_t gb)
     const struct products_job *j = context;
     const size_t n = j->n, R = j->R, G = n / QUANT_GROUP;
     BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-    if (gb < G) {
+    if (j->t && gb < G) {
         float *q = j->q + gb * QUANT_GROUP * R;
         for (size_t c = 0; c < QUANT_GROUP; ++c)
             for (size_t k = 0; k < R; ++k) q[c * R + k] = j->codes[(j->r0 + k) * n + gb * QUANT_GROUP + c];
@@ -674,13 +702,14 @@ static void repair(const float *w, const struct prepared *p, size_t rows, const 
     const float *hf = p->hf, *u = p->sums;
     const double *oo = p->oo;
     double products = seconds(), rows_seconds = 0;
-    float *t = checked_malloc(G * n * REPAIR_ROWS * sizeof(float)), *g = checked_malloc(n * REPAIR_ROWS * sizeof(float));
-    float *q = checked_malloc(n * REPAIR_ROWS * sizeof(float));  // per group its codes, QUANT_GROUP x R
+    float *g = checked_malloc(n * REPAIR_ROWS * sizeof(float));
+    float *t = p->repair_identity ? NULL : checked_malloc(G * n * REPAIR_ROWS * sizeof(float));
+    float *q = t ? checked_malloc(n * REPAIR_ROWS * sizeof(float)) : NULL;  // per group its codes, QUANT_GROUP x R
     for (size_t r0 = 0; r0 < rows; r0 += REPAIR_ROWS) {
         const size_t R = rows - r0 < REPAIR_ROWS ? rows - r0 : REPAIR_ROWS;
         struct products_job products_job = {w, hf, cross, codes, n, r0, R, q, t, g};
-        apply(G + 1, &products_job, repair_products);
-        struct repair_job job = {w, hf, u, oo, t, g, n, r0, R, codes, units, offsets, scales, search, objective, ternary};
+        apply(t ? G + 1 : 1, &products_job, repair_products);
+        struct repair_job job = {u, oo, t, g, n, r0, R, codes, units, offsets, scales, search, objective, ternary};
         const double t0 = seconds();
         apply(R, &job, repair_row);
         rows_seconds += seconds() - t0;
@@ -709,6 +738,17 @@ static void half_range(const void *context, size_t begin, size_t end)
 }
 
 // The repair's tables, from the rotated h.
+static bool repair_tables_identity(const struct prepared *p, size_t n, size_t groups)
+{
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j)
+            if (p->hf[i * n + j] != (float)(i == j)) return false;
+        for (size_t g = 0; g < groups; ++g)
+            if (p->sums[i * groups + g] != (float)(g == i / QUANT_GROUP)) return false;
+    }
+    return true;
+}
+
 static void repair_tables(const double *h, size_t n, struct prepared *p)
 {
     const size_t G = n / QUANT_GROUP;
@@ -723,6 +763,7 @@ static void repair_tables(const double *h, size_t n, struct prepared *p)
             p->oo[i / QUANT_GROUP * G + gb] += sum;
         }
     for (size_t i = 0; i < n * n; ++i) p->hf[i] = (float)h[i];
+    p->repair_identity = repair_tables_identity(p, n, G);
 }
 
 void refit_headers(const double *h, const float *cross, size_t n, size_t rows, const uint8_t *codes, float *units,

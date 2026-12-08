@@ -42,6 +42,7 @@ struct prepared {
     float *u, *hf, *sums;      // n x n, n x n, n x n/QUANT_GROUP
     double *oo;                // the offset-offset block of the repair, (n/QUANT_GROUP)^2
     bool *dead;
+    bool repair_identity;      // hf is exactly I in FP32, with its exact group sums
 };
 void quant_prepare(double *h, size_t columns, const struct rotation *rotation, struct prepared *prepared);
 void quant_prepared_free(struct prepared *prepared);
