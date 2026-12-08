@@ -15,6 +15,8 @@ build/c2si compile "$MODEL_DIR" -o build/qwen --target host --reduction 70 --cor
 build/qwen info
 ```
 
+Usa `build/c2si inspect "$MODEL_DIR" --metadata-only` para revisar los encabezados safetensors y, en checkpoints divididos, el índice de pesos. El comando detecta fragmentos faltantes, encabezados inválidos y archivos truncados antes de disponer de una receta. El resultado cubre el esquema del checkpoint y deja pendientes la ejecución y el lowering.
+
 - `inspect` muestra la composición reconocida. `tokenize` convierte el texto en `COUNT ID ...`. El comando `score` del compilador evalúa esos identificadores con la referencia original en C.
 - `compile` busca un candidato que cumpla la calidad pedida para los modelos densos compatibles. Para MoE, indica `--budget` o `--reduction`, o un plan de bits con `--bits FILE`. `--quality` fija el aumento de perplejidad permitido. `--target host` mide las opciones aplicables del runtime en este Mac. Un perfil conocido o guardado aporta esos ajustes sin pasar por esa medición local.
 - `--memory GIB` asigna el presupuesto para compilar y evaluar el binario. `--cache DIR` reutiliza segmentos compatibles de la calibración. `--sensitivity FILE` conserva las mediciones de sensibilidad. Las etapas `bits`, `quantize`, `lower` y `link` se pueden ejecutar por separado. `--keep-build DIR` guarda `schedule.h`, `forward.h`, `weights.bin` y el archivo de expertos, si aplica, para repetir el enlace. `gate` evalúa un ejecutable existente. `link` usa el plan y los pesos guardados para recompilar únicamente el runtime.

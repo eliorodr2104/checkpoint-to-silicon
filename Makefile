@@ -130,6 +130,7 @@ test: test-planning runtime-check build/test_message_schedule build/test_expert_
 	build/test_gate
 	build/test_dspark_block
 	python3 -I tests/test_dspark_schema.py build/test_inkling
+	python3 -I tests/check_checkpoint_metadata.py build/modelc
 	build/test_json
 	build/test_quant
 	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin

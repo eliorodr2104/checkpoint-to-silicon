@@ -8,11 +8,13 @@
 
 #include "analysis/sensitivity.h"
 #include "compile.h"
+#include "common/json.h"
 #include "common/util.h"
 #include "emit/link.h"
 #include "eval/eval.h"
 #include "lower/lower.h"
 #include "frontend/corpus.h"
+#include "frontend/safetensors.h"
 #include "frontend/tokenizer.h"
 #include "quant/block.h"
 #include "quant/sequential.h"
@@ -29,7 +31,7 @@ static int usage(bool help)
           "                     [--reconstruct on|off] [--memory GIB] [--cache DIR] [--keep-build DIR] [--loop-passes N]\n"
           "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
-          "       c2si inspect MODEL_DIR [--loop-passes N]\n"
+          "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si tokenize MODEL_DIR [FILE]\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
@@ -88,6 +90,7 @@ static int usage(bool help)
           "quality baselines and router targets use the checkpoint's original pass count.\n"
           "inspect: read a Hugging Face model directory (config.json + safetensors), tag every tensor, check shapes, print\n"
           "the model as a composition of technologies (blocks of ops, the layer applications, the matrices).\n"
+          "  --metadata-only validates safetensors headers and any shard index without loading tensor data or a recipe.\n"
           "tokenize: UTF-8 text (FILE or stdin) to \"COUNT ID ID ...\", the input format of compiled binaries.\n"
           "score: FP32 reference NLL of token sequences (\"COUNT ID ...\", repeated) as \"SCORE NLL TOKENS HITS\",\n"
           "the same line compiled binaries print for `score`.\n"
@@ -422,6 +425,37 @@ static void lower_command(const struct compile_options *o)
     model_close(&m);
 }
 
+struct metadata_totals { size_t tensors; uint64_t bytes; };
+
+static void count_tensor_metadata(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
+{
+    struct metadata_totals *total = context;
+    check(total->bytes <= UINT64_MAX - tensor->bytes, "%s: tensor byte count overflows at %s", path, tensor->name);
+    ++total->tensors;
+    total->bytes += tensor->bytes;
+    (void)offset;
+}
+
+static void inspect_metadata(const char *directory)
+{
+    char *path = path_join(directory, "config.json");
+    char *text = read_text(path, NULL);
+    const char *error = NULL;
+    struct json *config = json_parse(text, &error);
+    check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
+    struct metadata_totals total = {0};
+    const size_t files = read_checkpoint_metadata(directory, count_tensor_metadata, &total);
+    const char *type = json_string(config, "model_type", "unknown");
+    const char *text_type = json_string(json_get(config, "text_config"), "model_type", "");
+    printf("scope        safetensors metadata only\n");
+    printf("model_type   %s\n", type);
+    if (*text_type) printf("text_type    %s\n", text_type);
+    printf("tensors      %zu in %zu file(s), %llu data bytes\n", total.tensors, files, (unsigned long long)total.bytes);
+    printf("verification forward unchecked, lowering unchecked\n");
+    json_free(config);
+    free(text), free(path);
+}
+
 static void inspect(const char *directory, unsigned loop_passes)
 {
     struct model m;
@@ -471,6 +505,10 @@ int main(int argc, char **argv)
     if (argc < 2) return usage(false);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {
+        if (argc == 4 && !strcmp(argv[3], "--metadata-only")) {
+            inspect_metadata(argv[2]);
+            return 0;
+        }
         if (argc != 3 && (argc != 5 || strcmp(argv[3], "--loop-passes"))) return usage(false);
         inspect(argv[2], argc == 5 ? parse_loop_passes(argv[4]) : 0);
         return 0;
