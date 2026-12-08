@@ -226,6 +226,15 @@ static bool relative_codec_directory(const struct json *directory)
     }
 }
 
+void tokenizer_fingerprint(bool ordinary, const char hashes[TOKENIZER_ASSETS][65], char digest[65])
+{
+    char identity[sizeof("c2si-tokenizer-source-v1") + 1 + TOKENIZER_ASSETS * 65] = "c2si-tokenizer-source-v1";
+    const size_t policy_offset = sizeof("c2si-tokenizer-source-v1");
+    identity[policy_offset] = ordinary;
+    memcpy(identity + policy_offset + 1, hashes, TOKENIZER_ASSETS * 65);
+    sha256_bytes((const uint8_t *)identity, sizeof(identity), digest);
+}
+
 struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory)
 {
     char *path = path_join(checkpoint_directory, "tokenizer-source.json");
@@ -248,9 +257,7 @@ struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory)
     json_free(root);
     free(path), free(text);
 
-    char identity[sizeof("c2si-tokenizer-source-v1") + 1 + TOKENIZER_ASSETS * 65] = "c2si-tokenizer-source-v1";
-    const size_t policy_offset = sizeof("c2si-tokenizer-source-v1");
-    identity[policy_offset] = source->profile.ordinary_corpus;
+    char hashes[TOKENIZER_ASSETS][65] = {{0}};
     for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) {
         path = path_join(directory, tokenizer_asset_names[i]);
         if (i == TOKENIZER_JSON || source_file_exists(path)) {
@@ -259,11 +266,11 @@ struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory)
             if (i != TOKENIZER_TEMPLATE)
                 check(!memchr(asset->bytes, '\0', asset->length), "%s: NUL inside tokenizer JSON", path);
             sha256_bytes((const uint8_t *)asset->bytes, asset->length, asset->sha256);
-            memcpy(identity + policy_offset + 1 + i * 65, asset->sha256, 65);
+            memcpy(hashes[i], asset->sha256, 65);
         }
         free(path);
     }
-    sha256_bytes((const uint8_t *)identity, sizeof(identity), source->profile.fingerprint);
+    tokenizer_fingerprint(source->profile.ordinary_corpus, (const char (*)[65])hashes, source->profile.fingerprint);
     free(directory);
     return source;
 }

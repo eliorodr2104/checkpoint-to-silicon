@@ -15,6 +15,7 @@
 #include "emit/link.h"
 #include "eval/bench.h"
 #include "eval/eval.h"
+#include "eval/gate_detached.h"
 #include "frontend/corpus.h"
 #include "frontend/ple.h"
 #include "lower/lower.h"
@@ -613,49 +614,19 @@ static unsigned fitted_router_count(const struct quantized_model *q)
     return fitted;
 }
 
-static int gate_command(const struct compile_options *o, const char *binary, const char *export_path)
-{
-    if (export_path) {
-        struct stat st;
-        check(lstat(export_path, &st) < 0 && errno == ENOENT, "gate-teacher: %s must be a new file", export_path);
-        check(!getenv("MODELC_REFERENCE_CACHE_FROM"), "gate-teacher: export requires a fresh checkpoint reference");
-    }
-    struct model m;
-    model_open(&m, o->model);
-    check(!export_path || !m.context || m.context >= PANEL_LENGTH,
-          "gate-teacher: checkpoint context is shorter than the full gate rows");
-    const unsigned served = languages_served(&m, o->languages);
-    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
+struct native_gate_run {
     struct panels panels;
-    if (o->gate_rows) {
-        const unsigned readout = m.composition->readout;
-        panels_open_gate_ids(&panels, o->gate_rows, served, readout < m.vocab ? readout : m.vocab);
-    }
-    struct reference r;
-    reference_map(&r, &m);
-    char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
-    for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
-    if (!o->gate_rows) panels_open_model(&panels, &m, o->corpora, served, true);
-    const struct tokenizer_profile codec = m.tokenizer_source ? m.tokenizer_source->profile : (struct tokenizer_profile){0};
-    struct gate *gate = checked_malloc(sizeof(*gate));
-    // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
-    const char (*identity)[65] = (const char (*)[65])hash;
-    const struct gate_teacher teacher = gate_reference(gate, &panels, &r, identity,
-                                                       export_path ? NULL : RUNTIME_DIR "/../build/cache");
-    if (export_path) {
-        char digest[65];
-        gate_teacher_export(export_path, gate, &panels, &r, identity, digest);
-        printf("{\"teacher_sha256\":\"%s\",\"teacher_rows_scored_per_language\":%zu}\n",
-               digest, teacher.rows_scored_per_language);
-    }
-    reference_close(&r);
-    model_close(&m);
-    free(hash);
-    if (export_path) {
-        panels_close(&panels);
-        free(gate);
-        return 0;
-    }
+    struct gate *measurements;
+    struct gate_teacher teacher;
+    struct tokenizer_profile codec;
+    const char *teacher_pin, *report_pin;
+};
+
+static int gate_evaluate(const struct compile_options *o, const char *binary, struct native_gate_run *run)
+{
+    struct gate *gate = run->measurements;
+    const unsigned served = run->panels.mask;
+    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
     char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     const int fd = mkstemp(scratch);
     check(fd >= 0, "gate: cannot make a scratch file");
@@ -663,7 +634,7 @@ static int gate_command(const struct compile_options *o, const char *binary, con
     const double limit = log1p(o->quality / 100);
     bool passed = true;
     for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
-        gate_native(gate, &panels, binary, scratch, side, false);
+        gate_native(gate, &run->panels, binary, scratch, side, false);
         double gaps[LANGUAGES] = {0}, error;
         for (int lang = 0; lang < LANGUAGES; ++lang) {
             double weight = quality_weight(served, o->focus, lang);
@@ -681,20 +652,67 @@ static int gate_command(const struct compile_options *o, const char *binary, con
     fputc('{', stdout);
     gate_json(stdout, gate, QUALITY_Z);
     fputs(", ", stdout);
-    gate_teacher_json(stdout, teacher);
-    if (o->gate_rows) {
+    gate_teacher_json(stdout, run->teacher);
+    if (o->gate_rows || run->teacher_pin) {
         struct workload_cohorts cohorts;
-        workload_cohort_hash(&panels, (struct rows){0}, NULL, &cohorts);
+        workload_cohort_hash(&run->panels, (struct rows){0}, NULL, &cohorts);
         fprintf(stdout, ", \"gate_input_ids_sha256\":\"%s\"", cohorts.gate);
-    } else if (codec.fingerprint[0]) {
+    } else if (run->codec.fingerprint[0]) {
         fputs(", \"tokenizer\": ", stdout);
-        tokenizer_profile_json(stdout, &codec);
+        tokenizer_profile_json(stdout, &run->codec);
     }
+    if (run->teacher_pin)
+        fprintf(stdout, ", \"gate_provenance\":{\"teacher_sha256\":\"%.64s\",\"candidate_report_sha256\":\"%.64s\"}",
+                run->teacher_pin, run->report_pin);
     fputs("}\n", stdout);
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
     remove(scratch), free(scratch), free(gate);
-    panels_close(&panels);
+    panels_close(&run->panels);
     return passed ? 0 : 2;
+}
+
+static int gate_command(const struct compile_options *o, const char *binary, const char *export_path)
+{
+    if (export_path) {
+        struct stat st;
+        check(lstat(export_path, &st) < 0 && errno == ENOENT, "gate-teacher: %s must be a new file", export_path);
+        check(!getenv("MODELC_REFERENCE_CACHE_FROM"), "gate-teacher: export requires a fresh checkpoint reference");
+    }
+    struct model m;
+    model_open(&m, o->model);
+    check(!export_path || !m.context || m.context >= PANEL_LENGTH,
+          "gate-teacher: checkpoint context is shorter than the full gate rows");
+    const unsigned served = languages_served(&m, o->languages);
+    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
+    struct native_gate_run run = {.measurements = checked_malloc(sizeof(struct gate))};
+    if (o->gate_rows) {
+        const unsigned readout = m.composition->readout;
+        panels_open_gate_ids(&run.panels, o->gate_rows, served, readout < m.vocab ? readout : m.vocab);
+    }
+    struct reference r;
+    reference_map(&r, &m);
+    char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
+    for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
+    if (!o->gate_rows) panels_open_model(&run.panels, &m, o->corpora, served, true);
+    if (m.tokenizer_source) run.codec = m.tokenizer_source->profile;
+    // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
+    const char (*identity)[65] = (const char (*)[65])hash;
+    run.teacher = gate_reference(run.measurements, &run.panels, &r, identity, export_path ? NULL : RUNTIME_DIR "/../build/cache");
+    if (export_path) {
+        char digest[65];
+        gate_teacher_export(export_path, run.measurements, &run.panels, &r, identity, digest);
+        printf("{\"teacher_sha256\":\"%s\",\"teacher_rows_scored_per_language\":%zu}\n",
+               digest, run.teacher.rows_scored_per_language);
+    }
+    reference_close(&r);
+    model_close(&m);
+    free(hash);
+    if (export_path) {
+        panels_close(&run.panels);
+        free(run.measurements);
+        return 0;
+    }
+    return gate_evaluate(o, binary, &run);
 }
 
 int gate_binary(const struct compile_options *o, const char *binary)
@@ -705,6 +723,16 @@ int gate_binary(const struct compile_options *o, const char *binary)
 int gate_export_teacher(const struct compile_options *o, const char *path)
 {
     return gate_command(o, NULL, path);
+}
+
+int gate_pinned_teacher(const struct compile_options *o, const char *binary, const char *teacher_pin, const char *report_pin)
+{
+    struct native_gate_run run = {.measurements = checked_malloc(sizeof(struct gate)), .teacher = {"pinned_export", 0},
+                                  .teacher_pin = teacher_pin, .report_pin = report_pin};
+    const char *staged = gate_detached_open(run.measurements, &run.panels, teacher_pin, report_pin, binary);
+    const int status = gate_evaluate(o, staged, &run);
+    gate_detached_close();
+    return status;
 }
 
 // Wall time includes waits, so a slow calibration or gate is visible in a monitored build.

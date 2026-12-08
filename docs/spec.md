@@ -19,6 +19,11 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | `c2si compile MODEL_DIR -o OUTPUT` | Run allocation, calibration, evaluation, lowering and linking. On a host target, tune supported execution choices. Record the validation verdict and measurements. |
 | `c2si gate MODEL_DIR BINARY` | Evaluate an existing native executable on held-out prefill and decode panels against the original checkpoint. |
 | `c2si gate-teacher MODEL_DIR OUT` | Export a fresh original-checkpoint reference for the full gate and print its SHA-256. Accepts the same corpora or frozen gate IDs, languages and memory budget as `gate`. |
+| `c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH` | Run the full gate from a pinned teacher and a pinned compile report. The original weights may be absent. |
+
+Keep the teacher digest and candidate report digest from their trusted production steps. The teacher file contains the held-out token IDs. Keep it in private campaign storage. A detached gate verifies the ordered checkpoint digests, config, index, tokenizer assets, executable and required sidecars before scoring. The pinned compile report must include the gate protocol and context. The executable’s effective logit mask must match the report’s readout mask, and the teacher’s served domains and exact row order determine the requests. Both gate commands score 64 prefill rows and 16 decode rows per served domain under the full protocol.
+
+The detached command stages APFS clones of the executable and its weight sidecars for verification and execution. Place compiler scratch on the same APFS volume as the candidate using `MODELC_TMPDIR` when necessary. Use `gate MODEL_DIR BINARY` with the original checkpoint for reports that predate `gate_binding`.
 
 ## Inputs and outputs
 

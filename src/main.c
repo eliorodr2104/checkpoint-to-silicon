@@ -45,6 +45,7 @@ static int usage(bool help)
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
           "       c2si gate MODEL_DIR BINARY [--corpora DIR | --gate-rows DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
+          "       c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si gate-teacher MODEL_DIR OUT [--corpora DIR | --gate-rows DIR] [--languages ...] [--memory GIB]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
@@ -668,13 +669,19 @@ int main(int argc, char **argv)
     bool candidates = false, projections = false, require_pooled = false, corpora_selected = false;
     const bool teacher_command = !strcmp(argv[1], "gate-teacher");
     const bool gate_command = teacher_command || !strcmp(argv[1], "gate");
+    const bool detached = argc > 2 && gate_command && !teacher_command && !strcmp(argv[2], "--teacher");
     const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
     if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
         struct compile_options o = {
             .model = argv[2], .corpora = "data/corpora", .quality = 5, .target = "host", .stop = QUALITY_STOP, .focus = -1,
         };
         int i = 3;
-        if (quantize_command || gate_command) {
+        const char *teacher_pin = NULL, *candidate_report = NULL;
+        if (detached) {
+            if (argc < 5) return usage(false);
+            teacher_pin = argv[i++];
+            o.bits = argv[i++];
+        } else if (quantize_command || gate_command) {
             if (argc < 4) return usage(false);
             o.bits = argv[i++];  // gate: binary; gate-teacher: output artifact
         }
@@ -683,6 +690,14 @@ int main(int argc, char **argv)
             check(!teacher_command || !strcmp(argv[i], "--corpora") || !strcmp(argv[i], "--gate-rows") ||
                   !strcmp(argv[i], "--languages") || !strcmp(argv[i], "--memory"),
                   "gate-teacher: unsupported option %s", argv[i]);
+            check(!detached || !strcmp(argv[i], "--candidate-report") || !strcmp(argv[i], "--quality") ||
+                  !strcmp(argv[i], "--focus") || !strcmp(argv[i], "--memory"),
+                  "gate: unsupported detached option %s", argv[i]);
+            if (detached && !strcmp(argv[i], "--candidate-report")) {
+                check(!candidate_report, "gate: --candidate-report must appear once");
+                candidate_report = argv[i + 1];
+                continue;
+            }
             if (!strcmp(argv[i], "--corpora")) {
                 check(!o.gate_rows, "--gate-rows cannot be combined with --corpora");
                 o.corpora = argv[i + 1];
@@ -756,6 +771,10 @@ int main(int argc, char **argv)
         check(!require_pooled || (projections && o.sensitivity), "--require-pooled on needs --projection-candidates on and --sensitivity");
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
+        if (detached) {
+            check(candidate_report && isfinite(o.quality), "gate: detached mode requires --candidate-report and a finite quality limit");
+            return gate_pinned_teacher(&o, o.bits, teacher_pin, candidate_report);
+        }
         if (teacher_command) return gate_export_teacher(&o, o.bits);
         if (gate_command) return gate_binary(&o, o.bits);
         if (bits_command) bits(&o, candidates, projections, require_pooled);
