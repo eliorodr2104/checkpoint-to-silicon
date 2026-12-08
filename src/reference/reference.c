@@ -643,30 +643,94 @@ static size_t paired_batch_room(bool serial_sample)
     return used < memory_budget - reserve ? memory_budget - reserve - used : 0;
 }
 
+// Keep the GEMM row geometry used by bound_text_reference_forward, but widen each layer once across the rows.
+static struct stream bound_carries(const struct reference *r, const uint32_t *ids, size_t rows, size_t count,
+                                   float *carry, float *hidden)
+{
+    const struct composition *c = r->model->composition;
+    const unsigned T = (unsigned)(count - 1);
+    struct stream stream = stream_open((size_t)T * c->width * c->residual.streams * sizeof(float));
+    for (size_t j = 0; j < rows; ++j) {
+        bound_text_embed(r, ids + j * count, T, carry, hidden);
+        stream_write(&stream, j, 1, carry);
+    }
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        struct bound_text_layer *layer = bound_text_layer_open(r, c->run + a);
+        for (size_t j = 0; j < rows; ++j) {
+            stream_read(&stream, j, 1, carry);
+            bound_text_apply(layer, ids + j * count, T, carry, NULL);
+            stream_write(&stream, j, 1, carry);
+        }
+        bound_text_layer_close(layer);
+        if (memory_budget) {
+            model_drop_pages(r->model);
+            for (size_t i = composition_matrix_begin(c, c->run[a].layer);
+                 r->code_owner && i < composition_matrix_begin(c, c->run[a].layer + 1); ++i)
+                quantized_release(r->code_owner, i);
+        }
+    }
+    return stream;
+}
+
+static struct stream bound_head(const struct reference *r, struct matrix *head)
+{
+    *head = r->head;
+    const size_t W = head->columns;
+    const bool packed = r->packed && r->packed[0];
+    const struct tensor *source = packed ? NULL : bound_text_head(r->model);
+    struct stream file = {.fd = -1};
+    if (!packed && head->data) return file;
+    if (head->rows <= INKLING_HEAD_BLOCK) {
+        head->data = checked_malloc(head->rows * W * sizeof(float));
+    } else {
+        file = stream_open(W * sizeof(float));
+        head->data = NULL;
+    }
+    float *tile = head->data ? head->data : checked_malloc(INKLING_HEAD_BLOCK * W * sizeof(float));
+    struct rotation rotation;
+    if (packed) rotation = rotation_make(W);
+    for (size_t first = 0; first < head->rows; first += INKLING_HEAD_BLOCK) {
+        const size_t n = head->rows - first < INKLING_HEAD_BLOCK ? head->rows - first : INKLING_HEAD_BLOCK;
+        if (packed) unpack_rows(r->packed[0], first, n, W, r->bits[0], &rotation, tile);
+        else reference_widen(source, first * W, n * W, tile);
+        if (file.fd >= 0) stream_write(&file, first, n, tile);
+    }
+    if (!head->data) free(tile);
+    if (packed) rotation_free(&rotation);
+    if (memory_budget) {
+        model_drop_pages(r->model);
+        if (packed && r->code_owner) quantized_release(r->code_owner, 0);
+    }
+    return file;
+}
+
 static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                       uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep)
 {
     check(count >= 2, "reference: nothing to score in rows of %zu tokens", count);
     if (r->model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        const unsigned width = r->model->width;
-        check(count <= r->model->context, "reference: row exceeds the %u-position dense scope", r->model->context);
-        const size_t T = count - 1;
-        float *hidden = checked_malloc(T * width * sizeof(float));
-        struct matrix head = r->head;
-        if (r->packed && r->packed[0]) {
-            head.data = checked_malloc(head.rows * head.columns * sizeof(float));
-            struct rotation rotation = rotation_make(head.columns);
-            unpack_matrix(r->packed[0], head.rows, head.columns, r->bits[0], &rotation, head.data);
-            rotation_free(&rotation);
-        } else if (!head.data) head = widen_matrix(bound_text_head(r->model));
+        const struct composition *c = r->model->composition;
+        check(count <= c->context, "reference: row exceeds the %u-position dense scope", c->context);
+        const size_t T = count - 1, W = c->width;
+        float *hidden = checked_malloc(T * W * sizeof(float));
+        float *carry = rows > 1 ? checked_malloc(T * W * c->residual.streams * sizeof(float)) : NULL;
+        struct stream carries = carry ? bound_carries(r, ids, rows, count, carry, hidden) : (struct stream){.fd = -1};
+        struct matrix head;
+        struct stream weights = bound_head(r, &head);
         for (size_t j = 0; j < rows; ++j) {
             const size_t at = j * T * REFERENCE_TOP;
-            bound_text_reference_forward(r, ids + j * count, (unsigned)T, hidden, NULL);
-            scores[j] = score_hidden(&head, -1, hidden, ids + j * count, count, top ? top + at : NULL, logp ? logp + at : NULL,
+            if (carry) {
+                stream_read(&carries, j, 1, carry);
+                bound_text_merge(r->model, (unsigned)T, carry, hidden);
+            } else bound_text_reference_forward(r, ids + j * count, (unsigned)T, hidden, NULL);
+            scores[j] = score_hidden(&head, weights.fd, hidden, ids + j * count, count,
+                                     top ? top + at : NULL, logp ? logp + at : NULL,
                                      ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL, 0, keep);
         }
         if (head.data != r->head.data) free(head.data);
-        free(hidden);
+        if (weights.fd >= 0) stream_close(&weights);
+        if (carry) stream_close(&carries);
+        free(carry), free(hidden);
         return;
     }
     if (r->inkling) {  // layer-major over chunks of rows, then the head as the dense path reads it, softcapped

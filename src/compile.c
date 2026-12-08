@@ -72,6 +72,9 @@ static unsigned knob(const char *name, unsigned fallback)
 void moe_setup_open(struct moe_setup *x, const struct model *m, const char *corpora, int focus)
 {
     memset(x, 0, sizeof(*x));
+    if (m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
+        check(!knob("MODELC_MOE_REFIT", 0) && !knob("MODELC_MOE_OLD", 0),
+              "experts: the bound decoder requires routed fitting and keeps its checkpoint router");
     const size_t base = knob("MODELC_MOE_ROWS", MOE_ROWS);
     check(base, "MODELC_MOE_ROWS: positive row count required");
     size_t per_language[LANGUAGES];
@@ -124,10 +127,11 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
     const char *anchor = getenv("MODELC_MOE_ANCHOR");
     check(!anchor || !strcmp(anchor, "0") || !strcmp(anchor, "4"), "MODELC_MOE_ANCHOR: expected 0 or 4");
     const bool anchor4 = anchor && anchor[0] == '4';
+    const bool target_needed = x->refit || (!r->inkling && m->composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1);
     x->targets_bytes = moe_sensitivity_cached(file, checkpoint, r, x->calibration, x->heldout, x->options.weighting,
                                                x->options.prior, anchor4, x->domain_errors ? x->language : NULL,
                                                x->recover_domains, x->require_pooled, s,
-                                               x->refit || !r->inkling ? &x->targets : NULL);
+                                               target_needed ? &x->targets : NULL);
     free(boosted), free(hash);
     // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
     s->moe->offered = knob("MODELC_MOE_LOW", 0);

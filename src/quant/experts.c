@@ -9,6 +9,7 @@
 
 #include "../common/util.h"
 #include "../frontend/corpus.h"
+#include "../reference/bound_text.h"
 #include "../reference/inkling.h"
 #include "../reference/interpret.h"
 #include "sequential.h"
@@ -522,12 +523,15 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     const size_t W = m->width, F = m->expert_hidden, K = m->experts_per_token;
     const unsigned e = (unsigned)item;
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    if (j->samples) j->samples[e] = 0;
+    if (j->samples) {
+        j->samples[e] = 0;
+        if (!n) memset(j->down_moments + (size_t)e * F * F, 0, F * F * sizeof(float));
+    }
     w->chunks = 0;
     bool falls = false;
     for (size_t i = 0; j->fall && i < j->N && !falls; ++i) falls = j->fall[i] == e;
     if (!n && !falls) return;
-    reference_expert(m, j->y, e, 0, w->wg), reference_expert(m, j->y, e, 1, w->wu), reference_expert(m, j->y, e, 2, w->wd);
+    fitting_weight(j, e, 0, w->wg), fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
     if (n) {
         down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d);
         product(w->d, n, w->wd, W, F, w->ye);
@@ -607,7 +611,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token;
     const unsigned e = (unsigned)item;
     const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    reference_expert(m, j->y, e, 0, w->wg), reference_expert(m, j->y, e, 1, w->wu), reference_expert(m, j->y, e, 2, w->wd);
+    fitting_weight(j, e, 0, w->wg), fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
     down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d);
     product(w->d, n, w->wd, W, F, w->yf);
     shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
@@ -794,6 +798,31 @@ static void count_measured_routes(const struct model *m, struct rows c, size_t N
     }
 }
 
+struct measure_bound_input { float *out; size_t length, width; bool seen; };
+
+static void measure_bound_tap(void *context, int slot, const float *x, size_t tokens, size_t columns)
+{
+    if (slot != TAP_MLP) return;
+    struct measure_bound_input *tap = context;
+    check(!tap->seen && tokens == tap->length && columns == tap->width, "experts: bad bound input shape");
+    memcpy(tap->out, x, tokens * columns * sizeof(float));
+    tap->seen = true;
+}
+
+static void measure_bound_inputs(const struct bound_text_layer *layer, const struct stream *stream, struct rows c,
+                                  float *carry, float *x, size_t width)
+{
+    const size_t L = c.length;
+    struct measure_bound_input tap = {.length = L, .width = width};
+    const struct interpret_taps taps = {.tap = measure_bound_tap, .context = &tap};
+    for (size_t k = 0; k < c.count; ++k) {
+        stream_read(stream, k, 1, carry);
+        tap.seen = false, tap.out = x + k * L * width;
+        bound_text_apply(layer, c.ids + k * L, (unsigned)L, carry, &taps);
+        check(tap.seen, "experts: missing bound MoE input");
+    }
+}
+
 void measure_routed_experts(const struct reference *r, struct rows c, const struct expert_options *o, double *errors,
                             float *targets, uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual,
                             double *head, const struct expert_domains *domains, double *merges)
@@ -806,9 +835,19 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     unsigned end = m->layers;
     while (resume && end && resume->restored[end - 1]) --end;
     if (!end) return;
-    struct stream stream = stream_open(L * W * sizeof(float));
-    float *row = checked_malloc(L * W * sizeof(float)), *x = checked_malloc(N * W * sizeof(float));
-    for (size_t k = 0; k < c.count; ++k) reference_embed(r, NULL, c.ids + k * L, L, row), stream_write(&stream, k, 1, row);
+    const struct composition *com = m->composition;
+    const bool bound = com->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
+    const size_t carry_width = W * (bound ? com->residual.streams : 1);
+    check(!bound || (!r->packed && !targets && !merges && !com->loop.passes && com->run_count == m->layers
+                    && L && L <= com->context && K < E && F % QUANT_GROUP == 0),
+          "experts: incompatible bound sensitivity geometry or options");
+    struct stream stream = stream_open(L * carry_width * sizeof(float));
+    float *row = checked_malloc(stream.row_bytes), *x = checked_malloc(N * W * sizeof(float));
+    for (size_t k = 0; k < c.count; ++k) {
+        if (bound) bound_text_embed(r, c.ids + k * L, (unsigned)L, row, x);
+        else reference_embed(r, NULL, c.ids + k * L, L, row);
+        stream_write(&stream, k, 1, row);
+    }
     float *weight = checked_malloc(N * K * sizeof(float)), *down_moments = checked_malloc(E * F * F * sizeof(float));
     uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
     double *samples = checked_malloc(E * sizeof(double));
@@ -819,9 +858,28 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     for (unsigned l = 0; l < end; ++l) {
         const double start = seconds();
         const bool restored = resume && resume->restored[l];
-        const struct reference_layer *y = reference_layer(r, l);
-        check(y->router.data != NULL, "experts: layer %u is dense", l);
-        ffn_inputs(m, y, &stream, c, x);
+        struct bound_text_layer *layer = NULL;
+        struct stacked_expert_source source = {0};
+        struct reference_layer bound_weights = {0};
+        const struct reference_layer *y;
+        if (bound) {
+            const struct op *moe;
+            check(com->run[l].layer == l && calibrate_collection(com, l, &moe) != SIZE_MAX
+                  && moe->p.moe.score == SCORE_SOFTMAX && moe->p.moe.renormalize == m->norm_topk_prob,
+                  "experts: unsupported bound softmax layer %u", l);
+            source.gate_up = op_binding(com, moe, (int)l, SLOT_EXPERT_GATE_UP)->tensor;
+            source.down = op_binding(com, moe, (int)l, SLOT_EXPERT_DOWN)->tensor;
+            const struct tensor *router = op_binding(com, moe, (int)l, SLOT_ROUTER)->tensor;
+            float *data = checked_malloc(E * W * sizeof(float));
+            reference_widen(router, 0, E * W, data);
+            bound_weights.router = (struct matrix){data, E, W}, y = &bound_weights;
+            layer = bound_text_layer_open(r, com->run + l);
+            measure_bound_inputs(layer, &stream, c, row, x, W);
+        } else {
+            y = reference_layer(r, l);
+            check(y->router.data != NULL, "experts: layer %u is dense", l);
+            ffn_inputs(m, y, &stream, c, x);
+        }
         double *pool = restored ? NULL : pooled_moment(x, N, W), *down_pool = restored ? NULL : moment_new(F);
         float *logits = targets ? targets + (size_t)l * N * E : checked_malloc(N * E * sizeof(float));
         product(x, N, y->router.data, E, W, logits);
@@ -858,7 +916,8 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         struct expert_work *work = checked_malloc(workers * sizeof(*work));
         for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, true);
         memset(out, 0, N * W * sizeof(float));
-        struct experts_job job = {.m = m, .y = y, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
+        struct experts_job job = {.m = m, .y = y, .stacked = bound ? &source : NULL, .o = o, .x = x,
+                                  .weight = weight, .chosen = chosen, .N = N, .work = work,
                                   .pool = pool, .down_pool = down_pool, .samples = restored ? NULL : samples,
                                   .down_moments = down_moments,
                                   .out = out, .errors = errors, .kept = codes, .layer = l, .measured = measured,
@@ -876,14 +935,21 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         double square = 0;
         for (size_t k = 0; k < c.count; ++k) {
             stream_read(&stream, k, 1, row);
-            for (size_t i = 0; i < L * W; ++i) row[i] += out[k * L * W + i], square += (double)row[i] * row[i];
+            if (bound) {
+                bound_text_apply(layer, c.ids + k * L, (unsigned)L, row, NULL);
+                for (size_t i = 0; i < L * carry_width; ++i) square += (double)row[i] * row[i];
+            } else for (size_t i = 0; i < L * W; ++i) row[i] += out[k * L * W + i], square += (double)row[i] * row[i];
             stream_write(&stream, k, 1, row);
         }
         residual[l] = square / N;
         for (unsigned i = 0; i < workers; ++i) work_close(work + i);
         free(work), free(pool), free(down_pool), free(fall), free(fall_out);
         if (!targets) free(logits);
-        reference_release(r, l);
+        if (bound) {
+            bound_text_layer_close(layer);
+            free(bound_weights.router.data);
+            model_drop_pages(m);
+        } else reference_release(r, l);
         fprintf(stderr, "experts: layer %u %s (%.0f s", l, restored ? "replayed" : "measured", seconds() - start);
         fprintf(stderr, workers > 1 ? ", %u workers)\n" : ")\n", workers);
     }
@@ -891,8 +957,9 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         memset(head, 0, W * W * sizeof(double));
         for (size_t k = 0; k < c.count; ++k) {
             stream_read(&stream, k, 1, row);
-            reference_final_norm(r, row, L);
-            moment_add(head, row, L, W);
+            if (bound) bound_text_merge(m, (unsigned)L, row, x);
+            else reference_final_norm(r, row, L);
+            moment_add(head, bound ? x : row, L, W);
         }
         moment_scale(head, W, N);
     }

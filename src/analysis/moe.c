@@ -886,7 +886,9 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
 static void moe_key(const struct model *m, const char (*checkpoint)[65], struct rows c, struct rows held, unsigned weighting,
                     double prior, char key[65])
 {
-    const size_t size = 16 + m->file_count * 64 + (c.count * c.length + held.count * held.length) * sizeof(uint32_t) + 32;
+    const bool bound = m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
+    const size_t size = 16 + m->file_count * 64 + (c.count * c.length + held.count * held.length) * sizeof(uint32_t)
+                        + 32 + (bound ? 192 : 0);
     uint8_t *bytes = checked_malloc(size);
     size_t used = 0;
     const int version = MOE_VERSION;
@@ -897,6 +899,15 @@ static void moe_key(const struct model *m, const char (*checkpoint)[65], struct 
     memcpy(bytes + used, &prior, sizeof(prior)), used += sizeof(prior);
     memcpy(bytes + used, c.ids, c.count * c.length * sizeof(uint32_t)), used += c.count * c.length * sizeof(uint32_t);
     memcpy(bytes + used, held.ids, held.count * held.length * sizeof(uint32_t)), used += held.count * held.length * sizeof(uint32_t);
+    if (bound) {
+        char config[65], *path = path_join(m->directory, "config.json");
+        sha256_file(path, config);
+        free(path);
+        memcpy(bytes + used, config, sizeof(config)), used += sizeof(config);
+        if (modelc_reference_id) memcpy(bytes + used, modelc_reference_id, 65), used += 65;
+        const size_t geometry[] = {c.count, c.length, held.count, held.length};
+        memcpy(bytes + used, geometry, sizeof(geometry)), used += sizeof(geometry);
+    }
     sha256_bytes(bytes, used, key);
     free(bytes);
 }
@@ -1184,6 +1195,9 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
 {
     const struct model *m = r->model;
     check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
+    if (m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
+        check(!targets && !language && !recover_domains && (!file || checkpoint),
+              "experts: bound sensitivity requires source hashes for caching and supports pooled measurements only");
     moe_allocate_table(m, s);
     s->moe->anchor4 = anchor4;
     s->moe->weighting = weighting, s->moe->prior = prior;

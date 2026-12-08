@@ -74,6 +74,7 @@ struct bound_text_layer {
     struct stacked_expert_source source;
     const uint8_t *codes;
     const unsigned *widths;
+    unsigned uniform;
     struct rotation gate_rotation, down_rotation;
 };
 
@@ -96,10 +97,12 @@ static struct matrix bound_expert(const void *context, unsigned expert, int whic
     if (!layer->codes) return reference_stacked_expert(&layer->source, expert, which, out);
     const struct model *m = layer->reference->model;
     const size_t W = m->width, F = m->expert_hidden;
-    const unsigned format = layer->widths[expert], gate = expert_gate_width(format);
+    const unsigned format = layer->widths ? layer->widths[expert] : layer->uniform, gate = expert_gate_width(format);
     check(format != WIDTH_PRUNED && which >= 0 && which < 3, "reference: invalid bound packed expert request");
     const uint8_t *at = layer->codes;
-    for (unsigned e = 0; e < expert; ++e) at += expert_bytes(m, layer->widths[e]);
+    if (layer->widths) {
+        for (unsigned e = 0; e < expert; ++e) at += expert_bytes(m, layer->widths[e]);
+    } else at += (size_t)expert * expert_bytes(m, format);
     at += (size_t)which * pack_bytes(F, W, gate);
     const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
     unpack_matrix(at, rows, columns, which == 2 ? expert_down_width(format) : gate,
@@ -136,9 +139,8 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
     const struct op *moe;
     const size_t i = r->packed ? calibrate_collection(c, a->layer, &moe) : SIZE_MAX;
     if (i != SIZE_MAX && r->packed[i]) {
-        check(r->expert_bits, "reference: missing bound expert widths");
-        layer->codes = r->packed[i];
-        layer->widths = r->expert_bits + (size_t)a->layer * r->model->experts;
+        layer->codes = r->packed[i], layer->uniform = r->bits[i];
+        if (r->expert_bits) layer->widths = r->expert_bits + (size_t)a->layer * r->model->experts;
         layer->gate_rotation = rotation_make(c->width);
         layer->down_rotation = rotation_make(r->model->expert_hidden);
     }
@@ -217,6 +219,12 @@ void bound_text_reference_forward(const struct reference *r, const uint32_t *ids
         struct bound_text_layer *layer = bound_text_layer_open(r, c->run + j);
         bound_text_apply(layer, ids, tokens, carry, NULL);
         bound_text_layer_close(layer);
+        if (memory_budget) {
+            model_drop_pages(r->model);
+            for (size_t i = composition_matrix_begin(c, c->run[j].layer);
+                 r->code_owner && i < composition_matrix_begin(c, c->run[j].layer + 1); ++i)
+                quantized_release(r->code_owner, i);
+        }
         check(!trace || fwrite(carry, sizeof(float), floats, trace) == floats, "reference: cannot write hyper carry");
     }
     bound_text_merge(r->model, tokens, carry, merged);
