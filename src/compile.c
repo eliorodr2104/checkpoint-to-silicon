@@ -1173,13 +1173,7 @@ int compile_model(const struct compile_options *o)
     fputs("]", out);
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     if (producer) fprintf(out, ", \"teacher_producer\": \"%.64s\"", producer);
-    static const char *const MODEL_FILES[] = {"config.json", "generation_config.json"};
-    for (size_t i = 0; i < sizeof(MODEL_FILES) / sizeof(*MODEL_FILES); ++i) {
-        char *path = path_join(o->model, MODEL_FILES[i]);
-        if (file_exists(path)) sha256_file(path, hash), fprintf(out, ", \"%s\": \"%s\"", MODEL_FILES[i], hash);
-        free(path);
-    }
-    tokenizer_artifacts(out, &m, agrees ? o->output : NULL);
+    model_metadata_artifacts(out, &m, agrees ? o->output : NULL);
     if (payload_hash) {
         const double started = seconds();
         const bool reused = sha256_file_reuse(weights, hash, &payload_hash);

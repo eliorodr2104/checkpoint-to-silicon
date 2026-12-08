@@ -21,6 +21,8 @@ Se il checkpoint fornisce il tokenizer in una directory separata, indica quella 
 
 Per un prompt già formattato usa `build/c2si tokenize TOKENIZER_DIR --segments segments.json`. Il file contiene un array di oggetti con una stringa `text` e un booleano `control`. Usa `true` per i delimitatori fidati e `false` per il contenuto dell’utente. Il tokenizer codifica ogni segmento separatamente e concatena gli ID.
 
+Il comando accetta anche `--segments -` per leggere il JSON da stdin. Puoi passare direttamente il file `OUTPUT.tokenizer.json` salvato con il binario.
+
 - `inspect` mostra la composizione riconosciuta. `tokenize` trasforma il testo in `COUNT ID ...`. Il comando `score` del compilatore valuta quegli ID con il riferimento C originale.
 - `compile` cerca un candidato che rispetti la qualità richiesta per i modelli densi compatibili. Per MoE, specifica `--budget` o `--reduction`, oppure un piano di larghezze con `--bits FILE`. `--quality` imposta l’aumento di perplexity consentito. `--target host` misura su questo Mac le opzioni del runtime applicabili. Un profilo noto o salvato fornisce le impostazioni del target senza quella fase di tuning.
 - `--memory GIB` assegna il budget a compilazione e valutazione nativa. `--cache DIR` riusa segmenti di calibrazione compatibili. `--sensitivity FILE` conserva le misure di sensibilità. Puoi usare gli stadi `bits`, `quantize`, `lower` e `link` separatamente. `--keep-build DIR` conserva `schedule.h`, `forward.h`, `weights.bin` e l’eventuale payload degli esperti per rifare il link. `gate` valuta un eseguibile esistente. `link` usa il piano e i pesi salvati per ricompilare il solo runtime.
@@ -48,6 +50,8 @@ Installa le dipendenze Python elencate in `tools/requirements.txt`. L’esempio 
 ```sh
 python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
 ```
+
+Per la chat testuale Qwen4 il client riconosce `c2si_chat_protocol: qwen4-text-v1` oppure la classe `Qwen4Tokenizer` nel file di configurazione del tokenizer. I testi di sistema, sviluppatore, utente e assistente restano separati dai delimitatori del protocollo. Le modalità sono `--effort off|low|high|xhigh`, con `high` come valore predefinito. `--raw` codifica testo ordinario. La compilazione con un `tokenizer-source.json` esplicito conserva i file di configurazione del modello e della generazione accanto al binario. Passa la cartella a `--model` e conserva il report per la verifica degli hash.
 
 Indica la directory del checkpoint con `--model`. Il client cerca in quella directory i file del tokenizer senza prefisso. I file affiancati dal compilatore all’eseguibile hanno invece il nome del binario come prefisso.
 

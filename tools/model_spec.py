@@ -35,7 +35,10 @@ class TextSpec:
 
 
 def stop_ids(folder, vocab, *configs, limit=None):
-    generation = folder / 'generation_config.json'
+    return stops_from_paths(folder / 'generation_config.json', vocab, *configs, limit=limit)
+
+
+def stops_from_paths(generation, vocab, *configs, limit=None):
     if generation.is_file():
         configs = (json.loads(generation.read_text()), *configs)
     for config in configs:
@@ -51,7 +54,11 @@ def stop_ids(folder, vocab, *configs, limit=None):
 
 def read_text_spec(folder):
     """Tokenizer metadata shared by flat and nested checkpoints, independent of their tensor layouts."""
-    config = json.loads((folder / 'config.json').read_text())
+    return read_text_paths(folder / 'config.json', folder / 'generation_config.json')
+
+
+def read_text_paths(config_file, generation):
+    config = json.loads(config_file.read_text())
     if not isinstance(config, dict):
         raise ValueError('config.json must contain an object')
     text = config if 'hidden_size' in config else config.get('text_config', config)
@@ -67,7 +74,7 @@ def read_text_spec(folder):
         raise ValueError('invalid unpadded checkpoint vocabulary')
     # Compiled decoders keep the first eight configured IDs, before deduplication.
     sources = (config,) if text is config else (config, text)
-    return TextSpec(readout, context, stop_ids(folder, readout, *sources, limit=8))
+    return TextSpec(readout, context, stops_from_paths(generation, readout, *sources, limit=8))
 
 
 def native_context(spec, info):

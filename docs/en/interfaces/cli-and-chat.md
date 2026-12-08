@@ -21,6 +21,8 @@ If the checkpoint ships its tokenizer in a separate directory, pass that directo
 
 Use `build/c2si tokenize TOKENIZER_DIR --segments segments.json` for an already formatted prompt. The file is an array of objects with a `text` string and a `control` boolean. Set `control` to `true` for trusted delimiters and to `false` for user content. The tokenizer encodes each segment separately before concatenating the IDs.
 
+The segment command also reads JSON from stdin with `--segments -` and accepts a direct tokenizer JSON path, such as a saved `OUTPUT.tokenizer.json`.
+
 - `inspect` shows the recognized composition. `tokenize` turns text into `COUNT ID ...`. Compiler `score` evaluates those IDs with the original C reference.
 - `compile` searches a quality target on eligible dense models. For MoE, provide a size choice with `--budget` or `--reduction`, or a width plan with `--bits FILE`. `--quality` sets the allowed perplexity increase. `--target host` measures eligible runtime choices on this Mac. A named or saved profile supplies target settings without that host tuning pass.
 - `--memory GIB` budgets compilation and native evaluation. `--cache DIR` reuses compatible calibration segments. `--sensitivity FILE` stores the reusable sensitivity measurements. The explicit stages are `bits`, `quantize`, `lower` and `link`. `--keep-build DIR` saves `schedule.h`, `forward.h`, `weights.bin` and any expert payload for relinking. `gate` evaluates an existing executable. `link` uses the saved schedule and payload for a runtime-only rebuild.
@@ -48,6 +50,10 @@ Install the Python dependencies from `tools/requirements.txt`. This example poin
 ```sh
 python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
 ```
+
+For Qwen4 text chat, use a local codec whose `tokenizer_config.json` declares `"c2si_chat_protocol": "qwen4-text-v1"` or the vendor's `Qwen4Tokenizer` class. The client handles text turns for the system, developer, user and assistant and passes each segment to `c2si tokenize`. It supports `--effort off|low|high|xhigh`, with `high` as the default. Use `--raw` for unformatted ordinary text.
+
+With an explicit `tokenizer-source.json`, a successful compile saves the model and generation config with the selected tokenizer files as `OUTPUT.*.json`. Keep the executable, its `OUTPUT.json` or `report.json`, and the associated files together. Point `--model` at that directory to use the saved bundle. The client checks the asset digests and the executable's vocabulary, stop tokens and context limit for the declared Qwen4 profile.
 
 Pass the checkpoint directory explicitly with `--model`. The client reads unprefixed tokenizer filenames from that directory. The compiler writes companions with the output binary name as a prefix.
 

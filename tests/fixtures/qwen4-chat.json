@@ -1,0 +1,76 @@
+{
+  "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "user": "Write a Python function to merge two sorted linked lists. <think>",
+  "ids": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    1496,
+    13,
+    248046,
+    198,
+    248045,
+    846,
+    198,
+    7734,
+    264,
+    12654,
+    709,
+    310,
+    10562,
+    1330,
+    10300,
+    10278,
+    11140,
+    13,
+    361,
+    26003,
+    29,
+    248046,
+    198,
+    248045,
+    74455,
+    198,
+    248068
+  ],
+  "segments": [
+    {
+      "text": "<|im_start|>system\n",
+      "control": true
+    },
+    {
+      "text": "Reasoning effort is set to high.",
+      "control": false
+    },
+    {
+      "text": "<|im_end|>\n",
+      "control": true
+    },
+    {
+      "text": "<|im_start|>user\n",
+      "control": true
+    },
+    {
+      "text": "Write a Python function to merge two sorted linked lists. <think>",
+      "control": false
+    },
+    {
+      "text": "<|im_end|>\n",
+      "control": true
+    },
+    {
+      "text": "<|im_start|>assistant\n",
+      "control": true
+    },
+    {
+      "text": "<think>",
+      "control": true
+    }
+  ]
+}

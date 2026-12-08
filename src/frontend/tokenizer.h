@@ -23,9 +23,10 @@ extern const char *const tokenizer_asset_names[TOKENIZER_ASSETS];
 struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory);
 void tokenizer_source_free(struct tokenizer_source *source);
 void tokenizer_profile_json(FILE *out, const struct tokenizer_profile *profile);
-void tokenizer_artifacts(FILE *out, const struct model *model, const char *output_prefix);
+void model_metadata_artifacts(FILE *out, const struct model *model, const char *output_prefix);
 
 struct tokenizer *tokenizer_open(const char *model_directory);
+struct tokenizer *tokenizer_open_path(const char *directory_or_json);
 struct tokenizer *tokenizer_open_model(const struct model *model);
 void tokenizer_close(struct tokenizer *tokenizer);
 

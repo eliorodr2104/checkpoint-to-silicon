@@ -199,12 +199,19 @@ static void test_checkpoint_codec(void)
     panels_close(&p);
 
     char *artifact = path_join(directory, "bin"), *copy = path_join(directory, "bin.tokenizer.json");
+    const char *const configs[] = {"config.json", "generation_config.json"};
+    for (unsigned i = 0; i < 2; ++i) {
+        char *path = path_join(directory, configs[i]);
+        f = fopen(path, "w");
+        assert(f && fprintf(f, "{\"eos_token_id\":%u}", i) > 0 && !fclose(f));
+        free(path);
+    }
     char *report_path = path_join(directory, "report.json");
     FILE *report = fopen(report_path, "w+");
     assert(report);
     assert(fputs("{\"tokenizer\":", report) >= 0);
     tokenizer_profile_json(report, &model.tokenizer_source->profile);
-    tokenizer_artifacts(report, &model, artifact);
+    model_metadata_artifacts(report, &model, artifact);
     assert(fputs("}", report) >= 0);
     rewind(report);
     char text[1024] = {0}, sha[65];
@@ -215,6 +222,16 @@ static void test_checkpoint_codec(void)
                    model.tokenizer_source->profile.fingerprint));
     sha256_file(copy, sha);
     assert(!strcmp(sha, original));
+    for (unsigned i = 0; i < 2; ++i) {
+        char name[64], source_sha[65];
+        snprintf(name, sizeof(name), "bin.%s", configs[i]);
+        char *saved = path_join(directory, name), *source = path_join(directory, configs[i]);
+        sha256_file(source, source_sha);
+        sha256_file(saved, sha);
+        assert(!strcmp(sha, source_sha) && !strcmp(sha, json_string(record, configs[i], "")));
+        assert(!unlink(saved) && !unlink(source));
+        free(saved), free(source);
+    }
     json_free(record);
     assert(!unlink(copy) && !unlink(report_path));
     free(artifact), free(copy), free(report_path);

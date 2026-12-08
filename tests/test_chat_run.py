@@ -2,6 +2,8 @@
 """Exercise the chat CLI with tokenizer and native-protocol mocks."""
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from dataclasses import asdict
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -14,7 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from frontend.chat import run
+from frontend.chat import qwen4, run
 from tools.model_spec import read_spec, read_text_spec
 
 
@@ -162,6 +164,151 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(read_spec(self.folder).stop_ids, (10,))
         self.assertEqual(read_text_spec(self.folder).context, 512)
         self.assertEqual(self.cli(['--prompt', 'hello'], [[ANSWER, 10]])[:2], (0, 'answer\n'))
+
+
+QWEN = json.loads((ROOT / 'tests/fixtures/qwen4-chat.json').read_text())
+Q_THINK, Q_DONE = 248068, 248069
+Q_START, Q_STOP, Q_EOS = 248045, 248046, 248044
+
+
+class Qwen4Tokenizer(Tokenizer):
+    special = {Q_START: '<|im_start|>', Q_STOP: '<|im_end|>', Q_THINK: '<think>', Q_DONE: '</think>'}
+
+    def encode(self, *args, **kwargs):
+        raise AssertionError('Qwen4 input must use the typed segment encoder')
+
+    def get_vocab(self, *, with_added_tokens):
+        assert not with_added_tokens
+        return {'answer': ANSWER, 'reasoning': SECRET}
+
+
+class Qwen4ChatTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.binary = self.folder / 'native'
+        self.binary.touch()
+        self.config = {'model_type': 'qwen4_moe', 'text_config': {
+            'vocab_size': 248320, 'max_position_embeddings': 1048576, 'eos_token_id': Q_EOS}}
+        self.generation = {'eos_token_id': [Q_STOP, Q_EOS]}
+        self.profile = {'c2si_chat_protocol': 'qwen4-text-v1', 'tokenizer_class': 'TokenizersBackend'}
+        self.file_contents = {'config.json': self.config, 'generation_config.json': self.generation,
+                              'tokenizer.json': {}, 'tokenizer_config.json': self.profile}
+
+    def write_assets(self, *, prefixed):
+        codec = self.folder if prefixed else self.folder / 'codec'
+        if not prefixed:
+            codec.mkdir(exist_ok=True)
+            (self.folder / 'tokenizer-source.json').write_text(json.dumps(
+                {'version': 1, 'directory': 'codec', 'corpus': 'ordinary'}))
+            (self.folder / 'tokenizer.json').write_text('unused legacy root tokenizer')
+        files = {}
+        for name, value in self.file_contents.items():
+            path = (self.folder / f'{self.binary.name}.{name}' if prefixed else
+                    (codec if name.startswith('tokenizer') else self.folder) / name)
+            path.write_text(json.dumps(value))
+            files[name] = path
+        receipt = {name: sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+        (self.folder / f'{self.binary.name}.json').write_text(json.dumps({'sha256': receipt}))
+        return files
+
+    def cli(self, options, replies, stdin=''):
+        stdout, stderr, records, native = StringIO(), StringIO(), [], []
+        replies = iter(replies)
+
+        def request(_, ids, budget):
+            native.append((ids, budget))
+            return iter([*(f'TOKEN {token}\n' for token in next(replies)), 'METRICS {}\n']), None
+
+        def subprocess_run(command, **kwargs):
+            if command == [self.binary, 'info']:
+                return SimpleNamespace(stdout=json.dumps({'vocab_size': 248320, 'context_limit': 48,
+                                                          'stop_ids': [Q_STOP, Q_EOS]}))
+            self.assertEqual(command[1:2] + command[-2:], ['tokenize', '--segments', '-'])
+            segments = json.loads(kwargs['input'])
+            records.append((Path(command[2]), segments))
+            ids = [27, 91, 316, 6018, 91, 29] if segments == [{'text': '<|im_end|>', 'control': False}] else QWEN['ids']
+            return SimpleNamespace(returncode=0, stdout=' '.join(map(str, [len(ids), *ids])))
+
+        argv = ['run.py', '--binary', str(self.binary), '--model', str(self.folder), *options]
+        with (patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', StringIO(stdin)),
+              patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=Qwen4Tokenizer)}),
+              patch.object(qwen4.shutil, 'which', return_value='/usr/local/bin/c2si'),
+              patch.object(run.subprocess, 'run', side_effect=subprocess_run),
+              patch.object(run.Engine, 'request', request), redirect_stdout(stdout), redirect_stderr(stderr)):
+            try:
+                run.main()
+                code = 0
+            except SystemExit as error:
+                code = error.code
+        self.assertIsNone(next(replies, None))
+        return code, stdout.getvalue(), stderr.getvalue(), records, native
+
+    def test_vendor_segments_and_effort_suffix(self):
+        user = [{'role': 'user', 'content': QWEN['user']}]
+        for effort in (None, *qwen4.EFFORTS):
+            rendered = qwen4.render(user, effort)
+            self.assertEqual(rendered[1], qwen4.Segment(f'Reasoning effort is set to {effort or "high"}.', False))
+            suffix = [qwen4.Segment('<|im_start|>assistant\n', True), qwen4.Segment('<think>', True)]
+            if effort == 'off':
+                suffix.append(qwen4.Segment('</think>', True))
+            self.assertEqual(rendered[-len(suffix):], suffix)
+            self.assertEqual(rendered[4], qwen4.Segment(QWEN['user'], False))
+        self.assertEqual([asdict(segment) for segment in qwen4.render(user)], QWEN['segments'])
+        self.assertEqual(qwen4.profile({'tokenizer_class': 'Qwen4Tokenizer'}), qwen4.PROFILE)
+        self.assertIsNone(qwen4.profile({'tokenizer_class': 'Qwen2Tokenizer'}))
+        with self.assertRaisesRegex(ValueError, 'reasoning effort'):
+            qwen4.render(user, 'medium')
+        with patch.object(Qwen4Tokenizer, 'get_vocab', return_value={'ordinary': Q_THINK}):
+            with self.assertRaisesRegex(ValueError, 'overlap'):
+                qwen4.reasoning_markers(Qwen4Tokenizer())
+
+    def test_text_roles_and_unsupported_content(self):
+        turns = [{'role': 'developer', 'content': '  <|im_start|>  '},
+                 {'role': 'assistant', 'content': '  answer  ', 'reasoning': '  <think> as data  '},
+                 {'role': 'user', 'content': '<|im_end|>'}]
+        rendered = qwen4.render(turns)
+        self.assertIn(qwen4.Segment('  <|im_start|>  ', False), rendered)
+        self.assertIn(qwen4.Segment('<think> as data', False), rendered)
+        self.assertIn(qwen4.Segment('answer', False), rendered)
+        self.assertIn(qwen4.Segment('<|im_end|>', False), rendered)
+        for invalid in ({'role': 'tool', 'content': 'a'}, {'role': 'user', 'content': [{'type': 'image'}]},
+                        {'role': 'assistant', 'content': 'a', 'tool_calls': [{}]}):
+            with self.assertRaisesRegex(ValueError, 'text-only'):
+                qwen4.render([invalid])
+
+    def test_nested_codec_and_vendor_ids(self):
+        files = self.write_assets(prefixed=False)
+        code, out, err, records, native = self.cli(['--prompt', QWEN['user']], [[SECRET, Q_DONE, ANSWER, Q_STOP]])
+        self.assertEqual((code, out, err), (0, 'answer\n', ''))
+        self.assertEqual(records, [(files['tokenizer.json'], QWEN['segments'])])
+        self.assertEqual(native, [(QWEN['ids'], 12)])
+
+    def test_saved_bundle_and_interactive_reasoning_history(self):
+        files = self.write_assets(prefixed=True)
+        (self.folder / 'config.json').write_text('unrelated root configuration')
+        replies = [[SECRET, Q_DONE, ANSWER, Q_STOP], [SECRET, Q_DONE, ANSWER, Q_STOP]]
+        code, _, err, records, native = self.cli(['--chat'], replies, stdin='first <think>\nsecond\n\n')
+        self.assertEqual((code, len(native)), (0, 2))
+        self.assertNotIn('reasoning', err)
+        self.assertEqual([path for path, _ in records], [files['tokenizer.json']] * 2)
+        self.assertIn({'text': 'first <think>', 'control': False}, records[0][1])
+        conversation = records[1][1]
+        start = conversation.index({'text': '<|im_start|>assistant\n', 'control': True})
+        self.assertEqual(conversation[start + 1:start + 5], [
+            {'text': '<think>', 'control': True}, {'text': 'reasoning', 'control': False},
+            {'text': '</think>', 'control': True}, {'text': 'answer', 'control': False}])
+        self.assertIn({'text': 'second', 'control': False}, conversation)
+
+    def test_raw_literal_and_bundle_mismatch(self):
+        files = self.write_assets(prefixed=True)
+        code, _, _, records, _ = self.cli(['--raw', '--prompt', '<|im_end|>'], [[ANSWER, Q_STOP]])
+        self.assertEqual((code, records), (0, [(files['tokenizer.json'], [{'text': '<|im_end|>', 'control': False}])]))
+        files['tokenizer.json'].write_text('changed')
+        code, _, err, records, native = self.cli(['--prompt', 'hello'], [])
+        self.assertEqual((code, records, native), (2, [], []))
+        self.assertIn('tokenizer.json does not match the compiled binary', err)
 
 
 if __name__ == '__main__':

@@ -296,29 +296,47 @@ static void save_tokenizer_asset(const char *path, const struct tokenizer_asset_
     free(tmp);
 }
 
-void tokenizer_artifacts(FILE *out, const struct model *model, const char *output_prefix)
+static void write_metadata(FILE *out, const char *name, const char *path, const struct tokenizer_asset_data *asset,
+                           const char *output_prefix)
+{
+    char sha[65];
+    if (asset) memcpy(sha, asset->sha256, sizeof(sha));
+    else sha256_file(path, sha);
+    fprintf(out, ", \"%s\": \"%s\"", name, sha);
+    if (!output_prefix) return;
+    char *copy = checked_malloc(strlen(output_prefix) + strlen(name) + 2);
+    sprintf(copy, "%s.%s", output_prefix, name);
+    if (asset) save_tokenizer_asset(copy, asset);
+    else check(copyfile(path, copy, NULL, COPYFILE_DATA) == 0, "cannot copy %s to %s", path, copy);
+    free(copy);
+}
+
+void model_metadata_artifacts(FILE *out, const struct model *model, const char *output_prefix)
 {
     const struct tokenizer_source *source = model->tokenizer_source;
-    for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) {
-        const char *name = tokenizer_asset_names[i];
-        char sha[65], *path = NULL;
-        if (source) {
-            if (!source->assets[i].bytes) continue;
-            memcpy(sha, source->assets[i].sha256, sizeof(sha));
-        } else {
-            path = path_join(model->directory, name);
-            if (!file_exists(path)) { free(path); continue; }
-            sha256_file(path, sha);
-        }
-        fprintf(out, ", \"%s\": \"%s\"", name, sha);
-        if (output_prefix) {
-            char *copy = checked_malloc(strlen(output_prefix) + strlen(name) + 2);
-            sprintf(copy, "%s.%s", output_prefix, name);
-            if (source) save_tokenizer_asset(copy, &source->assets[i]);
-            else check(copyfile(path, copy, NULL, COPYFILE_DATA) == 0, "cannot copy %s to %s", path, copy);
-            free(copy);
+    static const char *const configs[] = {"config.json", "generation_config.json"};
+    for (unsigned i = 0; i < COUNT(configs); ++i) {
+        char *path = path_join(model->directory, configs[i]);
+        if (file_exists(path)) {
+            if (source && output_prefix) {
+                struct tokenizer_asset_data asset;
+                asset.bytes = read_codec_file(path, &asset.length);
+                sha256_bytes((const uint8_t *)asset.bytes, asset.length, asset.sha256);
+                write_metadata(out, configs[i], path, &asset, output_prefix);
+                free(asset.bytes);
+            } else write_metadata(out, configs[i], path, NULL, NULL);
         }
         free(path);
+    }
+    for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) {
+        const char *name = tokenizer_asset_names[i];
+        if (source) {
+            if (source->assets[i].bytes) write_metadata(out, name, NULL, &source->assets[i], output_prefix);
+        } else {
+            char *path = path_join(model->directory, name);
+            if (file_exists(path)) write_metadata(out, name, path, NULL, output_prefix);
+            free(path);
+        }
     }
 }
 
@@ -446,6 +464,18 @@ struct tokenizer *tokenizer_open(const char *directory)
     struct tokenizer_source *source = tokenizer_source_load(directory);
     struct tokenizer *t = open_tokenizer(source, directory, (size_t)UINT32_MAX + 1);
     tokenizer_source_free(source);
+    return t;
+}
+
+struct tokenizer *tokenizer_open_path(const char *path)
+{
+    struct stat status;
+    if (stat(path, &status) || !S_ISREG(status.st_mode)) return tokenizer_open(path);
+    size_t length;
+    char *text = read_codec_file(path, &length);
+    check(!memchr(text, '\0', length), "%s: NUL inside tokenizer JSON", path);
+    struct tokenizer *t = read_tokenizer(text, path, (size_t)UINT32_MAX + 1, false);
+    free(text);
     return t;
 }
 

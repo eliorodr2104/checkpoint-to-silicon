@@ -5,10 +5,14 @@ import re
 
 
 def template(folder, effort=None):
+    return template_files(folder / 'tokenizer_config.json', folder / 'chat_template.jinja', effort)
+
+
+def template_files(config_path, template_path, effort=None):
     from jinja2.sandbox import ImmutableSandboxedEnvironment
-    config = json.loads((folder / 'tokenizer_config.json').read_text())
-    if not isinstance(config.get('chat_template'), str) and (folder / 'chat_template.jinja').is_file():
-        config['chat_template'] = (folder / 'chat_template.jinja').read_text()
+    config = json.loads(config_path.read_text())
+    if not isinstance(config.get('chat_template'), str) and template_path.is_file():
+        config['chat_template'] = template_path.read_text()
     if not isinstance(config.get('chat_template'), str):
         raise ValueError('unsupported chat template; pass --raw for plain prompts')
     values = {key: config.get(key, '') for key in ('bos_token', 'eos_token')}

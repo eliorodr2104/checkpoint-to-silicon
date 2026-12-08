@@ -34,8 +34,8 @@ static int usage(bool help)
           "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
-          "       c2si tokenize TOKENIZER_DIR [--ordinary] [FILE]\n"
-          "       c2si tokenize TOKENIZER_DIR --segments FILE\n"
+          "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
+          "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE [--trace-ids ROWS]]\n"
@@ -127,18 +127,29 @@ static void print_token_ids(const uint32_t *ids, size_t count)
     putchar('\n');
 }
 
-static void tokenize(const char *directory, const char *file, bool allow_added)
+static char *tokenizer_input(const char *file, size_t *length)
 {
-    size_t length = 0, capacity = 1 << 16;
-    char *text;
-    if (file) {
-        text = read_text(file, &length);
-    } else {
-        text = checked_malloc(capacity);
-        for (size_t got; (got = fread(text + length, 1, capacity - length, stdin)) > 0;)
-            if ((length += got) == capacity) text = checked_realloc(text, capacity *= 2);
+    if (file) return read_text(file, length);
+    size_t capacity = 1 << 16;
+    char *text = checked_malloc(capacity + 1);
+    *length = 0;
+    for (size_t got; (got = fread(text + *length, 1, capacity - *length, stdin)) > 0;) {
+        *length += got;
+        if (*length != capacity) continue;
+        check(capacity <= (SIZE_MAX - 1) / 2, "tokenize: input is too large");
+        capacity *= 2;
+        text = checked_realloc(text, capacity + 1);
     }
-    struct tokenizer *t = tokenizer_open(directory);
+    check(!ferror(stdin), "tokenize: cannot read stdin");
+    text[*length] = '\0';
+    return text;
+}
+
+static void tokenize(const char *tokenizer, const char *file, bool allow_added)
+{
+    size_t length;
+    char *text = tokenizer_input(file, &length);
+    struct tokenizer *t = tokenizer_open_path(tokenizer);
     uint32_t *ids;
     const struct tokenizer_segment segment = {text, length, allow_added};
     size_t count = tokenizer_encode_segments(t, &segment, 1, &ids);
@@ -148,9 +159,11 @@ static void tokenize(const char *directory, const char *file, bool allow_added)
     tokenizer_close(t);
 }
 
-static void tokenize_segments_file(const char *directory, const char *file)
+static void tokenize_segments_file(const char *tokenizer, const char *file)
 {
-    char *text = read_text(file, NULL);
+    size_t length;
+    char *text = tokenizer_input(!strcmp(file, "-") ? NULL : file, &length);
+    check(!memchr(text, '\0', length), "tokenize: NUL inside segment JSON");
     const char *error = NULL;
     struct json *root = json_parse(text, &error);
     check(root && root->type == JSON_ARRAY, "%s: expected a segment array (%s)", file, error ? error : "wrong JSON type");
@@ -163,7 +176,7 @@ static void tokenize_segments_file(const char *directory, const char *file)
               "%s: segment %zu needs a text string and a control boolean", file, i);
         segments[i] = (struct tokenizer_segment){part->string, part->count, control->boolean};
     }
-    struct tokenizer *t = tokenizer_open(directory);
+    struct tokenizer *t = tokenizer_open_path(tokenizer);
     uint32_t *ids;
     const size_t count = tokenizer_encode_segments(t, segments, root->count, &ids);
     print_token_ids(ids, count);
