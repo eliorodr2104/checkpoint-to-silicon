@@ -41,7 +41,7 @@ Inkling 2 Mini esegue 48 applicazioni per token su 24 layer memorizzati. La buil
 
 La build storica a precisione mista da 10,90 GB ha usato un prompt di 26 token e ne ha generati 127 in greedy, senza proposte e con `MODEL_MEMORY=8`. Ha raggiunto 14,5 tok/s, con 49,3 ms nelle fasi dei worker e 19,4 ms seriali per token.
 
-Le due misure di Inkling differiscono per prompt, impostazioni di memoria e carico. Per la build storica mista il gate nativo completo è stato rimandato. [Misure e stato del gate Inkling](../../roadmap/inkling.md#ink-gate) · [Contatori del profilo](../../../runtime/native.c)
+Le misure della build uniforme e di quella mista storica differiscono per prompt, impostazioni di memoria e carico. L’eseguibile conservato da 10,91 GB ha un risultato separato sui testi riservati. [Gate completo](../../measurements/evidence.md#full-held-out-inkling-gate) · [Contatori del profilo](../../../runtime/native.c)
 
 ## Compilazione di Inkling reale entro 4 GiB
 
@@ -60,7 +60,18 @@ La ripresa ha caricato tutti i 24 layer in 162,74 s, valutato le 90 righe del ca
 
 Il codice supera +5% nella ricerca C. La tabella copre il candidato prima della verifica nativa. Il record nativo separato descrive l’accordo col C e la copertura del confronto con il checkpoint. [Verifica nativa](../../roadmap/inkling.md#ink-gate)
 
-Nella ricerca nativa il dominio codice ha registrato +5,46% di perplessità. Lo scarto massimo fra nativo e scorer C era 0,0016 nat/token. Su cinque righe riservate, il maggior aumento fra i domini è stato +3,133% in prefill e +3,001% in decode. In una chat greedy separata a 3 GiB, il primo token è arrivato dopo 2,659 s e i successivi 31 sono stati generati a 4,64 tok/s. Il modello ha esaurito i 32 token durante il ragionamento, prima di dare una risposta visibile. Il gate completo resta differito. [Risultati per dominio e condizioni di misura](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+Nella ricerca nativa il dominio codice ha registrato +5,46% di perplessità. Lo scarto massimo fra nativo e scorer C era 0,0016 nat/token. Su cinque righe riservate, il maggior aumento fra i domini è stato +3,133% in prefill e +3,001% in decode. In una chat greedy separata a 3 GiB, il primo token è arrivato dopo 2,659 s e i successivi 31 sono stati generati a 4,64 tok/s. Il modello ha esaurito i 32 token durante il ragionamento, prima di dare una risposta visibile. [Risultati per dominio e condizioni di misura](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+
+## Come si è comportato l’eseguibile Inkling conservato sui testi riservati?
+
+L’eseguibile originale da 10,91 GB ha superato il gate per tutti e cinque i domini in entrambe le modalità. Il prefill ha valutato 64 righe per dominio. Il decode ha seguito un token alla volta i testi di riferimento sulle stesse prime 16 righe. Ogni riga contribuisce 511 predizioni. Il totale è di 204.400 valutazioni su 163.520 posizioni distinte. Il picco di RSS complessivo campionato è stato di 7,14 GiB con un limite di 8 GiB. Le misure del relink sono riportate a parte. [Protocollo e identità dell’eseguibile](../../measurements/evidence.md#full-held-out-inkling-gate)
+
+| Variazione della perplessità rispetto al checkpoint | EN | IT | Codice | Matematica | Ragionamento |
+|---|---:|---:|---:|---:|---:|
+| Prefill | +1,432% | +3,916% | +4,285% | +0,620% | −0,319% |
+| Decode | +0,552% | +3,796% | +4,600% | +0,849% | −0,577% |
+
+La soglia del +5% si applica alle stime puntuali. Per il codice, i limiti superiori unilaterali al 95% sono +5,043% in prefill e +6,978% in decode. Sulle stesse prime 16 righe di codice, il prefill era a +4,383% e il decode a +4,600% rispetto al checkpoint. Su quelle righe la perplessità del decode era più alta dello 0,207% rispetto al prefill. [Dati per riga](../../measurements/inkling-gate.json)
 
 ## Cosa hanno verificato le prove piccole?
 

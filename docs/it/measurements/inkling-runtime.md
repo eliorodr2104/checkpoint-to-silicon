@@ -52,7 +52,7 @@ Ogni freccia confronta il binario conservato alla revisione `be21cb8` con il rel
 | 6 GiB | 15,27 → 15,31 | 8,99 → 8,96 | 17,27 → 17,27 | 10,70 → 10,56 | 5372 |
 | 8 GiB | 17,83 → 17,87 | 14,04 → 13,84 | 22,04 → 22,14 | 16,10 → 16,18 | 7233 |
 
-A 4 GiB entrambi i binari hanno richiesto circa 10,06 GB di letture degli esperti nella continuazione fissa e hanno passato circa 2,33 s ad attenderli. A 8 GiB hanno richiesto circa 2,01 GB. Sul decode breve le piccole differenze fra runtime sono dello stesso ordine della variabilità osservata. L’energia per richiesta include avvio, prefill e decode. Il contatore GPU copre tutto il sistema e quelli CPU, ANE e DRAM richiedono un campione PMGR attivo. Il gate indipendente sui cinque domini resta aperto.
+A 4 GiB entrambi i binari hanno richiesto circa 10,06 GB di letture degli esperti nella continuazione fissa e hanno passato circa 2,33 s ad attenderli. A 8 GiB hanno richiesto circa 2,01 GB. Sul decode breve le piccole differenze fra runtime sono dello stesso ordine della variabilità osservata. L’energia per richiesta include avvio, prefill e decode. Il contatore GPU copre tutto il sistema e quelli CPU, ANE e DRAM richiedono un campione PMGR attivo. L’eseguibile originale ha superato il gate indipendente sui cinque domini. Il confronto del relink verifica i logit su sequenze fisse e i token generati in greedy. [Gate sui testi riservati](../../measurements/evidence.md#full-held-out-inkling-gate)
 
 ### Quanto conta la profondità di prefetch ai diversi limiti di RAM?
 

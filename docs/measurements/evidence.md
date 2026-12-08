@@ -31,7 +31,7 @@ CPU decode on q70 reached 185–230 tok/s with drafting disabled. Greedy draftin
 | Inkling 2 Mini, 13.99 GB core and experts | Uniform 4-bit matrix plan, 6 GiB expert budget, concurrent load | Prefill 21.5–27.4 tok/s at 1,024 tokens. Greedy decode without drafts 5.96 tok/s EN and 6.69 IT. Eight short EN/IT rows gave a native/C gap of +0.0055 nat/token. |
 | Inkling 2 Mini, 10.90 GB core and experts | Mixed precision, 26-token prompt, 127 generated tokens, greedy, drafts off, `MODEL_MEMORY=8` | 14.5 tok/s. At 68.7 ms per token, 49.3 ms were in worker phases and 19.4 ms were serial. This checkpoint has 24 stored layers and 48 applications per token. |
 
-The Qwen3 allocation assigned 2,011 experts to 2 bits, 2,323 to 3 bits and 1,810 to 4 bits. On Inkling, the coldest quarter of experts in a layer-8 probe gave KL divergence of about 0.0027 for two bits, 0.0028 for ternary and 0.0038 for pruning. The probe tests one layer. The full model's code quality requires its own native evaluation. [Per-expert width analysis](../../src/analysis/moe.c) · [Native expert tests](../../tests/test_moe_native.c)
+The Qwen3 allocation assigned 2,011 experts to 2 bits, 2,323 to 3 bits and 1,810 to 4 bits. On Inkling, the coldest quarter of experts in a layer-8 probe gave KL divergence of about 0.0027 for two bits, 0.0028 for ternary and 0.0038 for pruning. The probe tests one layer. The full held-out gate measures quality across the linked model. [Per-expert width analysis](../../src/analysis/moe.c) · [Full held-out gate](#full-held-out-inkling-gate)
 
 The profiler attributed approximately 2.56 GB of weight operands per token to 405 pool phases in the mixed-precision Inkling decode. Dividing by the elapsed time gives effective rates of 37 GB/s over the whole token and 52 GB/s within the worker phases. Physical DRAM traffic would require a hardware-counter measurement. Both the serial time and the bytes read matter when estimating the benefit of a faster kernel. [Runtime profiler](../../runtime/native.c)
 
@@ -51,7 +51,7 @@ The resident-memory guard stopped two attempts around 4,000 MiB RSS. The first p
 |---|---:|---:|---:|---:|---:|
 | 90 search rows | +2.605% | +4.023% | +5.531% | +1.442% | −0.304% |
 
-The default quality limit is +5% per served panel. Code exceeds it in this search. The [native quality record](../roadmap/inkling.md#ink-gate) identifies what remains to be demonstrated on the linked executable. [Reference cache checks](../../tests/test_gate.c) · [Calibration](../../src/quant/calibrate.c)
+The default quality limit is +5% per served panel. Code exceeds it in this search. The linked executable also has a separate held-out evaluation. [Full held-out gate](#full-held-out-inkling-gate) · [Reference cache checks](../../tests/test_gate.c) · [Calibration](../../src/quant/calibrate.c)
 
 ### Native scores and free generation under the memory cap
 
@@ -63,9 +63,24 @@ The final link took 8.5 s after 2 h 34 min 50 s of host tuning. Core executable 
 | Held-out sample, prefill | +2.903% | +3.133% | +2.796% | −0.235% | +0.058% |
 | Held-out sample, decode | +3.001% | +2.257% | +2.997% | +0.149% | −0.028% |
 
-The sample scored the same five 512-token rows in both modes, one per domain, yielding 511 next-token predictions per row and 2,555 per mode. Scoring took 46.71 s in prefill and 467.71 s in teacher-forced decode. Each domain has only one sampled row. The full held-out gate remains deferred.
+The sample scored the same five 512-token rows in both modes, one per domain, yielding 511 next-token predictions per row and 2,555 per mode. Scoring took 46.71 s in prefill and 467.71 s in teacher-forced decode. Each domain has one sampled row. [Full held-out gate](#full-held-out-inkling-gate)
 
 A separate free-generation check used the official template, a 29-token Italian prompt, greedy selection, drafting off and a 3 GiB runtime limit. Prefill took 2.597 s and the first token arrived at 2.659 s. After that first token the runtime took 6.680 s for 31 decode steps (**4.64 tok/s**). The 32-token allowance expired in the reasoning segment, with no EOS or visible answer. Total elapsed time was 9.36 s and peak sampled group RSS was 2,679 MiB. This single request measures latency at that cap. An answer-quality comparison requires completed visible replies. [Chat frontend](../../frontend/chat/run.py) · [Inkling qualification](../roadmap/inkling.md#ink-gate)
+
+### Full held-out Inkling gate
+
+The original retained 10.91 GB executable passed the independent five-domain gate on Apple M4 with its frozen checkpoint reference. The executable is 955,933,600 bytes and its expert sidecar is 9,951,903,744 bytes. The data identifies the executable and packed operands by SHA-256. The fixed-weight relink has separate parity and throughput evidence. [Gate data and fingerprints](inkling-gate.json) · [Relink comparisons](inkling-runtime.md)
+
+Each row contains 512 fixed input tokens and contributes 511 next-token predictions. Prefill evaluated 64 rows per domain. Teacher-forced decode evaluated the first 16 of those exact rows, one token at a time. The 320 prefill rows yielded 163,520 distinct scored positions. Decode evaluated 40,880 of those positions again, for **204,400 evaluations** in total. The frozen tokenizer, input IDs and checkpoint scores apply to both modes. The held-out gate and the 90 search rows have separate inputs and verdicts. [Protocol](../en/measurements/protocol.md#measure-quality-and-implementation-fidelity) · [Evaluation code](../../src/eval/eval.c)
+
+| Perplexity change against the checkpoint | EN | IT | Code | Math | Reasoning |
+|---|---:|---:|---:|---:|---:|
+| Prefill, 32,704 predictions per domain | +1.432% | +3.916% | +4.285% | +0.620% | −0.319% |
+| Decode, 8,176 predictions per domain | +0.552% | +3.796% | +4.600% | +0.849% | −0.577% |
+
+The pass rule applies the +5% limit to each point estimate. The one-sided 95% upper bounds for code are +5.043% in prefill and +6.978% in decode. These bounds describe uncertainty across the paired rows. On the same first 16 code rows, prefill was +4.383% against the checkpoint and decode was +4.600%. On those inputs, decode perplexity was +0.207% relative to prefill. The JSON includes NLL and fidelity totals for all 400 row records. [Per-row data and matched-mode statistics](inkling-gate.json)
+
+The run used the tuned prefill defaults, CPU decode, compact KV (`MODEL_KV=5`), and disabled drafting and expert skipping. The runtime budgets were 7,808 MiB total and at most 6,144 MiB for experts, with one scorer at a time. The external 8 GiB process-group guard had a 96 MiB reserve. Peak sampled group RSS was 7,312.28 MiB and peak footprint was 3,564.19 MiB. The gate took 5,440.06 s including the checkpoint, input and reference checks by the gate process. [Settings and memory observations](inkling-gate.json)
 
 ### Expert widths in the linked Inkling build
 

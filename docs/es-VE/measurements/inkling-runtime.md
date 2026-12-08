@@ -52,7 +52,7 @@ Cada flecha compara el ejecutable conservado de la revisión `be21cb8` con el nu
 | 6 GiB | 15,27 → 15,31 | 8,99 → 8,96 | 17,27 → 17,27 | 10,70 → 10,56 | 5372 |
 | 8 GiB | 17,83 → 17,87 | 14,04 → 13,84 | 22,04 → 22,14 | 16,10 → 16,18 | 7233 |
 
-Con 4 GiB ambos ejecutables solicitaron unos 10,06 GB de expertos durante la continuación fija y pasaron unos 2,33 s esperándolos. Con 8 GiB solicitaron unos 2,01 GB. En el decode corto, las pequeñas diferencias entre los runtimes son comparables con la variación observada. La energía por solicitud incluye el arranque, el prefill y el decode. El contador de GPU abarca todo el sistema. Las mediciones de CPU, ANE y DRAM requieren un muestreo activo de PMGR. La evaluación independiente en los cinco dominios sigue pendiente.
+Con 4 GiB ambos ejecutables solicitaron unos 10,06 GB de expertos durante la continuación fija y pasaron unos 2,33 s esperándolos. Con 8 GiB solicitaron unos 2,01 GB. En el decode corto, las pequeñas diferencias entre los runtimes son comparables con la variación observada. La energía por solicitud incluye el arranque, el prefill y el decode. El contador de GPU abarca todo el sistema. Las mediciones de CPU, ANE y DRAM requieren un muestreo activo de PMGR. El ejecutable original pasó la evaluación independiente en los cinco dominios. La comparación del reenlace comprueba los logits en secuencias fijas y los tokens generados en modo greedy. [Evaluación con textos reservados](../../measurements/evidence.md#full-held-out-inkling-gate)
 
 ### ¿Cuánto influye la profundidad de prefetch con cada límite de RAM?
 

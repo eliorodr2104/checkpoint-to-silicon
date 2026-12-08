@@ -64,7 +64,7 @@ Each arrow compares the retained executable at `be21cb8` with the relink in the 
 | 6 GiB | 15.27 → 15.31 | 8.99 → 8.96 | 17.27 → 17.27 | 10.70 → 10.56 | 5372 |
 | 8 GiB | 17.83 → 17.87 | 14.04 → 13.84 | 22.04 → 22.14 | 16.10 → 16.18 | 7233 |
 
-At 4 GiB both binaries requested about 10.06 GB of expert reads in the fixed continuation and spent about 2.33 s waiting for them. The 8 GiB runs requested about 2.01 GB. The small runtime differences overlap the observed spread on the short decode. Request energy includes process startup and both phases. GPU energy is system-wide and CPU, ANE and DRAM counters require a live PMGR sample. The independent five-panel gate is still open.
+At 4 GiB both binaries requested about 10.06 GB of expert reads in the fixed continuation and spent about 2.33 s waiting for them. The 8 GiB runs requested about 2.01 GB. The small runtime differences overlap the observed spread on the short decode. Request energy includes process startup and both phases. GPU energy is system-wide and CPU, ANE and DRAM counters require a live PMGR sample. The original executable passed the independent five-panel gate. This relink comparison checks fixed-sequence logits and greedy output. [Held-out gate](evidence.md#full-held-out-inkling-gate)
 
 ### How does the prefetch horizon interact with the RAM cap?
 

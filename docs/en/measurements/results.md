@@ -41,7 +41,7 @@ The last budget gave 99.4% expert hits, yet mapped pages were under pressure. Ex
 
 Inkling 2 Mini showed the cost of 48 applications from 24 stored layers. The 13.99 GB uniform 4-bit build measured 21.5–27.4 tok/s at 1,024-token prefill and 5.96 EN / 6.69 IT tok/s in greedy decode without drafts, with a 6 GiB expert allowance and concurrent load. Native/C agreement of +0.0055 nat/token covered eight 128-prediction EN/IT rows.
 
-The historical 10.90 GB mixed-precision build used a 26-token prompt and 127 freely generated greedy tokens, drafts disabled, `MODEL_MEMORY=8`. It reached 14.5 tok/s, with 49.3 ms of worker phases and 19.4 ms of serial work per token. These two Inkling measurements differ in prompt, memory settings and load. The historical mixed build's full native gate was deferred. [Inkling measurements and gate status](../../roadmap/inkling.md#ink-gate) · [Profile counters](../../../runtime/native.c)
+The historical 10.90 GB mixed-precision build used a 26-token prompt and 127 freely generated greedy tokens, drafts disabled, `MODEL_MEMORY=8`. It reached 14.5 tok/s, with 49.3 ms of worker phases and 19.4 ms of serial work per token. The uniform and historical mixed measurements differ in prompt, memory settings and load. The 10.91 GB retained executable has a separate held-out result. [Full gate](../../measurements/evidence.md#full-held-out-inkling-gate) · [Profile counters](../../../runtime/native.c)
 
 ## Real Inkling compilation under a 4 GiB cap
 
@@ -60,7 +60,18 @@ The resumed run loaded all 24 layers in 162.74 s, scored the 90 candidate-C rows
 
 Code exceeds +5% on C search. The table covers the candidate before native validation. The separate native record tracks agreement with C and the scope of any checkpoint comparison. [Native validation](../../roadmap/inkling.md#ink-gate)
 
-The final native search gave +5.46% perplexity on code and a maximum difference from the C scorer of 0.0016 nat/token. On five held-out rows the maximum increase across domains was +3.133% in prefill and +3.001% in decode. A separate 3 GiB greedy chat took 2.659 s to the first token and then generated 31 further tokens at 4.64 tok/s. All 32 tokens were spent in reasoning. The request produced no visible answer. The full gate is deferred. [Results by domain and measurement conditions](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+The final native search gave +5.46% perplexity on code and a maximum difference from the C scorer of 0.0016 nat/token. On five held-out rows the maximum increase across domains was +3.133% in prefill and +3.001% in decode. A separate 3 GiB greedy chat took 2.659 s to the first token and then generated 31 further tokens at 4.64 tok/s. All 32 tokens were spent in reasoning. The request produced no visible answer. [Results by domain and measurement conditions](../../measurements/evidence.md#native-scores-and-free-generation-under-the-memory-cap)
+
+## How did the retained Inkling executable score on held-out text?
+
+The original 10.91 GB executable passed all five domains in both modes. Prefill evaluated 64 rows per domain. Stepwise teacher-forced decode evaluated the first 16 of those exact rows. Each row contributes 511 predictions. There were 204,400 evaluations across 163,520 distinct scored positions. Peak sampled group RSS was 7.14 GiB with the 8 GiB guard. The relink has separate runtime measurements. [Protocol and artifact identity](../../measurements/evidence.md#full-held-out-inkling-gate)
+
+| Perplexity change against the checkpoint | EN | IT | Code | Math | Reasoning |
+|---|---:|---:|---:|---:|---:|
+| Prefill | +1.432% | +3.916% | +4.285% | +0.620% | −0.319% |
+| Decode | +0.552% | +3.796% | +4.600% | +0.849% | −0.577% |
+
+The pass rule uses the +5% limit on the point estimates. The one-sided 95% upper bounds for code were +5.043% in prefill and +6.978% in decode. On the same first 16 code rows, prefill was +4.383% against the checkpoint and decode was +4.600%. The perplexity increase from prefill to decode on those inputs was +0.207%. [Per-row data](../../measurements/inkling-gate.json)
 
 ## What did the smaller tests establish?
 
