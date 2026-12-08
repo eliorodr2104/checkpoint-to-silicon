@@ -28,6 +28,14 @@ Un layer PLE può leggere le righe BF16 dallo stesso file di tabelle usato dall�
 
 Il compilatore può produrre il file con `c2si export-ple` aprendo uno shard sorgente alla volta. Copia i byte BF16 nelle posizioni definitive prima di rilasciare lo shard. Durante la lettura finale confronta ogni intervallo con la sua sorgente e completa l’indice dei blocchi. Fornendo gli shard del tiny in ordine inverso, l’export ha prodotto esattamente lo stesso file ottenuto con tutto il checkpoint aperto.
 
+### Quali attivazioni riceve il layer successivo?
+
+La valutazione del checkpoint e la calibrazione dei pesi attraversano lo stesso confine tra due layer con tensori diversi. Per valutare una riga di otto ID, il riferimento propaga sette posizioni e usa l’ottavo ID come bersaglio dell’ultima previsione. Per calibrare un layer, `quantize-layer` propaga tutte e otto le posizioni. Il calibratore ordinario adatta le proiezioni, impacchetta i codici e usa questi pesi per calcolare lo stato residuo successivo. Sostituirlo con lo stato prodotto dai pesi originali cambierebbe i dati sui quali viene calibrato il layer seguente.
+
+Sul checkpoint tiny del fornitore abbiamo seguito tre righe di otto ID attraverso l’embedding e quattro layer. Per ogni matrice abbiamo ottenuto gli stessi byte della calibrazione ordinaria. Coincidevano anche gli stati residui FP32 a ogni confine e il numero di assegnazioni a ciascun esperto. La prova include precisioni diverse per le proiezioni ricorrenti e per gli esperti. Il singolo stadio più grande ha scritto 163.840 byte di codici, mentre il file dei codici del calibratore ordinario occupava 688.128 byte. Per stimare il disco di una compilazione reale servono anche frammenti, attivazioni e file di lavoro.
+
+Per riprendere si passa la ricevuta dello stadio precedente con il suo SHA-256. La ricevuta identifica frammenti, piano dei bit, sequenza di ID, criteri di calibrazione, impostazioni del riferimento e stato in ingresso. Il compilatore pubblica insieme i nuovi codici, lo stato in uscita e la ricevuta dopo averli verificati. La calibrazione della proiezione finale sul vocabolario e la disposizione dei pesi per l’eseguibile sono passaggi distinti. [Calibrazione per stadio](../../../src/quant/layer_stage.c) · [Verifica byte per byte](../../../tests/check_layer_quant.py)
+
 ## 2. Adattare i dati prima di generare codice
 
 Il compilatore tokenizza i corpora locali e misura il checkpoint originale su righe riservate al gate. Altre righe guidano la ricerca. Quelle di calibrazione espongono le attivazioni che entrano nelle proiezioni. Per Qwen denso, la sensibilità stima l’effetto di larghezze da 3 a 6 bit. `allocate_widths` usa le stime per distribuire un budget di spazio.

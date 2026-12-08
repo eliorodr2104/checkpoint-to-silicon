@@ -28,6 +28,14 @@ A PLE layer can read its BF16 rows from the same table file used by the native e
 
 The compiler can produce this file one source shard at a time with `c2si export-ple`. It copies the original BF16 bytes into their final positions before releasing the shard. In a final read it checks every copied range against the source, then seals the block index. Feeding the tiny fixture’s shards in reverse order produced exactly the same file as exporting from the fully open checkpoint.
 
+### Which activations does the next stage receive?
+
+Teacher scoring and weight calibration pass different tensors across the same layer boundary. When scoring eight IDs, the teacher forwards seven positions and uses the eighth ID as a prediction target. When fitting a layer, `quantize-layer` forwards all eight positions. It fits the current projections with the ordinary calibrator, packs their codes and computes the next residual state with those packed operands. Replacing that state with one produced by the checkpoint changes what the next layer learns to approximate.
+
+On the vendor tiny checkpoint, three rows of eight IDs went through the embedding and four layers. The staged run reproduced the ordinary calibrator’s packed bytes for each matrix, its FP32 residual state at every boundary and its expert assignment counts. The test includes different widths in the recurrent projections and across experts. The largest stage wrote 163,840 bytes of codes. The ordinary calibrator allocated 688,128 bytes for its code file. These figures describe the fixture’s code files. Production disk use also includes fragments, activations and working space.
+
+To resume, pass the preceding receipt with its SHA-256. It binds the checkpoint fragments, width plan, ordered input IDs, fitting policy, reference settings and incoming residual state. The compiler publishes the codes, new state and receipt together after checking their identities. Final output-head fitting and native placement are separate steps. [Staged calibration](../../../src/quant/layer_stage.c) · [Byte-for-byte regression](../../../tests/check_layer_quant.py)
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.

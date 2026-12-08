@@ -30,6 +30,14 @@ Una capa PLE puede leer las filas BF16 desde el mismo archivo de tablas que usa 
 
 El compilador puede crear este archivo con `c2si export-ple` abriendo un solo archivo de pesos de origen a la vez. Copia los bytes BF16 a su posición definitiva antes de cerrar cada archivo. En la lectura final comprueba cada tramo contra los datos de origen y completa el índice de bloques. En la prueba con el modelo pequeño se entregaron los archivos en orden inverso y el resultado fue idéntico al de la exportación con todo el checkpoint abierto.
 
+### ¿Qué activaciones recibe la capa siguiente?
+
+La evaluación del checkpoint y la calibración de pesos pasan tensores distintos por el mismo límite entre capas. Para evaluar una secuencia de ocho IDs, la referencia procesa siete posiciones y usa el octavo ID como objetivo de la última predicción. Para calibrar una capa, `quantize-layer` procesa las ocho posiciones. El calibrador habitual ajusta las proyecciones, empaqueta sus códigos y usa esos pesos para calcular el estado residual siguiente. Sustituir ese estado por el que producen los pesos originales cambiaría los datos de calibración de la capa siguiente.
+
+Con el checkpoint de prueba del proveedor, tres secuencias de ocho IDs pasaron por el embedding y cuatro capas. Los códigos de cada matriz coincidieron byte por byte con los del calibrador habitual. También coincidieron los estados residuales FP32 entre capas y la cantidad de asignaciones a cada experto. La prueba incluye distintos anchos de bits para las proyecciones recurrentes y para los expertos. La etapa de mayor tamaño escribió 163.840 bytes de códigos. El archivo de códigos del calibrador habitual ocupó 688.128 bytes. Para calcular el uso de disco en producción también hay que contar los fragmentos, las activaciones y los archivos temporales.
+
+Para reanudar el proceso se entrega el registro de la etapa anterior junto con su SHA-256. El registro identifica los fragmentos, el plan de anchos de bits, la secuencia de IDs, los criterios de calibración, los ajustes de la referencia y el estado de entrada. El compilador publica juntos los códigos, el nuevo estado y el registro después de verificarlos. El ajuste de la proyección final al vocabulario y la distribución de los pesos en el ejecutable son etapas independientes. [Calibración por etapas](../../../src/quant/layer_stage.c) · [Prueba byte por byte](../../../tests/check_layer_quant.py)
+
 ## 2. Ajustar los datos antes de generar código
 
 El compilador tokeniza los corpus locales y mide el checkpoint original en filas reservadas para la validación. Otras filas guían la búsqueda y las de calibración muestran las activaciones que entran a cada proyección. Para Qwen denso, la sensibilidad estima el efecto de elegir entre 3 y 6 bits por matriz. `allocate_widths` usa esas estimaciones para repartir el presupuesto de espacio.
