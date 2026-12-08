@@ -188,10 +188,12 @@ static size_t delta_channels(const struct delta_p *d)
     return 2 * (size_t)d->qk_heads * d->key_width + (size_t)d->v_heads * d->value_width;
 }
 
+static const enum slot delta_projection[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_A, SLOT_DELTA_B, SLOT_DELTA_OUT};
+
 static void delta_ahead(FILE *out, const struct composition *c, const struct op *o, int layer,
                         const enum slot *slots, const unsigned *rows, unsigned count, unsigned columns)
 {
-    unsigned packed[2], n = 0;
+    unsigned packed[4], n = 0;
     for (unsigned i = 0; i < count; ++i) {
         const struct placed *w = placed_of(bound(c, o, layer, slots[i]));
         if (w->bits) packed[n++] = i;
@@ -983,17 +985,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     break;
                 }
                 case TECH_DELTANET: {
-                    static const enum slot matrices[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_A, SLOT_DELTA_B, SLOT_DELTA_OUT};
                     static const enum slot vectors[] = {SLOT_DELTA_CONV, SLOT_DELTA_A_LOG, SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM};
-                    for (unsigned j = 0; j < sizeof(matrices) / sizeof(*matrices); ++j) {
-                        const struct placed *w = placed_of(bound(c, o, l, matrices[j]));
-                        check(w && (!(j == 2 || j == 3) || !w->bits), "lower: DeltaNet %s: missing projection or non-BF16 a/b projection", o->label);
-                        if (j == 4 && w->bits) {
+                    for (unsigned j = 0; j < sizeof(delta_projection) / sizeof(*delta_projection); ++j) {
+                        const enum slot slot = delta_projection[j];
+                        const struct binding *binding = bound(c, o, l, slot);
+                        const struct placed *w = placed_of(binding);
+                        check(w, "lower: DeltaNet %s: missing projection %s", o->label, slot_label(slot));
+                        if (w->bits) {
+                            const struct tensor *t = binding->tensor;
+                            const unsigned tile = w->bits & QUANT_TABLE ? TABLE_PANEL : 4;
+                            check(t->rank == 2 && t->shape[0] % tile == 0 && t->shape[1] % QUANT_GROUP == 0,
+                                  "lower: DeltaNet %s: projection %s must have complete packed tiles and input groups", o->label, slot_label(slot));
+                        }
+                        if (slot == SLOT_DELTA_OUT && w->bits) {
                             const unsigned v = o->p.delta.v_heads * o->p.delta.value_width;
-                            check(v % QUANT_GROUP == 0 && (v == c->width || v == heads * head || v == hidden),
+                            check(v == c->width || v == heads * head || v == hidden,
                                   "lower: DeltaNet %s: quantized output projection needs an emitted input rotation", o->label);
                         }
-                        fputs(j ? ", " : "{", out), weight_of(out, c, o, l, matrices[j]);
+                        fputs(j ? ", " : "{", out), weight_of(out, c, o, l, slot);
                     }
                     for (unsigned j = 0; j < sizeof(vectors) / sizeof(*vectors); ++j)
                         fputs(", ", out), vector_of(out, c, o, l, vectors[j]);
@@ -1041,10 +1050,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech == TECH_MOE) fputs("    {0},\n", out);
             if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
-                const unsigned V = d->v_heads * d->value_width, rows[] = {(unsigned)delta_channels(d), V};
-                const enum slot inputs[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z}, output = SLOT_DELTA_OUT;
-                delta_ahead(out, c, o, l, inputs, rows, 2, c->width);
-                delta_ahead(out, c, o, l, &output, &c->width, 1, V);
+                const unsigned V = d->v_heads * d->value_width, rows[] = {(unsigned)delta_channels(d), V, d->v_heads, d->v_heads};
+                delta_ahead(out, c, o, l, delta_projection, rows, 4, c->width);
+                delta_ahead(out, c, o, l, delta_projection + 4, &c->width, 1, V);
             }
             if (o->tech != TECH_ATTENTION) continue;
             const unsigned Q = heads * head, C = o->p.attention.kv_heads * head, gate = bound(c, o, l, SLOT_GATE) != NULL;
