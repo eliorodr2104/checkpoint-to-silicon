@@ -13,7 +13,9 @@ struct layer_stage_request {
     struct file_hash *const *proofs;
     char *const *fragments;  // shard, digest, path triples
     size_t fragment_count;
+    bool head;
 };
 
-// Publish carry.f32, codes.bin and receipt.json together. The request's files and model are borrowed.
+// Publish codes.bin and receipt.json together, with carry.f32 for stages that advance the model.
+// The request's files and model are borrowed.
 void write_layer_stage(const struct layer_stage_request *request);

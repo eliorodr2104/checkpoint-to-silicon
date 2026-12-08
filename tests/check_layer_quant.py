@@ -46,8 +46,8 @@ def test(cli, peer, source, scratch):
     ple_receipt.write_bytes(events[-1])
     ple = ["--ple-bundle", digest(ple_receipt), ple_receipt, bundle]
     bindings = {}
-    for stage in ("embed", 0, 1, 2, 3):
-        dep = [cli, "apply-layer", layout, manifest, str(stage), "--deps"]
+    for stage in ("embed", 0, 1, 2, 3, "head"):
+        dep = [cli, "apply-layer", layout, manifest, "readout" if stage == "head" else str(stage), "--deps"]
         if stage == 1: dep.append("--ple-bundle")
         pieces = scratch / f"part-{stage}"
         pieces.mkdir()
@@ -89,9 +89,6 @@ def test(cli, peer, source, scratch):
         measurements.append({"stage": stage, **measure(receipt), "carry_allocated_bytes": receipt["carry_allocated_bytes"],
                              "fragment_allocated_bytes": receipt["fragment_allocated_bytes"]})
         previous = pinned(package / "receipt.json")
-    assert emitted == spans.keys() - {"head"} and measurements
-    assert max(stage["codes_file_bytes"] for stage in measurements) < eager["codes_file_bytes"]
-
     wrong = scratch / "wrong-carry"
     wrong.mkdir()
     receipt = wrong / "receipt.json"
@@ -110,6 +107,62 @@ def test(cli, peer, source, scratch):
     changed = IDS.replace(b" 83 ", b" 84 ")
     run(stage_cmd(0, pinned(scratch / "q-embed" / "receipt.json"), rejected), row=changed,
         error="differs in source, widths, reference or ordered calibration IDs")
+
+    incoming, previous_carry, previous_receipt = "-", None, None
+    head_output = scratch / "q-head"
+    packed_final = pinned(scratch / "q-3" / "receipt.json")
+    run(stage_cmd("head", packed_final, head_output), row=IDS, error="head requires the final BF16 calibration receipt")
+    for step, stage in enumerate(("embed", 0, 1, 2, 3), 1):
+        state = scratch / f"bf16-{stage}"
+        state.mkdir()
+        carry, receipt_file = state / "carry.f32", state / "receipt.json"
+        after = ["--after", pinned(previous_receipt)] if previous_receipt else []
+        receipt_file.write_bytes(run([cli, "apply-layer", layout, manifest, str(stage), "--memory", "1",
+                                      "--calibrate", incoming, carry, *after, *(ple if stage == 1 else []), *bindings[stage]], row=IDS))
+        receipt = json.loads(receipt_file.read_bytes())
+        assert receipt["kind"] == "bf16-calibration" and not receipt["scored_prefix"] and receipt["chain_steps"] == step
+        assert (receipt["rows"], receipt["tokens"], receipt["input_tokens"]) == (3, 8, 8)
+        assert receipt["carry_sha256"] == digest(carry)
+        if previous_carry:
+            previous_carry.unlink()
+        incoming, previous_carry, previous_receipt = pinned(carry), carry, receipt_file
+
+    row_bytes = receipt["carry_bytes"] // receipt["rows"]
+    oracle_final = bytearray()
+    for row in IDS.splitlines(keepends=True):
+        raw = scratch / "source-hidden.f32"
+        run([cli, "hidden", source, raw], row=row)
+        oracle_final += raw.read_bytes()[3 * row_bytes:4 * row_bytes]
+        raw.unlink()
+    final = previous_carry.read_bytes()
+    assert final == oracle_final and final != (scratch / "q-3" / "carry.f32").read_bytes()
+    source_pin = pinned(previous_receipt)
+    run(stage_cmd("head", pinned(scratch / "bf16-2" / "receipt.json"), head_output), row=IDS,
+        error="does not continue the embedding and layer sequence")
+    last_target = IDS.removesuffix(b"23\n") + b"24\n"
+    run(stage_cmd("head", source_pin, head_output), row=last_target, error="ordered IDs or carry")
+    with patch.dict(os.environ, {"MODELC_THREADS": "2"}):
+        run(stage_cmd("head", source_pin, head_output), row=IDS, error="previous reference settings differ")
+
+    head_receipt = run(stage_cmd("head", source_pin, head_output), row=IDS)
+    new = json.loads(head_receipt)
+    assert new["stage"] == "head" and new["previous_receipt_sha256"] == digest(previous_receipt)
+    assert new["bf16_carry_input_sha256"] == digest(previous_carry) and new["bf16_carry_input_bytes"] == len(final)
+    assert new["carry_bytes"] == new["carry_allocated_bytes"] == 0 and not (head_output / "carry.f32").exists()
+    expected = spans["head"]
+    assert new["codes"] == [{"matrix": "head", "offset": 0, "bytes": expected["bytes"]}]
+    head_codes = (head_output / "codes.bin").read_bytes()
+    start, size = expected["offset"], expected["bytes"]
+    assert head_codes[:size] == baseline_codes[start:start + size] and not any(head_codes[size:])
+    assert new["codes_sha256"] == digest(head_output / "codes.bin")
+    assert (head_output / "receipt.json").read_bytes() == head_receipt
+    previous_carry.write_bytes(final[:-1] + bytes([final[-1] ^ 1]))
+    run(stage_cmd("head", source_pin, head_output), row=IDS, error="SHA-256 mismatch for incoming carry")
+    assert (head_output / "codes.bin").read_bytes() == head_codes and (head_output / "receipt.json").read_bytes() == head_receipt
+    emitted.add("head")
+    measurements.append({"stage": "head", **measure(new), "bf16_carry_input_bytes": len(final)})
+    assert emitted == spans.keys() and max(stage["codes_file_bytes"] for stage in measurements) < eager["codes_file_bytes"]
+
     widths["expert_projection_version"] = 1
     widths["experts"][0][0] = {"gate": 2, "down": 3}
     plan.write_text(json.dumps(widths))

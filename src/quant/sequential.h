@@ -77,6 +77,7 @@ struct bound_calibration_stage {
     const struct stream *in, *out;
     struct ple_bundle_reader *ple;
     int codes_fd;  // writable, owned by the returned quantized model
+    bool head;  // fit only the readout from a complete, original BF16 final carry
 };
 // Run the eager calibration arithmetic for one application against its incoming packed-model carry. The stage
 // writes only that application's packed codes and advances the same ordered batch of complete calibration rows.

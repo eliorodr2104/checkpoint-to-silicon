@@ -1665,24 +1665,31 @@ static void bound_pass(struct calibration *x, const struct stream *stream, const
     model_drop_pages(x->m);
 }
 
-static float *bound_final(struct calibration *x)
+static float *bound_final_from(struct calibration *x, const struct stream *input)
 {
     const size_t L = x->rows.length, W = x->m->width;
     float *out = checked_malloc(x->rows.count * L * W * sizeof(float));
     float *row = checked_malloc(L * W * x->c->residual.streams * sizeof(float));
-    struct stream stream = bound_rows(x, row, out, L);
-    for (unsigned j = 0; j < x->c->run_count; ++j)
-        bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL, &stream);
+    struct stream stream = {.fd = -1};
+    if (!input) {
+        stream = bound_rows(x, row, out, L);
+        for (unsigned j = 0; j < x->c->run_count; ++j)
+            bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL, &stream);
+        input = &stream;
+    }
     for (size_t r = 0; r < x->rows.count; ++r) {
-        stream_read(&stream, r, 1, row);
+        stream_read(input, r, 1, row);
         bound_text_merge(x->m, (unsigned)L, row, out + r * L * W);
     }
-    stream_close(&stream);
+    if (stream.fd >= 0) stream_close(&stream);
     free(row);
     return out;
 }
 
+static float *bound_final(struct calibration *x) { return bound_final_from(x, NULL); }
+static float *bound_staged_final(struct calibration *x) { return bound_final_from(x, &x->stream); }
 static const struct store bound_store = {.streamed = true, .final = bound_final};
+static const struct store bound_head_store = {.streamed = true, .final = bound_staged_final};
 
 static void bound_projection_pass(struct calibration *x, const struct stream *stream, const struct application *a, float *row,
                                   int tap)
@@ -1834,10 +1841,19 @@ void quantize_bound_stage(const struct bound_calibration_stage *stage, struct qu
     if (memory_budget) q->values.code_owner = q;
     struct calibration x = {.m = m, .c = c, .q = q, .rows = stage->rows, .store = &bound_store, .fp = &q->values,
                             .ple_bundle = stage->ple};
-    const size_t first = a ? composition_matrix_begin(c, a->layer) : q->count - 1;
-    const size_t end = a ? composition_matrix_begin(c, a->layer + 1) : q->count;
+    size_t first = q->count - 1, end = q->count;
+    if (stage->head) first = 0, end = 1;
+    else if (a) first = composition_matrix_begin(c, a->layer), end = composition_matrix_begin(c, a->layer + 1);
     check_bound_calibration(&x, first, end, stage->options);
     codes_open(q, m, first, end, stage->codes_fd);
+    if (stage->head) {
+        check(stage->in && stage->in->fd >= 0 && !stage->out && !a && !stage->ple,
+              "quantize-layer: head requires the original BF16 final carry and no outgoing state");
+        x.stream = *stage->in;
+        x.store = &bound_head_store;
+        head_done(&x, head_codes(&x, NULL));
+        return;
+    }
     const size_t L = stage->rows.length, W = m->width;
     float *row = checked_malloc(stage->out->row_bytes);
     if (a) {

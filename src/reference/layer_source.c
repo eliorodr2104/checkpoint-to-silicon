@@ -227,7 +227,7 @@ static bool pinned_path(const char *text)
 static FILE *open_carry_input(const char *input, size_t bytes, bool require_pin, bool *pinned)
 {
     *pinned = pinned_path(input);
-    check(*pinned || !require_pin, "apply-layer: --score requires a SHA256:/absolute/path carry input");
+    check(*pinned || !require_pin, "apply-layer: verified carry requires a SHA256:/absolute/path carry input");
     const char *path = *pinned ? input + 65 : input;
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat status;
@@ -245,28 +245,38 @@ static bool receipt_string(const struct json *record, const char *field, const c
            !memcmp(value->string, expected, value->count);
 }
 
-static void check_previous_stage(const char *previous, unsigned layer, const char *manifest, const char *producer,
-                                 const char *settings, const char *ids_sha256, const struct rows *rows, const struct model *model,
-                                 const char *input, size_t bytes)
+void require_reference_carry(const struct json *r, const struct reference_carry_identity *e)
+{
+    const unsigned layer = e->next_layer;
+    const bool consecutive = layer ? !json_get(r, "stage") && json_number(r, "layer", -1) == layer - 1 :
+                                     receipt_string(r, "stage", "embed") && !json_get(r, "layer");
+    check(consecutive && json_number(r, "chain_steps", 0) == (double)layer + 1,
+          "apply-layer: previous receipt does not continue the embedding and layer sequence");
+    check(receipt_string(r, "manifest_sha256", e->manifest) && receipt_string(r, "reference_id", e->producer) &&
+          receipt_string(r, "ids_sha256", e->ids) && (!e->carry || receipt_string(r, "carry_sha256", e->carry)),
+          "apply-layer: previous receipt differs in source, reference, ordered IDs or carry");
+    check(receipt_string(r, "reference_settings_sha256", e->settings), "apply-layer: previous reference settings differ");
+    const struct rows *rows = e->rows;
+    const struct model *m = e->model;
+    const bool correct_kind = e->scored_prefix ? json_bool(r, "scored_prefix", false) && !json_get(r, "kind") :
+        receipt_string(r, "kind", "bf16-calibration") && !json_bool(r, "scored_prefix", true);
+    check(correct_kind && json_number(r, "rows", 0) == (double)rows->count &&
+          json_number(r, "input_tokens", 0) == (double)rows->length &&
+          json_number(r, "tokens", 0) == (double)(rows->length - e->scored_prefix) &&
+          json_number(r, "width", 0) == m->width && json_number(r, "streams", 0) == m->composition->residual.streams &&
+          json_number(r, "carry_bytes", 0) == (double)e->bytes,
+          "apply-layer: previous %s geometry differs", e->scored_prefix ? "scoring" : "BF16 calibration");
+}
+
+static void check_previous_stage(const char *previous, const char *input, struct reference_carry_identity expected)
 {
     check(pinned_path(previous), "apply-layer: --after requires a SHA256:/absolute/path receipt");
     char pin[65] = {0}, carry[65] = {0};
     memcpy(pin, previous, 64);
     memcpy(carry, input, 64);  // open_carry_input has checked the pin format.
     struct json *r = read_pinned_json(previous + 65, pin, NULL);
-    const bool consecutive = layer ? !json_get(r, "stage") && json_number(r, "layer", -1) == layer - 1 :
-                                     receipt_string(r, "stage", "embed") && !json_get(r, "layer");
-    check(consecutive && json_number(r, "chain_steps", 0) == (double)layer + 1,
-          "apply-layer: previous receipt does not continue the embedding and layer sequence");
-    check(receipt_string(r, "manifest_sha256", manifest) && receipt_string(r, "reference_id", producer) &&
-          receipt_string(r, "ids_sha256", ids_sha256) && receipt_string(r, "carry_sha256", carry),
-          "apply-layer: previous receipt differs in source, reference, ordered IDs or carry");
-    check(receipt_string(r, "reference_settings_sha256", settings), "apply-layer: previous reference settings differ");
-    check(json_bool(r, "scored_prefix", false) && json_number(r, "rows", 0) == (double)rows->count &&
-          json_number(r, "input_tokens", 0) == (double)rows->length &&
-          json_number(r, "tokens", 0) == (double)(rows->length - 1) &&
-          json_number(r, "width", 0) == model->width && json_number(r, "streams", 0) == model->composition->residual.streams &&
-          json_number(r, "carry_bytes", 0) == (double)bytes, "apply-layer: previous scoring geometry differs");
+    expected.carry = carry;
+    require_reference_carry(r, &expected);
     json_free(r);
 }
 
@@ -357,13 +367,18 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     load_layout(&layout, directory, pin, layer);
     struct model *m = &layout.model;
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple, readout = layout.readout;
+    const bool calibration = options.calibrate, verified = scored_prefix || calibration;
     const bool export_teacher = options.gate_rows != NULL;
     struct panels panels = {0};
     struct gate_source_identity origin = {0};
     check(!published_ple || (layout.application && m->composition->ngram_layer &&
           m->composition->ngram_layer[layout.application->layer]), "apply-layer: the selected stage has no PLE");
-    check(!options.previous_receipt || (scored_prefix && (layout.application || readout)),
-          "apply-layer: --after requires a scoring stage with an incoming carry");
+    check(!options.previous_receipt || (verified && (layout.application || readout)),
+          "apply-layer: --after requires a scoring or calibration stage with an incoming carry");
+    check(!calibration || (!readout && !scored_prefix && (!layout.application || options.previous_receipt)),
+          "apply-layer: --calibrate requires embed or a decoder layer with --after");
+    check(!calibration || !getenv("MODELC_ROPE_SCALING"),
+          "apply-layer: BF16 calibration requires MODELC_ROPE_SCALING to be unset");
     if (input) {
         check((!strcmp(input, "-")) == (!layout.application && !readout),
               "apply-layer: use '-' as the carry input only for embed");
@@ -411,7 +426,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         m->file_count = fragments.file_count;
         fragments.files = NULL;
         fragments.file_count = 0;
-        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix, scored_prefix);
+        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix, verified);
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
@@ -419,15 +434,17 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
               "apply-layer: carry size overflows");
         bool pinned = false;
         struct carry_reader in = {.row_bytes = row_bytes};
-        if (layout.application || readout) in.file = open_carry_input(input, bytes, scored_prefix, &pinned);
+        if (layout.application || readout) in.file = open_carry_input(input, bytes, verified, &pinned);
         CC_SHA256_Init(&in.sha);
         char ids_sha256[65], producer[65], settings[65];
         sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), ids_sha256);
-        check(!scored_prefix || local_reference_id(producer), "apply-layer: cannot identify the reference producer");
-        check(!scored_prefix || reference_settings_id(settings), "apply-layer: cannot identify the reference settings");
+        check(!verified || local_reference_id(producer), "apply-layer: cannot identify the reference producer");
+        check(!verified || reference_settings_id(settings), "apply-layer: cannot identify the reference settings");
         if (options.previous_receipt)
-            check_previous_stage(options.previous_receipt, readout ? m->layers : layout.application->layer,
-                                 pin, producer, settings, ids_sha256, &ids, m, input, bytes);
+            check_previous_stage(options.previous_receipt, input, (struct reference_carry_identity){
+                .model = m, .rows = &ids, .manifest = pin, .producer = producer, .settings = settings, .ids = ids_sha256,
+                .bytes = bytes, .next_layer = readout ? m->layers : layout.application->layer, .scored_prefix = scored_prefix
+            });
         FILE *out = NULL;
         struct score *scores = NULL;
         struct gate *teacher = NULL;
@@ -522,7 +539,8 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                    output_sha256, options.gate_rows, GATE_ROWS);
         else if (readout) printf(",\"scores_sha256\":\"%s\",\"score_bytes_written\":%zu", output_sha256, score_bytes);
         else printf(",\"carry_sha256\":\"%s\"", output_sha256);
-        if (scored_prefix) {
+        if (calibration) fputs(",\"kind\":\"bf16-calibration\"", stdout);
+        if (verified) {
             const size_t steps = options.previous_receipt ? (readout ? (size_t)m->layers + 1 : (size_t)layout.application->layer + 2)
                                                          : !layout.application && !readout;
             printf(",\"reference_id\":\"%s\",\"reference_settings_sha256\":\"%s\",\"chain_steps\":%zu", producer, settings, steps);
@@ -543,7 +561,9 @@ void run_quantize_layer(const char *directory, const char *pin, const char *laye
                         const char *output, char *const *arguments, size_t count, struct pinned_layer_options options)
 {
     struct layer_layout layout = {0};
-    load_layout(&layout, directory, pin, layer);
+    const bool head = !strcmp(layer, "head");
+    load_layout(&layout, directory, pin, head ? "readout" : layer);
+    check(!layout.readout || head, "quantize-layer: use head for the calibrated readout");
     struct model *m = &layout.model;
     const struct application *a = layout.application;
     const bool published_ple = options.published_ple;
@@ -561,7 +581,7 @@ void run_quantize_layer(const char *directory, const char *pin, const char *laye
     m->files = fragments.files, m->file_count = fragments.file_count;
     fragments.files = NULL, fragments.file_count = 0;
     const struct layer_stage_request request = {m, a, ids, pin, plan, previous, output, ple,
-                                               options.ple_receipt_pin, proofs, arguments, count};
+                                               options.ple_receipt_pin, proofs, arguments, count, head};
     write_layer_stage(&request);
     for (size_t i = 0; i < count; ++i) file_hash_free(proofs[i]);
     free(proofs), free(layout.needed), free((void *)ids.ids);

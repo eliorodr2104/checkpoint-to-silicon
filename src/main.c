@@ -37,12 +37,12 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
-          "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
+          "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed|head --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
           "                           [--memory GIB] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
-          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score] CARRY_IN OUTPUT\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
           "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
@@ -693,10 +693,11 @@ int main(int argc, char **argv)
             first += 2;
         }
         options.scored_prefix = !strcmp(argv[first], "--score");
-        first += options.scored_prefix;
+        options.calibrate = !strcmp(argv[first], "--calibrate");
+        first += options.scored_prefix || options.calibrate;
         int fragments = first + 2;
         if (fragments < argc && !strcmp(argv[fragments], "--after")) {
-            if (!options.scored_prefix || argc - fragments < 2) return usage(false);
+            if ((!options.scored_prefix && !options.calibrate) || argc - fragments < 2) return usage(false);
             options.previous_receipt = argv[fragments + 1];
             fragments += 2;
         }
