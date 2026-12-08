@@ -1,11 +1,25 @@
-// Bind a checkpoint's sharded per-layer N-gram embedding without visiting its tensor payload.
+// Bind a checkpoint's N-gram table and load only the small integer hash parameters it needs.
 #include "ple.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "../../runtime/tech/ngram_hash.h"
 #include "../common/json.h"
+
+enum { PLE_MULTIPLIERS, PLE_SIZES, PLE_OFFSETS, PLE_HASH_ARRAYS };
+static const char *const hash_names[] = {"layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"};
+struct ple_hash_source { char *path; uint64_t offset; };
+struct ple_layer {
+    unsigned id;
+    uint64_t rows;
+    struct ple_hash_source hash[PLE_HASH_ARRAYS];
+};
 
 struct ple_reader {
     struct ple_manifest *manifest;
@@ -30,20 +44,39 @@ static const char *read_number(const char *p, unsigned *n)
     return end;
 }
 
+static struct ple_layer *find_ple_layer(const struct ple_manifest *manifest, unsigned id)
+{
+    for (size_t i = 0; i < manifest->layer_count; ++i)
+        if (manifest->layers[i].id == id) return &manifest->layers[i];
+    fail("PLE: undeclared layer %u", id);
+}
+
 static void bind_ple_extent(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
 {
     static const char prefix[] = "model.language_model.layers.";
-    static const char array[] = ".ple.ple_embedding.ngram_embedding.";
-    static const char shard[] = "shard_";
+    static const char embedding[] = ".ple.ple_embedding.";
+    static const char shard[] = "ngram_embedding.shard_";
     const struct ple_reader *reader = context;
     if (reader->visit) reader->visit(reader->context, tensor, path, offset);
     if (strncmp(tensor->name, prefix, sizeof(prefix) - 1)) return;
     unsigned layer, piece;
     const char *at = read_number(tensor->name + sizeof(prefix) - 1, &layer);
-    if (!at || strncmp(at, array, sizeof(array) - 1)) return;
-    at += sizeof(array) - 1;
-    const char *suffix = strncmp(at, shard, sizeof(shard) - 1) ? NULL : read_number(at + sizeof(shard) - 1, &piece);
+    if (!at || strncmp(at, embedding, sizeof(embedding) - 1)) return;
+    at += sizeof(embedding) - 1;
     struct ple_manifest *manifest = reader->manifest;
+    if (strncmp(at, shard, sizeof(shard) - 1)) {
+        for (unsigned field = 0; field < PLE_HASH_ARRAYS; ++field) {
+            if (strcmp(at, hash_names[field])) continue;
+            struct ple_hash_source *source = &find_ple_layer(manifest, layer)->hash[field];
+            const unsigned entries = field == PLE_MULTIPLIERS ? manifest->order : (manifest->order - 1) * manifest->heads_per;
+            check(!source->path && tensor->dtype == DTYPE_I64 && tensor->rank == 1 && tensor->shape[0] == entries,
+                  "PLE: invalid or duplicate I64 parameter %s", tensor->name);
+            *source = (struct ple_hash_source){checked_strdup(path), offset};
+            break;
+        }
+        return;
+    }
+    const char *suffix = read_number(at + sizeof(shard) - 1, &piece);
     check(suffix && !strcmp(suffix, ".weight") && piece < manifest->parts_per_layer && manifest->count < reader->expected,
           "PLE: invalid or unexpected part %s", tensor->name);
     check(tensor->dtype == DTYPE_BF16 && tensor->rank == 2 && tensor->shape[0] && tensor->shape[1] == manifest->row_bytes / 2,
@@ -52,17 +85,22 @@ static void bind_ple_extent(void *context, const struct tensor *tensor, const ch
     manifest->parts[manifest->count++] = (struct ple_extent){checked_strdup(path), offset, tensor->shape[0], layer, piece};
 }
 
+static int compare_unsigned(unsigned a, unsigned b)
+{
+    return (a > b) - (a < b);
+}
+
 static int by_layer(const void *p, const void *q)
 {
-    const unsigned a = *(const unsigned *)p, b = *(const unsigned *)q;
-    return (a > b) - (a < b);
+    const struct ple_layer *a = p, *b = q;
+    return compare_unsigned(a->id, b->id);
 }
 
 static int by_layer_piece(const void *p, const void *q)
 {
     const struct ple_extent *a = p, *b = q;
-    if (a->layer != b->layer) return by_layer(&a->layer, &b->layer);
-    return by_layer(&a->piece, &b->piece);
+    if (a->layer != b->layer) return compare_unsigned(a->layer, b->layer);
+    return compare_unsigned(a->piece, b->piece);
 }
 
 size_t read_ple_checkpoint_metadata(const char *directory, const struct json *config, struct ple_manifest *manifest,
@@ -81,42 +119,97 @@ size_t read_ple_checkpoint_metadata(const char *directory, const struct json *co
     const unsigned heads_per = count_field(json_number(text, "heads_per_ngram", 0), "heads_per_ngram");
     const unsigned embed = count_field(json_number(text, "ple_embed_dim", 0), "ple_embed_dim");
     const uint64_t heads = (uint64_t)(order - 1) * heads_per;
+    check(order <= NGRAM_MAX_ORDER && heads <= NGRAM_MAX_HEADS, "PLE: unsupported hash geometry");
     check(heads && !(embed % heads) && embed / heads <= UINT_MAX / 2, "PLE: invalid embedding row width");
+    manifest->order = order, manifest->heads_per = heads_per;
+    manifest->vocab = count_field(json_number(text, "vocab_size", 0), "vocab_size");
+    const struct json *eos = json_get(text, "eos_token_id");
+    if (eos && eos->type == JSON_ARRAY) eos = eos->count ? eos->items : NULL;
+    check(eos && eos->type == JSON_NUMBER && eos->number >= 0 && eos->number < manifest->vocab &&
+          (unsigned)eos->number == eos->number, "PLE: invalid EOS token");
+    manifest->eos = (unsigned)eos->number;
     manifest->row_bytes = 2 * (unsigned)(embed / heads);
     manifest->parts_per_layer = count_field(json_number(text, "split_ngram_parts", 0), "split_ngram_parts");
     size_t count;
     check(layers->count <= layer_count && !__builtin_mul_overflow(layers->count, (size_t)manifest->parts_per_layer, &count) &&
           count <= SIZE_MAX / sizeof(*manifest->parts), "PLE: too many table parts");
-    unsigned *layer_ids = checked_malloc(layers->count * sizeof(*layer_ids));
+    manifest->layer_count = layers->count;
+    manifest->layers = calloc(layers->count, sizeof(*manifest->layers));
+    check(manifest->layers, "PLE: out of memory");
     for (size_t i = 0; i < layers->count; ++i) {
         const struct json *value = layers->items + i;
         check(value->type == JSON_NUMBER && value->number <= layer_count, "PLE: invalid layer id");
-        layer_ids[i] = count_field(value->number, "layer id") - 1;
+        manifest->layers[i].id = count_field(value->number, "layer id") - 1;
     }
-    qsort(layer_ids, layers->count, sizeof(*layer_ids), by_layer);
-    for (size_t i = 1; i < layers->count; ++i) check(layer_ids[i] != layer_ids[i - 1], "PLE: duplicate layer id");
+    qsort(manifest->layers, layers->count, sizeof(*manifest->layers), by_layer);
+    for (size_t i = 1; i < layers->count; ++i)
+        check(manifest->layers[i].id != manifest->layers[i - 1].id, "PLE: duplicate layer id");
 
     struct ple_reader reader = {manifest, count, visit, context};
     const size_t files = read_checkpoint_metadata(directory, bind_ple_extent, &reader);
     check(manifest->count == count, "PLE: expected %zu table parts, found %zu", count, manifest->count);
     qsort(manifest->parts, count, sizeof(*manifest->parts), by_layer_piece);
-    uint64_t rows = 0;
     for (size_t i = 0; i < count; ++i) {
         const struct ple_extent *part = manifest->parts + i;
+        struct ple_layer *layer = manifest->layers + i / manifest->parts_per_layer;
         const unsigned piece = (unsigned)(i % manifest->parts_per_layer);
-        check(part->layer == layer_ids[i / manifest->parts_per_layer] && part->piece == piece,
+        check(part->layer == layer->id && part->piece == piece,
               "PLE: wrong layer or missing/duplicate part at layer %u, part %u", part->layer, part->piece);
-        if (!piece) rows = 0;
-        check(part->rows <= UINT64_MAX - rows, "PLE: logical row count overflow");
-        rows += part->rows;
+        check(part->rows <= UINT64_MAX - layer->rows, "PLE: logical row count overflow");
+        layer->rows += part->rows;
     }
-    free(layer_ids);
+    for (size_t i = 0; i < manifest->layer_count; ++i)
+        for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p)
+            check(manifest->layers[i].hash[p].path, "PLE: layer %u missing I64 parameter %s", manifest->layers[i].id, hash_names[p]);
     return files;
+}
+
+static void read_ple_i64(const struct ple_hash_source *source, unsigned count, uint64_t *out)
+{
+    uint8_t bytes[8 * NGRAM_MAX_HEADS];
+    const size_t length = 8 * count;
+    struct stat status;
+    const int fd = open(source->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode), "PLE: cannot open regular file %s", source->path);
+    check(status.st_size >= 0 && source->offset <= (uint64_t)status.st_size &&
+          length <= (uint64_t)status.st_size - source->offset, "PLE: I64 parameter outside %s", source->path);
+    ssize_t got;
+    do got = pread(fd, bytes, length, (off_t)source->offset);
+    while (got < 0 && errno == EINTR);
+    close(fd);
+    check(got == (ssize_t)length, "PLE: truncated I64 parameter in %s", source->path);
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t value = 0;
+        for (unsigned b = 0; b < 8; ++b) value |= (uint64_t)bytes[8 * i + b] << (8 * b);
+        check(value <= INT64_MAX, "PLE: negative I64 parameter in %s", source->path);
+        out[i] = value;
+    }
+}
+
+void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct ngram_hash_p *hash)
+{
+    const struct ple_layer *table = find_ple_layer(manifest, layer);
+    *hash = (struct ngram_hash_p){.order = manifest->order, .heads_per = manifest->heads_per, .eos = manifest->eos};
+    const unsigned heads = (hash->order - 1) * hash->heads_per;
+    read_ple_i64(&table->hash[PLE_MULTIPLIERS], hash->order, hash->multiplier);
+    read_ple_i64(&table->hash[PLE_SIZES], heads, hash->size);
+    read_ple_i64(&table->hash[PLE_OFFSETS], heads, hash->offset);
+    // Vendor multipliers keep signed products nonnegative. XOR then keeps that sign bit clear.
+    const uint64_t highest_token = manifest->vocab - 1;
+    for (unsigned i = 0; i < hash->order; ++i)
+        check(hash->multiplier[i] && (!highest_token || hash->multiplier[i] <= INT64_MAX / highest_token),
+              "PLE: multiplier exceeds signed hash range at layer %u", layer);
+    for (unsigned i = 0; i < heads; ++i)
+        check(hash->size[i] && hash->offset[i] <= table->rows && hash->size[i] <= table->rows - hash->offset[i],
+              "PLE: head %u exceeds table at layer %u", i, layer);
 }
 
 void ple_manifest_free(struct ple_manifest *manifest)
 {
     for (size_t i = 0; i < manifest->count; ++i) free(manifest->parts[i].path);
+    for (size_t i = 0; i < manifest->layer_count; ++i)
+        for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p) free(manifest->layers[i].hash[p].path);
     free(manifest->parts);
+    free(manifest->layers);
     *manifest = (struct ple_manifest){0};
 }

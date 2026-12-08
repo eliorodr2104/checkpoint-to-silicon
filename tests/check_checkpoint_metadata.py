@@ -14,6 +14,20 @@ def safetensors(path, descriptors, payload):
     path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
 
 
+def vendor_row_indices(tokens, eos, multipliers, sizes, offsets):
+    # Scalar oracle for Qwen4MoeTextNGramEmbedding at Transformers cff9901, independent of the C rolling state.
+    heads_per = len(sizes) // (len(multipliers) - 1)
+    for pos in range(len(tokens)):
+        start = 1 + max((prev for prev in range(pos) if tokens[prev] == eos), default=-1)
+        history = [tokens[pos - lag] if pos - lag >= start else eos for lag in range(len(multipliers))]
+        for order in range(2, len(multipliers) + 1):
+            mixed = 0
+            for value, multiplier in zip(history[:order], multipliers):
+                mixed ^= value * multiplier
+            for head in range((order - 2) * heads_per, (order - 1) * heads_per):
+                yield offsets[head] + mixed % sizes[head]
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -108,40 +122,85 @@ def run():
         assert "tied with the head" in standard and "metadata only" not in standard
         direct.unlink()
 
-        config["text_config"].update(num_hidden_layers=2, ple_layer_ids=[2], ngram_size=2, heads_per_ngram=1,
-                                     ple_embed_dim=128, split_ngram_parts=3)
+        config["text_config"].update(num_hidden_layers=2, ple_layer_ids=[2], ngram_size=3, heads_per_ngram=2,
+                                     ple_embed_dim=512, split_ngram_parts=3, vocab_size=1 << 31, eos_token_id=[7, 11])
         (folder / "config.json").write_text(json.dumps(config))
         parts = [part.replace("shard_0", f"shard_{i}") for i in range(3)]
-        desc_a = {parts[2]: {"dtype": "BF16", "shape": [1, 128], "data_offsets": [0, 256]},
-                  parts[0]: {"dtype": "BF16", "shape": [2, 128], "data_offsets": [256, 768]}}
-        desc_b = {parts[1]: {"dtype": "BF16", "shape": [2, 128], "data_offsets": [0, 512]}}
-        a_bytes = bytes([4] * 256 + [0] * 256 + [1] * 256)
-        b_bytes = bytes([2] * 256 + [3] * 256)
+        offsets_name = multipliers.replace("layer_multipliers", "ngram_heads_offsets")
+        sizes_name = multipliers.replace("layer_multipliers", "ngram_heads_vocab_sizes")
+        desc_a = {parts[2]: {"dtype": "BF16", "shape": [14, 128], "data_offsets": [0, 3584]},
+                  multipliers: {"dtype": "I64", "shape": [3], "data_offsets": [3584, 3608]},
+                  parts[0]: {"dtype": "BF16", "shape": [8, 128], "data_offsets": [3608, 5656]},
+                  offsets_name: {"dtype": "I64", "shape": [4], "data_offsets": [5656, 5688]}}
+        desc_b = {sizes_name: {"dtype": "I64", "shape": [4], "data_offsets": [0, 32]},
+                  parts[1]: {"dtype": "BF16", "shape": [10, 128], "data_offsets": [32, 2592]}}
+        weights = [(1 << 32) - n for n in (1, 7, 65)]
+        sizes = [3, 5, 7, 11]
+        offsets = [0, 3, 8, 15]
+        a_bytes = (b"".join(bytes([row]) * 256 for row in range(18, 32)) + struct.pack("<3q", *weights)
+                   + b"".join(bytes([row]) * 256 for row in range(8)) + struct.pack("<4q", *offsets))
+        b_bytes = struct.pack("<4q", *sizes) + b"".join(bytes([row]) * 256 for row in range(8, 18))
         safetensors(a, desc_a, a_bytes)
         safetensors(b, desc_b, b_bytes)
-        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name, parts[0]: a.name}}))
+
+        def reindex():
+            index.write_text(json.dumps({"weight_map": {name: path for path, desc in
+                                                       ((a.name, desc_a), (b.name, desc_b)) for name in desc}}))
+
+        def lookup(error=None):
+            ids = [6, (1 << 31) - 1, 7, 7, 11, 0, 3, 5, 7, 8, 1, 2]
+            full = list(vendor_row_indices(ids, 7, weights, sizes, offsets))
+            packed = [row for segment in (ids[:5], ids[5:])
+                      for row in vendor_row_indices(segment, 7, weights, sizes, offsets)]
+            assert full != packed
+            serialized = " ".join(str(value) for value in [*ids, *full, *packed]) + "\n"
+            result = subprocess.run([args.test_tech.resolve(), "--ple-rows", folder], input=serialized,
+                                    capture_output=True, text=True, timeout=15)
+            if error is None:
+                assert result.returncode == 0, result.stderr
+                assert "agree with the oracle and fetch the BF16 rows" in result.stdout
+            else:
+                assert result.returncode == 1 and error in result.stderr, result
+
+        reindex()
         assert "3 BF16 parts, 256 bytes per row" in inspect()
         if args.test_tech:
-            lookup = subprocess.run([args.test_tech.resolve(), "--ple-rows", folder], check=True, capture_output=True,
-                                    text=True, timeout=15)
-            assert "checkpoint PLE manifest drives a BF16 lookup across both files" in lookup.stdout
+            lookup()
+            safetensors(a, desc_a, a_bytes[:3584] + struct.pack("<q", -1) + a_bytes[3592:])
+            assert "3 BF16 parts, 256 bytes per row" in inspect()
+            lookup("negative I64 parameter")
+            safetensors(a, desc_a, a_bytes[:3584] + struct.pack("<q", (1 << 63) - 1) + a_bytes[3592:])
+            lookup("multiplier exceeds signed hash range")
+            safetensors(a, desc_a, a_bytes)
+            safetensors(b, desc_b, struct.pack("<q", 40) + b_bytes[8:])
+            lookup("head 0 exceeds table")
+            safetensors(b, desc_b, b_bytes)
 
-        desc_b[parts[1]]["shape"] = [4, 64]  # same payload length, incompatible row width
+        desc_b[parts[1]]["shape"] = [20, 64]  # same payload length, incompatible row width
         safetensors(b, desc_b, b_bytes)
         inspect("PLE: BF16 row geometry disagrees with config")
-        desc_b[parts[1]]["shape"] = [2, 128]
+        desc_b[parts[1]]["shape"] = [10, 128]
+        desc_b[sizes_name]["dtype"] = "F64"
+        safetensors(b, desc_b, b_bytes)
+        inspect("PLE: invalid or duplicate I64 parameter")
+        desc_b[sizes_name]["dtype"] = "I64"
         safetensors(b, desc_b, b_bytes)
         wrong_name = parts[0].replace("layers.1", "layers.0")
         desc_a[wrong_name] = desc_a.pop(parts[0])
         safetensors(a, desc_a, a_bytes)
-        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name, wrong_name: a.name}}))
+        reindex()
         inspect("PLE: wrong layer or missing/duplicate part")
-        desc_a.pop(wrong_name)
-        safetensors(a, desc_a, a_bytes[:256])
-        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name}}))
+        desc_a["unrelated"] = desc_a.pop(wrong_name)
+        safetensors(a, desc_a, a_bytes)
+        reindex()
         inspect("PLE: expected 3 table parts, found 2")
+        desc_a[parts[0]] = desc_a.pop("unrelated")
+        desc_a["unrelated"] = desc_a.pop(offsets_name)
+        safetensors(a, desc_a, a_bytes)
+        reindex()
+        inspect("missing I64 parameter ngram_heads_offsets")
 
-    print("checkpoint metadata: shard index, BF16/I64 extents, PLE bindings, malformed sources, gated execution")
+    print("checkpoint metadata: shard index, BF16/I64 extents, PLE hash lookups, malformed sources, gated execution")
 
 
 if __name__ == "__main__":

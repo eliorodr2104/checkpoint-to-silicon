@@ -9,6 +9,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <math.h>
 #include <stdio.h>
@@ -411,6 +412,31 @@ static void ple_checkpoint_rows(const char *directory)
     struct ple_manifest manifest;
     assert(read_ple_checkpoint_metadata(directory, config, &manifest, NULL, NULL) == 2);
     assert(manifest.count == 3 && manifest.parts_per_layer == 3 && manifest.row_bytes == 256);
+    struct ngram_hash_p hash;
+    load_ple_hash(&manifest, 1, &hash);
+    enum { TOKENS = 12, HEADS = 4, FIRST = 5 };
+    assert(hash.order == 3 && hash.heads_per == 2 && hash.eos == 7);
+    uint32_t ids[TOKENS];
+    uint64_t expected[TOKENS * HEADS], packed[TOKENS * HEADS], indices[TOKENS * HEADS];
+    for (unsigned i = 0; i < TOKENS; ++i) {
+        assert(scanf("%" SCNu32, &ids[i]) == 1 && ids[i] < manifest.vocab);
+    }
+    for (unsigned i = 0; i < TOKENS * HEADS; ++i) assert(scanf("%" SCNu64, &expected[i]) == 1);
+    for (unsigned i = 0; i < TOKENS * HEADS; ++i) assert(scanf("%" SCNu64, &packed[i]) == 1);
+    uint32_t context[NGRAM_MAX_ORDER - 1];
+    ngram_hash_reset(&hash, context);
+    ngram_hash_rows(&hash, context, ids, TOKENS, indices);
+    assert(!memcmp(expected, indices, sizeof(indices)));
+    ngram_hash_reset(&hash, context);
+    ngram_hash_rows(&hash, context, ids, 1, indices);
+    ngram_hash_rows(&hash, context, ids + 1, FIRST - 1, indices + HEADS);
+    for (unsigned i = FIRST; i < TOKENS; ++i) ngram_hash_rows(&hash, context, ids + i, 1, indices + i * HEADS);
+    assert(!memcmp(expected, indices, sizeof(indices)));
+    ngram_hash_reset(&hash, context);
+    ngram_hash_rows(&hash, context, ids, FIRST, indices);
+    ngram_hash_reset(&hash, context);
+    ngram_hash_rows(&hash, context, ids + FIRST, TOKENS - FIRST, indices + FIRST * HEADS);
+    assert(!memcmp(packed, indices, sizeof(indices)));
     struct ngram_part parts[3];
     for (unsigned i = 0; i < 3; ++i) {
         const struct ple_extent *part = manifest.parts + i;
@@ -420,18 +446,17 @@ static void ple_checkpoint_rows(const char *directory)
     struct ngram_table table;
     assert(ngram_open_parts(&table, parts, 3, manifest.row_bytes, 4096));
     assert(table.extents[0].fd == table.extents[2].fd && table.extents[0].fd != table.extents[1].fd);
-    const uint64_t ids[] = {4, 2, 0, 1, 3, 2};
-    unsigned char rows[sizeof(ids) / sizeof(*ids)][256];
-    ngram_fetch_async(&table, ids, sizeof(ids) / sizeof(*ids), rows);
+    unsigned char rows[TOKENS * HEADS][256];
+    ngram_fetch_async(&table, indices, TOKENS * HEADS, rows);
     assert(ngram_wait(&table));
-    for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); ++i)
-        for (unsigned b = 0; b < sizeof(rows[i]); ++b) assert(rows[i][b] == ids[i]);
-    assert(table.stats.reads == 3 && table.stats.bytes == 5 * 256);
+    for (unsigned i = 0; i < TOKENS * HEADS; ++i)
+        for (unsigned b = 0; b < sizeof(rows[i]); ++b) assert(rows[i][b] == packed[i]);
+    assert(table.stats.reads == 3 && table.stats.bytes == 32 * 256);
     ngram_close(&table);
     ple_manifest_free(&manifest);
     json_free(config);
     free(text), free(config_path);
-    puts("test_tech: checkpoint PLE manifest drives a BF16 lookup across both files");
+    puts("test_tech: PLE checkpoint hash, split and reset agree with the oracle and fetch the BF16 rows");
 }
 
 // ---------------------------------------------------------------- microbenchmarks
