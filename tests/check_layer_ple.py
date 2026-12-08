@@ -186,6 +186,18 @@ def replay(cli, exporter, checkpoint, output, remove_sources):
         assert (actual["ple_rows"], actual["ple_block_reads"], actual["ple_payload_read_bytes"]) == expected
         assert actual["ple_index_read_bytes"] == bundle.stat().st_size - metadata["payload_bytes"]
         assert actual["fragment_file_bytes"] < baseline["fragment_file_bytes"]
+        paired = carry.with_name("pair.f32")
+        paired.write_bytes(carry.read_bytes() * 2)
+        scored = (" ".join(map(str, (len(IDS) + 1, *IDS, eos))) + "\n").encode()
+        batch = json.loads(run([*base, "--score", f"{digest(paired)}:{paired.resolve()}", moved,
+                                "--ple-bundle", receipt_pin, receipt, bundle, *pages], row=scored * 2))
+        assert moved.read_bytes() == target * 2
+        moved.unlink()
+        assert batch["positions"] == len(IDS) * 2 and batch["layer_opens"] == 1
+        assert batch["fragment_sha_passes"] == batch["fragment_opens"] == len(pages) // 3
+        assert batch["ple_index_read_bytes"] == actual["ple_index_read_bytes"]
+        assert batch["ple_rows"] == 2 * actual["ple_rows"]
+        assert batch["ple_receipt_sha256"] == receipt_pin
         if remove_sources:
             assert actual["ple_payload_read_bytes"] < actual["ple_table_tensor_bytes"]
         print(json.dumps({key: actual[key] for key in ("layer", "tokens", "carry_bytes", "ple_table_tensor_bytes",

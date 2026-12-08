@@ -1,6 +1,8 @@
 #include "layer_source.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,47 +140,97 @@ static struct file_hash *bind_fragment(struct layer_layout *layout, struct model
     return proof;
 }
 
-static uint32_t *read_layer_ids(const struct model *m, unsigned *tokens)
+static struct rows read_layer_ids(const struct model *m, bool scored_prefix)
 {
     char word[32];
-    check(scanf("%31s", word) == 1, "apply-layer: expected COUNT ID ...");
-    *tokens = number(word, m->context, "token count");
-    check(*tokens && m->vocab, "apply-layer: empty row or vocabulary");
-    uint32_t *ids = checked_malloc((size_t)*tokens * sizeof(*ids));
-    for (unsigned i = 0; i < *tokens; ++i) {
-        check(scanf("%31s", word) == 1, "apply-layer: expected %u token IDs", *tokens);
-        ids[i] = number(word, m->vocab - 1, "token ID");
+    struct rows rows = {0};
+    uint32_t *ids = NULL;
+    size_t capacity = 0;
+    while (scanf("%31s", word) == 1) {
+        check(scored_prefix || !rows.count, "apply-layer: expected exactly one token row");
+        const unsigned tokens = number(word, m->context, "token count");
+        check(tokens && m->vocab, "apply-layer: empty row or vocabulary");
+        check(!scored_prefix || tokens > 1, "apply-layer: --score requires at least one input position and one target");
+        check(!rows.count || tokens == rows.length, "apply-layer: scored rows must have the same token count");
+        if (rows.count == capacity) {
+            check(capacity <= SIZE_MAX / 2, "apply-layer: token rows exceed the addressable size");
+            capacity = capacity ? capacity * 2 : 1;
+            check(capacity <= SIZE_MAX / tokens / sizeof(*ids), "apply-layer: token rows exceed the addressable size");
+            ids = checked_realloc(ids, capacity * tokens * sizeof(*ids));
+        }
+        for (unsigned i = 0; i < tokens; ++i) {
+            check(scanf("%31s", word) == 1, "apply-layer: expected %u token IDs", tokens);
+            ids[rows.count * tokens + i] = number(word, m->vocab - 1, "token ID");
+        }
+        ++rows.count;
+        rows.length = tokens;
     }
-    check(scanf("%31s", word) == EOF && feof(stdin), "apply-layer: expected exactly one token row");
-    return ids;
+    check(feof(stdin) && !ferror(stdin) && rows.count, "apply-layer: expected COUNT ID ...");
+    rows.ids = ids;
+    return rows;
 }
 
-static void write_carry(const char *path, const float *carry, size_t bytes)
+static char *pending_carry;
+
+static void discard_pending_carry(void)
 {
+    if (!pending_carry) return;
+    unlink(pending_carry);
+    free(pending_carry);
+    pending_carry = NULL;
+}
+
+static FILE *open_carry_output(const char *path)
+{
+    check(atexit(discard_pending_carry) == 0, "apply-layer: cannot register carry cleanup");
     char *temporary = checked_malloc(strlen(path) + sizeof(".part.XXXXXX"));
     sprintf(temporary, "%s.part.XXXXXX", path);
     const int fd = mkstemp(temporary);
-    FILE *out = fd < 0 ? NULL : fdopen(fd, "wb");
-    bool ok = out && fwrite(carry, 1, bytes, out) == bytes && !fflush(out) && !fsync(fd);
-    if (out) ok = !fclose(out) && ok;
-    else if (fd >= 0) close(fd);
-    if (ok) ok = !renamex_np(temporary, path, RENAME_EXCL);
-    if (!ok && fd >= 0) unlink(temporary);
-    free(temporary);
-    check(ok, "apply-layer: cannot publish carry %s", path);
+    check(fd >= 0, "apply-layer: cannot stage carry %s: %s", path, strerror(errno));
+    pending_carry = temporary;
+    FILE *out = fdopen(fd, "wb");
+    check(out, "apply-layer: cannot open carry output %s: %s", path, strerror(errno));
+    return out;
 }
 
-static void load_carry(const char *input, float *carry, size_t bytes, bool require_pin, char digest[65])
+static void publish_carry(FILE *out, const char *path)
 {
-    const bool pinned = strspn(input, "0123456789abcdef") == 64 && input[64] == ':' && input[65] == '/';
-    check(pinned || !require_pin, "apply-layer: --score requires a SHA256:/absolute/path carry input");
-    const char *path = pinned ? input + 65 : input;
-    struct mapped row = map_file(path);
-    check(row.size == bytes, "apply-layer: %s must have %zu bytes of FP32 carry", path, bytes);
-    memcpy(carry, row.data, bytes);
-    unmap_file(row);
-    sha256_bytes((const uint8_t *)carry, bytes, digest);
-    check(!pinned || !memcmp(input, digest, 64), "apply-layer: SHA-256 mismatch for carry %s", path);
+    const bool ready = !fflush(out) && !fsync(fileno(out));
+    check(!fclose(out) && ready && !renamex_np(pending_carry, path, RENAME_EXCL), "apply-layer: cannot publish carry %s", path);
+    free(pending_carry);
+    pending_carry = NULL;
+}
+
+static FILE *open_carry_input(const char *input, size_t bytes, bool require_pin, bool *pinned)
+{
+    *pinned = strspn(input, "0123456789abcdef") == 64 && input[64] == ':' && input[65] == '/';
+    check(*pinned || !require_pin, "apply-layer: --score requires a SHA256:/absolute/path carry input");
+    const char *path = *pinned ? input + 65 : input;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat status;
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode) && (uint64_t)status.st_size == bytes,
+          "apply-layer: %s must have %zu bytes of FP32 carry", path, bytes);
+    FILE *file = fdopen(fd, "rb");
+    check(file, "apply-layer: cannot open carry %s: %s", path, strerror(errno));
+    return file;
+}
+
+static void hash_carry_row(CC_SHA256_CTX *hash, const float *row, size_t bytes)
+{
+    const uint8_t *data = (const uint8_t *)row;
+    while (bytes) {
+        const CC_LONG chunk = bytes > UINT32_MAX ? UINT32_MAX : (CC_LONG)bytes;
+        CC_SHA256_Update(hash, data, chunk);
+        data += chunk;
+        bytes -= chunk;
+    }
+}
+
+static void carry_digest(CC_SHA256_CTX *sha, char hex[65])
+{
+    uint8_t bytes[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(bytes, sha);
+    for (unsigned i = 0; i < sizeof(bytes); ++i) snprintf(hex + i * 2, 3, "%02x", bytes[i]);
 }
 
 void run_pinned_layer(const char *directory, const char *pin, const char *layer, const char *input, const char *output,
@@ -214,32 +266,47 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         check(t->data, "apply-layer: missing fragment tensor %s from %s", t->name, json_string(layout.owners, t->name, ""));
     }
     if (input) {
-        unsigned input_tokens;
-        uint32_t *ids = read_layer_ids(m, &input_tokens);
-        check(!scored_prefix || input_tokens > 1, "apply-layer: --score requires at least one input position and one target");
-        const unsigned tokens = input_tokens - scored_prefix;
-        size_t bytes;
-        check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)m->composition->residual.streams * sizeof(float), &bytes),
+        const struct rows ids = read_layer_ids(m, scored_prefix);
+        const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
+        size_t row_bytes, bytes;
+        check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
+              !__builtin_mul_overflow(row_bytes, ids.count, &bytes),
               "apply-layer: carry size overflows");
-        float *carry = checked_malloc(bytes);
+        bool pinned = false;
+        FILE *in = layout.application ? open_carry_input(input, bytes, scored_prefix, &pinned) : NULL;
+        FILE *out = open_carry_output(output);
+        float *carry = checked_malloc(row_bytes);
         const struct reference source = {.model = m};
-        char input_sha256[65] = {0};
-        struct ple_bundle_stats ple = {0};
-        if (layout.application) {
-            load_carry(input, carry, bytes, scored_prefix, input_sha256);
-            struct bound_text_layer *weights = bound_text_layer_open(&source, layout.application);
-            struct ple_bundle_reader *reader = published_ple ?
-                ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
-            if (reader) bound_text_layer_set_ple(weights, reader);
-            bound_text_apply(weights, ids, tokens, carry, NULL, false);
-            bound_text_layer_close(weights);
-            ple = ple_bundle_reader_stats(reader);
-            ple_bundle_reader_close(reader);
-        } else {
-            float *row = checked_malloc((size_t)tokens * m->width * sizeof(*row));
-            bound_text_embed(&source, ids, tokens, carry, row);
-            free(row);
+        struct bound_text_layer *weights = layout.application ? bound_text_layer_open(&source, layout.application) : NULL;
+        struct ple_bundle_reader *reader = published_ple ?
+            ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
+        if (reader) bound_text_layer_set_ple(weights, reader);
+        float *row = weights ? NULL : checked_malloc((size_t)tokens * m->width * sizeof(*row));
+        CC_SHA256_CTX input_hash, output_hash;
+        CC_SHA256_Init(&input_hash);
+        CC_SHA256_Init(&output_hash);
+        for (size_t i = 0; i < ids.count; ++i) {
+            const uint32_t *sequence = ids.ids + i * ids.length;
+            if (weights) {
+                check(fread(carry, 1, row_bytes, in) == row_bytes, "apply-layer: cannot read carry row %zu", i + 1);
+                hash_carry_row(&input_hash, carry, row_bytes);
+                bound_text_apply(weights, sequence, tokens, carry, NULL, false);
+            } else bound_text_embed(&source, sequence, tokens, carry, row);
+            check(fwrite(carry, 1, row_bytes, out) == row_bytes, "apply-layer: cannot write carry row %zu", i + 1);
+            hash_carry_row(&output_hash, carry, row_bytes);
         }
+        char input_sha256[65] = {0}, output_sha256[65], ids_sha256[65];
+        if (in) {
+            check(fgetc(in) == EOF && !ferror(in) && !fclose(in), "apply-layer: extra or unreadable carry data");
+            carry_digest(&input_hash, input_sha256);
+            check(!pinned || !memcmp(input, input_sha256, 64), "apply-layer: SHA-256 mismatch for carry %s", pinned ? input + 65 : input);
+        }
+        carry_digest(&output_hash, output_sha256);
+        sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), ids_sha256);
+        if (weights) bound_text_layer_close(weights);
+        const struct ple_bundle_stats ple = ple_bundle_reader_stats(reader);
+        ple_bundle_reader_close(reader);
+        free(row), free(carry), free((void *)ids.ids);
         uint64_t fragment_bytes = 0;
         for (size_t i = 0; i < count; ++i) {
             char hex[65];
@@ -248,28 +315,28 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             fragment_bytes += fragments.files[i].size;
             file_hash_free(proof[i]);
         }
-        char ids_sha256[65], output_sha256[65];
-        sha256_bytes((const uint8_t *)ids, (size_t)input_tokens * sizeof(*ids), ids_sha256);
-        sha256_bytes((const uint8_t *)carry, bytes, output_sha256);
-        write_carry(output, carry, bytes);
+        publish_carry(out, output);
         if (layout.application) printf("{\"layer\":%u,", layout.application->layer);
         else fputs("{\"stage\":\"embed\",", stdout);
-        printf("\"tokens\":%u,\"input_tokens\":%u,\"scored_prefix\":%s,\"width\":%u,\"streams\":%u,\"carry_bytes\":%zu,"
+        printf("\"tokens\":%u,\"input_tokens\":%zu,\"scored_prefix\":%s,\"rows\":%zu,\"positions\":%zu,"
+               "\"width\":%u,\"streams\":%u,\"carry_bytes\":%zu,\"carry_bytes_read\":%zu,\"carry_bytes_written\":%zu,"
                "\"ids_sha256\":\"%s\",\"manifest_sha256\":\"%s\","
                "\"carry_input_sha256\":\"%s\",\"carry_sha256\":\"%s\",\"descriptors\":%zu,\"tensor_descriptor_bytes\":%llu,"
                "\"weight_tensor_bytes\":%llu,\"ple_hash_tensor_bytes\":%llu,\"ple_table_tensor_bytes\":%llu,"
-               "\"fragment_file_bytes\":%llu,\"ple_rows\":%llu,\"ple_block_reads\":%llu,"
+               "\"fragment_file_bytes\":%llu,\"fragment_opens\":%zu,\"fragment_sha_passes\":%zu,\"layer_opens\":%u,"
+               "\"ple_rows\":%llu,\"ple_block_reads\":%llu,"
                "\"ple_payload_read_bytes\":%llu,\"ple_index_read_bytes\":%llu",
-               tokens, input_tokens, scored_prefix ? "true" : "false", m->width, m->composition->residual.streams, bytes,
+               tokens, ids.length, scored_prefix ? "true" : "false", ids.count, ids.count * tokens,
+               m->width, streams, bytes, layout.application ? bytes : 0, bytes,
                ids_sha256, pin, input_sha256, output_sha256,
                m->tensor_count, (unsigned long long)descriptor_bytes,
                (unsigned long long)dependency_bytes[LAYER_WEIGHT], (unsigned long long)dependency_bytes[PLE_HASH],
                (unsigned long long)dependency_bytes[PLE_TABLE], (unsigned long long)fragment_bytes,
+               count, count, layout.application ? 1u : 0u,
                (unsigned long long)ple.rows, (unsigned long long)ple.reads, (unsigned long long)ple.payload_bytes,
                (unsigned long long)ple.index_bytes);
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         puts("}");
-        free(carry), free(ids);
     }
     check(!ferror(stdout) && !fflush(stdout), "apply-layer: cannot write result");
     free(proof), free(layout.needed);

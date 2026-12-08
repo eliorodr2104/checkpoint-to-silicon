@@ -136,7 +136,43 @@ def test(cli, checkpoint, scratch):
     run(*layer_zero, "--score", before_embed, result, *fragments_zero, row=ids, error="requires a SHA256:/absolute/path")
     run(*layer_zero, "--score", f"{'0' * 64}:{before_embed}", result, *fragments_zero, row=ids, error="SHA-256 mismatch for carry")
     assert not result.exists()
-    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero)))
+
+    alt_row = (f"{row_count} " + " ".join(map(str, reversed(tokens))) + "\n").encode()
+    ordered = (ids, alt_row, ids)
+    single_inputs, single_outputs = [], []
+    for i, sequence in enumerate(ordered):
+        individual_seed, individual_out = scratch / f"seed-{i}.f32", scratch / f"out-{i}.f32"
+        receipt = json.loads(run(*embed, "--score", "-", individual_seed, *embedding, row=sequence))
+        pin_carry = f"{receipt['carry_sha256']}:{individual_seed}"
+        run(*layer_zero, "--score", pin_carry, individual_out, *fragments_zero, row=sequence)
+        single_inputs.append(individual_seed.read_bytes())
+        single_outputs.append(individual_out.read_bytes())
+    assert single_outputs[0] == single_outputs[2] != single_outputs[1]
+    batch_seed, batch_out = scratch / "seed-batch.f32", scratch / "out-batch.f32"
+    batch_rows = b"".join(ordered)
+    seed_batch = json.loads(run(*embed, "--score", "-", batch_seed, *embedding, row=batch_rows))
+    assert batch_seed.read_bytes() == b"".join(single_inputs) and seed_batch["carry_bytes_read"] == 0
+    expected_pin = f"{seed_batch['carry_sha256']}:{batch_seed}"
+    batch = json.loads(run(*layer_zero, "--score", expected_pin, batch_out, *fragments_zero, row=batch_rows))
+    assert batch_out.read_bytes() == b"".join(single_outputs)
+    ordered_ids = [token for item in ordered for token in map(int, item.split()[1:])]
+    digest_ids = sha256(struct.pack(f"<{len(ordered_ids)}I", *ordered_ids)).hexdigest()
+    assert seed_batch["ids_sha256"] == batch["ids_sha256"] == digest_ids
+    assert batch["positions"] == 3 * (row_count - 1) and batch["rows"] == 3 and batch["tokens"] == row_count - 1
+    assert batch["carry_bytes_read"] == batch["carry_bytes_written"] == 3 * len(initial)
+    assert batch["layer_opens"] == 1 and batch["fragment_opens"] == batch["fragment_sha_passes"] == len(fragments_zero) // 3
+    assert batch["fragment_file_bytes"] == zero["fragment_file_bytes"]
+
+    unchanged = batch_out.read_bytes()
+    last_byte = batch_seed.read_bytes()[-1]
+    with batch_seed.open("r+b") as output:
+        output.seek(-1, 2)
+        output.write(bytes([last_byte ^ 1]))
+    run(*layer_zero, "--score", expected_pin, batch_out, *fragments_zero, row=batch_rows, error="SHA-256 mismatch for carry")
+    run(*layer_zero, "--score", expected_pin, batch_out, *fragments_zero, row=ids + prefix.encode(),
+        error="scored rows must have the same token count")
+    assert batch_out.read_bytes() == unchanged and not list(scratch.glob("*.part.*"))
+    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero, batch=batch)))
 
 
 if __name__ == "__main__":
