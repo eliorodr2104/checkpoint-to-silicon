@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Export a four-layer Qwen4 text checkpoint and independent Transformers CPU logits for C2Si."""
+import argparse
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+
+import torch
+import transformers
+from safetensors.torch import save_file
+from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
+
+from make_tiny_inkling import write_tokenizer
+
+
+def fixture_config():
+    return dict(model_type="qwen4_moe_text", vocab_size=320, hidden_size=128, num_hidden_layers=4,
+                layer_types=["linear_attention"] * 3 + ["full_attention"], num_attention_heads=4,
+                num_key_value_heads=2, head_dim=32, hidden_act="silu", rms_norm_eps=1e-6,
+                attention_bias=False, output_gate_type="sigmoid", mamba_ssm_dtype="float32",
+                linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+                linear_conv_kernel_dim=4, hc_count=4, hc_lowrank=16, num_experts=4, num_experts_per_tok=2,
+                moe_intermediate_size=64, shared_expert_intermediate_size=128, norm_topk_prob=True,
+                partial_rotary_factor=0.25, rope_parameters=dict(rope_type="default", rope_theta=10000000,
+                partial_rotary_factor=0.25, mrope_section=[2, 1, 1], mrope_interleaved=True),
+                indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=64,
+                indexer_compress_ratio=4, max_position_embeddings=256, ple_layer_ids=[2], ple_embed_dim=128,
+                ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=61,
+                make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4,
+                bos_token_id=1, eos_token_id=1, tie_word_embeddings=False)
+
+
+def export_weights(model, text, directory):
+    shards = [{}, {}]
+    for key, tensor in model.state_dict().items():
+        name = "model.language_model." + key[6:] if key.startswith("model.") else key
+        weight = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
+        if name.endswith("ngram_embedding.weight"):
+            for i, part in enumerate(weight.chunk(text["split_ngram_parts"])):
+                shards[i % 2][name[:-6] + f"shard_{i}.weight"] = part.contiguous()
+        else:
+            shards[int(".layers.2." in name or ".layers.3." in name)][name] = weight.contiguous()
+    index = {}
+    size = 0
+    for i, tensors in enumerate(shards, start=1):
+        name = f"model-{i:05}-of-00002.safetensors"
+        size += sum(t.numel() * t.element_size() for t in tensors.values())
+        save_file(tensors, directory / name)
+        index.update(dict.fromkeys(tensors, name))
+    (directory / "model.safetensors.index.json").write_text(json.dumps(dict(metadata=dict(total_size=size), weight_map=index)))
+
+
+@torch.inference_mode()
+def generate(directory):
+    torch.manual_seed(20261208)
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    text = fixture_config()
+    config = vendor.Qwen4MoeTextConfig.from_dict(text)
+    config._attn_implementation = "eager"
+    config._experts_implementation = "eager"
+    model = vendor.Qwen4MoeForCausalLM(config).cpu().float().eval()
+    for name, parameter in model.named_parameters():
+        if name.endswith(("ple.conv1d.weight", "hc_norm.weight", "q_norm.weight", "k_norm.weight")):
+            parameter.normal_(0, 0.02)
+        parameter.copy_(parameter.to(torch.bfloat16))
+    ids = torch.tensor([[19, 51, 37, 1, 19, 51, 68, 23]])
+    carries = []
+    def record_carry(_module, _inputs, output):
+        carries.append(output[0].detach().contiguous())
+    hooks = [layer.register_forward_hook(record_carry) for layer in model.model.layers]
+    try:
+        rows = model(ids, use_cache=False).logits[0]
+    finally:
+        for hook in hooks:
+            hook.remove()
+    cached = []
+    cache = None
+    for token in ids[0]:
+        one = model(token.reshape(1, 1), cache=cache, use_cache=True)
+        cached.append(one.logits[0, 0])
+        cache = one.cache
+    decoded = torch.stack(cached)
+    torch.testing.assert_close(rows, decoded, rtol=2e-4, atol=2e-5)
+    trace = torch.stack(carries)
+    (directory / "oracle-carries.f32").write_bytes(trace.numpy().tobytes())
+    export_weights(model, text, directory)
+    (directory / "config.json").write_text(json.dumps(dict(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
+                                                        text_config=text), indent=2))
+    (directory / "generation_config.json").write_text(json.dumps(dict(eos_token_id=1, bos_token_id=1)))
+    write_tokenizer(directory)
+    (directory / "oracle.json").write_text(json.dumps(dict(torch=torch.__version__, transformers=transformers.__version__,
+            vendor_sha256=hashlib.sha256(Path(vendor.__file__).read_bytes()).hexdigest(), ids=ids[0].tolist(),
+            arithmetic="FP32 CPU, BF16 checkpoint weights", carry_shape=list(trace.shape),
+            prefill=rows.tolist(), decode=decoded.tolist(),
+            prefix_decode_max_abs=(rows-decoded).abs().max().item())))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    dest = parser.parse_args().output.resolve()
+    if dest.exists():
+        parser.error(f"output already exists: {dest}")
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        stage = Path(temp) / "checkpoint"
+        stage.mkdir()
+        generate(stage)
+        stage.rename(dest)
