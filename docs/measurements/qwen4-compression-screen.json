@@ -311,7 +311,8 @@
     "additional_tiny_searches": "9ae483d90a4307310e9d2381f8bdf976400cc20c8052826ee27a0a810548b782",
     "table_codec_cpu_microbenchmark": "505b33627302704078894e034a95d48de3221223764b6db43b4d9140c6cdf9d2",
     "scout": "e49f3e5e1ffd18288b9b011dc82efd6ba1e598b3139a29a550d09f6d4ddf8762",
-    "local_activation_error": "507643020907aa6530c4351237fe5669a7f27c0597b9c7014704ad2c1d6699e1"
+    "local_activation_error": "507643020907aa6530c4351237fe5669a7f27c0597b9c7014704ad2c1d6699e1",
+    "layer0_heldout_expert_comparison": "382c086cf65e459d2092f9ce9baa57547904442d62805f8bf6a5455b78443911"
   },
   "trained_model_layer0_router": {
     "layer": 0,
@@ -483,5 +484,112 @@
         "aggregate_relative_l2": 0.03317154811015374
       }
     }
+  },
+  "trained_model_layer0_heldout_expert_comparison": {
+    "basis": {
+      "common_int4_search_embedding_sha256": "408fd33c886aad6bfc247308a9095a0e69f2de446032b375c33528e64dc66ff4",
+      "input_sha256": "c073e78acf40ab35159b3e45614b6d4c7f86a8883082f1e342ae147f42bab0de",
+      "layer0_source_receipt_sha256": "a760a4a035ade1007d1ad0eacb5b1d147722a988e4773b12b9618d863a48c4e2",
+      "manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+      "metric_stdout_sha256": "409a867169b5dc8835e81ea73db7d30accbe9ef448fa69a6b4233afb5a28f651",
+      "search_ids_sha256": "689debad35dfb759b2bc5b0261c161aebbbd12dbbc286dba3f39a2b3fee40dc0"
+    },
+    "calibration_rows": 160,
+    "calibration_tokens_per_row": 512,
+    "changed_expert_ids": [
+      10,
+      152,
+      213,
+      160,
+      126,
+      141,
+      201,
+      150
+    ],
+    "compared_residual_tokens_per_row": 511,
+    "domain_rows": 18,
+    "input_tokens_per_row": 512,
+    "layer": 0,
+    "official_checkpoint": "Qwen/Qwen4-35B-A3B",
+    "plans": {
+      "p0": {
+        "assignments_to_target_experts": 0,
+        "calibration_assignments": 655360,
+        "estimated_native_expert_extents_savings_bytes": 13500416,
+        "fit_guard_sha256": "12968d6729887040ce143057ce9e16be9a7123bf3de50aa21e4e8c5d4c727ec1",
+        "fit_peak_rss_bytes": 2139652096,
+        "fit_seconds": 390.4472840419039,
+        "plan_sha256": "af884a4d7b8c013306108dd38e4637bb67dab30b21fea30b9df9362248cfe58a",
+        "relative_l2": {
+          "vs_bf16": {
+            "code": 0.03755462911097464,
+            "en": 0.03796676550320336,
+            "it": 0.04528234632753129,
+            "math": 0.03278053003471429,
+            "reasoning": 0.03638271063988822
+          },
+          "vs_packed_baseline": {
+            "code": 0.0078040432397151515,
+            "en": 0.009289516537760051,
+            "it": 0.01248177821870588,
+            "math": 0.007207184608039248,
+            "reasoning": 0.008366015373426895
+          }
+        },
+        "replay_seconds": 83.18332200008444,
+        "stage_codes_measured_bytes": 433946624
+      },
+      "q4": {
+        "assignments_to_target_experts": 478,
+        "calibration_assignments": 655360,
+        "estimated_native_expert_extents_savings_bytes": 0,
+        "fit_guard_sha256": "91fcd9a59dd52a9bae6f2518f07691443bc930237d4b75ce95009dd40f1d6034",
+        "fit_peak_rss_bytes": 2161508352,
+        "fit_seconds": 382.89744945894927,
+        "plan_sha256": "e38c0976f8c5e81b4f5b6026704c7dd0c5bec6e9589ef68b7b2d22f889a23bf5",
+        "relative_l2": {
+          "vs_bf16": {
+            "code": 0.037443768961840145,
+            "en": 0.03792955514774517,
+            "it": 0.04526849897260041,
+            "math": 0.0327871963307707,
+            "reasoning": 0.036377595246452406
+          }
+        },
+        "replay_seconds": 83.26102408301085,
+        "stage_codes_measured_bytes": 447365120
+      },
+      "t1": {
+        "assignments_to_target_experts": 478,
+        "calibration_assignments": 655360,
+        "estimated_native_expert_extents_savings_bytes": 7864320,
+        "fit_guard_sha256": "36c7f7b6d3c986531d1d282396a5f96248299f8f9e47ce559e8ce0042e893c4d",
+        "fit_peak_rss_bytes": 2155577344,
+        "fit_seconds": 391.2912341670599,
+        "plan_sha256": "d3866c9abc390dfa418ccc1f715e8633b3463f20f140bea2119e74e0d535c5a7",
+        "relative_l2": {
+          "vs_bf16": {
+            "code": 0.037461603998815735,
+            "en": 0.037934429813113436,
+            "it": 0.045270720779021584,
+            "math": 0.032787585319715075,
+            "reasoning": 0.036376010321301146
+          },
+          "vs_packed_baseline": {
+            "code": 0.0012054091293083602,
+            "en": 0.0009739860703244936,
+            "it": 0.0008454331384002167,
+            "math": 0.0006685405639714764,
+            "reasoning": 0.0009097233402170492
+          }
+        },
+        "replay_seconds": 86.48808108293451,
+        "stage_codes_measured_bytes": 441073664
+      }
+    },
+    "predictions_scored": 0,
+    "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+    "scope": "Official Qwen4 35B-A3B BF16 source, held-out activation comparison through layer 0. No logits, token loss, compiled package or quality gate.",
+    "search_rows": 90
   }
 }
