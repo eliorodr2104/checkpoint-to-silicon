@@ -1,0 +1,62 @@
+{
+  "scope": "four-layer synthetic vendor fixture, context 512, full readout; 35B production weights untested",
+  "domains": [
+    "code",
+    "math",
+    "reasoning"
+  ],
+  "source_receipts_sha256": {
+    "staged_lowering_and_replay": "df563087aa98b1eadf06867a7f792731669762602de69360126285006f47a219",
+    "relocated_package_and_gates": "d9afaa7fd016ff5069e3244b952e96a9be3384ed70d8c6b0a68ac93434a8e3ad"
+  },
+  "staged_lowering": {
+    "test": "tests/check_layer_quant.py --search --link",
+    "eager_and_staged_files_byte_identical": true,
+    "files": {
+      "schedule.h": {
+        "sha256": "083efb07a1648d4bfcae489556973ec140c09892898785409774dfc53bf883a4",
+        "bytes": 5963
+      },
+      "forward.h": {
+        "sha256": "09d441971fe71665080316fc91616643205a8e188494164657cad9eea05182b0",
+        "bytes": 7377
+      },
+      "weights.bin": {
+        "sha256": "26269294a8d33f04b8b189f9684710290460a3aa7b5ba4fc0b217bc8dfcee843",
+        "bytes": 1118768
+      },
+      "weights.bin.experts": {
+        "sha256": "8b7b8eec4eef51b38efd0aa94b56956880dd0311eeaa7c6d779ace0428afafe8",
+        "bytes": 262144
+      },
+      "weights.bin.ple": {
+        "sha256": "a57c9042c12ef5181a2c5e02e869d376ccb3e13ee98fcf2f2e16ce2d2db983d6",
+        "bytes": 32832
+      }
+    },
+    "native_scores_byte_identical_per_mode": true
+  },
+  "packed_search": {
+    "eager_c_scores_byte_identical": true,
+    "rows": 54,
+    "ids_per_row": 512,
+    "scored_targets": 27594,
+    "mean_nll": 5.77288052747,
+    "score_output_sha256": "1a11080b62298482cd0b67c3d9b1544913084cbd86a66d121befe8abc44e3681"
+  },
+  "standalone_gate": {
+    "test": "tests/check_link_staged.py",
+    "ordinary_and_detached_agree": true,
+    "detached_after_move_without_checkpoint": true,
+    "visible_chat_after_move": true,
+    "gate_exit_status": 0,
+    "prefill_rows_per_domain": 64,
+    "decode_rows_per_domain": 16,
+    "prefill_scored_targets": 98112,
+    "decode_scored_targets": 24528,
+    "scored_targets_across_modes": 122640,
+    "gate_ids_sha256": "fff34b4f048227d0b43f7ab8467aade9c7ba3efcbb79cfc5f769892b206e7853",
+    "teacher_sha256": "1550564fb83103ab5540769339624d2714f359da0fead038da61deea5d6a8c93",
+    "candidate_report_sha256": "467a64188abca505e0fcb9a0b5e87d78dcd1b27ff6d7bdcb4f85745444d59a87"
+  }
+}
