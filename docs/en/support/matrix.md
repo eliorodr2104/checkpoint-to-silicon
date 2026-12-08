@@ -19,6 +19,12 @@ The native executable ran prefill and incremental decode after lowering and link
 
 A separate fixture with a 512-position limit completed the normal compile search. Native and packed C scored 90 synthetic rows across five domains. The separate prefill and tokenwise comparison exceeded its fixture tolerance. The independent gate and the real 35B evaluation remain pending. [Compile comparison](../../measurements/qwen4-tiny-compile.json)
 
+### Choosing a source checkpoint
+
+The official FP8 release uses 60.17 GB of safetensors. Its routed experts use separate matrices with FP32 block scales, and its n-gram lookup table stores FP8 rows with a BF16 scale. The current text path consumes stacked BF16 experts and BF16 table rows. The first 35B build uses that source so its teacher can also serve as the quality baseline. [Qwen FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e)
+
+The community 9B preview is a 3.27 GB GGUF with 48 routed experts per layer and a reduced n-gram table. The full-size Bartowski IQ2_XS is 23.59 GB and includes MTP. Both use a different input format from this compiler. The planned C2Si text payload totals about 60.57 GB before final core alignment. Even reducing every expert would leave the 41.04 GB BF16 table. Compare complete distributions and held-out quality when testing a compact table. [9B preview](https://huggingface.co/AGofficial/Qwen4-9b-Preview) · [IQ2_XS](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF)
+
 The released checkpoint needs 113.68 GB to stage. Its text decoder at uniform four-bit precision would use about 2.25 GB for the core, 17.28 GB for routed experts and 41.04 GB for the BF16 PLE table and its index. During lowering the packed codes and output coexist. On one APFS volume the estimated peak for staging and building is 208.65 GB, including 15 GB left free for the host. These estimates come from the 33 file headers. [Storage calculation](../../measurements/qwen4-storage-plan.json)
 
 A proposed two-pass build would download the text shards again for calibration after recording the BF16 reference. From the pinned headers, the peak of the accounted phases is 92.30 GB of disk and the two passes would transfer 188.89 GB. Extra spills, filesystem overhead and retries remain unmeasured. Building with the current compiler still requires the full staging estimate above.
