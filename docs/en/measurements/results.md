@@ -77,6 +77,18 @@ The pass rule uses the +5% limit on the point estimates. The one-sided 95% upper
 
 On an Apple M4, C2Si and llama.cpp with the Omko IQ2_XXS GGUF each processed the same 64 Wiki input IDs and emitted 32 greedy tokens in one completed CPU arm apiece. The generated IDs differed. The first token arrived in 1.62 s and 5.23 s respectively. The remaining 31 tokens took 1.74 s and 2.44 s. A second llama.cpp load crossed the memory cap at 8,206.9 MiB of sampled process-tree RSS, so the guard stopped it and the code prompt was skipped. The run did not complete an ABBA block. The two quantizations have no matched quality result. [Timing, memory and energy receipts](../../measurements/evidence.md#inkling-external-memory-stop)
 
+## Could Ollama serve the same Inkling prompt within the memory budget?
+
+Ollama 0.40.21 registered the 10.15 GB Omko IQ2_XXS GGUF in an isolated store on a 16 GiB Apple M4. A real request to `/api/generate` started its bundled runner. The planned timed request had 64 input tokens and 32 output tokens in a 2,048-token context. All three attempts stopped during initialization, before the first returned token.
+
+| CPU configuration | Outcome | Peak group RSS / footprint |
+|---|---|---:|
+| Default weight repacking | macOS reported memory pressure while loading. The runner requested a 5,003 MiB CPU repack buffer. | 7.73 / 4.32 GiB |
+| Repacking disabled, batch 64 | Model tensors loaded. Context creation returned HTTP 500 while initializing Metal, even with zero GPU layers. | 7.46 / 0.37 GiB |
+| Repacking disabled, batch 64, device explicitly set to none and KV offload disabled | The group crossed the 7.5 GiB early RSS stop during memory mapping. The outer limit was 8 GiB. | 7.53 / 0.36 GiB |
+
+No additional swapouts were observed. macOS returned to normal pressure and the dedicated processes exited. The successful registration establishes that Ollama recognizes the architecture. Throughput, energy and output quality require a completed request. Separate earlier C2Si runs at 6 GiB processed the planned Wiki prompt at 25.87 tok/s in prefill and 11.43 tok/s in decode, and the code prompt at 21.61 and 7.97 tok/s. The two native measurements per prompt used 31 decode steps after the first token. [Startup traces and native reference timings](../../measurements/inkling-ollama-comparison.json)
+
 ## What did the smaller tests establish?
 
 - **Compiler reuse.** One paired tiny Inkling experiment, at a 3 MB target with two workers, one BLAS thread and the gate teacher already cached, took 127.74 s cold and 39.25 s warm. The gate and runtime probes ran both times. The final executable, expert file and lowered inputs matched by SHA-256, with identical gate statistics. This measures a matched fixture and cache setup. [Cache requirements](../../roadmap/compiler.md#cmp-cache)

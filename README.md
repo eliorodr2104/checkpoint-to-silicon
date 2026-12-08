@@ -93,6 +93,8 @@ On the retained 10.91 GB Inkling build, a fresh 29-token Italian prompt produced
 
 In the 12.61 GB Qwen3 build, 2,011 of the 6,144 routed experts received 2 bits, 2,323 received 3 bits and 1,810 received 4 bits. Attention, the head and the embedding used 4 bits. This is one measured allocation at one storage budget.
 
+On the same 16 GiB Mac, Ollama 0.40.21 recognized the 10.15 GB Inkling GGUF. Its default CPU loader triggered memory pressure, and the explicitly CPU-only configuration without weight repacking reached the 7.5 GiB RSS stop before returning a token. The trials establish startup memory costs. An Inkling throughput ratio against Ollama is still open. [Ollama startup trials](docs/en/measurements/results.md#could-ollama-serve-the-same-inkling-prompt-within-the-memory-budget)
+
 Prompt lengths, memory settings and decode protocols differ across these builds. The [measurement log](docs/measurements/evidence.md) records the full protocols. The [roadmap](docs/en/roadmap/README.md) tracks model qualification and compiler development. The [architectural review index](docs/roadmap/README.md#architectural-review) maps each original ID and priority to its implementation and acceptance criteria.
 
 ## Repository map

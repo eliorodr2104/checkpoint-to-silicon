@@ -1,0 +1,557 @@
+{
+  "schema": 1,
+  "comparison_status": "startup-evidence-only",
+  "device": "Apple M4, 16 GiB unified memory",
+  "ollama": {
+    "version": "0.40.21",
+    "gguf": {
+      "sha256_from_verified_download": "2c06c77bb3adeb76cca0aace251a0b395e8310f4d64b5506ca022bede3453c9b",
+      "bytes": 10147725184,
+      "gguf_version": 3,
+      "tensor_count": 704,
+      "metadata_fields": 63,
+      "architecture": "inkling2_loop"
+    },
+    "verified_weight_sha256": "2c06c77bb3adeb76cca0aace251a0b395e8310f4d64b5506ca022bede3453c9b",
+    "manifest_sha256": "b83bc4e6f41df255da474164bd7923c95398000bbe0ec24ef3fb95968a5a4af4",
+    "runner": "llamacpp",
+    "quantization": "IQ2_XXS"
+  },
+  "metadata_probe": {
+    "receipt_sha256": "719ea849477fcde1cfc012fc87ec40054ceea2b6ed7dfa7d36817d08cc387615",
+    "runner_loaded": false,
+    "rss_bytes": 148504576,
+    "footprint_bytes": 79038312,
+    "reported_tensor_count": 704
+  },
+  "control_probe": {
+    "ollama_version": "0.40.21",
+    "actual_model_runners": 0,
+    "scope": "empty daemon discovery and bundled runner parser",
+    "option": "LLAMA_ARG_REPACK",
+    "runs": {
+      "invalid": {
+        "bundled_runner_exit": 1,
+        "discovery_failed": true
+      },
+      "disabled": {
+        "bundled_runner_exit": 0,
+        "discovery_failed": false
+      }
+    }
+  },
+  "native_intended": {
+    "relink_sha256": "13787ade49270eaa2118318a5c8caa57f30a1aba1c9df326f06fcd14864d8572",
+    "internal_budget": "6G",
+    "prefill": "NEON",
+    "decode": "CPU",
+    "num_threads": 4,
+    "timed_request_ran": false
+  },
+  "trials": [
+    {
+      "engine": "Ollama CPU default repacking",
+      "status": "host-pressure-stop",
+      "llama_server_commit": "59b716523",
+      "model_placement": "CPU mmap (num_gpu=0)",
+      "device_none_explicit": false,
+      "kv_offload_disabled_explicit": false,
+      "num_threads": 4,
+      "num_ctx": 2048,
+      "num_batch": 512,
+      "kv": "f16",
+      "http_status": null,
+      "startup_stage": "warm-up after registering model; before first returned token",
+      "planned_wiki_request": {
+        "prompt_ids_sha256": "d241d49d28747cfc1a2cbe99bdb055494cf77cf58df7d12e2bca049ca8a4b6e4",
+        "prompt_tokens": 64,
+        "new_tokens": 32
+      },
+      "timed_request_ran": false,
+      "c2si_arm_started": false,
+      "host_admission_samples": [
+        {
+          "timestamp": 1796726583.6308942,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 951456890,
+          "swapins": 191455849,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 7405535232,
+          "unused_or_inactive_bytes": 10471456768,
+          "headroom_bytes": 9774333952,
+          "load_average": [
+            2.34521484375,
+            3.09765625,
+            3.619140625
+          ]
+        },
+        {
+          "timestamp": 1796726584.651076,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 951456890,
+          "swapins": 191455849,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 7405780992,
+          "unused_or_inactive_bytes": 10471211008,
+          "headroom_bytes": 9774088192,
+          "load_average": [
+            2.34521484375,
+            3.09765625,
+            3.619140625
+          ]
+        },
+        {
+          "timestamp": 1796726585.6674109,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 951456890,
+          "swapins": 191455849,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 7405568000,
+          "unused_or_inactive_bytes": 10471309312,
+          "headroom_bytes": 9774301184,
+          "load_average": [
+            2.34521484375,
+            3.09765625,
+            3.619140625
+          ]
+        }
+      ],
+      "guard": {
+        "observed_group_rss_bytes": 8297185280,
+        "observed_group_footprint_bytes": 4643812240,
+        "limits": {
+          "rss_cap_bytes": 8589934592,
+          "rss_stop_bytes": 8489271296,
+          "footprint_cap_bytes": 6442450944,
+          "footprint_stop_bytes": 6341787648,
+          "metadata_cap_bytes": 536870912,
+          "host_reserve_bytes": 2147483648
+        },
+        "sample_period_s": 0.05,
+        "host_sample_period_s": 0.25,
+        "samples": 276,
+        "stop": "host pressure departed from normal",
+        "worker_status": -9,
+        "known_private_processes": 5,
+        "living_private_pids_after_cleanup": [],
+        "user_api_after": {
+          "version": "0.40.21",
+          "running_model_count": 0
+        },
+        "user_api_matches_before": true,
+        "elapsed_s": 15.975109832827002,
+        "host_after": {
+          "timestamp": 1796726601.6889,
+          "ram_bytes": 17179869184,
+          "pressure_level": 2,
+          "swap_used_bytes": 951456890,
+          "swapins": 191455909,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 10015965184,
+          "unused_or_inactive_bytes": 3623124992,
+          "headroom_bytes": 3623124992,
+          "load_average": [
+            2.28076171875,
+            3.04345703125,
+            3.58984375
+          ]
+        }
+      },
+      "guard_stop_sample": {
+        "elapsed_s": 15.9459556248039,
+        "rss_bytes": 4745510912,
+        "footprint_bytes": 4643812240,
+        "processes": 3,
+        "host": {
+          "timestamp": 1796726601.660864,
+          "ram_bytes": 17179869184,
+          "pressure_level": 2,
+          "swap_used_bytes": 951456890,
+          "swapins": 191455885,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 10154000384,
+          "unused_or_inactive_bytes": 3477258240,
+          "headroom_bytes": 3477258240,
+          "load_average": [
+            2.28076171875,
+            3.04345703125,
+            3.58984375
+          ]
+        },
+        "stop": "host pressure departed from normal"
+      },
+      "receipt_sha256": {
+        "preflight.json": "fad6d486266a7bccd49bab08e4a1e86307d8521cc965fd7592ba40c9748b089b",
+        "watchdog.json": "6c5ba09d8cd50f1f748dcee11dfbe1f00dbc659be43aae9448dae66830883467",
+        "watchdog.jsonl": "a5a0544c988e9d782c6483c3ec86ad5709e32c5f1a6c86e577398e040946780a",
+        "comparison.json": "339e6997c9cd393ef4b75634edf178722921c055f09d0ddfc2ad82f200c968ec",
+        "draft-wiki-1.log": "79bb625de45d9b09c0ae2ab952e40f22e78d68399399fef57f08d7a1e0dec894"
+      },
+      "repack_model_buffer_mib": 5003.2,
+      "observed_ignored_option": "Ollama 0.40.21 logged use_mlock as unsupported; runner argv has no --mlock"
+    },
+    {
+      "engine": "Ollama CPU without weight repacking",
+      "status": "backend-context-init-error",
+      "llama_server_commit": "59b716523",
+      "model_placement": "CPU mmap (num_gpu=0)",
+      "device_none_explicit": false,
+      "kv_offload_disabled_explicit": false,
+      "num_threads": 4,
+      "num_ctx": 2048,
+      "num_batch": 64,
+      "kv": "f16",
+      "http_status": 500,
+      "startup_stage": "warm-up after registering model; before first returned token",
+      "planned_wiki_request": {
+        "prompt_ids_sha256": "d241d49d28747cfc1a2cbe99bdb055494cf77cf58df7d12e2bca049ca8a4b6e4",
+        "prompt_tokens": 64,
+        "new_tokens": 32
+      },
+      "timed_request_ran": false,
+      "c2si_arm_started": false,
+      "host_admission_samples": [
+        {
+          "timestamp": 1796726877.633793,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456013,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6791086080,
+          "unused_or_inactive_bytes": 9400418304,
+          "headroom_bytes": 9400418304,
+          "load_average": [
+            2.2333984375,
+            2.35888671875,
+            3.10546875
+          ]
+        },
+        {
+          "timestamp": 1796726878.660904,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456013,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6783041536,
+          "unused_or_inactive_bytes": 9407217664,
+          "headroom_bytes": 9407217664,
+          "load_average": [
+            2.2333984375,
+            2.35888671875,
+            3.10546875
+          ]
+        },
+        {
+          "timestamp": 1796726879.6839402,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456013,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6783188992,
+          "unused_or_inactive_bytes": 9407053824,
+          "headroom_bytes": 9407053824,
+          "load_average": [
+            2.13427734375,
+            2.3359375,
+            3.0927734375
+          ]
+        }
+      ],
+      "guard": {
+        "observed_group_rss_bytes": 8013168640,
+        "observed_group_footprint_bytes": 394389200,
+        "limits": {
+          "rss_cap_bytes": 8589934592,
+          "rss_stop_bytes": 8053063680,
+          "footprint_cap_bytes": 4294967296,
+          "footprint_stop_bytes": 3758096384,
+          "metadata_cap_bytes": 536870912,
+          "host_reserve_bytes": 2684354560
+        },
+        "sample_period_s": 0.025,
+        "host_sample_period_s": 0.25,
+        "samples": 204,
+        "worker_status": 1,
+        "known_private_processes": 4,
+        "living_private_pids_after_cleanup": [],
+        "user_api_after": {
+          "version": "0.40.21",
+          "running_model_count": 0
+        },
+        "user_api_matches_before": true,
+        "elapsed_s": 6.666054124943912,
+        "host_after": {
+          "timestamp": 1796726886.383282,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456017,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6572523520,
+          "unused_or_inactive_bytes": 9886007296,
+          "headroom_bytes": 9886007296,
+          "load_average": [
+            2.04296875,
+            2.3134765625,
+            3.080078125
+          ]
+        }
+      },
+      "guard_stop_sample": null,
+      "receipt_sha256": {
+        "preflight.json": "359a41a655938b88631be2d6dc00e09443af621704c28c57dd4ba4ee1b2510ea",
+        "watchdog.json": "7f83f83d501d2476ed5a9611da032d5dce8aa4fbee48b0c8a81c52cfdff220a2",
+        "watchdog.jsonl": "6fb540cb16dd3aafcfa4f51edc6b344e8e94c7e136eb32a964c5216e31c12850",
+        "comparison.json": "71886c91191bfa7e4efb105be7119ff7897459eaa6fe2fd6e06fdab7e63a9a4d",
+        "draft-wiki-1.log": "288f53ff915cf2fe68c0aba3d6a7bd4f1e18e258eda71b06913aa4ee72c51188"
+      },
+      "http_warmup_seconds": 5.58,
+      "backend_error": "failed to initialize MTL0 backend after MTLCompilerService failed to create the Metal library"
+    },
+    {
+      "engine": "Ollama CPU without repacking or GPU device",
+      "status": "process-rss-stop",
+      "llama_server_commit": "59b716523",
+      "model_placement": "CPU mmap (num_gpu=0)",
+      "device_none_explicit": true,
+      "kv_offload_disabled_explicit": true,
+      "num_threads": 4,
+      "num_ctx": 2048,
+      "num_batch": 64,
+      "kv": "f16",
+      "http_status": null,
+      "startup_stage": "warm-up after registering model; before first returned token",
+      "planned_wiki_request": {
+        "prompt_ids_sha256": "d241d49d28747cfc1a2cbe99bdb055494cf77cf58df7d12e2bca049ca8a4b6e4",
+        "prompt_tokens": 64,
+        "new_tokens": 32
+      },
+      "timed_request_ran": false,
+      "c2si_arm_started": false,
+      "host_admission_samples": [
+        {
+          "timestamp": 1796726965.596978,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456025,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6606389248,
+          "unused_or_inactive_bytes": 9828876288,
+          "headroom_bytes": 9828876288,
+          "load_average": [
+            2.2490234375,
+            2.34423828125,
+            3.02294921875
+          ]
+        },
+        {
+          "timestamp": 1796726966.619997,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456025,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6606143488,
+          "unused_or_inactive_bytes": 9829269504,
+          "headroom_bytes": 9829269504,
+          "load_average": [
+            2.2490234375,
+            2.34423828125,
+            3.02294921875
+          ]
+        },
+        {
+          "timestamp": 1796726967.636151,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456025,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6605651968,
+          "unused_or_inactive_bytes": 9829498880,
+          "headroom_bytes": 9829498880,
+          "load_average": [
+            2.2490234375,
+            2.34423828125,
+            3.02294921875
+          ]
+        }
+      ],
+      "guard": {
+        "observed_group_rss_bytes": 8088485888,
+        "observed_group_footprint_bytes": 381848432,
+        "limits": {
+          "rss_cap_bytes": 8589934592,
+          "rss_stop_bytes": 8053063680,
+          "footprint_cap_bytes": 4294967296,
+          "footprint_stop_bytes": 3758096384,
+          "metadata_cap_bytes": 536870912,
+          "host_reserve_bytes": 2684354560
+        },
+        "sample_period_s": 0.025,
+        "host_sample_period_s": 0.25,
+        "samples": 156,
+        "stop": "process-tree RSS threshold",
+        "worker_status": -9,
+        "known_private_processes": 6,
+        "living_private_pids_after_cleanup": [],
+        "user_api_after": {
+          "version": "0.40.21",
+          "running_model_count": 0
+        },
+        "user_api_matches_before": true,
+        "elapsed_s": 5.217965458985418,
+        "host_after": {
+          "timestamp": 1796726972.889743,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456025,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 6518030336,
+          "unused_or_inactive_bytes": 9870000128,
+          "headroom_bytes": 9870000128,
+          "load_average": [
+            2.22900390625,
+            2.33837890625,
+            3.0166015625
+          ]
+        }
+      },
+      "guard_stop_sample": {
+        "elapsed_s": 5.151493084151298,
+        "rss_bytes": 8088485888,
+        "footprint_bytes": 285319280,
+        "processes": 3,
+        "stop": "process-tree RSS threshold",
+        "last_host_sample": {
+          "timestamp": 1796726972.7876968,
+          "ram_bytes": 17179869184,
+          "pressure_level": 1,
+          "swap_used_bytes": 943068282,
+          "swapins": 191456025,
+          "swapouts": 227837519,
+          "occupied_estimate_bytes": 7132676096,
+          "unused_or_inactive_bytes": 8940077056,
+          "headroom_bytes": 8940077056,
+          "load_average": [
+            2.22900390625,
+            2.33837890625,
+            3.0166015625
+          ]
+        }
+      },
+      "receipt_sha256": {
+        "preflight.json": "8a0c2bded1e0078cb5fc17aab8944c6ad8750d937bb1bd9de01b60b533678e37",
+        "watchdog.json": "a887a11bf0bbc26f5b6571a33156e6337481561997148f7ce401269e9a487d61",
+        "watchdog.jsonl": "dda3790ed685ec5bdbe69392925a62f35eda178769f55f62be0a095467653bb0",
+        "comparison.json": "911e49993675e5494dae81614d9154860d8f8262842b54ae6f76926c4348292a",
+        "draft-wiki-1.log": "d577f3dc1298c3446aedbb5cee07c09c39280ab6605bdc200fcf0590acad3124"
+      }
+    }
+  ],
+  "host_recovered": [
+    {
+      "timestamp": 1796726993.1879969,
+      "ram_bytes": 17179869184,
+      "pressure_level": 1,
+      "swap_used_bytes": 943068282,
+      "swapins": 191456025,
+      "swapouts": 227837519,
+      "occupied_estimate_bytes": 6567755776,
+      "unused_or_inactive_bytes": 9825452032,
+      "headroom_bytes": 9825452032,
+      "load_average": [
+        2.05126953125,
+        2.28466796875,
+        2.98095703125
+      ]
+    },
+    {
+      "timestamp": 1796726994.212262,
+      "ram_bytes": 17179869184,
+      "pressure_level": 1,
+      "swap_used_bytes": 943068282,
+      "swapins": 191456025,
+      "swapouts": 227837519,
+      "occupied_estimate_bytes": 6567870464,
+      "unused_or_inactive_bytes": 9825140736,
+      "headroom_bytes": 9825140736,
+      "load_average": [
+        2.05126953125,
+        2.28466796875,
+        2.98095703125
+      ]
+    },
+    {
+      "timestamp": 1796726995.2294888,
+      "ram_bytes": 17179869184,
+      "pressure_level": 1,
+      "swap_used_bytes": 943068282,
+      "swapins": 191456025,
+      "swapouts": 227837519,
+      "occupied_estimate_bytes": 6573342720,
+      "unused_or_inactive_bytes": 9819504640,
+      "headroom_bytes": 9819504640,
+      "load_average": [
+        1.966796875,
+        2.26318359375,
+        2.96923828125
+      ]
+    }
+  ],
+  "timed_samples": 0,
+  "memory_safety_scope": "sampled aggregate RSS and footprint include the watchdog, worker, daemon and private descendants",
+  "outcome": "no throughput, energy, output-token or quality comparison; all arms terminated during Ollama startup",
+  "previous_c2si_measurements": {
+    "same_run_as_ollama": false,
+    "protocol": "Two previous native runs without drafting. Wiki then code in each process, with prefix reuse disabled. Both prompts have 64 tokens and each output has 32 greedy tokens. Decode uses the 31 tokens after the first.",
+    "source_receipt_sha256": "f7d44dfaf71138c237a70c664e221f63b4d3eadd6e45441cdb80f6ee2b499831",
+    "binary_sha256": "13787ade49270eaa2118318a5c8caa57f30a1aba1c9df326f06fcd14864d8572",
+    "controls": {
+      "MODEL_REUSE": "0",
+      "MODEL_LOCK": "0",
+      "MODEL_KV": "0",
+      "MODEL_SKIP": "0",
+      "MODEL_PREFILL": "neon",
+      "MODEL_DECODE": "cpu",
+      "MODEL_THREADS": "4",
+      "MODEL_MEMORY": "6G"
+    },
+    "prompts": {
+      "draft-wiki": {
+        "ordered_ids_sha256": "d241d49d28747cfc1a2cbe99bdb055494cf77cf58df7d12e2bca049ca8a4b6e4",
+        "prefill_ms": [
+          2471.918,
+          2475.315333
+        ],
+        "decode_after_first_ms": [
+          2705.930625,
+          2716.821167
+        ],
+        "prefill_tok_s": 25.87304688990298,
+        "decode_after_first_tok_s": 11.433309577522333
+      },
+      "draft-code": {
+        "ordered_ids_sha256": "8cea6a3619a2baf6f626b8c15b263c508b6386f8d1871fa2c46626176c34fe4a",
+        "prefill_ms": [
+          2988.963125,
+          2935.198042
+        ],
+        "decode_after_first_ms": [
+          3887.126916,
+          3887.66625
+        ],
+        "prefill_tok_s": 21.606434462487673,
+        "decode_after_first_tok_s": 7.97448866821726
+      }
+    }
+  }
+}

@@ -79,6 +79,18 @@ El límite de +5% se aplica a las estimaciones puntuales. Los límites superiore
 
 En Apple M4, C2Si y llama.cpp con el GGUF Omko IQ2_XXS completaron una solicitud por CPU cada uno. Ambos recibieron los mismos 64 identificadores de entrada de Wikipedia y generaron 32 tokens en modo greedy. Los identificadores generados fueron distintos. El primer token llegó en 1,62 s y 5,23 s, respectivamente. Los otros 31 tardaron 1,74 s y 2,44 s. Al cargar llama.cpp por segunda vez, el RSS muestreado del árbol de procesos llegó a 8.206,9 MiB. El guardián detuvo el proceso y se omitió el prompt de código. La prueba quedó sin un bloque ABBA completo. Falta comparar la calidad de las dos cuantizaciones bajo el mismo protocolo. [Tiempos, memoria y energía](../../measurements/evidence.md#inkling-external-memory-stop)
 
+## ¿Pudo Ollama procesar el mismo prompt de Inkling dentro del presupuesto de memoria?
+
+En un Apple M4 con 16 GiB, Ollama 0.40.21 registró el GGUF Omko IQ2_XXS de 10,15 GB en un almacén aislado. Una solicitud real a `/api/generate` inició el proceso de inferencia. La prueba prevista usaba 64 tokens de entrada, 32 de salida y un contexto de 2.048 tokens. Los tres intentos se detuvieron durante el arranque, antes de devolver el primer token.
+
+| Configuración en CPU | Resultado | Pico de RSS / memoria física del grupo |
+|---|---|---:|
+| Reorganización de pesos predeterminada | macOS detectó presión de memoria durante la carga. El motor había solicitado un búfer de 5.003 MiB para reorganizar los pesos. | 7,73 / 4,32 GiB |
+| Reorganización desactivada, lote de 64 | Los tensores se cargaron. Al crear el contexto, la inicialización de Metal devolvió HTTP 500 incluso con cero capas en la GPU. | 7,46 / 0,37 GiB |
+| Reorganización desactivada, lote de 64, GPU excluida y transferencia de KV desactivada | Durante el mapeo de los pesos, el grupo superó el umbral preventivo de RSS de 7,5 GiB. El límite externo era de 8 GiB. | 7,53 / 0,36 GiB |
+
+No se observaron nuevas escrituras en swap. La presión volvió a su nivel normal y se cerraron todos los procesos de la prueba. El registro confirma que Ollama reconoce la arquitectura. Para comparar velocidad, energía y calidad hace falta completar una solicitud. En dos pruebas anteriores con las mismas entradas y 6 GiB, C2Si alcanzó 25,87 tok/s en prefill y 11,43 en decode con el texto de Wiki, y 21,61 y 7,97 con el de código. El cálculo del decode abarca los 31 pasos posteriores al primer token. [Mediciones de arranque y tiempos nativos](../../measurements/inkling-ollama-comparison.json)
+
 ## ¿Qué comprobaron las pruebas pequeñas?
 
 - **Reutilización en el compilador.** Una prueba emparejada de tiny Inkling con objetivo de 3 MB, dos trabajadores, un hilo BLAS y referencia de evaluación ya en caché tomó 127,74 s en frío y 39,25 s en caliente. La evaluación y las pruebas de rendimiento corrieron en ambos casos. Coincidieron por SHA-256 el ejecutable final, los expertos y los archivos de lowering, con estadísticas de evaluación idénticas. La comparación cubre un modelo de prueba y condiciones de caché emparejadas. [Requisitos de las cachés](../../roadmap/compiler.md#cmp-cache)
