@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
 from check_layer_ple import digest, extract, layout_for, run
 
@@ -103,6 +104,9 @@ def test(cli, peer, source, scratch):
     run(stage_cmd(0, pinned(receipt), rejected), row=IDS, error="requires the preceding packed calibration carry receipt")
     run(stage_cmd(1, pinned(scratch / "q-embed" / "receipt.json"), rejected), row=IDS,
         error="requires the preceding packed calibration carry receipt")
+    with patch.dict(os.environ, {"MODELC_THREADS": "2"}):
+        run(stage_cmd(0, pinned(scratch / "q-embed" / "receipt.json"), rejected), row=IDS,
+            error="previous stage used different reference settings")
     changed = IDS.replace(b" 83 ", b" 84 ")
     run(stage_cmd(0, pinned(scratch / "q-embed" / "receipt.json"), rejected), row=changed,
         error="differs in source, widths, reference or ordered calibration IDs")
