@@ -15,6 +15,7 @@
 #include "../common/util.h"
 #include "../compile.h"
 #include "../eval/eval.h"
+#include "../emit/staged_link.h"
 #include "../frontend/nvfp4.h"
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
@@ -382,9 +383,8 @@ static struct tokenizer_source *verified_layout_codec(const struct layer_layout 
     return codec;
 }
 
-static struct gate_source_identity gate_origin(const struct layer_layout *layout, const char *directory)
+static struct gate_source_identity layout_origin(const struct layer_layout *layout)
 {
-    tokenizer_source_free(verified_layout_codec(layout, directory));
     const size_t files = layout->shards->count;
     check(files && files <= SIZE_MAX / 65, "apply-layer: invalid source shard count");
     char (*hashes)[65] = checked_malloc(files * sizeof(*hashes));
@@ -398,6 +398,11 @@ static struct gate_source_identity gate_origin(const struct layer_layout *layout
     };
 }
 
+static struct gate_source_identity gate_origin(const struct layer_layout *layout, const char *directory)
+{
+    tokenizer_source_free(verified_layout_codec(layout, directory));
+    return layout_origin(layout);
+}
 static void check_search_calibration(const struct model *m, const char *search_path, const struct packed_search *s)
 {
     const struct stage_cohort *fit = &s->weights.cohort;
@@ -813,6 +818,23 @@ void run_staged_width_plan(const char *directory, const char *pin, unsigned widt
     puts("}");
     check(!ferror(stdout) && !fflush(stdout), "lower-stages: cannot write uniform plan");
     free(widths), free(layout.needed);
+    model_close(m);
+    json_free(layout.index), json_free(layout.manifest);
+}
+
+void run_link_stages(const char *directory, const char *pin, const char *lower, const char *output,
+                     const char *cpu, unsigned domains)
+{
+    struct layer_layout layout = {0};
+    load_layout(&layout, directory, pin, NULL);
+    struct model *m = &layout.model;
+    m->tokenizer_source = verified_layout_codec(&layout, directory);
+    struct gate_source_identity origin = layout_origin(&layout);
+    const char *generation = json_string(layout.manifest, "generation_config_sha256", NULL);
+    domains = languages_served(m, domains);
+    link_staged_package(&(struct staged_link_request){m, &origin, pin, generation, lower, output, cpu, domains});
+    free((void *)origin.checkpoint);
+    free(layout.needed);
     model_close(m);
     json_free(layout.index), json_free(layout.manifest);
 }

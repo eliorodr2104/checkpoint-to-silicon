@@ -45,6 +45,7 @@ void panels_close(struct panels *panels);
 enum { SEARCH_COHORT_VERSION = 1 };
 struct search_cohort { char ids[65], readout_mask[65]; };
 // Identify the ordered C search inputs and the effective mask over the logit rows, each with a separate digest.
+void readout_mask_sha256(const bool *keep, uint32_t readout, char digest[65]);
 void search_cohort_hash(const struct panels *panels, uint32_t readout, struct search_cohort *cohort);
 // The same fingerprints for already ordered panel/domain/row IDs.
 void search_cohort_from_rows(struct rows rows, unsigned domains, const bool *keep, uint32_t readout, struct search_cohort *cohort);

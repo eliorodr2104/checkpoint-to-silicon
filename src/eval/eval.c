@@ -187,6 +187,17 @@ static uint32_t *panel_ids(const struct panels *p, size_t *rows)
     return ids;
 }
 
+void readout_mask_sha256(const bool *keep, uint32_t readout, char digest[65])
+{
+    // Hash one byte per scored token ID. Exclude padding beyond the readout, and normalize NULL to all ones.
+    const uint32_t header[] = {OSSwapHostToLittleInt32(SEARCH_COHORT_VERSION), OSSwapHostToLittleInt32(readout)};
+    uint8_t *mask = checked_malloc(sizeof(header) + (size_t)readout);
+    memcpy(mask, header, sizeof(header));
+    for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !keep || keep[i];
+    sha256_bytes(mask, sizeof(header) + (size_t)readout, digest);
+    free(mask);
+}
+
 void search_cohort_from_rows(struct rows ids, unsigned domains, const bool *keep, uint32_t readout, struct search_cohort *cohort)
 {
     check(!(domains >> LANGUAGES) && ids.length == PANEL_LENGTH &&
@@ -200,13 +211,7 @@ void search_cohort_from_rows(struct rows ids, unsigned domains, const bool *keep
     sha256_bytes((const uint8_t *)encoded, (words + n) * sizeof(*encoded), cohort->ids);
     free(encoded);
 
-    // Hash one byte per scored token ID. Exclude padding beyond the readout, and normalize NULL to all ones.
-    const uint32_t header[] = {OSSwapHostToLittleInt32(SEARCH_COHORT_VERSION), OSSwapHostToLittleInt32(readout)};
-    uint8_t *mask = checked_malloc(sizeof(header) + (size_t)readout);
-    memcpy(mask, header, sizeof(header));
-    for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !keep || keep[i];
-    sha256_bytes(mask, sizeof(header) + (size_t)readout, cohort->readout_mask);
-    free(mask);
+    readout_mask_sha256(keep, readout, cohort->readout_mask);
 }
 
 void search_cohort_hash(const struct panels *p, uint32_t readout, struct search_cohort *cohort)

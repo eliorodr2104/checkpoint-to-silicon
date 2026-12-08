@@ -318,14 +318,14 @@ static void write_metadata(FILE *out, const char *name, const char *path, const 
     free(copy);
 }
 
-void model_metadata_artifacts(FILE *out, const struct model *model, const char *output_prefix)
+static void metadata_artifacts(FILE *out, const struct model *model, const char *output_prefix, bool export_legacy)
 {
     const struct tokenizer_source *source = model->tokenizer_source;
     static const char *const configs[] = {"config.json", "generation_config.json"};
     for (unsigned i = 0; i < COUNT(configs); ++i) {
         char *path = path_join(model->directory, configs[i]);
         if (file_exists(path)) {
-            if (source && output_prefix) {
+            if ((source || export_legacy) && output_prefix) {
                 struct tokenizer_asset_data asset;
                 asset.bytes = read_codec_file(path, &asset.length);
                 sha256_bytes((const uint8_t *)asset.bytes, asset.length, asset.sha256);
@@ -345,6 +345,16 @@ void model_metadata_artifacts(FILE *out, const struct model *model, const char *
             free(path);
         }
     }
+}
+
+void model_metadata_artifacts(FILE *out, const struct model *model, const char *output_prefix)
+{
+    metadata_artifacts(out, model, output_prefix, false);
+}
+
+void model_metadata_bundle(FILE *out, const struct model *model, const char *output_prefix)
+{
+    metadata_artifacts(out, model, output_prefix, true);
 }
 
 static struct tokenizer *read_tokenizer(const char *text, const char *path, size_t vocabulary, bool ordinary_corpus)

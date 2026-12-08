@@ -23,11 +23,16 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | `c2si quantize MODEL_DIR BITS.json` | Fit the supplied widths against calibration data and evaluate the quantized C candidate. |
 | `c2si lower MODEL_DIR BITS.json -o DIR` | Generate the schedule and forward driver and write the core payload and any expert payload. |
 | `c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target PROFILE]` | Compile and link the native model using matching retained lowering artifacts. |
+| `c2si link-staged MODEL_LAYOUT MANIFEST_SHA256 LOWER_SHA256:/RECEIPT OUTPUT_DIR [--target PROFILE] [--languages LANGS]` | Verify a `lower-stages` receipt and link a standalone package without the original weight shards. |
 | `c2si probe [-o PROFILE.json] [--ssd DIR\|off]` | Measure a machine profile. The optional SSD test creates a temporary 2 GiB file. |
 | `c2si compile MODEL_DIR -o OUTPUT` | Run allocation, calibration, evaluation, lowering and linking. On a host target, tune supported execution choices. Record the validation verdict and measurements. |
 | `c2si gate MODEL_DIR BINARY` | Evaluate an existing native executable on held-out prefill and decode panels against the original checkpoint. |
 | `c2si gate-teacher MODEL_DIR OUT` | Export a fresh original-checkpoint reference for the full gate and print its SHA-256. Accepts the same corpora or frozen gate IDs, languages and memory budget as `gate`. |
 | `c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH` | Run the full gate from a pinned teacher and a pinned compile report. The original weights may be absent. |
+
+`link-staged` authenticates the lowered schedule, driver and payloads from the pinned receipt. It publishes a new directory containing `model`, required expert and PLE sidecars, prefixed config and tokenizer assets, and `model.json`. The lower directory and output parent must be on the same APFS volume for the verified clones. Its stdout acknowledgement gives `candidate_report_sha256`. Keep that digest and the report for the detached gate. Select the same domains as the teacher with `--languages` (all five by default). The report attests source and package identity. Search scores and quality results belong to the separate evaluation outputs.
+
+A saved package works with `python3 frontend/chat/run.py --binary OUTPUT_DIR/model --prompt 'Your prompt'`. The command uses the tokenizer and required sidecars saved next to the executable, including after relocation.
 
 Keep the teacher digest and candidate report digest from their trusted production steps. The teacher file contains the held-out token IDs. Keep it in private campaign storage. A detached gate verifies the ordered checkpoint digests, config, index, tokenizer assets, executable and required sidecars before scoring. The pinned compile report must include the gate protocol and context. The executable’s effective logit mask must match the report’s readout mask, and the teacher’s served domains and exact row order determine the requests. Both gate commands score 64 prefill rows and 16 decode rows per served domain under the full protocol.
 

@@ -67,6 +67,7 @@ static int usage(bool help)
           "       c2si gate MODEL_DIR BINARY [--corpora DIR | --gate-rows DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si gate-teacher MODEL_DIR OUT [--corpora DIR | --gate-rows DIR] [--languages ...] [--memory GIB]\n"
+          "       c2si link-staged MODEL_LAYOUT MANIFEST_SHA256 LOWER_SHA256:/RECEIPT OUTPUT [--target PROFILE] [--languages LANGS]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
@@ -997,6 +998,19 @@ int main(int argc, char **argv)
         target_json(out, &t);
         fputc('\n', out);
         check(out == stdout || fclose(out) == 0, "cannot write %s", output);
+        return 0;
+    }
+    if (!strcmp(argv[1], "link-staged")) {
+        if (argc < 6 || (argc - 6) % 2) return usage(false);
+        unsigned domains = 0;
+        const char *cpu = "native";
+        struct target target;
+        for (int i = 6; i < argc; i += 2) {
+            if (!strcmp(argv[i], "--languages")) domains = languages_parse(argv[i + 1]);
+            else if (!strcmp(argv[i], "--target")) target_for_link(&target, argv[i + 1]), cpu = target.cpu;
+            else return usage(false);
+        }
+        run_link_stages(argv[2], argv[3], argv[4], argv[5], cpu, domains);
         return 0;
     }
     if (!strcmp(argv[1], "link")) {
