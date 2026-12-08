@@ -107,7 +107,7 @@ A saved teacher lets subsequent native candidates reuse the full reference after
 
 ## CMP-DOMAIN-ALLOC · Allocate expert widths against the worst calibration domain
 
-**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** active · **Tiny** domain calibration and fixed-budget allocation verified · **Real** equal-byte native search completed on Inkling, per-projection plan eligible for the independent gate · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
+**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** active · **Tiny** domain calibration and fixed-budget allocation verified · **Real** scalar control passed the independent Inkling gate, per-projection candidate under evaluation · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
 
 - **EN** Fit on training data. Compare scalar allocation, extra code calibration and domain-aware allocation at the same byte budget. Record actual bytes, widths, rare-expert coverage and the five independent prefill/decode gate deltas.
 - **IT** Confronta allocazione scalare, calibrazione extra sul codice e piano per dominio con lo stesso budget. Registra byte effettivi, bit, copertura degli esperti rari e scarti sui cinque domini riservati in prefill e decode.
@@ -132,6 +132,8 @@ Both arms use the same frozen compiler and runtime. The Code plan reused the hea
 | Reasoning | -0.401% | -0.167% | +0.235% |
 
 Across all five domains, mean NLL fell by 0.001227 nat/token. Agreement with the checkpoint’s most likely token fell by 0.087 percentage points and accuracy on the actual next token fell by 0.041 points. The predeclared rule admits the candidate to a separate gate on frozen texts because its code-domain NLL improved. The three search subsets in the linked receipt all contribute to this decision. Independent prefill and decode scores determine the qualification outcome. [Per-domain scores, artifact hashes and runtime settings](../measurements/inkling-projection-search.json)
+
+The scalar control passed the independent audit on 64 prefill rows and their first 16 in tokenwise decode per domain. The largest observed perplexity increases were 4.827% for code prefill and 4.432% for Italian decode. Their one-sided upper estimates were 5.860% and 5.301%, respectively. The gate uses the observed increases for its 5% cutoff. The scalar package and the original archived executable have separate identities and gate receipts. [Independent audit scores and memory peaks](../measurements/inkling-projection-gate.json)
 
 <a id="cmp-cost-model"></a>
 

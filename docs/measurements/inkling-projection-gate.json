@@ -1,0 +1,260 @@
+{
+  "schema": 1,
+  "model": "Inkling 2 Mini",
+  "scope": "Independent fixed-row audit of the equal-size scalar and per-projection Code plans.",
+  "acceptance": "At most 5% observed relative perplexity increase in each served domain and mode. The reported upper bounds are descriptive.",
+  "limit_pct": 5,
+  "binding": {
+    "compiler_sha256": "9440c841842a5e6d31be327bca3a0fc3547a0f7890fea0a6b04e8b3b2a549e1f",
+    "matched_search_sha256": "174b13a8a2629e63bc931102e983203cf1dd208d36f38789ec50a409bb725c04",
+    "inputs": {
+      "manifest_sha256": "a0549d65cc69b08e5852660487eaf1827cc036579171848c25a1e96ac440fe98",
+      "gate_input_ids_sha256": "30e1464b3e8b9c5b1f9d52309fa1feab3b3958f00fbbd6fc467b6bfab85d8b37",
+      "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "groups": {
+        "en": {
+          "prefill": "bb7671dcf7513829ccd9f7a9e3fd088095cab430766d5b361ff89f100842083f",
+          "decode": "177756efaf5498afbfa40dfbdb5b15f989d4f2b2222b46ae90b910193658a0dc"
+        },
+        "it": {
+          "prefill": "bf06a1eade2009a010d834dcd7b1914fa8c5dcfd275cd1c0a5bf89104e2604c5",
+          "decode": "c5835975c3925602321008bcddd4f92f6462eccacf39c219fd9285cf87fa5219"
+        },
+        "code": {
+          "prefill": "2c17b724030ab03721ab556077bad7948ff8bafda5778d6802369a3352dde13d",
+          "decode": "bb7b41725e3ef4dbc68fffa369295f8aded185400941f6712f8f3171882cb6a7"
+        },
+        "math": {
+          "prefill": "b37f7858698e1ca1cd7ff6a9d1c36499e23b4765e96d2a940b978f58995c9c80",
+          "decode": "3646a073f873fd217ce2c0e22734ae27ba73d9c523b75b519ac80e0442b7327c"
+        },
+        "reasoning": {
+          "prefill": "3c9e484e30adb4d3fd4031c547591a61cf6d2e168bd54354fff4bd9c6094f548",
+          "decode": "38dba5c6dd49bf36327f8f29f4bbd376d59dd77c605cceb40ac8a04988bf1fa9"
+        }
+      }
+    },
+    "settings": {
+      "MODEL_THREADS": "4",
+      "MODEL_PREFILL": "neon",
+      "MODEL_DECODE": "cpu",
+      "MODEL_SME_DECODE": "0",
+      "MODEL_KV": "0",
+      "MODEL_GENERATED_Q4": "0",
+      "MODEL_SKIP": "0",
+      "MODEL_DRAFT": "0",
+      "MODEL_REUSE": "0",
+      "MODEL_MEMORY": "7808M",
+      "MODEL_BUDGET": "6144M",
+      "MODEL_BLOCK_PROGRAM": "0"
+    }
+  },
+  "artifacts": {
+    "scalar": {
+      "binary": {
+        "bytes": 955951024,
+        "sha256": "d21f66ba6268c21a9cdd03d00a127ba8dd02cb72b29c64b2e0bc080c60aea1fa"
+      },
+      "experts": {
+        "bytes": 9951903744,
+        "sha256": "632a561fce5cf339b8baca99c281bd23a083bbd1832595aa8a632a577d7781f8"
+      },
+      "core": {
+        "bytes": 947775744,
+        "sha256": "e7b337d879c13f0fb75c8f17e98e437636d1e23372bb873ed6bf7ab6cbf91806"
+      },
+      "head": {
+        "offset": 246483072,
+        "bytes": 245273560,
+        "sha256": "fca66981fce24b88132dc9c885280eba885aecb988285a715c61ba2477b83864",
+        "rows": 200060,
+        "columns": 2304,
+        "bits": 4
+      },
+      "runtime_tree": "a6a53585add422499495181a553858c50b774338",
+      "schedule_sha256": "1f118c329ef8f86f17c044b72eb90918296acb98c0ed35cffd798c6a22152d56",
+      "packed_bytes": 10899679488,
+      "distribution_bytes": 10907854768
+    },
+    "code": {
+      "binary": {
+        "bytes": 955951088,
+        "sha256": "f421c068954dbf6b1cf9b35092546203b5f562e6b2fcab379b47cb601f559e71"
+      },
+      "experts": {
+        "bytes": 9951903744,
+        "sha256": "e31673bb465fe685521a29fe56acfe993251cb4de176bf1703e9a61db030efd7"
+      },
+      "core": {
+        "bytes": 947775744,
+        "sha256": "10893a6fd7349c62bb6dbdd6143a54fba3f8889590735b19f2bf78e454d170d9"
+      },
+      "head": {
+        "offset": 246483072,
+        "bytes": 245273560,
+        "sha256": "fca66981fce24b88132dc9c885280eba885aecb988285a715c61ba2477b83864",
+        "rows": 200060,
+        "columns": 2304,
+        "bits": 4
+      },
+      "runtime_tree": "a6a53585add422499495181a553858c50b774338",
+      "schedule_sha256": "2cfb1abb09183b44d86da616c4266624fc6c20eab4426e9607f66024126949f6",
+      "packed_bytes": 10899679488,
+      "distribution_bytes": 10907854832
+    }
+  },
+  "scalar": {
+    "exit_code": 0,
+    "receipt_sha256": "25e6ee55ac66eabeb100d84648a8ff38058d358a20c111cb76e7fd43bc6f8438",
+    "gate": {
+      "z": 1.645,
+      "prefill": {
+        "rows": 64,
+        "en": {
+          "nll_reference": 2.165922,
+          "nll": 2.17854,
+          "tokens": 32704,
+          "delta_perplexity_pct": 1.27,
+          "standard_error_nat": 0.001776,
+          "bound_pct": 1.566,
+          "kl_nat": 0.027709,
+          "top1_agreement_pct": 91.873
+        },
+        "it": {
+          "nll_reference": 2.546555,
+          "nll": 2.585077,
+          "tokens": 32704,
+          "delta_perplexity_pct": 3.927,
+          "standard_error_nat": 0.002453,
+          "bound_pct": 4.348,
+          "kl_nat": 0.037863,
+          "top1_agreement_pct": 89.396
+        },
+        "code": {
+          "nll_reference": 0.906592,
+          "nll": 0.953736,
+          "tokens": 32704,
+          "delta_perplexity_pct": 4.827,
+          "standard_error_nat": 0.005959,
+          "bound_pct": 5.86,
+          "kl_nat": 0.049704,
+          "top1_agreement_pct": 93.881
+        },
+        "math": {
+          "nll_reference": 1.21039,
+          "nll": 1.213794,
+          "tokens": 32704,
+          "delta_perplexity_pct": 0.341,
+          "standard_error_nat": 0.00105,
+          "bound_pct": 0.514,
+          "kl_nat": 0.011541,
+          "top1_agreement_pct": 95.964
+        },
+        "reasoning": {
+          "nll_reference": 1.514732,
+          "nll": 1.509048,
+          "tokens": 32704,
+          "delta_perplexity_pct": -0.567,
+          "standard_error_nat": 0.001294,
+          "bound_pct": -0.355,
+          "kl_nat": 0.012629,
+          "top1_agreement_pct": 95.976
+        }
+      },
+      "decode": {
+        "rows": 16,
+        "en": {
+          "nll_reference": 2.203857,
+          "nll": 2.21552,
+          "tokens": 8176,
+          "delta_perplexity_pct": 1.173,
+          "standard_error_nat": 0.004039,
+          "bound_pct": 1.847,
+          "kl_nat": 0.025205,
+          "top1_agreement_pct": 92.637
+        },
+        "it": {
+          "nll_reference": 2.600047,
+          "nll": 2.643412,
+          "tokens": 8176,
+          "delta_perplexity_pct": 4.432,
+          "standard_error_nat": 0.005038,
+          "bound_pct": 5.301,
+          "kl_nat": 0.039455,
+          "top1_agreement_pct": 89.322
+        },
+        "code": {
+          "nll_reference": 0.938602,
+          "nll": 0.957013,
+          "tokens": 8176,
+          "delta_perplexity_pct": 1.858,
+          "standard_error_nat": 0.00371,
+          "bound_pct": 2.482,
+          "kl_nat": 0.028643,
+          "top1_agreement_pct": 94.716
+        },
+        "math": {
+          "nll_reference": 1.215628,
+          "nll": 1.219203,
+          "tokens": 8176,
+          "delta_perplexity_pct": 0.358,
+          "standard_error_nat": 0.002761,
+          "bound_pct": 0.815,
+          "kl_nat": 0.01231,
+          "top1_agreement_pct": 96.049
+        },
+        "reasoning": {
+          "nll_reference": 1.508081,
+          "nll": 1.501959,
+          "tokens": 8176,
+          "delta_perplexity_pct": -0.61,
+          "standard_error_nat": 0.002185,
+          "bound_pct": -0.252,
+          "kl_nat": 0.011899,
+          "top1_agreement_pct": 95.903
+        }
+      }
+    },
+    "teacher": {
+      "teacher_source": "scored",
+      "teacher_rows_scored_per_language": 64
+    },
+    "native_seconds_by_mode": {
+      "prefill": 2814.3785297512077,
+      "decode": 2809.2481267510448
+    },
+    "memory_guard": {
+      "phases": {
+        "teacher": {
+          "samples": 38350,
+          "peak_rss_bytes": 1958084608,
+          "peak_footprint_bytes": 932923072,
+          "stop_mib": 4000
+        },
+        "native": {
+          "samples": 51806,
+          "peak_rss_bytes": 7713718272,
+          "peak_footprint_bytes": 3750748152,
+          "stop_mib": 8096
+        }
+      },
+      "wall_seconds": 9789.485116000054,
+      "returncode": 0
+    },
+    "row_receipt_sha256": {
+      "prefill-en": "a01831fcebab134e841caa984ccf4f2d02f75051339517bb30a47fc0a866848c",
+      "prefill-it": "72b08527492d5d0ad1ed60ba438162aa3b93dab8aeb3d72d94c459490987f141",
+      "prefill-code": "3df53f2e49d9e4fdb2722915f7c01d9993acdf2aa43d4ffed4081f506d0ded6b",
+      "prefill-math": "0fdd3933be4c264d19beee22eba580a6209ed692e40ad7ab97b0663000f8613c",
+      "prefill-reasoning": "037e061491cca9dd2d3f97671b27e98eef4d55940b621cdf181ccfcf62018232",
+      "decode-en": "15f1fda12cf42fe109093d7341414299ad51c584b44054a87fafe0a3b441fe51",
+      "decode-it": "45ab6ebfe931e8281f4c79890bc666a729c1b5604db92995d786d84a574b65e6",
+      "decode-code": "5d0fa66f69690822a85110abbd66deafd660ce4a5ae7c4eafd121c459f62cefe",
+      "decode-math": "6f669b9df32377c834e9aad7d2a23970ab21a6befa5a6b60106ed66e3981a79c",
+      "decode-reasoning": "a1d75ee379c04f290c7f5becf481623040c98eea376553e5037648233a569cc4"
+    }
+  },
+  "code": {
+    "status": "pending"
+  }
+}
