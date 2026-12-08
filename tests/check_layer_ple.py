@@ -135,6 +135,90 @@ def expected_reads(fragments, layout, eos, row_bytes, heads_per):
     return len(rows), reads, length
 
 
+def check_resume(command, checkpoint, output, manifest_pin, deps, classic):
+    source, state = output / "resume-incoming", output / "resume-state"
+    source.mkdir()
+    bundle = output / "resumed.ple"
+    payload = state / f"bundle.{manifest_pin}.part"
+    command = [*command, source, bundle, "--resume", state]
+
+    def submit(proc, shard, remove):
+        incoming = source / shard
+        shutil.copyfile(checkpoint / shard, incoming)
+        proc.stdin.write((shard + "\0").encode())
+        proc.stdin.flush()
+        assert select.select([proc.stdout], [], [], 20)[0], "no acknowledgement from resumed producer"
+        line = proc.stdout.readline()
+        assert line, proc.stderr.read().decode()
+        ack = json.loads(line)
+        pin = ack["checkpoint_sha256"]
+        assert ack["event"] == "shard" and digest(state / f"{pin}.json") == pin
+        if remove:
+            incoming.unlink()
+        return pin
+
+    with subprocess.Popen([*command, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            first = submit(proc, deps[1], remove=True)
+            run([*command, first], error="staging state is already in use")
+            second = submit(proc, deps[0], remove=False)
+        finally:
+            proc.kill()
+            proc.wait(timeout=20)
+    assert not bundle.exists() and not (source / deps[1]).exists()
+    assert first != second
+
+    first_file = state / f"{first}.json"
+    saved = first_file.read_bytes()
+    first_parts = json.loads(saved)["parts"]
+    second_parts = json.loads((state / f"{second}.json").read_bytes())["parts"]
+    first_file.write_bytes(b" " + saved)
+    run([*command, first], error="staging checkpoint SHA-256 mismatch")
+    first_file.write_bytes(saved)
+
+    def toggle(path, offset):
+        with path.open("r+b") as f:
+            f.seek(offset)
+            byte = f.read(1)[0]
+            f.seek(offset)
+            f.write(bytes([byte ^ 1]))
+
+    credited = int(first_parts[0]["offset"])
+    uncredited = int(next(p["offset"] for p in second_parts if p not in first_parts))
+    toggle(payload, credited)
+    run([*command, first], error="acknowledged staging extent changed")
+    toggle(payload, credited)
+    # The second receipt was durable, but the controller kept only the first pin.
+    # This unacknowledged extent is intentionally overwritten when the second source is replayed.
+    toggle(payload, uncredited)
+    displaced = state / "other.inode"
+    payload.rename(displaced)
+    shutil.copyfile(displaced, payload)
+    run([*command, first], error="staged bundle identity differs")
+    payload.unlink()
+    displaced.rename(payload)
+
+    stdout = run([*command, first], row=(deps[0] + "\0").encode()).splitlines()
+    assert len(stdout) == 2
+    new_ack, final = map(json.loads, stdout)
+    assert new_ack["checkpoint_sha256"] == second
+    assert final["event"] == "bundle" and final["file_sha256"] == digest(classic) == digest(bundle)
+    assert bundle.read_bytes() == classic.read_bytes() and not payload.exists()
+    # Crash after publish with no final stdout is equivalent to retrying the last shard pin.
+    saved_stat = bundle.stat()
+    assert json.loads(run([*command, second])) == final
+    current_stat = bundle.stat()
+    assert (saved_stat.st_ino, saved_stat.st_mtime_ns, saved_stat.st_ctime_ns) == (
+        current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_ctime_ns)
+    toggle(bundle, final["payload_bytes"])
+    run([*command, second], error="cannot verify published bundle index")
+    toggle(bundle, final["payload_bytes"])
+    assert digest(bundle) == final["file_sha256"]
+    print(json.dumps({"resume": "last pin, altered extents, concurrent writer and final recovery verified",
+                      "sha256": final["file_sha256"], "bytes": bundle.stat().st_size}))
+
+
 def assemble(cli, checkpoint, output, manifest_pin, shards, classic, original_receipt, move_sources):
     layout, stage = output / "layout", output / "incoming"
     stage.mkdir()
@@ -220,6 +304,7 @@ def assemble(cli, checkpoint, output, manifest_pin, shards, classic, original_re
     if not move_sources:
         ingest(output / "changed-manifest.ple", change_manifest=True)
         ingest(output / "changed-payload.ple", change_payload=True)
+        check_resume(command, checkpoint, output, manifest_pin, deps, classic)
     text, acks = ingest(bundle, move=move_sources)
     produced = json.loads(text)
     assert produced["source_manifest_sha256"] == manifest_pin

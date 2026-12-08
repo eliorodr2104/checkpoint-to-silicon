@@ -49,5 +49,6 @@ struct ple_bundle describe_ple_bundle(const struct ple_manifest *manifest);
 size_t ple_bundle_bytes(const struct ple_manifest *manifest);
 // With file_hash, also return the digest of the complete published file. The caller frees it.
 struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash);
-// Source root NULL lists the table shards. Otherwise read NUL-terminated shard names from stdin and publish one bundle.
-void export_ple_progressive(const char *layout, const char *pin, const char *source, const char *output);
+// Source root NULL lists the table shards. Optionally keep durable state and resume from a pinned checkpoint or "-".
+void export_ple_progressive(const char *layout, const char *pin, const char *source, const char *output,
+                            const char *state, const char *from);

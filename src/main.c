@@ -41,7 +41,7 @@ static int usage(bool help)
           "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed|head --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
           "                           [--memory GIB] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
-          "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE < SHARDS\n"
+          "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE [--resume STATE_DIR CHECKPOINT_SHA256|-] < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
@@ -703,8 +703,9 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "export-ple")) {
-        if (argc == 5 && !strcmp(argv[4], "--deps")) export_ple_progressive(argv[2], argv[3], NULL, NULL);
-        else if (argc == 6) export_ple_progressive(argv[2], argv[3], argv[4], argv[5]);
+        if (argc == 5 && !strcmp(argv[4], "--deps")) export_ple_progressive(argv[2], argv[3], NULL, NULL, NULL, NULL);
+        else if (argc == 6) export_ple_progressive(argv[2], argv[3], argv[4], argv[5], NULL, NULL);
+        else if (argc == 9 && !strcmp(argv[6], "--resume")) export_ple_progressive(argv[2], argv[3], argv[4], argv[5], argv[7], argv[8]);
         else return usage(false);
         return 0;
     }
