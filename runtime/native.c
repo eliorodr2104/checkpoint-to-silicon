@@ -4678,6 +4678,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
            "\"decode_ms\":%.6f,\"peak_rss_bytes\":%ld,\"footprint_bytes\":%zu,\"kv_capacity_bytes\":%zu,\"weights_bytes\":%zu",
            prompt, reused, steps, drafted, prefill_ms, decode, u.ru_maxrss, (size_t)vm.phys_footprint,
            kv_grown_bytes(model), (size_t)OPERAND_BYTES);
+#ifdef MODEL_RUN
+    printf(",\"block_row_pool_buffers\":%u,\"block_row_pool_bytes\":%zu", allocated_row_buffers,
+           allocated_row_buffers * sizeof(row_t) * BLOCK);
+#endif
     if (verify_step) printf(",\"verify_reusable\":%s", verify_prefix.prompt ? "true" : "false");
     if (check_bench) printf(",\"bench_checksum\":\"%016llx\"", (unsigned long long)bench_checksum);
 #if GPU_PREFILL

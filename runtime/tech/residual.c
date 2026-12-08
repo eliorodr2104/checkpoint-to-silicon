@@ -34,13 +34,14 @@ static void norm_tokens(unsigned T, bool add, size_t norm)
 typedef float row_t[MODEL_WIDTH];
 #define CARRY_SOURCES 8  // sources of any read: block states and the partial sum (stack rows of the width each)
 static row_t *spare[64];
-static unsigned spares;
+static unsigned spares, allocated_row_buffers;
 static row_t *take(void)
 {
     if (spares) return spare[--spares];
     memory_charge(sizeof(row_t) * BLOCK);
     row_t *b = malloc(sizeof(row_t) * BLOCK);
     check(b != NULL, "buffer allocation failed");
+    ++allocated_row_buffers;
     return b;
 }
 static void give(row_t *b)

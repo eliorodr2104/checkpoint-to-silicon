@@ -28,6 +28,8 @@ def check_general(binaries, settings, schedule, info, draft_prompt):
         pools = [tuple(map(int, row)) for row in re.findall(rb"(?m)^ROW_POOL (\d+) (\d+)$", result.stderr)]
         assert pools and pools == sorted(pools), pools
         metrics = [json.loads(line[8:]) for line in result.stdout.splitlines() if line.startswith(b"METRICS ")]
+        if metrics:
+            assert (metrics[-1]["block_row_pool_buffers"], metrics[-1]["block_row_pool_bytes"]) == pools[-1]
         return result.stdout, metrics, pools[-1]
 
     def tokens(output):
