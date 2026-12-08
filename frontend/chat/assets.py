@@ -2,7 +2,7 @@
 
 import json
 
-from tools.model_spec import hashes
+from tools.model_spec import checkpoint_codec, hashes
 
 CODEC_FILES = ('tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')
 CHECKPOINT_FILES = ('config.json', 'generation_config.json')
@@ -13,23 +13,7 @@ def select(folder, binary):
     prefix = f'{binary.name}.'
     if (folder / f'{prefix}config.json').is_file():
         return {name: folder / f'{prefix}{name}' for name in FILES}, True
-    declaration = folder / 'tokenizer-source.json'
-    codec = folder
-    if declaration.exists() or declaration.is_symlink():
-        if not declaration.is_file():
-            raise ValueError(f'{declaration}: expected a regular codec source declaration')
-        record = json.loads(declaration.read_text())
-        if (not isinstance(record, dict) or set(record) != {'version', 'directory', 'corpus'}
-                or type(record['version']) is not int or record['version'] != 1
-                or record['corpus'] not in ('ordinary', 'legacy')):
-            raise ValueError(f'{declaration}: invalid codec source declaration')
-        relative = record['directory']
-        if (not isinstance(relative, str) or '\0' in relative
-                or relative != '.' and any(part in ('', '.', '..') for part in relative.split('/'))):
-            raise ValueError(f'{declaration}: expected a relative codec directory')
-        codec = folder / relative
-        if not (codec / 'tokenizer.json').is_file():
-            raise ValueError(f'{codec}: selected tokenizer.json is missing')
+    codec, _ = checkpoint_codec(folder)
     return {**{name: folder / name for name in CHECKPOINT_FILES}, **{name: codec / name for name in CODEC_FILES}}, False
 
 

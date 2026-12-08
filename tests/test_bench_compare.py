@@ -96,6 +96,18 @@ class BenchCompare(unittest.TestCase):
         report = json.loads(self.out.read_text()) if self.out.exists() else None
         return code, report, errors.getvalue()
 
+    def test_declared_ordinary_codec_supplies_ids_and_fingerprint(self):
+        codec = self.dir / 'codec'
+        codec.mkdir()
+        (codec / 'tokenizer.json').write_text('selected fixture')
+        (self.dir / 'tokenizer-source.json').write_text(json.dumps({'version': 1, 'directory': 'codec', 'corpus': 'ordinary'}))
+        with patch.object(bench, 'encode_segments', return_value=list(range(24))) as encode:
+            code, report, _ = self.cli(['--ollama'])
+        self.assertEqual(code, 0)
+        encode.assert_called_once_with(codec / 'tokenizer.json', [bench.Segment(self.corpus.read_text(), False)])
+        self.assertEqual(report['source']['metadata_sha256']['tokenizer.json'], bench.hashes([codec / 'tokenizer.json'])['tokenizer.json'])
+        self.assertEqual(report['source']['corpus_encoding'], 'ordinary')
+
     def test_external_uses_greedy_and_excludes_short_output(self):
         self.external_results = [{}, {}, {'done_reason': 'stop', 'eval_count': 2}]
         code, report, _ = self.cli(['--ollama', 'cpu', '--ollama-model', 'mock', '--context', '16', '--rounds', '2'])

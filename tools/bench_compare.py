@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ('', None):
     sys.path.insert(0, str(ROOT))
 
-from tools.model_spec import hashes, native_context, read_text_spec
+from tools.model_spec import checkpoint_codec, hashes, native_context, read_text_spec
+from tools.tokenizer_cli import Segment, encode as encode_segments
 
 
 def ollama(host, payload=None, *, endpoint='/api/generate'):
@@ -227,6 +228,7 @@ def main(argv=None):
         p.error(f'{total} requested tokens exceed the context cap of {context}')
     try:
         spec = read_text_spec(args.model)
+        codec, policy = checkpoint_codec(args.model)
         native = [binary_spec(s) for s in args.binary]
     except (OSError, ValueError) as error:
         p.error(str(error))
@@ -241,14 +243,22 @@ def main(argv=None):
         p.error('engine labels must be unique')
 
     from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file(str(args.model / 'tokenizer.json'))
+    tokenizer_file = codec / 'tokenizer.json'
+    tokenizer = Tokenizer.from_file(str(tokenizer_file))
+
+    def encode_text(raw):
+        if policy == 'ordinary':
+            return encode_segments(tokenizer_file, [Segment(raw, False)])
+        return tokenizer.encode(raw, add_special_tokens=False).ids
+
     text = args.corpus.read_text()[:400000]
-    ids = tokenizer.encode(text, add_special_tokens=False).ids
+    ids = encode_text(text)
     span = total if mode == 'teacher-forced' else args.prompt
     if len(ids) < span or any(not 0 <= token < spec.vocab for token in ids):
         p.error('the corpus must supply a complete token window from the checkpoint vocabulary')
-    source_files = [args.model / name for name in ('config.json', 'tokenizer.json', 'generation_config.json')]
-    source = {'directory': str(args.model), 'metadata_sha256': hashes([f for f in source_files if f.is_file()]),
+    source_files = [args.model / name for name in ('config.json', 'generation_config.json', 'tokenizer-source.json')]
+    source_files.extend((tokenizer_file, codec / 'tokenizer_config.json'))
+    source = {'directory': str(args.model), 'codec_directory': str(codec), 'corpus_encoding': policy, 'metadata_sha256': hashes([f for f in source_files if f.is_file()]),
               'corpus': str(args.corpus), 'corpus_prefix_sha256': sha_text(text)}
 
     engine_config, servers = {}, {}
@@ -296,7 +306,7 @@ def main(argv=None):
             trial = {'round': r, 'warmup': r == 0, 'corpus_token_offset': start, 'input_ids_sha256': sha_text(json.dumps(window)),
                      'prompt_text_sha256': sha_text(text_prompt) if text_prompt is not None else None,
                      'load_average': os.getloadavg()[0], 'samples': {}, 'excluded': []}
-            if args.ollama and tokenizer.encode(text_prompt, add_special_tokens=False).ids != window[:args.prompt]:
+            if args.ollama and encode_text(text_prompt) != window[:args.prompt]:
                 trial['excluded'].append('raw prompt text does not round-trip to the source token IDs')
                 trials.append(trial)
                 continue

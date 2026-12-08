@@ -52,6 +52,27 @@ def stops_from_paths(generation, vocab, *configs, limit=None):
     raise ValueError('no EOS token IDs in the checkpoint configuration')
 
 
+def checkpoint_codec(folder):
+    declaration = folder / 'tokenizer-source.json'
+    if not declaration.exists() and not declaration.is_symlink():
+        return folder, 'legacy'
+    if not declaration.is_file():
+        raise ValueError(f'{declaration}: expected a regular codec source declaration')
+    record = json.loads(declaration.read_text())
+    if (not isinstance(record, dict) or set(record) != {'version', 'directory', 'corpus'}
+            or type(record['version']) is not int or record['version'] != 1
+            or record['corpus'] not in ('ordinary', 'legacy')):
+        raise ValueError(f'{declaration}: invalid codec source declaration')
+    relative = record['directory']
+    if (not isinstance(relative, str) or '\0' in relative
+            or relative != '.' and any(part in ('', '.', '..') for part in relative.split('/'))):
+        raise ValueError(f'{declaration}: expected a relative codec directory')
+    codec = folder / relative
+    if not (codec / 'tokenizer.json').is_file():
+        raise ValueError(f'{codec}: selected tokenizer.json is missing')
+    return codec, record['corpus']
+
+
 def read_text_spec(folder):
     """Tokenizer metadata shared by flat and nested checkpoints, independent of their tensor layouts."""
     return read_text_paths(folder / 'config.json', folder / 'generation_config.json')

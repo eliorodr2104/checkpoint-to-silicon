@@ -234,7 +234,7 @@ class Qwen4ChatTest(unittest.TestCase):
         argv = ['run.py', '--binary', str(self.binary), '--model', str(self.folder), *options]
         with (patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', StringIO(stdin)),
               patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=Qwen4Tokenizer)}),
-              patch.object(qwen4.shutil, 'which', return_value='/usr/local/bin/c2si'),
+              patch('shutil.which', return_value='/usr/local/bin/c2si'),
               patch.object(run.subprocess, 'run', side_effect=subprocess_run),
               patch.object(run.Engine, 'request', request), redirect_stdout(stdout), redirect_stderr(stderr)):
             try:

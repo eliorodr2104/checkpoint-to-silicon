@@ -1,21 +1,10 @@
 """Text-only Qwen4 chat segments for the native tokenizer."""
 
-from dataclasses import asdict, dataclass
-import json
-from pathlib import Path
-import shutil
-import subprocess
+from tools.tokenizer_cli import Segment, encode
 
 PROFILE = 'qwen4-text-v1'
 EFFORTS = ('off', 'low', 'high', 'xhigh')
 START, END, THINK, DONE = '<|im_start|>', '<|im_end|>', '<think>', '</think>'
-ROOT = Path(__file__).resolve().parents[2]
-
-
-@dataclass(frozen=True)
-class Segment:
-    text: str
-    control: bool
 
 
 def profile(config):
@@ -79,22 +68,3 @@ def reasoning_markers(tokenizer):
     if set(controls.values()).intersection(tokenizer.get_vocab(with_added_tokens=False).values()):
         raise ValueError('Qwen4 control IDs overlap the ordinary vocabulary')
     return {controls[THINK]}, {controls[DONE]}
-
-
-def encode(tokenizer_json, segments):
-    compiler = ROOT / 'build/c2si'
-    executable = str(compiler) if compiler.is_file() else shutil.which('c2si')
-    if not executable:
-        raise ValueError('Qwen4 text chat needs c2si tokenize with segment input')
-    request = json.dumps([asdict(segment) for segment in segments], ensure_ascii=False)
-    result = subprocess.run([executable, 'tokenize', tokenizer_json, '--segments', '-'],
-                            input=request, capture_output=True, text=True)
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or 'Qwen4 segment tokenization failed')
-    words = result.stdout.split()
-    if not words or any(not word.isascii() or not word.isdecimal() for word in words):
-        raise ValueError('c2si tokenize returned malformed token IDs')
-    count, *ids = map(int, words)
-    if count != len(ids):
-        raise ValueError('c2si tokenize returned an invalid token count')
-    return ids
