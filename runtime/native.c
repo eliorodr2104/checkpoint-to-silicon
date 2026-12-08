@@ -46,6 +46,10 @@ struct attention_w {
     struct weight gate;
     size_t sink, relative, q_scale, relative_scale, relative_proj, k_conv, v_conv, k_dynamic, v_dynamic;
 };
+struct delta_w {
+    struct weight qkv, z, a, b, out;  // bits 0: a BF16 matrix kept in the core payload
+    size_t conv, a_log, dt_bias, norm;
+};
 struct ffn_w { struct weight gate, up, down; };
 struct message_w { size_t down, forget, gain, query; };  // a message gate: BF16 down, forget, gain; its read's F32 query
 struct moe_w { size_t router, bias; };  // the router (FP16, or BF16 with moe_c.bf16_router) [experts][width]; its F32
@@ -3103,6 +3107,12 @@ static inline uint64_t attention_detail_start(void)
 }
 
 #include "tech/attention.c"
+#ifndef MODEL_DELTANET_STATES
+#define MODEL_DELTANET_STATES 0
+#endif
+#if MODEL_DELTANET_STATES
+#include "tech/deltanet_driver.c"
+#endif
 #include "tech/sme_attention.c"
 #include "tech/ffn.c"
 #include "tech/loop.c"
@@ -3275,6 +3285,8 @@ static unsigned restart_position(unsigned position, unsigned format, unsigned ma
             position = position / KIVI_GROUP * KIVI_GROUP;
             break;
         }
+    // DeltaNet keeps only the terminal state. An earlier boundary needs a full replay.
+    if (MODEL_DELTANET_STATES && position != state_written) return 0;
     // The compact adjustment can move the restart outside a convolution or sliding-attention ring.
     if (position < state_written && state_written - position > margin) return 0;
     return position;
@@ -4351,6 +4363,7 @@ static void ensure_history(void)
 
 static bool verify_prefix_safe(const struct compiled_model *model, unsigned prompt, unsigned count)
 {
+    if (MODEL_DELTANET_STATES) return false;
     // Keep only immutable positional rows. A KIVI group must already be complete, and changing YaRN can
     // rotate retained keys in place. Compact also has a two-group FP16 working ring.
     if (model->format == KV_COMPACT || (model->format == KV_KIVI && prompt % KIVI_GROUP)
@@ -4444,6 +4457,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     // exact boundary can skip the whole prompt. bench never reuses or keeps prompt state.
     const char *drafts = !bench ? SETTING("DRAFT") : NULL;
     const char *mtp_dir = !bench && limit > 1 && (!drafts || strcmp(drafts, "0")) ? SETTING("MTP_DIR") : NULL;
+    if (MODEL_DELTANET_STATES) {
+        check(!drafts || !strcmp(drafts, "0"), "MODEL_DRAFT: a DeltaNet state cannot rewind speculative tokens");
+        check(!mtp_dir || !*mtp_dir, "MODEL_MTP_DIR: a DeltaNet state cannot rewind speculative tokens");
+    }
     bool using_mtp = false;
     if (mtp_dir && *mtp_dir) {
 #if MODEL_DSPARK
@@ -4456,7 +4473,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #endif
     }
     const char *reuse = SETTING("REUSE");
-    const bool may_reuse = !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
+    const bool may_reuse = !MODEL_DELTANET_STATES && !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
     const bool exact_block = reuse && !strcmp(reuse, "exact-block");
     const bool exact_only = exact_block || (reuse && !strcmp(reuse, "exact"));
     const bool exact = may_reuse && exact_prompt_replay(drafts, sampler);
@@ -4554,7 +4571,8 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         // Speculative decoding with prompt lookup: when the last tokens occurred before, the tokens that followed are
         // verified in one pass of draft + 1 tokens (~1.4x a token at 4 drafts). Their number is chosen per step
         // (choose_depth); MODEL_DRAFT=N takes N whenever the lookup finds them, 0: off.
-        unsigned most = !drafts ? DRAFT_MAX : !strcmp(drafts, "0") ? 0 : number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7");
+        unsigned most = MODEL_DELTANET_STATES ? 0 : !drafts ? DRAFT_MAX
+                        : !strcmp(drafts, "0") ? 0 : number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7");
 #if GPU_PREFILL
         if (gpu_decode) most = 0;
 #endif
@@ -5099,13 +5117,14 @@ int main(int argc, char **argv)
     if (score && SETTING("SCORE_VARIANTS")) score_variants(&model, ids, SETTING("SCORE_VARIANTS"));
     else
 #else
-    check(!SETTING("SCORE_VARIANTS"), "MODEL_SCORE_VARIANTS: not for a model with rings (its state cannot restart from "
-                                      "a stored prefix)");
+    check(!SETTING("SCORE_VARIANTS"), "MODEL_SCORE_VARIANTS: this model's state cannot restart from a stored prefix");
 #endif
     if (score) score_plan(&model, ids);
     else if (serve) {
         keep_weights();
-        if (MODEL_RESTART_MARGIN != UINT_MAX && SETTING("VERBOSE"))
+        if (MODEL_DELTANET_STATES && SETTING("VERBOSE"))
+            fputs("serve: recurrent state replays the prompt on each request\n", stderr);
+        else if (MODEL_RESTART_MARGIN != UINT_MAX && SETTING("VERBOSE"))
             fprintf(stderr, "serve: prompt reuse within %u positions of the last turn's end (rings of the last positions)\n",
                     (unsigned)MODEL_RESTART_MARGIN);
         char word[16];

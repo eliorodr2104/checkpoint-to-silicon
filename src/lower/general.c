@@ -44,7 +44,8 @@ static size_t offset_of(const struct binding *b)
 static bool product_slot(enum slot s)
 {
     return s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
-           || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN;
+           || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN
+           || s == SLOT_DELTA_QKV || s == SLOT_DELTA_Z || s == SLOT_DELTA_A || s == SLOT_DELTA_B || s == SLOT_DELTA_OUT;
 }
 
 static float element(const struct tensor *t, uint64_t i)
@@ -109,7 +110,14 @@ static void put(struct payload *p, const struct quantized_model *q, const struct
             const uint64_t row = t->rank > 1 ? tensor_elements(t) / t->shape[0] : 1;
             const uint64_t n = b->row0 ? row : tensor_elements(t), first = (uint64_t)b->row0 * row;
             float *v = checked_malloc(n * sizeof(float));
-            for (uint64_t i = 0; i < n; ++i) v[i] = element(t, first + i);
+            if (slot == SLOT_DELTA_CONV) {
+                check(!b->row0 && t->rank == 3 && t->shape[1] == 1, "lower: %s: expected DeltaNet convolution [channel, 1, tap]", t->name);
+                for (uint64_t ch = 0; ch < t->shape[0]; ++ch)
+                    for (uint64_t tap = 0; tap < t->shape[2]; ++tap)
+                        v[tap * t->shape[0] + ch] = element(t, ch * t->shape[2] + tap);
+            } else {
+                for (uint64_t i = 0; i < n; ++i) v[i] = element(t, first + i);
+            }
             if (norm_offset)
                 for (uint64_t i = 0; i < n; ++i) v[i] = 1.f + v[i];
             x.offset = append(p, v, n * sizeof(float));
@@ -148,10 +156,40 @@ static void vector_of(FILE *f, const struct composition *c, const struct op *o, 
     at == SIZE_MAX ? fputs("SIZE_MAX", f) : fprintf(f, "%zu", at);
 }
 
-// Plan entries an op adds: attention q (+ gate), k/v, o; moe one of unknown matrices.
-static unsigned plan_entries(const struct op *o) { return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_MOE; }
+// Attention's q, k/v and o, DeltaNet's input and output projections, and a barrier for unknown expert matrices.
+static unsigned plan_entries(const struct op *o)
+{
+    return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_DELTANET ? 2 : o->tech == TECH_MOE;
+}
 
 static bool has_state(const struct op *o) { return o->tech == TECH_ATTENTION; }
+
+static size_t delta_channels(const struct delta_p *d)
+{
+    return 2 * (size_t)d->qk_heads * d->key_width + (size_t)d->v_heads * d->value_width;
+}
+
+static void delta_ahead(FILE *out, const struct composition *c, const struct op *o, int layer,
+                        const enum slot *slots, const unsigned *rows, unsigned count, unsigned columns)
+{
+    unsigned packed[2], n = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct placed *w = placed_of(bound(c, o, layer, slots[i]));
+        if (w->bits) packed[n++] = i;
+    }
+    if (!n) {
+        fputs("    {0},\n", out);
+        return;
+    }
+    fprintf(out, "    {%u, {", n);
+    for (unsigned j = 0; j < n; ++j) fprintf(out, "%s%u", j ? ", " : "", rows[packed[j]]);
+    fprintf(out, "}, %u, {", columns);
+    for (unsigned j = 0; j < n; ++j) {
+        if (j) fputs(", ", out);
+        weight_of(out, c, o, layer, slots[packed[j]]);
+    }
+    fputs("}, false},\n", out);
+}
 
 // Describe only the call shapes whose outputs have block-local ownership. Pool phases and hybrid
 // kernels complete before these calls return; ring, carry and expert I/O state keep separate storage.
@@ -266,18 +304,29 @@ static void check_general(const struct composition *c)
           "lower: the general driver takes an optional read, a norm and the readout after the last layer");
     unsigned window = 0;
     for (unsigned b = 0; b < c->block_count; ++b) {
-        unsigned attentions = 0;
+        unsigned mixers = 0;
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             check(o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_MESSAGE || o->tech == TECH_ATTENTION
-                      || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE,
+                      || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE || o->tech == TECH_DELTANET,
                   "lower: technology %s (op %s) is not in the general driver yet", tech_name(o->tech), o->label);
             check(o->tech != TECH_CONV || o->p.conv.channels == c->width, "lower: conv %s: not over the width", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
                   "block attention residuals");
+            if (o->tech == TECH_DELTANET) {
+                const struct delta_p *d = &o->p.delta;
+                const size_t v = (size_t)d->v_heads * d->value_width, channels = delta_channels(d), ring = d->taps > 1 ? d->taps - 1 : 1;
+                check(d->qk_heads && d->v_heads && d->taps && d->v_heads % d->qk_heads == 0
+                          && d->key_width && !(d->key_width % 32) && d->value_width && !(d->value_width % 32)
+                          && d->value_width <= UINT_MAX - d->key_width && channels <= UINT_MAX && isfinite(d->eps) && d->eps > 0,
+                      "lower: DeltaNet %s: the tiled state requires key and value widths divisible by 32", o->label);
+                check(ring <= SIZE_MAX / 4 / channels && d->key_width <= (SIZE_MAX / 4 - ring * channels) / v,
+                      "lower: DeltaNet %s: state byte count overflows", o->label);
+                ++mixers;
+            }
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
-            ++attentions;
+            ++mixers;
             if (a->rope != ROPE_NONE) {
                 const unsigned rotary = rotary_dimensions(a);
                 check(a->rope == ROPE_PLAIN && !a->yarn_original && !a->window && a->inputs == 1 && c->context
@@ -290,7 +339,7 @@ static void check_general(const struct composition *c)
             check(!a->window || !window || a->window == window, "lower: attention windows of two sizes");
             if (a->window) window = a->window;
         }
-        check(attentions <= 1, "lower: block %s: more than one attention (one state per application)", c->blocks[b].name);
+        check(mixers <= 1, "lower: block %s: more than one stateful mixer per application", c->blocks[b].name);
     }
 }
 
@@ -484,6 +533,10 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                     o->out[0], plan_in);
             break;
         }
+        case TECH_DELTANET:
+            fprintf(f, "    delta_block(&%s, &w->%s, r->state, b[%u], T, position, b[%u], r->plan + %u);\n",
+                    constant, field, o->in[0], o->out[0], plan_in);
+            break;
         case TECH_WRITE:
             fprintf(f, "    residual_write(s, b, %u, %u, %u, %s, r->layer %% %u == 0, T);\n", o->in[0], o->in[1], o->out[0],
                     o->p.write.partial ? "true" : "false", c->residual.block);
@@ -513,12 +566,21 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
     unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
     const struct attention_p *rope = NULL;
+    unsigned delta_dk = 0, delta_dv = 0;
+    size_t delta_workspace = 0;
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             if (o->tech == TECH_CONV) taps = o->p.conv.taps > taps ? o->p.conv.taps : taps;
             if (o->tech == TECH_MOE) hidden = (o->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
             if (o->tech == TECH_MESSAGE) rank = o->p.message.rank;
+            if (o->tech == TECH_DELTANET) {
+                const struct delta_p *d = &o->p.delta;
+                const size_t rows = 2 * (delta_channels(d) + (size_t)d->v_heads * (d->value_width + 1));
+                if (rows > delta_workspace) delta_workspace = rows;
+                if (d->key_width > delta_dk) delta_dk = d->key_width;
+                if (d->value_width > delta_dv) delta_dv = d->value_width;
+            }
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
             check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
@@ -576,7 +638,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(fclose(p.file) == 0, "lower: cannot write %s", weights_path);
 
     // State classes per application: its attention's positional or ring state, its convolution rings.
-    unsigned positional = 0, rings = 0, *state = checked_malloc(c->run_count * sizeof(unsigned));
+    unsigned positional = 0, rings = 0, recurrent = 0, *state = checked_malloc(c->run_count * sizeof(unsigned));
     size_t conv = 0, *conv_at = checked_malloc(c->run_count * sizeof(size_t));
     unsigned plan = 1, *plan_at = checked_malloc(c->run_count * sizeof(unsigned));
     for (unsigned a = 0; a < c->run_count; ++a) {
@@ -585,6 +647,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         for (unsigned i = 0; i < k->count; ++i) {
             const struct op *o = k->ops + i;
             if (has_state(o)) state[a] = o->p.attention.window ? rings++ : positional++;
+            if (o->tech == TECH_DELTANET) state[a] = recurrent++;
             conv += ring_channels(o), plan += plan_entries(o);
         }
     }
@@ -597,11 +660,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         if (conv_slots - prior < margin) margin = conv_slots - prior;
         if (legacy < prefix_margin) prefix_margin = legacy;
     }
+    if (recurrent) margin = prefix_margin = 0;
 
     FILE *out = fopen(schedule_path, "w");
     check(out, "lower: cannot write %s", schedule_path);
     const char *setting = getenv("MODELC_BLOCK_PROGRAM");
     const bool program = setting && !strcmp(setting, "1");
+    check(!program || !recurrent, "lower: MODELC_BLOCK_PROGRAM does not support a DeltaNet state");
     if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
@@ -618,6 +683,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                  "#define MODEL_CONV_RING_SLOTS %u\n#define MODEL_CONV_FLOATS %zu\n"
                  "#define MODEL_RELATIVE_MAX %u\n#define MODEL_DYNAMIC_MAX %u\n",
             positional ? positional : 1, rings, slots, conv_slots, conv * conv_slots + 1, relative, dynamic);
+    if (recurrent)
+        fprintf(out, "#define MODEL_DELTANET_STATES %u\n#define MODEL_DELTANET_ROW_FLOATS %zu\n"
+                     "#define MODEL_DELTANET_MAX_DK %u\n#define MODEL_DELTANET_MAX_DV %u\n",
+                recurrent, delta_workspace, delta_dk, delta_dv);
     emit_dspark(out, m);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
     if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
@@ -653,6 +722,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
             if (o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_CONV) fprintf(out, " size_t %s;", field);
             else if (o->tech == TECH_ATTENTION) fprintf(out, " struct attention_w %s;", field);
+            else if (o->tech == TECH_DELTANET) fprintf(out, " struct delta_w %s;", field);
             else if (o->tech == TECH_MESSAGE) fprintf(out, " struct message_w %s;", field);
             else if (o->tech == TECH_MOE) fprintf(out, " struct moe_w %s;", field);
         }
@@ -680,6 +750,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     fputs("{", out), vector_of(out, c, o, l, SLOT_ROUTER), fputs(", ", out), vector_of(out, c, o, l, SLOT_ROUTER_BIAS);
                     fputs("}", out);
                     break;
+                case TECH_DELTANET: {
+                    static const enum slot matrices[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_A, SLOT_DELTA_B, SLOT_DELTA_OUT};
+                    static const enum slot vectors[] = {SLOT_DELTA_CONV, SLOT_DELTA_A_LOG, SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM};
+                    for (unsigned j = 0; j < sizeof(matrices) / sizeof(*matrices); ++j) {
+                        const struct placed *w = placed_of(bound(c, o, l, matrices[j]));
+                        check(w && (!(j == 2 || j == 3) || !w->bits), "lower: DeltaNet %s: missing projection or non-BF16 a/b projection", o->label);
+                        if (j == 4 && w->bits) {
+                            const unsigned v = o->p.delta.v_heads * o->p.delta.value_width;
+                            check(v % QUANT_GROUP == 0 && (v == c->width || v == heads * head || v == hidden),
+                                  "lower: DeltaNet %s: quantized output projection needs an emitted input rotation", o->label);
+                        }
+                        fputs(j ? ", " : "{", out), weight_of(out, c, o, l, matrices[j]);
+                    }
+                    for (unsigned j = 0; j < sizeof(vectors) / sizeof(*vectors); ++j)
+                        fputs(", ", out), vector_of(out, c, o, l, vectors[j]);
+                    fputs("}", out);
+                    break;
+                }
                 case TECH_ATTENTION: {
                     const struct attention_p *a = &o->p.attention;
                     const struct placed *query = placed_of(bound(c, o, l, SLOT_Q));
@@ -719,6 +807,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         for (unsigned i = 0; i < k->count; ++i) {
             const struct op *o = k->ops + i;
             if (o->tech == TECH_MOE) fputs("    {0},\n", out);
+            if (o->tech == TECH_DELTANET) {
+                const struct delta_p *d = &o->p.delta;
+                const unsigned V = d->v_heads * d->value_width, rows[] = {(unsigned)delta_channels(d), V};
+                const enum slot inputs[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z}, output = SLOT_DELTA_OUT;
+                delta_ahead(out, c, o, l, inputs, rows, 2, c->width);
+                delta_ahead(out, c, o, l, &output, &c->width, 1, V);
+            }
             if (o->tech != TECH_ATTENTION) continue;
             const unsigned Q = heads * head, C = o->p.attention.kv_heads * head, gate = bound(c, o, l, SLOT_GATE) != NULL;
             fprintf(out, "    {%u, {%u, %u}, %u, {", 1 + gate, o->p.attention.q_gate_packed ? 2 * Q : Q, gate ? Q : 0, c->width);
@@ -773,6 +868,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                         bound(c, o, l, SLOT_GATE) ? "true" : "false", bound(c, o, l, SLOT_SINK) ? "true" : "false",
                         bound(c, o, l, SLOT_K_DYNAMIC) ? "true" : "false", a->q_gate_packed ? " | ATTENTION_PACKED_Q_GATE" : "",
                         a->rope != ROPE_NONE ? " | ATTENTION_FIXED_ROPE" : "");
+            } else if (o->tech == TECH_DELTANET) {
+                const struct delta_p *d = &o->p.delta;
+                fprintf(f, "static const struct deltanet_p %s = {%u, %u, %u, %u, %u, %u, %.9ef, %s};\n",
+                        name, d->qk_heads, d->v_heads, d->key_width, d->value_width, d->taps, d->taps > 1 ? d->taps - 1 : 1,
+                        d->eps, d->sigmoid_gate ? "true" : "false");
             } else if (o->tech == TECH_MOE) {
                 const struct binding *router = bound(c, o, l, SLOT_ROUTER);
                 emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits);
