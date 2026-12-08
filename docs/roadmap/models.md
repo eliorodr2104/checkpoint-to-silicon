@@ -93,6 +93,16 @@
 - **ES-VE** Al terminar Inkling, revisa el espacio disponible y recupera el checkpoint de unos 61 GB. Valida una compilación completa de hasta 10 GB en disco y 6 GB de RAM total con la métrica acordada. Corre los cinco paneles y verifica el ajuste de precisión de expertos en 30B. Prueba distintos bits por experto y P0/T1 cuidando la calidad del código.
 - **Evidence** An earlier 12.6 GB build missed the code prefill gate (+5.23%). The pinned source contains 16 BF16 shards. The 23 files needed to load weights and tokenizer total 61,084,157,680 bytes. The disk target includes the executable and expert sidecar. The inference limit covers total process memory, so 6,000,000,000 bytes is `MODEL_MEMORY=5859375K`. A 6 GiB expert cache uses a different budget. [Pinned checkpoint](https://huggingface.co/Qwen/Qwen3-30B-A3B/tree/ad44e777bcd18fa416d9da3bd8f70d33ebb85d39) [Measured MoE results](../measurements/evidence.md#routed-weights-and-trained-loops) · [Expert packing](../en/compiler/weights/experts.md) · [MoE native test](../../tests/test_moe_native.c)
 
+**Disk forecast for the five-domain qualification.** Restoring the pinned checkpoint uses 61,084,157,680 bytes for the 16 weight shards and seven loader/tokenizer files. At 32 calibration rows of 512 tokens per domain, a streamed layer carries `5 × 32 × 512 × 2,048 × 4 = 671,088,640` bytes of FP32 activations. Keeping a restart record for all 48 layers adds 32,212,254,720 bytes per plan before the packed weights in those records. A strict restore can skip reading the activations while the files still occupy disk. [Calibration record writer and reader](../../src/quant/calibrate.c)
+
+| Work on the same volume | Estimated free space before download, decimal GB |
+|---|---:|
+| Checkpoint and 15 GB host reserve | 76.08 |
+| Checkpoint, reserve and one retained build without calibration segment files | 101.44 |
+| Checkpoint, reserve and one retained build with calibration segment files | 143.75 |
+
+The estimates allow for routed teacher targets, working activations, packed scratch and the retained lowering and executable. They assume one active build and a shared APFS clone for its expert sidecar. Unrelated outputs already on the volume reduce the free space. These figures describe disk preparation. Peak disk and total inference RAM on the proposed candidate still need measurement.
+
 <a id="model-qwen4"></a>
 
 ## MODEL-QWEN4 · Generic Qwen4-35B-A3B composition
