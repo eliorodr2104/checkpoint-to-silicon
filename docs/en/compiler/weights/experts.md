@@ -84,8 +84,14 @@ The native executable checks a 40-byte layout record on the same file that serve
 
 In the looped tiny fixture, eight of 64 experts changed and the complete expert sidecar still occupied 1,048,576 bytes. With NEON, resident and streamed weights produced identical scores. Across 376 synthetic next-token positions the NEON score differed from C by −0.018683 nat/token, or −0.003545 with residual planes. CPU+SME with the default precision differed by −0.026496, outside the 0.025 bound. These checks cover packing, dispatch and arithmetic. Independent five-domain quality against the original checkpoint still determines admission. [Native fixture](../../../../tests/test_table_native.c) · [CMP-DOMAIN-ALLOC](../../../roadmap/compiler.md#cmp-domain-alloc)
 
+On the Qwen3 MoE fixture, all 16 experts used mixed gate/up and down widths. Their aligned sidecar occupied 786,432 bytes. The largest native/C NLL difference across English and Italian was 0.000580 nat/token. Prefill and stepwise decode matched on the same row. The same scores and greedy tokens survived three expert residency settings. [Qwen3 MoE](../../../../tests/test_moe_native.c)
+
+### What happened on the full Inkling model?
+
+C2Si moved bits between the down projections of two experts and recalibrated the downstream weights. Both plans had 10,899,679,488 bytes of packed weights. On the 90 rows used for selection, the new plan reduced code perplexity by 0.453% relative to the scalar control.
+
+On a separate set of 64 code prompts of 512 tokens each, prefill perplexity rose by 4.827% for the scalar control and 5.053% for the new plan relative to the published checkpoint. That exceeded the 5% limit for a single domain. The scalar plan passed all ten domain and execution-mode checks. The code-aware plan was rejected before paired speed testing. [Paired search](../../../measurements/inkling-projection-search.json) · [Independent audit](../../../measurements/inkling-projection-gate.json)
+
 ---
 
 [Handbook](../../README.md) · [Previous · Mixed precision](mixed-precision.md) · [Next · Matrix reuse](matrix-reuse.md)
-
-On the Qwen3 MoE fixture, all 16 experts used mixed gate/up and down widths. Their aligned sidecar occupied 786,432 bytes. The largest native/C NLL difference across English and Italian was 0.000580 nat/token. Prefill and stepwise decode matched on the same row. The same scores and greedy tokens survived three expert residency settings. [Qwen3 MoE](../../../../tests/test_moe_native.c)

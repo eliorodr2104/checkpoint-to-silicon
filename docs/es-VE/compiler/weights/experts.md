@@ -88,8 +88,14 @@ El ejecutable verifica un registro de formato de 40 bytes en el mismo archivo de
 
 En el modelo pequeño con bucle se modificaron ocho de 64 expertos y el archivo completo siguió ocupando 1.048.576 bytes. En NEON, los pesos residentes y los cargados bajo demanda dieron el mismo puntaje. En 376 predicciones sintéticas la diferencia con C fue de −0,018683 nat/token, o −0,003545 con los planos residuales de las activaciones. CPU+SME con la precisión predeterminada llegó a −0,026496, fuera del límite de 0,025. Estas pruebas verifican el formato, la selección del kernel y su cálculo. La aceptación del plan todavía requiere compararlo con el checkpoint en los cinco dominios independientes. [Prueba nativa](../../../../tests/test_table_native.c) · [CMP-DOMAIN-ALLOC](../../../roadmap/compiler.md#cmp-domain-alloc)
 
+En la prueba pequeña de Qwen3 MoE, los 16 expertos usaron anchos distintos para gate/up y down. El archivo de expertos ocupó 786.432 bytes, incluida la alineación. La mayor diferencia de NLL entre C y el ejecutable en inglés e italiano fue de 0,000580 nat/token. El prefill y la decodificación paso a paso dieron el mismo puntaje sobre la misma secuencia. Los puntajes y los tokens generados en modo greedy coincidieron con tres presupuestos de memoria para los expertos. [Qwen3 MoE](../../../../tests/test_moe_native.c)
+
+### ¿Qué ocurrió con el modelo Inkling completo?
+
+C2Si redistribuyó bits entre las proyecciones de salida de dos expertos y volvió a calibrar los pesos de las capas siguientes. Ambos planes ocuparon 10.899.679.488 bytes en pesos empaquetados. En las 90 secuencias usadas para la selección, el nuevo plan redujo la perplejidad en código un 0,453% frente al plan escalar.
+
+En una evaluación independiente con 64 secuencias de código de 512 tokens, la perplejidad durante el prefill aumentó un 4,827% con el plan escalar y un 5,053% con el nuevo plan frente al checkpoint publicado. El límite por dominio era del 5%. El plan escalar pasó las diez pruebas de dominio y modo de ejecución. El plan para código quedó descartado antes de comparar la velocidad de ambos. [Comparación durante la selección](../../../measurements/inkling-projection-search.json) · [Evaluación independiente](../../../measurements/inkling-projection-gate.json)
+
 ---
 
 [Índice](../../README.md) · [Anterior · Precisión mixta](mixed-precision.md) · [Siguiente · Reutilización de matrices](matrix-reuse.md)
-
-En la prueba pequeña de Qwen3 MoE, los 16 expertos usaron anchos distintos para gate/up y down. El archivo de expertos ocupó 786.432 bytes, incluida la alineación. La mayor diferencia de NLL entre C y el ejecutable en inglés e italiano fue de 0,000580 nat/token. El prefill y la decodificación paso a paso dieron el mismo puntaje sobre la misma secuencia. Los puntajes y los tokens generados en modo greedy coincidieron con tres presupuestos de memoria para los expertos. [Qwen3 MoE](../../../../tests/test_moe_native.c)

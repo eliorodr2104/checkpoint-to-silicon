@@ -88,8 +88,14 @@ Il binario verifica un record di layout di 40 byte sullo stesso file da cui legg
 
 Sul tiny con loop, modificando otto esperti su 64 il file completo degli esperti misura ancora 1.048.576 byte. Con NEON lo score coincide usando pesi residenti oppure caricati a richiesta. Su 376 predizioni sintetiche lo scarto da C è −0,018683 nat/token, che diventa −0,003545 con i piani residui delle attivazioni. CPU+SME con la precisione standard arriva a −0,026496, oltre il limite di 0,025. Queste prove verificano impacchettamento, dispatch e calcolo. Per scegliere il piano serve ancora il confronto col checkpoint sui cinque domini indipendenti. [Prova nativa](../../../../tests/test_table_native.c) · [CMP-DOMAIN-ALLOC](../../../roadmap/compiler.md#cmp-domain-alloc)
 
+Sul Qwen3 MoE tiny tutti i 16 esperti avevano bit distinti per gate/up e down. Il file degli esperti, incluso l’allineamento, occupava 786.432 byte. Lo scarto NLL massimo tra C e nativo sui pannelli inglese e italiano era 0,000580 nat/token. Prefill e decode passo per passo hanno dato lo stesso punteggio sulla medesima riga. I punteggi e i token greedy sono rimasti identici con tre diversi budget per gli esperti. [Qwen3 MoE](../../../../tests/test_moe_native.c)
+
+### Cosa è successo su Inkling completo?
+
+C2Si ha spostato bit tra le proiezioni down di due esperti e ha ricalibrato i pesi a valle. I due piani contenevano entrambi 10.899.679.488 byte di pesi impacchettati. Sulle 90 righe usate per la selezione, il nuovo piano ha ridotto la perplessità sul codice dello 0,453% rispetto al piano scalare.
+
+Su 64 prompt di codice indipendenti da 512 token, la perplessità in prefill è salita del 4,827% con il piano scalare e del 5,053% con il nuovo piano rispetto al checkpoint pubblicato. Il limite per ciascun dominio era il 5%. Lo scalare ha superato tutte e dieci le verifiche di dominio e modalità. Il piano mirato al codice è stato scartato prima del confronto di velocità tra i due. [Confronto sulle righe di selezione](../../../measurements/inkling-projection-search.json) · [Verifica indipendente](../../../measurements/inkling-projection-gate.json)
+
 ---
 
 [Indice](../../README.md) · [Prima · Precisione mista](mixed-precision.md) · [Dopo · Riuso delle matrici](matrix-reuse.md)
-
-Sul Qwen3 MoE tiny tutti i 16 esperti avevano bit distinti per gate/up e down. Il file degli esperti, incluso l’allineamento, occupava 786.432 byte. Lo scarto NLL massimo tra C e nativo sui pannelli inglese e italiano era 0,000580 nat/token. Prefill e decode passo per passo hanno dato lo stesso punteggio sulla medesima riga. I punteggi e i token greedy sono rimasti identici con tre diversi budget per gli esperti. [Qwen3 MoE](../../../../tests/test_moe_native.c)
