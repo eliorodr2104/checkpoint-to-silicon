@@ -104,7 +104,7 @@
 
 ## CMP-DOMAIN-ALLOC · Allocate expert widths against the worst calibration domain
 
-**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** active · **Tiny** domain calibration and fixed-budget allocation verified · **Real** Inkling local error measurement in progress · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
+**Priority** P1 · **Models** routed and looped MoE · **Area** quantization · **Stage** active · **Tiny** domain calibration and fixed-budget allocation verified · **Real** Inkling training-domain errors recovered and equal-byte Code proposal emitted · **Depends on** [CMP-SENS](compiler.md#cmp-sens), [INK-GATE](inkling.md#ink-gate)
 
 - **EN** Fit on training data. Compare scalar allocation, extra code calibration and domain-aware allocation at the same byte budget. Record actual bytes, widths, rare-expert coverage and the five independent prefill/decode gate deltas.
 - **IT** Confronta allocazione scalare, calibrazione extra sul codice e piano per dominio con lo stesso budget. Registra byte effettivi, bit, copertura degli esperti rari e scarti sui cinque domini riservati in prefill e decode.
@@ -113,6 +113,8 @@
 - **Implementation and next check** The versioned expert layout accepts independent affine widths for gate/up and down in supported stacked and split collections. On Qwen3 MoE tiny, all 16 experts used mixed widths in 786,432 aligned bytes. The worst native/C gap on the two prose panels was 0.000580 nat/token. On the looped tiny fixture, eight mixed experts out of 64 occupied the same 1,048,576-byte sidecar as the uniform plan. NEON matched between prefill, decode and streamed/resident modes. Against C the CPU+SME configuration without residual planes differed by −0.026496 nat per token, outside the 0.025 bound. `bits --domain-alloc candidates --projection-candidates on` proposes at most one alternative per domain using real adjacent-width evidence. It can trade a down-width increase in one expert for a decrease in a second. Projection quality remains unmeasured until scoring. Compare domain errors on identical independent texts and check the actual aligned payload, as the core and expert sidecar have separate costs. [Allocation regression](../../tests/test_domain_alloc.c)
 
 The scalar and code-aware candidates use the same byte budget. The training replay uses the 12,800 original calibration tokens. For the independent test, a second cohort of 64 rows of 512 token IDs per domain was frozen before candidate generation, with the first 16 also reserved for teacher-forced decode. The standalone gate accepts these ordered IDs through `--gate-rows` and binds its teacher cache to their actual content. [Gate implementation](../../src/eval/eval.c)
+
+The real Inkling recovery restored six stored layers and measured the other 18 using the original 12,800 calibration tokens. It finished in 3,005.83 s with sampled process-tree peaks of 3,628,662,784 B RSS and 2,712,343,160 B physical footprint. The new Code proposal swaps the down widths of two experts while preserving each gate/up width. At zero-based layer 0, expert 12, the down width moves from 3 to 2 bits. At layer 15, expert 72, it moves from 2 to 3 bits. Each plan projects a 9,951,903,744 B aligned expert file under the 10.9 GB payload budget. The proposal is based on measured scalar-domain errors. The projected plan still needs a same-runtime paired search and independent scoring if it advances.
 
 <a id="cmp-cost-model"></a>
 
