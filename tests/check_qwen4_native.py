@@ -210,6 +210,18 @@ def execute(args, rows, oracle, context, identity):
     else:
         payload.mkdir()
         run("lower", [c2si, "lower", checkpoint, recipe, "-o", payload, *flags])
+        # These prefixes contain only DeltaNet blocks. Layer 1 is the fixture's single PLE injection (zero-based).
+        for layers in (1, 2):
+            cut = out / f"cut-{layers}"
+            cut.mkdir()
+            run(f"lower-cut-{layers}", [c2si, "lower", checkpoint, recipe, "-o", cut, *flags], MODELC_LAYERS=str(layers))
+            schedule, forward = ((cut / name).read_text() for name in ("schedule.h", "forward.h"))
+            require("block_full_mixer" not in forward and "full_mixer_o" not in forward,
+                    f"lowering an all-DeltaNet prefix emitted an unreferenced full-attention block ({layers} layers)")
+            has_ple = layers == 2
+            require((cut / "weights.bin.ple").is_file() == has_ple
+                    and ("#define MODEL_PLE_LAYERS 1" in schedule) == has_ple,
+                    f"lowering mishandled the PLE table when retaining {layers} layers")
         run("link", [c2si, "link", payload / "schedule.h", payload / "weights.bin", binary])
         if context < 512:
             run("compile-context", [c2si, "compile", checkpoint, "-o", out / "outside", "--bits", recipe, "--verification", "search",
