@@ -187,6 +187,31 @@ def run():
             lookup("head 0 exceeds table")
             safetensors(b, desc_b, b_bytes)
 
+            # Add the same storage geometry at layer zero without reusing its file extents.
+            for path, desc, payload in ((a, desc_a, a_bytes), (b, desc_b, b_bytes)):
+                extra = {}
+                for name, metadata in desc.items():
+                    assert "layers.1." in name
+                    extra[name.replace("layers.1.", "layers.0.")] = {
+                        **metadata, "data_offsets": [at + len(payload) for at in metadata["data_offsets"]]
+                    }
+                desc.update(extra)
+                safetensors(path, desc, payload + payload)
+            config["text_config"]["ple_layer_ids"] = [2, 1]
+            (folder / "config.json").write_text(json.dumps(config))
+            reindex()
+            cut = subprocess.run([args.test_tech.resolve(), "--ple-cut", folder], capture_output=True, text=True, timeout=15)
+            assert cut.returncode == 0, cut.stderr
+            for path, desc, payload in ((a, desc_a, a_bytes), (b, desc_b, b_bytes)):
+                for name in list(desc):
+                    if "layers.0." in name:
+                        del desc[name]
+                safetensors(path, desc, payload)
+            config["text_config"]["ple_layer_ids"] = [2]
+            (folder / "config.json").write_text(json.dumps(config))
+            reindex()
+
+
         desc_b[parts[1]]["shape"] = [20, 64]  # same payload length, incompatible row width
         safetensors(b, desc_b, b_bytes)
         inspect("PLE: BF16 row geometry disagrees with config")

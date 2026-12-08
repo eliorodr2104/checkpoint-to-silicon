@@ -40,6 +40,8 @@ struct compile_options {
 // OUTPUT.tokenizer_config.json). Full mode returns 2 on gate failure. Sample and search modes defer the full gate
 // and return 2 on native/C disagreement.
 int compile_model(const struct compile_options *options);
+// Validate compiler capabilities before work that needs the weights, corpora or sensitivity cache.
+void compile_options_check(const struct model *model, const struct compile_options *options);
 // The gate alone on a linked binary (both sides, every served language; reference side cached as in compile). Prints
 // the gate JSON; returns 0 inside the gate, 2 over it.
 int gate_binary(const struct compile_options *options, const char *binary);

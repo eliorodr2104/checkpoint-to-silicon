@@ -1093,7 +1093,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     fputs(emitted_rms ? "// application), block_step and experimental RMSNorm.\n" : "// application) and block_step; no arithmetic.\n", f);
     if (program) fprintf(f, "#define PROGRAM_NORM %s\n", norm);
     if (emitted_rms) emit_rms_norm(f, &kernels.rms);
-    for (unsigned b = 0; b < c->block_count; ++b)
+    for (unsigned b = 0; b < c->block_count; ++b) {
+        if (!row_count[b]) continue;
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             snprintf(field, sizeof(field), "%s_o%u", c->blocks[b].name, i), c_name(name, sizeof(name), field, NULL);
@@ -1127,6 +1128,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 fprintf(f, "_Static_assert(%u <= MODEL_EXPERTS_PER_TOKEN, \"%s: the routes' bound\");\n", o->p.moe.top_k, name);
             }
         }
+    }
     if (hyper)
         fprintf(f, "static const struct hyper_p final_merge_shape = {%u, MODEL_WIDTH, %u, %.9ef};\n",
                 c->residual.streams, c->epilogue[0].p.hyper.rank, c->epilogue[0].p.hyper.eps);
@@ -1135,6 +1137,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
     bool any_planned = false;
     for (unsigned b = 0; b < c->block_count; ++b) {
+        if (!row_count[b]) continue;
         const struct block *original = c->blocks + b;
         struct op *rewritten = coalesce_norm && original->count ? checked_malloc(original->count * sizeof(*rewritten)) : NULL;
         uint8_t *calls = original->count ? checked_malloc(original->count) : NULL;
@@ -1204,10 +1207,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
               "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n", f);
     fputs("        switch (r->block) {\n", f);
     for (unsigned b = 0; b < c->block_count; ++b) {
+        if (!row_count[b]) continue;
         c_name(name, sizeof(name), c->blocks[b].name, NULL);
-        unsigned used = 0;
-        for (unsigned a = 0; a < c->run_count; ++a) used += c->run[a].block == b;
-        if (!used) continue;
         fprintf(f, "        case %u:\n", b);
         if (program)
             fprintf(f, "            if (use_block_program) {\n"

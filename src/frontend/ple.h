@@ -24,6 +24,8 @@ void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct n
 // The reference already has the source shards mapped. Read the bound I64 parameters and individual BF16 rows there.
 void load_mapped_ple_hash(const struct model *model, unsigned layer, struct ngram_hash_p *hash);
 const struct tensor *ple_mapped_part(const struct model *model, const struct ple_extent *extent);
+// Retain the table parts and parameter tensors for stored layers below the cut.
+void ple_manifest_cut(struct ple_manifest *manifest, unsigned layers);
 void ple_manifest_free(struct ple_manifest *manifest);
 
 struct ple_bundle {

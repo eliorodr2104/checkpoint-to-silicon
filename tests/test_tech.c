@@ -628,6 +628,30 @@ static void row_extents(void)
     puts("test_tech: n-gram extents reuse and close descriptors, preserve ordered rows, and reject truncation");
 }
 
+static void ple_checkpoint_cut(const char *directory)
+{
+    char *path = path_join(directory, "config.json");
+    char *text = read_text(path, NULL);
+    struct json *config = json_parse(text, NULL);
+    assert(config);
+    struct ple_manifest manifest;
+    assert(read_ple_checkpoint_metadata(directory, config, &manifest, NULL, NULL) == 2);
+    assert(manifest.layer_count == 2 && manifest.count == 6);
+    struct ngram_hash_p original, retained;
+    load_ple_hash(&manifest, 0, &original);
+    const size_t bytes = ple_bundle_bytes(&manifest);
+    ple_manifest_cut(&manifest, 1);
+    assert(manifest.layer_count == 1 && manifest.count == 3 && ple_bundle_bytes(&manifest) * 2 == bytes);
+    for (unsigned i = 0; i < 3; ++i) assert(!manifest.parts[i].layer && manifest.parts[i].piece == i);
+    load_ple_hash(&manifest, 0, &retained);
+    assert(!memcmp(&retained, &original, sizeof(retained)));
+    ple_manifest_cut(&manifest, 0);
+    assert(!manifest.count && !manifest.layer_count && !ple_bundle_bytes(&manifest));
+    ple_manifest_free(&manifest);
+    json_free(config);
+    free(text), free(path);
+}
+
 static void ple_checkpoint_rows(const char *directory)
 {
     char *config_path = path_join(directory, "config.json");
@@ -709,6 +733,10 @@ static void ple_checkpoint_rows(const char *directory)
     assert(!ngram_open_published(&table, &part, 1, bundle.row_bytes, 4, bundle.payload, bundle.digest));
     assert(!unlink(published));
     free(staging), free(published), free(bundle.layers);
+    ple_manifest_cut(&manifest, 2);
+    assert(manifest.layer_count == 1 && manifest.count == 3 && ple_bundle_bytes(&manifest) == bundle.bytes);
+    ple_manifest_cut(&manifest, 1);
+    assert(!manifest.layer_count && !manifest.count && !ple_bundle_bytes(&manifest));
     ple_manifest_free(&manifest);
     json_free(config);
     free(text), free(config_path);
@@ -947,6 +975,10 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "--ngram-rows")) {
         row_extents();
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--ple-cut")) {
+        ple_checkpoint_cut(argv[2]);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "--ple-rows")) {

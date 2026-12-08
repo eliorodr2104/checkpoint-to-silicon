@@ -362,6 +362,7 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
 {
     struct model m;
     model_open(&m, o->model);
+    compile_options_check(&m, o);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
@@ -399,6 +400,14 @@ static void cut_layers(struct model *m)
         check(atoi(layers) > 0 && (unsigned)atoi(layers) <= m->layers, "MODELC_LAYERS: 1 to %u", m->layers);
         m->layers = (unsigned)atoi(layers);
         composition_cut(m->composition, m->layers);
+        if (m->ple) {
+            ple_manifest_cut(m->ple, m->layers);
+            if (!m->ple->layer_count) {
+                ple_manifest_free(m->ple);
+                free(m->ple);
+                m->ple = NULL;
+            }
+        }
     }
 }
 
@@ -406,7 +415,10 @@ static void quantize(const struct compile_options *o)
 {
     struct model m;
     model_open(&m, o->model);
+    compile_options_check(&m, o);
     cut_layers(&m);
+    check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
+          "quantize: the %u-position dense scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     composition_check_loop_passes(m.composition, o->loop_passes);
     const unsigned checkpoint_passes = m.composition->loop.passes;
     unsigned *widths = read_widths(&m, o->bits);
@@ -420,7 +432,8 @@ static void quantize(const struct compile_options *o)
     if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, NULL, &r, &s);
     struct panels panels;
     const unsigned served = languages_served(&m, o->languages);
-    panels_open(&panels, o->model, o->corpora, served);
+    if (m.composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) panels_open_model(&panels, &m, o->corpora, served, true);
+    else panels_open(&panels, o->model, o->corpora, served);
     size_t seen;
     bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, served, &seen) : NULL;
     panels.keep = keep;
@@ -455,6 +468,7 @@ static void lower_command(const struct compile_options *o)
 {
     struct model m;
     model_open(&m, o->model);
+    compile_options_check(&m, o);
     cut_layers(&m);
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = read_widths(&m, o->bits);

@@ -69,6 +69,18 @@ static unsigned knob(const char *name, unsigned fallback)
     return v && *v ? (unsigned)atoi(v) : fallback;
 }
 
+void compile_options_check(const struct model *m, const struct compile_options *o)
+{
+    if (m->composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1) return;
+    check(!o->reconstruct, "--reconstruct: requires running-sum dense layers, incompatible with the bound decoder");
+    check(!knob("MODELC_MOE_REFIT", 0) && !knob("MODELC_MOE_OLD", 0),
+          "experts: the bound decoder requires routed fitting and keeps its checkpoint router");
+    const char *anchor = getenv("MODELC_MOE_ANCHOR");
+    check(!anchor || !strcmp(anchor, "0"), "MODELC_MOE_ANCHOR: the bound decoder requires measured expert widths");
+    const char *program = getenv("MODELC_BLOCK_PROGRAM");
+    check(!program || strcmp(program, "1"), "MODELC_BLOCK_PROGRAM: the bound decoder requires the direct driver");
+}
+
 void moe_setup_open(struct moe_setup *x, const struct model *m, const char *corpora, int focus)
 {
     memset(x, 0, sizeof(*x));
@@ -679,6 +691,7 @@ int compile_model(const struct compile_options *o)
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
     struct model m;
     model_open(&m, o->model);
+    compile_options_check(&m, o);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "compile: the %u-position dense scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");

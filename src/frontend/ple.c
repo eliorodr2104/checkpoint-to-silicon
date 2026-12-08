@@ -237,17 +237,26 @@ const struct tensor *ple_mapped_part(const struct model *model, const struct ple
     return t;
 }
 
-void ple_manifest_free(struct ple_manifest *manifest)
+void ple_manifest_cut(struct ple_manifest *manifest, unsigned layers)
 {
-    for (size_t i = 0; i < manifest->count; ++i) {
+    size_t keep = 0;
+    while (keep < manifest->layer_count && manifest->layers[keep].id < layers) ++keep;
+    const size_t parts = keep * manifest->parts_per_layer;
+    for (size_t i = parts; i < manifest->count; ++i) {
         free(manifest->parts[i].path);
         free(manifest->parts[i].name);
     }
-    for (size_t i = 0; i < manifest->layer_count; ++i)
+    for (size_t i = keep; i < manifest->layer_count; ++i)
         for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p) {
             free(manifest->layers[i].hash[p].path);
             free(manifest->layers[i].hash[p].name);
         }
+    manifest->count = parts, manifest->layer_count = keep;
+}
+
+void ple_manifest_free(struct ple_manifest *manifest)
+{
+    ple_manifest_cut(manifest, 0);
     free(manifest->parts);
     free(manifest->layers);
     *manifest = (struct ple_manifest){0};
@@ -358,13 +367,13 @@ static size_t ple_file_bytes(uint64_t payload)
 
 size_t ple_bundle_bytes(const struct ple_manifest *manifest)
 {
-    return manifest ? ple_file_bytes(ple_layout(manifest, NULL)) : 0;
+    return manifest && manifest->layer_count ? ple_file_bytes(ple_layout(manifest, NULL)) : 0;
 }
 
 struct ple_bundle export_ple_bundle(const struct model *model, const char *path)
 {
     const struct ple_manifest *manifest = model->ple;
-    if (!manifest) return (struct ple_bundle){0};
+    if (!manifest || !manifest->layer_count) return (struct ple_bundle){0};
     struct ple_bundle bundle = {.row_bytes = manifest->row_bytes, .layer_count = (unsigned)manifest->layer_count,
                                 .layers = checked_malloc(manifest->layer_count * sizeof(*bundle.layers))};
     bundle.payload = ple_layout(manifest, bundle.layers);
