@@ -31,11 +31,14 @@ struct file_hash *read_pinned_fragment(struct model *model, const char *path, co
 
 struct shard_output {
     const char *path;
-    char **names;
+    char *const *names;
     size_t count;
     uint64_t bytes;
     char sha256[65];
 };
 // Authenticate one indexed source and write each ordered group as an independent safetensors fragment.
-void extract_checkpoint_shard(const char *index, const char *shard, const char *expected,
+void extract_checkpoint_groups(const char *index, const char *shard, const char *expected,
                               struct shard_output *outputs, size_t groups);
+// Extract one ordered tensor group and return its byte size and digest.
+uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
+                                  char *const *names, size_t count, char fragment_sha[65]);

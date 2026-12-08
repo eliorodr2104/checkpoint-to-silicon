@@ -600,7 +600,7 @@ static void publish_fragment(int fd, const char *path, const struct file_hash *v
     free(temporary), free(header);
 }
 
-void extract_checkpoint_shard(const char *index, const char *shard, const char *expected,
+void extract_checkpoint_groups(const char *index, const char *shard, const char *expected,
                               struct shard_output *outputs, size_t groups)
 {
     check(groups && sha_pin(expected), "extract-shard: expected a group and a lowercase SHA-256");
@@ -641,4 +641,13 @@ void extract_checkpoint_shard(const char *index, const char *shard, const char *
     file_hash_free(proof);
     close(fd);
     free(batch.selections), free(buffer), free(path);
+}
+
+uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
+                                  char *const *names, size_t count, char fragment_sha[65])
+{
+    struct shard_output one = {.path = output, .names = names, .count = count};
+    extract_checkpoint_groups(index, shard, expected, &one, 1);
+    memcpy(fragment_sha, one.sha256, sizeof(one.sha256));
+    return one.bytes;
 }

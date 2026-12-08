@@ -145,7 +145,7 @@ static void print_token_ids(const uint32_t *ids, size_t count)
 static void extract_shard_groups(const char *index, const char *shard, const char *pin,
                                  struct shard_output *groups, size_t count)
 {
-    extract_checkpoint_shard(index, shard, pin, groups, count);
+    extract_checkpoint_groups(index, shard, pin, groups, count);
     for (size_t i = 0; i < count; ++i)
         printf("{\"source_sha256\":\"%s\",\"fragment_sha256\":\"%s\",\"fragment_bytes\":%llu}\n",
                pin, groups[i].sha256, (unsigned long long)groups[i].bytes);
@@ -177,7 +177,7 @@ static void extract_shard_batch(const char *index, const char *shard, const char
         groups[g] = (struct shard_output){.path = output->string, .names = tensors, .count = names->count};
     }
     extract_shard_groups(index, shard, pin, groups, root->count);
-    for (size_t g = 0; g < root->count; ++g) free(groups[g].names);
+    for (size_t g = 0; g < root->count; ++g) free((void *)groups[g].names);
     free(groups), json_free(root), free(text);
 }
 
