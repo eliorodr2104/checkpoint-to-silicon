@@ -28,35 +28,38 @@ struct rows moe_calibration(const struct model *m, const char *corpora, const si
 {
     struct tokenizer *t = tokenizer_open_model(m);
     uint32_t *ids = NULL;
+    const struct composition *c = m->composition;
+    const size_t length = c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->context < MOE_ROW ? c->context : MOE_ROW;
+    check(length, "calibration: missing dense context");
     size_t rows = 0;
-    uint32_t *held = checked_malloc(LANGUAGES * MOE_HELD * MOE_ROW * sizeof(uint32_t));
+    uint32_t *held = checked_malloc(LANGUAGES * MOE_HELD * length * sizeof(uint32_t));
     *language = NULL;
     for (int lang = 0; lang < LANGUAGES; ++lang) {
         const size_t per = per_language[lang];
         size_t count, valid, free_rows = 0;
         uint32_t *tokens = corpus_tokens(t, corpora, language_names[lang], "train", &count);
-        size_t *starts = checked_malloc((count / MOE_ROW + 1) * sizeof(size_t));
-        for (size_t first = 0; first + MOE_ROW <= count; first += MOE_ROW)
-            if (!gate_near(lang, "train", count, first, MOE_ROW, 1024)) starts[free_rows++] = first;
-        check(per && free_rows >= per, "calibration: the %s train split has %zu free rows of %d, %zu wanted", language_names[lang],
-              free_rows, MOE_ROW, per);
-        check(per <= SIZE_MAX / (MOE_ROW * sizeof(uint32_t)) - rows, "calibration: too many rows");
-        ids = checked_realloc(ids, (rows + per) * MOE_ROW * sizeof(uint32_t));
+        size_t *starts = checked_malloc((count / length + 1) * sizeof(size_t));
+        for (size_t first = 0; first + length <= count; first += length)
+            if (!gate_near(lang, "train", count, first, length, 1024)) starts[free_rows++] = first;
+        check(per && free_rows >= per, "calibration: the %s train split has %zu free rows of %zu, %zu wanted", language_names[lang],
+              free_rows, length, per);
+        check(per <= SIZE_MAX / (length * sizeof(uint32_t)) - rows, "calibration: too many rows");
+        ids = checked_realloc(ids, (rows + per) * length * sizeof(uint32_t));
         *language = checked_realloc(*language, rows + per);
         for (size_t i = 0; i < per; ++i) {
-            take(tokens, starts[i * free_rows / per], 1, MOE_ROW, ids + (rows + i) * MOE_ROW);
+            take(tokens, starts[i * free_rows / per], 1, length, ids + (rows + i) * length);
             (*language)[rows + i] = (uint8_t)lang;
         }
         rows += per;
         free(starts), free(tokens);
         tokens = corpus_tokens(t, corpora, language_names[lang], "valid", &valid);  // held-out: its last rows
-        check(valid >= MOE_HELD * MOE_ROW, "calibration: the %s valid split is too short", language_names[lang]);
-        take(tokens, valid - MOE_HELD * MOE_ROW, MOE_HELD, MOE_ROW, held + lang * MOE_HELD * MOE_ROW);
+        check(valid >= MOE_HELD * length, "calibration: the %s valid split is too short", language_names[lang]);
+        take(tokens, valid - MOE_HELD * length, MOE_HELD, length, held + lang * MOE_HELD * length);
         free(tokens);
     }
     tokenizer_close(t);
-    *heldout = (struct rows){held, LANGUAGES * MOE_HELD, MOE_ROW};
-    return (struct rows){ids, rows, MOE_ROW};
+    *heldout = (struct rows){held, LANGUAGES * MOE_HELD, length};
+    return (struct rows){ids, rows, length};
 }
 
 enum { DOMAIN_PRIOR_ROUTES = 8, DOMAIN_BATCH_ROWS = 8 };

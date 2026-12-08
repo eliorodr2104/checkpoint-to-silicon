@@ -83,9 +83,9 @@ unsigned *moe_ranks(const struct moe_sensitivity *t);
 // tokens (reference_score_rows on the FP reference).
 double moe_probe(const struct model *model, uint8_t *const *packed, const unsigned *bits, const unsigned *expert_bits,
                  struct rows held, const uint32_t *top, const float *logp);
-// Calibration for MoE models: rows_per_language[l] rows of MOE_ROW tokens from each language's train split (evenly
-// spread; Italian clear of its gate rows), languages in order (language: per row its index, malloc'd), and the
-// held-out rows: MOE_HELD per language from the valid split.
+// Calibration for MoE models: rows_per_language[l] rows from each language's train split, evenly spread and clear
+// of gate rows, plus MOE_HELD held-out rows per language from valid. Rows have MOE_ROW tokens, limited by the dense
+// context of bound-text checkpoints. language gives each calibration row's domain index (malloc'd).
 enum { MOE_ROW = 512, MOE_HELD = 2 };
 struct rows moe_calibration(const struct model *model, const char *corpora, const size_t rows_per_language[], struct rows *heldout,
                             uint8_t **language);

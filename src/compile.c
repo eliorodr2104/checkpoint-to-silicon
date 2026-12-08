@@ -675,6 +675,8 @@ int compile_model(const struct compile_options *o)
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
     struct model m;
     model_open_for_lowering(&m, o->model);
+    check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
+          "compile: the %u-position dense scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = o->bits ? read_widths(&m, o->bits) : NULL;
