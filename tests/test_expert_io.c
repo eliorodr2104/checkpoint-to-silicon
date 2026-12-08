@@ -5,6 +5,7 @@
 static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_address_flags_t);
 
 #define TEST_EXPERT_IO
+#define MODEL_MOE_SHARED_HIDDEN 32
 #define TUNE_EXPERT_BUDGET (2 * MODEL_EXPERT_SLOT_BYTES)
 #define TUNE_EXPERT_BUDGET_LIMIT (3 * MODEL_EXPERT_SLOT_BYTES)
 #define TUNE_EXPERT_SLOTS 2
@@ -20,8 +21,13 @@ static const struct weight extents[] = {{0, 2}, {EXTENT, 2}, {0, 2}, {EXTENT, 2}
 static const struct expert_collection collection = {2, MODEL_EXPERTS, MODEL_WIDTH, 0, extents, NULL};
 static const struct moe_c moe_fixture = {.experts = &collection, .top_k = 1, .renormalize = true};
 static const struct moe_w router = {0, SIZE_MAX}, next = {2 * MODEL_WIDTH * sizeof(uint16_t), SIZE_MAX};
-__attribute__((used, section("__MODEL,__weights"))) const uint16_t test_weights[4][MODEL_WIDTH] = {
-    {0x3c00}, {0xbc00}, {0xbc00}, {0x3c00},
+struct core_weights {
+    uint16_t router[4][MODEL_WIDTH];
+    uint16_t gate[MODEL_MOE_SHARED_HIDDEN][MODEL_WIDTH], up[MODEL_MOE_SHARED_HIDDEN][MODEL_WIDTH];
+    uint16_t down[MODEL_WIDTH][MODEL_MOE_SHARED_HIDDEN], mix[MODEL_WIDTH];
+};
+static struct core_weights core __attribute__((used, section("__MODEL,__weights"))) = {
+    .router = {{0x3c00}, {0xbc00}, {0xbc00}, {0x3c00}}, .mix = {0x4000},
 };
 static unsigned char packed[2 * EXTENT];
 static long owner[2];
@@ -89,6 +95,80 @@ static void compare(unsigned T)
     assert(!memcmp(expected, actual, T * sizeof(*expected)));
     assert(expert_stats.misses - reads == (T == 1 ? 1u : 2u));
     assert(!forecast.pending && !forecast.rows);
+}
+
+static void shared_matrix(uint16_t *w, unsigned count, unsigned salt)
+{
+    for (unsigned j = 0; j < count; ++j) {
+        const uint32_t bits = (j + 1) * 2654435761u ^ (salt + 1) * 1664525u;
+        const float value = ((int)(bits >> 25) - 64) / 512.f;
+        uint32_t f32;
+        memcpy(&f32, &value, sizeof(f32));
+        w[j] = (uint16_t)(f32 >> 16);
+    }
+}
+
+static double shared_dot(const uint16_t *weight, const float *x, unsigned columns)
+{
+    double sum = 0;
+    for (unsigned j = 0; j < columns; ++j) sum += bf16_float(weight[j]) * x[j];
+    return sum;
+}
+
+static void check_shared(void)
+{
+    enum { ROWS = 7, WIDTH = MODEL_WIDTH, F = MODEL_MOE_SHARED_HIDDEN };
+    const struct shared_moe_w shared = {offsetof(struct core_weights, gate), offsetof(struct core_weights, up),
+                                        offsetof(struct core_weights, down), offsetof(struct core_weights, mix)};
+    struct moe_c moe = moe_fixture;
+    moe.shared_hidden = F;
+    assert((const void *)&core == (const void *)weight_start);
+    shared_matrix(core.gate[0], F * WIDTH, 1);
+    shared_matrix(core.up[0], F * WIDTH, 2);
+    shared_matrix(core.down[0], WIDTH * F, 3);
+    static row_t input[ROWS], routed[ROWS], result[ROWS], streamed[ROWS];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    for (unsigned t = 0; t < ROWS; ++t)
+        for (unsigned j = 0; j < WIDTH; ++j)
+            input[t][j] = (t & 1 ? -1.f : 1.f) * ((int)((17 * j + 23 * t) % 97) - 48) / 48.f;
+    reset_slots(0, sizeof(packed));
+    moe_block(&moe, &router, NULL, 0, 0, input, ROWS, routed, hidden, up, 0);
+    memory.bounded = true;
+    memory.total = 8 * (1u << 20);
+    for (unsigned gated = 0; gated < 2; ++gated) {
+        const struct shared_moe_w w = {.gate = shared.gate, .up = shared.up, .down = shared.down,
+                                       .mix = gated ? shared.mix : SIZE_MAX};
+        memcpy(result, routed, sizeof(result));
+        moe_add_shared(&moe, &w, input, ROWS, result);
+        float error = 0, largest = 0;
+        for (unsigned t = 0; t < ROWS; ++t) {
+            float act[F];
+            for (unsigned j = 0; j < F; ++j) {
+                const double gate = shared_dot(core.gate[j], input[t], WIDTH);
+                act[j] = (float)(gate / (1 + exp(-gate)) * shared_dot(core.up[j], input[t], WIDTH));
+            }
+            const double scale = gated ? 1 / (1 + exp(-shared_dot(core.mix, input[t], WIDTH))) : 1;
+            for (unsigned j = 0; j < WIDTH; ++j) {
+                const float contribution = (float)(scale * shared_dot(core.down[j], act, F));
+                largest = fmaxf(largest, fabsf(contribution));
+                error = fmaxf(error, fabsf(result[t][j] - (routed[t][j] + contribution)));
+            }
+        }
+        assert(largest > .001f && error <= largest * .0001f + .000001f);
+    }
+    // The last run used the gate. Decode with a single streamed slot and a different partition of the same tokens.
+    reset_slots(1, 0);
+    for (unsigned t = 0; t < ROWS; ++t) {
+        moe_block(&moe, &router, NULL, 0, 0, input + t, 1, streamed + t, hidden, up, 0);
+        moe_add_shared(&moe, &shared, input + t, 1, streamed + t);
+    }
+    assert(!memcmp(result, streamed, sizeof(result)));
+    assert(memory.scratch == page_bytes((size_t)ROWS * (2 * F + WIDTH + 1) * sizeof(float)));
+    scratch_release_all();
+    assert(!memory.scratch);
+    memory.bounded = false;
+    memory.total = 0;
+    puts("test_expert_io: shared BF16 expert agrees with the gated and ungated oracle and streamed decode");
 }
 
 static void check_wait(void)
@@ -289,6 +369,7 @@ int main(int argc, char **argv)
     assert(tier.fd >= 0 && !unlink(file) && write(tier.fd, packed, sizeof(packed)) == sizeof(packed));
     tier.slots = mmap(NULL, sizeof(packed), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     assert(tier.slots != MAP_FAILED);
+    check_shared();
     compare(1);
     compare(7);
     compare(TOKENS);

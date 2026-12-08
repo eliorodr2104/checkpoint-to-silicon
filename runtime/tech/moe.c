@@ -575,3 +575,29 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     }
     group_flush(plan, out, true);
 }
+
+#if MODEL_MOE_SHARED_HIDDEN
+// The shared branch always runs on the input rows. It contributes after the routed sum, independently of expert I/O.
+static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
+                           float (*out)[MODEL_WIDTH])
+{
+    static struct scratch shared;
+    const unsigned F = c->shared_hidden;
+    const size_t row = (2 * (size_t)F + MODEL_WIDTH + 1) * sizeof(float);
+    const size_t limit = (2 * (size_t)MODEL_MOE_SHARED_HIDDEN + MODEL_WIDTH + 1) * sizeof(float);
+    float *gate = scratch_workspace(&shared, T * row, BLOCK * limit);
+    float *up = gate + (size_t)T * F, *down = up + (size_t)T * F, *mix = down + (size_t)T * MODEL_WIDTH;
+    const bool gated = w->mix != SIZE_MAX;
+    struct bf16_job jobs[3] = {{bf16_rows(w->gate), x[0], gate, F}, {bf16_rows(w->up), x[0], up, F}};
+    if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
+    bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
+    for (size_t j = 0; j < (size_t)T * F; j += 4)
+        vst1q_f32(gate + j, silu_up(vld1q_f32(gate + j), vld1q_f32(up + j)));
+    const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
+    bf16_neon(1, &project, F, T);
+    for (unsigned t = 0; t < T; ++t) {
+        const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
+        expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);
+    }
+}
+#endif

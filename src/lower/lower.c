@@ -318,6 +318,7 @@ static void check_driver(const struct composition *c)
             check(o->tech == TECH_ATTENTION || o->tech == TECH_FFN || o->tech == TECH_MOE,
                   "lower: technology %s (op %s) is unsupported by this driver", tech_name(o->tech), o->label);
             check(o->tech != TECH_MOE || o->p.moe.score == SCORE_SOFTMAX, "lower: moe %s: the standard driver requires softmax routing", o->label);
+            check(o->tech != TECH_MOE || !o->p.moe.shared_hidden, "lower: moe %s: a shared expert needs the general driver", o->label);
             if (o->tech == TECH_ATTENTION) {
                 const struct attention_p *a = &o->p.attention;
                 check(!a->q_gate_packed && !a->qk_norm_offset && rotary_dimensions(a) == a->head_dim,

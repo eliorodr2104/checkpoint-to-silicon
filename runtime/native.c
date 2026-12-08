@@ -55,6 +55,7 @@ struct ffn_w { struct weight gate, up, down; };
 struct message_w { size_t down, forget, gain, query; };  // a message gate: BF16 down, forget, gain; its read's F32 query
 struct moe_w { size_t router, bias; };  // the router (FP16, or BF16 with moe_c.bf16_router) [experts][width]; its F32
                                          // selection bias, SIZE_MAX: none
+struct shared_moe_w { size_t gate, up, down, mix; };  // BF16 core matrices; mix SIZE_MAX means ungated
 // An expert collection (schedule.h, one per collection of the composition: a MoE op over its stored layers; an MTP
 // head's experts would be a second): per stored layer its experts' extents in the expert file. The expert-tier service
 // below serves every collection from the one file, budget and slot pool; base is the collection's first entry in the
@@ -69,7 +70,7 @@ struct expert_collection {
 // Router: softmax over all experts, the top_k renormalized when renormalize; or sigmoid scores, the top_k of score +
 // selection bias (the bias only selects), renormalized (+1e-20) and times scale. Expert FFN: SwiGLU, softcapped when
 // gate_cap is set: tanh(g / gate_cap) gate_cap sigmoid(g) tanh(u / up_cap) up_cap. shared_hidden: a shared expert's
-// width, 0 for none. The reference rejects shared experts before lowering.
+// width, 0 for none.
 struct moe_c {
     const struct expert_collection *experts;
     unsigned top_k;
