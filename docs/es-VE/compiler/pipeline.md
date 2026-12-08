@@ -14,6 +14,12 @@ El embedding y la proyección de salida comparten pesos. Puedes inspeccionar est
 
 El importador identifica la receta del checkpoint antes de abrir los tensores. Lee la configuración una sola vez y reutiliza ese objeto para construir el grafo. La receta declara la disposición de los pesos y la regla de normalización de los pesos top-k del enrutador. Tanto la referencia como los operadores generados usan esa misma regla. Una familia nueva todavía necesita una receta para los aspectos que no se pueden deducir de la forma de los tensores.
 
+### Verificar una capa de referencia a partir de los archivos de pesos
+
+Un checkpoint puede repartir los pesos de una capa entre varios archivos. Para el decodificador de texto que ejecuta una vez cada capa almacenada, `c2si apply-layer --deps` lee la configuración, el índice y los encabezados verificados de los archivos. A partir del grafo determina qué tensores necesita. `c2si extract-shard` copia los bytes de esos tensores desde cada archivo de origen verificado y registra el SHA-256 del archivo y el del fragmento resultante. En esta etapa los valores conservan su tipo y sus dimensiones originales.
+
+`apply-layer` recibe tanto los ID de los tokens como el estado residual de entrada en FP32. Una capa con embeddings por capa (PLE) usa los ID para buscar filas adicionales en su tabla. La salida es el estado que recibe la siguiente capa. En el modelo de prueba, los pesos de la segunda capa estaban repartidos entre dos archivos. Tras retirar los originales del directorio de prueba, los 16.384 bytes de salida correspondientes a ocho tokens coincidieron con la referencia del checkpoint completo. Esta prueba cubre una capa. Evaluar el modelo original de principio a fin también requiere el embedding inicial, todas las capas y la proyección final sobre el vocabulario. [Formatos y comandos](../../spec.md) · [Prueba de comparación](../../../tests/check_layer_source.py)
+
 ## 2. Ajustar los datos antes de generar código
 
 El compilador tokeniza los corpus locales y mide el checkpoint original en filas reservadas para la validación. Otras filas guían la búsqueda y las de calibración muestran las activaciones que entran a cada proyección. Para Qwen denso, la sensibilidad estima el efecto de elegir entre 3 y 6 bits por matriz. `allocate_widths` usa esas estimaciones para repartir el presupuesto de espacio.

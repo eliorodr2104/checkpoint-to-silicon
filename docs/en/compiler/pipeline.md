@@ -12,6 +12,12 @@ This checkpoint declares `model_type=qwen2`, 24 stored layers, width 896, and 14
 
 The importer resolves the checkpoint recipe before opening the tensors. The configuration object is parsed once and reused to bind the graph. The recipe declares the expected storage layout and the rule for normalizing top-k expert weights. Both the reference and the emitted operations inherit that rule. A new checkpoint family still needs an explicit recipe for semantics that its tensor shapes cannot identify.
 
+### Replaying one reference layer from shards
+
+A checkpoint can split one layer across several files. For the bound-text decoder with one application per stored layer, `c2si apply-layer --deps` reads the pinned configuration, index and shard headers to list the tensors the operation graph needs. `c2si extract-shard` copies the selected tensor bytes from each verified source file and records both the source and fragment digests. The element type and shape are preserved at this stage.
+
+The input to `apply-layer` includes the token IDs and the incoming FP32 residual state. This matters for a layer with per-layer embeddings (PLE), which looks up additional rows using the IDs. The output is the state that the next layer consumes. On the tiny fixture, the second stored layer used tensors from two shards. With the originals removed from the replay directory, all 16,384 output bytes for eight tokens matched the full-checkpoint reference. This check covers one layer. End-to-end teacher evaluation also requires the initial embedding, the complete sequence of layers and the final readout. [File formats and CLI](../../spec.md) · [Executable comparison](../../../tests/check_layer_source.py)
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.

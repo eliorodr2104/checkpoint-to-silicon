@@ -12,6 +12,12 @@ Il checkpoint dichiara `model_type=qwen2`, 24 layer, larghezza 896 e 14 teste di
 
 L’importatore sceglie la ricetta del checkpoint prima di aprire i tensori. Legge il file di configurazione una sola volta e usa lo stesso oggetto per costruire il grafo. La ricetta dichiara il layout dei pesi e la regola di normalizzazione dei pesi top-k del router. Il riferimento e gli operatori generati ereditano la stessa regola. Una nuova famiglia richiede ancora una ricetta per gli aspetti semantici che le forme dei tensori non permettono di ricostruire.
 
+### Verificare un layer del reference a partire dagli shard
+
+Un checkpoint può dividere i pesi di un layer fra più file. Per il decoder testuale con un’applicazione per layer salvato, `c2si apply-layer --deps` legge configurazione, indice e header degli shard verificati e ricava dal grafo i tensori necessari. `c2si extract-shard` copia da ogni file sorgente verificato i byte dei tensori richiesti. Registra lo SHA-256 della sorgente e quello del frammento prodotto. In questa fase i valori mantengono tipo e forma originali.
+
+A `apply-layer` servono sia gli ID dei token sia lo stato residuo FP32 in ingresso. Un layer con embedding per layer (PLE) usa gli ID per cercare righe aggiuntive nella propria tabella. Il risultato è lo stato che riceverà il layer successivo. Sul tiny, i pesi del secondo layer erano divisi fra due shard. Dopo aver rimosso gli originali dalla directory di prova, tutti i 16.384 byte prodotti per otto token coincidevano con il reference calcolato sul checkpoint completo. Questa prova copre un layer. Per valutare l’intero modello originale servono anche l’embedding iniziale, tutti i passaggi successivi e la proiezione finale sul vocabolario. [Formati e comandi](../../spec.md) · [Test di confronto](../../../tests/check_layer_source.py)
+
 ## 2. Adattare i dati prima di generare codice
 
 Il compilatore tokenizza i corpora locali e misura il checkpoint originale su righe riservate al gate. Altre righe guidano la ricerca. Quelle di calibrazione espongono le attivazioni che entrano nelle proiezioni. Per Qwen denso, la sensibilità stima l’effetto di larghezze da 3 a 6 bit. `allocate_widths` usa le stime per distribuire un budget di spazio.
