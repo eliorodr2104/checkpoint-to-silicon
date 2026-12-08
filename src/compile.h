@@ -69,6 +69,7 @@ struct moe_setup {
     struct expert_options options;  // bits: set per quantization (moe_options)
 };
 void moe_setup_open(struct moe_setup *setup, const struct model *model, const char *corpora, int focus);
+struct expert_options moe_calibration_policy(void);
 // The sensitivity (cached in file, or NULL), which gives the refit its targets.
 void moe_setup_measure(struct moe_setup *setup, const char *file, const char (*checkpoint)[65], const struct reference *reference,
                        struct sensitivity *sensitivity);
@@ -82,6 +83,7 @@ double weight_budget(const struct model *model, double reduction, double budget,
 // Widths per matrix (sequential.h order): measured and allocated, or read from a `bits` JSON.
 unsigned *allocate_widths(const struct sensitivity *sensitivity, double room);
 unsigned *read_widths(const struct model *model, const char *file);
+unsigned *parse_widths(const struct model *model, const struct json *json, const char *file);
 // The norm fold, decided per layer and norm (folds: layers x {attention, FFN}): folded where the measured output errors
 // of its matrices, weighted by their KL per unit of error, sum lower; their KL rows are scaled to the folded errors.
 // Returns how many were folded.

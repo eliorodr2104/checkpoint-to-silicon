@@ -82,6 +82,12 @@ void compile_options_check(const struct model *m, const struct compile_options *
     check(!program || strcmp(program, "1"), "MODELC_BLOCK_PROGRAM: the bound decoder requires the direct driver");
 }
 
+struct expert_options moe_calibration_policy(void)
+{
+    return (struct expert_options){.weighting = knob("MODELC_MOE_WEIGHTING", 1),
+                                  .prior = knob("MODELC_MOE_PRIOR", MOE_PRIOR), .focus = -1};
+}
+
 void moe_setup_open(struct moe_setup *x, const struct model *m, const char *corpora, int focus)
 {
     memset(x, 0, sizeof(*x));
@@ -114,8 +120,8 @@ void moe_setup_open(struct moe_setup *x, const struct model *m, const char *corp
     x->calibration = moe_calibration(m, corpora, per_language, &x->heldout, &x->language);
     const bool streamed = m->composition->residual.kind == RESIDUAL_SUM && !m->composition->loop.passes;
     x->refit = knob("MODELC_MOE_REFIT", streamed) && !knob("MODELC_MOE_OLD", 0);
-    x->options = (struct expert_options){.weighting = knob("MODELC_MOE_WEIGHTING", 1), .prior = knob("MODELC_MOE_PRIOR", MOE_PRIOR),
-                                         .language = x->language, .focus = focus};
+    x->options = moe_calibration_policy();
+    x->options.language = x->language, x->options.focus = focus;
     fprintf(stderr, "experts: %zu calibration tokens, gate weight^%u, prior %g tokens, router refit %s\n",
             x->calibration.count * x->calibration.length, x->options.weighting, x->options.prior, x->refit ? "on" : "off");
 }
@@ -327,12 +333,8 @@ static const char *width_text(unsigned width)
     return t;
 }
 
-unsigned *read_widths(const struct model *m, const char *file)
+unsigned *parse_widths(const struct model *m, const struct json *root, const char *file)
 {
-    char *text = read_text(file, NULL);
-    const char *error = NULL;
-    struct json *root = json_parse(text, &error);
-    check(root, "%s: %s", file, error);
     const struct json *table = json_get(root, "bits");
     check(table && table->type == JSON_OBJECT, "%s has no \"bits\" object", file);
     const size_t count = matrix_count(m);
@@ -368,6 +370,16 @@ unsigned *read_widths(const struct model *m, const char *file)
             } else check(width_value(value, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
         }
     }
+    return widths;
+}
+
+unsigned *read_widths(const struct model *m, const char *file)
+{
+    char *text = read_text(file, NULL);
+    const char *error = NULL;
+    struct json *root = json_parse(text, &error);
+    check(root, "%s: %s", file, error);
+    unsigned *widths = parse_widths(m, root, file);
     json_free(root);
     free(text);
     return widths;

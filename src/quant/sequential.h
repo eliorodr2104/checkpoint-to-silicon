@@ -67,6 +67,20 @@ void fit_applied_router(float *router, double *stats, size_t tokens, size_t widt
 // layer's MoE input, down to nearest).
 void quantize_model(struct reference *reference, struct rows calibration, const unsigned *bits,
                     struct quantized_model *quantized, struct word_cache *cache, const struct expert_options *experts);
+struct ple_bundle_reader;
+struct bound_calibration_stage {
+    const struct model *model;
+    const struct application *application;  // NULL quantizes and runs the separate embedding.
+    struct rows rows;
+    const unsigned *bits;
+    const struct expert_options *options;
+    const struct stream *in, *out;
+    struct ple_bundle_reader *ple;
+    int codes_fd;  // writable, owned by the returned quantized model
+};
+// Run the eager calibration arithmetic for one application against its incoming packed-model carry. The stage
+// writes only that application's packed codes and advances the same ordered batch of complete calibration rows.
+void quantize_bound_stage(const struct bound_calibration_stage *stage, struct quantized_model *quantized);
 void quantized_model_free(struct quantized_model *quantized);
 // The per-layer cache (--cache DIR; NULL: none): each segment of layer applications stored under a chain key K_s =
 // H(K_{s-1}, its widths, its tensors, the calibration rows, the quantizer version) with its codes, refit routers,

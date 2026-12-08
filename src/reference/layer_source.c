@@ -18,6 +18,7 @@
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
 #include "../frontend/tokenizer.h"
+#include "../quant/layer_stage.h"
 #include "bound_text.h"
 #include "ple_bundle.h"
 #include "reference.h"
@@ -155,18 +156,20 @@ static struct file_hash *bind_fragment(struct layer_layout *layout, struct model
     return proof;
 }
 
-static struct rows read_layer_ids(const struct model *m, bool scored_prefix)
+static struct rows read_layer_ids(const struct model *m, bool scored_prefix, bool batch)
 {
     char word[32];
     struct rows rows = {0};
     uint32_t *ids = NULL;
     size_t capacity = 0;
     while (scanf("%31s", word) == 1) {
-        check(scored_prefix || !rows.count, "apply-layer: expected exactly one token row");
+        check(batch || !rows.count, "apply-layer: expected exactly one token row");
         const unsigned tokens = number(word, m->context, "token count");
         check(tokens && m->vocab, "apply-layer: empty row or vocabulary");
         check(!scored_prefix || tokens > 1, "apply-layer: --score requires at least one input position and one target");
-        check(!rows.count || tokens == rows.length, "apply-layer: scored rows must have the same token count");
+        check(!rows.count || tokens == rows.length, scored_prefix
+              ? "apply-layer: scored rows must have the same token count"
+              : "apply-layer: rows must have the same token count");
         if (rows.count == capacity) {
             check(capacity <= SIZE_MAX / 2, "apply-layer: token rows exceed the addressable size");
             capacity = capacity ? capacity * 2 : 1;
@@ -408,7 +411,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         m->file_count = fragments.file_count;
         fragments.files = NULL;
         fragments.file_count = 0;
-        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix);
+        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix, scored_prefix);
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
@@ -532,6 +535,37 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     panels_close(&panels);
     free((void *)origin.checkpoint);
     free(proof), free(layout.needed);
+    model_close(&fragments), model_close(m);
+    json_free(layout.index), json_free(layout.manifest);
+}
+
+void run_quantize_layer(const char *directory, const char *pin, const char *layer, const char *plan, const char *previous,
+                        const char *output, char *const *arguments, size_t count, struct pinned_layer_options options)
+{
+    struct layer_layout layout = {0};
+    load_layout(&layout, directory, pin, layer);
+    struct model *m = &layout.model;
+    const struct application *a = layout.application;
+    const bool published_ple = options.published_ple;
+    check(!published_ple || (a && m->composition->ngram_layer && m->composition->ngram_layer[a->layer]),
+          "quantize-layer: the selected stage has no PLE");
+    struct model fragments = {0};
+    struct file_hash **proofs = checked_malloc(count * sizeof(*proofs));
+    for (size_t i = 0; i < count; ++i) proofs[i] = bind_fragment(&layout, &fragments, arguments + 3 * i, published_ple);
+    for (size_t i = 0; i < m->tensor_count; ++i)
+        if (layout.needed[i] && !(published_ple && layout.needed[i] == PLE_TABLE))
+            check(m->tensors[i].data, "quantize-layer: missing fragment tensor %s", m->tensors[i].name);
+    const struct rows ids = read_layer_ids(m, false, true);
+    struct ple_bundle_reader *ple = published_ple ?
+        ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
+    m->files = fragments.files, m->file_count = fragments.file_count;
+    fragments.files = NULL, fragments.file_count = 0;
+    const struct layer_stage_request request = {m, a, ids, pin, plan, previous, output, ple,
+                                               options.ple_receipt_pin, proofs, arguments, count};
+    write_layer_stage(&request);
+    for (size_t i = 0; i < count; ++i) file_hash_free(proofs[i]);
+    free(proofs), free(layout.needed), free((void *)ids.ids);
+    ple_bundle_reader_close(ple);
     model_close(&fragments), model_close(m);
     json_free(layout.index), json_free(layout.manifest);
 }

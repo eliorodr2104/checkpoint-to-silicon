@@ -37,6 +37,8 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
+          "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
+          "                           [--memory GIB] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
@@ -638,6 +640,28 @@ int main(int argc, char **argv)
     unsetenv("MallocLargeCache");
     if (argc < 2) return usage(false);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
+    if (!strcmp(argv[1], "quantize-layer")) {
+        if (argc < 12 || strcmp(argv[5], "--bits")) return usage(false);
+        struct pinned_layer_options options = {0};
+        int fragments = 9;
+        if (fragments < argc && !strcmp(argv[fragments], "--memory")) {
+            if (argc - fragments < 2) return usage(false);
+            memory_budget = parse_memory_gib(argv[fragments + 1]);
+            fragments += 2;
+        }
+        if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
+            if (argc - fragments < 4) return usage(false);
+            options.published_ple = true;
+            options.ple_receipt_pin = argv[fragments + 1];
+            options.ple_receipt = argv[fragments + 2];
+            options.ple_bundle = argv[fragments + 3];
+            fragments += 4;
+        }
+        if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
+        run_quantize_layer(argv[2], argv[3], argv[4], argv[6], argv[7], argv[8],
+                           argv + fragments, (size_t)(argc - fragments) / 3, options);
+        return 0;
+    }
     if (!strcmp(argv[1], "export-ple")) {
         if (argc == 5 && !strcmp(argv[4], "--deps")) export_ple_progressive(argv[2], argv[3], NULL, NULL);
         else if (argc == 6) export_ple_progressive(argv[2], argv[3], argv[4], argv[5]);

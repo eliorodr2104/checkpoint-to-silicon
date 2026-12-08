@@ -7,6 +7,10 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static void check_tiny(const struct model *m)
 {
@@ -84,15 +88,100 @@ static void dump_logits(const struct reference *r, const struct quantized_model 
     free(weights);
 }
 
+static void fixture_file(const char *directory, const char *name, const void *data, size_t bytes)
+{
+    char *path = path_join(directory, name);
+    FILE *file = fopen(path, "wb");
+    check(file && fwrite(data, 1, bytes, file) == bytes && !fclose(file), "cannot save fixture output %s", path);
+    free(path);
+}
+
+static void calibration_oracle(struct model *m, const char *plan, const char *output)
+{
+    enum { MAX_ROWS = 4, MAX_INPUT = 512 };
+    uint32_t ids[MAX_ROWS * MAX_INPUT];
+    struct rows rows = {.ids = ids};
+    unsigned tokens;
+    while (scanf("%u", &tokens) == 1) {
+        check(rows.count < MAX_ROWS && tokens && tokens <= MAX_INPUT && tokens <= m->context &&
+              (!rows.count || tokens == rows.length), "invalid fixture calibration geometry");
+        rows.length = tokens;
+        for (unsigned i = 0; i < tokens; ++i) {
+            uint32_t *id = ids + rows.count * tokens + i;
+            check(scanf("%u", id) == 1 && *id < m->vocab, "invalid fixture calibration token");
+        }
+        ++rows.count;
+    }
+    check(feof(stdin) && rows.count, "missing or invalid calibration rows");
+    tokens = (unsigned)rows.length;
+    unsigned *widths = read_widths(m, plan);
+    struct expert_options options = moe_calibration_policy();
+    options.bits = widths + matrix_count(m);
+    memory_budget = 1u << 30;
+    struct reference r;
+    open_reference(&r, m, false);
+    struct quantized_model q;
+    quantize_model(&r, rows, widths, &q, NULL, &options);
+    struct stat codes;
+    check(!msync(q.codes, q.codes_bytes, MS_SYNC) && !fsync(q.codes_fd) && !fstat(q.codes_fd, &codes),
+          "cannot measure fixture codes");
+    struct rusage usage;
+    check(!getrusage(RUSAGE_SELF, &usage), "cannot measure fixture memory");
+    fixture_file(output, "codes.bin", q.codes, q.codes_bytes);
+    const struct composition *c = m->composition;
+    const size_t floats = (size_t)tokens * c->residual.streams * m->width;
+    float *carry = checked_malloc(rows.count * floats * sizeof(float)), *embed = checked_malloc((size_t)tokens * m->width * sizeof(float));
+    const struct reference fp = {.model = m};
+    for (size_t i = 0; i < rows.count; ++i)
+        bound_text_embed(&fp, ids + i * tokens, tokens, carry + i * floats, embed);
+    fixture_file(output, "baseline-embed.f32", carry, rows.count * floats * sizeof(float));
+    for (size_t i = 0; i < rows.count; ++i)
+        bound_text_embed(&q.values, ids + i * tokens, tokens, carry + i * floats, embed);
+    fixture_file(output, "embed.f32", carry, rows.count * floats * sizeof(float));
+    for (unsigned j = 0; j < c->run_count; ++j) {
+        const struct application *a = c->run + j;
+        struct bound_text_layer *layer = bound_text_layer_open(&q.values, a);
+        for (size_t i = 0; i < rows.count; ++i)
+            bound_text_apply(layer, ids + i * tokens, tokens, carry + i * floats, NULL, false);
+        bound_text_layer_close(layer);
+        char name[32];
+        snprintf(name, sizeof(name), "%u.f32", a->layer);
+        fixture_file(output, name, carry, rows.count * floats * sizeof(float));
+    }
+    printf("{\"codes_file_bytes\":%zu,\"codes_allocated_bytes\":%llu,\"process_peak_rss_bytes\":%ld,\"codes\":[",
+           q.codes_bytes, (unsigned long long)codes.st_blocks * 512, usage.ru_maxrss);
+    bool first = true;
+    for (size_t i = 0; i < q.count; ++i) {
+        if (!q.packed_bytes[i]) continue;
+        printf("%s{\"matrix\":\"%s\",\"offset\":%zu,\"bytes\":%zu}", first ? "" : ",",
+               c->matrices[i].label, q.codes_offset[i], q.packed_bytes[i]);
+        first = false;
+    }
+    fputs("],\"expert_uses\":[", stdout);
+    for (unsigned l = 0; l < m->layers; ++l) {
+        fputs(l ? ",[" : "[", stdout);
+        for (unsigned e = 0; e < m->experts; ++e)
+            printf("%s%u", e ? "," : "", q.expert_uses[(size_t)l * m->experts + e]);
+        fputc(']', stdout);
+    }
+    puts("]}");
+    free(carry), free(embed), free(widths);
+    quantized_model_free(&q);
+}
+
 int main(int argc, char **argv)
 {
-    check((argc == 3 && !strcmp(argv[1], "plan")) || (argc == 8 && !strcmp(argv[1], "peer")),
-          "usage: test_qwen4_native plan MODEL | peer MODEL BITS CORPORA CACHE_OR_- IDS OUTPUT_DIR");
+    check((argc == 3 && !strcmp(argv[1], "plan")) || (argc == 8 && !strcmp(argv[1], "peer"))
+          || (argc == 5 && !strcmp(argv[1], "calibration")),
+          "usage: test_qwen4_native plan MODEL | peer MODEL BITS CORPORA CACHE_OR_- IDS OUTPUT_DIR"
+          " | calibration MODEL BITS OUTPUT_DIR < IDS");
     struct model m;
     model_open(&m, argv[2]);
     check_tiny(&m);
     if (argc == 3) {
         plan(&m);
+    } else if (argc == 5) {
+        calibration_oracle(&m, argv[3], argv[4]);
     } else {
         memory_budget = (size_t)1 << 30;
         struct reference r;

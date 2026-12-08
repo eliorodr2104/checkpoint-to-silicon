@@ -99,6 +99,7 @@ struct calibration {
     const struct expert_options *options;
     const struct store *store;
     const struct reference *fp;       // the FP reference the head's input comes from: q->values, or the head thread's own
+    struct ple_bundle_reader *ple_bundle;
     bool model_values;                // the head's and embedding's values kept (an open, not mapped, dense reference)
     struct inkling_layer open;        // Inkling: the layer being quantized
     struct prepared expert_identity;  // nearest-rounding down input for the most recent padded hidden size
@@ -454,14 +455,20 @@ static const struct store inkling_store = {false, false, inkling_store_apply, in
 // ---- The codes file ----
 
 // Every matrix at a page boundary, in an unlinked file in $TMPDIR, mapped shared.
-static void codes_open(struct quantized_model *q, const struct model *m)
+static void codes_open(struct quantized_model *q, const struct model *m, size_t first, size_t end, int fd)
 {
     const size_t page = (size_t)getpagesize();
     q->codes_offset = checked_malloc(q->count * sizeof(size_t));
     q->codes_bytes = 0;
-    for (size_t i = 0; i < q->count; ++i)
-        q->codes_offset[i] = q->codes_bytes, q->codes_bytes += (calibrate_codes_bytes(m, q, i) + page - 1) / page * page;
-    q->codes_fd = stream_open(1).fd;
+    for (size_t i = first; i < end; ++i) {
+        const size_t bytes = calibrate_codes_bytes(m, q, i);
+        check(bytes <= SIZE_MAX - page + 1, "quantize: codes size overflows");
+        q->codes_offset[i] = q->codes_bytes;
+        const size_t aligned = (bytes + page - 1) / page * page;
+        check(aligned <= (size_t)INT64_MAX - q->codes_bytes, "quantize: codes file is too large");
+        q->codes_bytes += aligned;
+    }
+    q->codes_fd = fd;
     check(ftruncate(q->codes_fd, (off_t)q->codes_bytes) == 0, "quantize: cannot size the codes file");
     q->codes = mmap(NULL, q->codes_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, q->codes_fd, 0);
     check(q->codes != MAP_FAILED, "quantize: cannot map the codes file");
@@ -1605,13 +1612,18 @@ static void head_join(struct head_thread *h, struct calibration *x)
 
 // Store independent calibration rows so the resident hyper carry is one row, even when a layer reads multiple
 // inputs in separate passes. The head's teacher and the quantized sweep use this same execution geometry.
+static void bound_embed_rows(struct calibration *x, const struct stream *stream, float *row, float *embedding, size_t L)
+{
+    for (size_t r = 0; r < x->rows.count; ++r) {
+        bound_text_embed(x->fp, x->rows.ids + r * L, (unsigned)L, row, embedding);
+        stream_write(stream, r, 1, row);
+    }
+}
+
 static struct stream bound_rows(struct calibration *x, float *row, float *embedding, size_t L)
 {
     struct stream stream = stream_open(L * x->c->residual.streams * x->m->width * sizeof(float));
-    for (size_t r = 0; r < x->rows.count; ++r) {
-        bound_text_embed(x->fp, x->rows.ids + r * L, (unsigned)L, row, embedding);
-        stream_write(&stream, r, 1, row);
-    }
+    bound_embed_rows(x, &stream, row, embedding, L);
     return stream;
 }
 
@@ -1633,11 +1645,12 @@ static void collect_bound_tap(void *context, int slot, const float *in, size_t t
     else memcpy(tap->inputs, in, tokens * columns * sizeof(float));
 }
 
-static void bound_pass(struct calibration *x, struct stream *stream, const struct application *a, float *row,
-                       int slot, size_t columns, double *moment, float *inputs)
+static void bound_pass(struct calibration *x, const struct stream *stream, const struct application *a, float *row,
+                       int slot, size_t columns, double *moment, float *inputs, const struct stream *next)
 {
     const size_t L = x->rows.length;
     struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
+    bound_text_layer_set_ple(layer, x->ple_bundle);
     struct bound_tap tap = {inputs, moment, L, columns, slot, false};
     const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap, .attention_only = slot != TAP_MLP};
     for (size_t r = 0; r < x->rows.count; ++r) {
@@ -1645,7 +1658,7 @@ static void bound_pass(struct calibration *x, struct stream *stream, const struc
         tap.seen = false;
         if (inputs) tap.inputs = inputs + r * L * columns;
         bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL, slot >= 0);
-        if (slot < 0) stream_write(stream, r, 1, row);
+        if (slot < 0) stream_write(next, r, 1, row);
         else check(tap.seen, "calibrate: missing bound input tap %d in layer %u", slot, a->layer);
     }
     bound_text_layer_close(layer);
@@ -1659,7 +1672,7 @@ static float *bound_final(struct calibration *x)
     float *row = checked_malloc(L * W * x->c->residual.streams * sizeof(float));
     struct stream stream = bound_rows(x, row, out, L);
     for (unsigned j = 0; j < x->c->run_count; ++j)
-        bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL);
+        bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL, &stream);
     for (size_t r = 0; r < x->rows.count; ++r) {
         stream_read(&stream, r, 1, row);
         bound_text_merge(x->m, (unsigned)L, row, out + r * L * W);
@@ -1671,7 +1684,7 @@ static float *bound_final(struct calibration *x)
 
 static const struct store bound_store = {.streamed = true, .final = bound_final};
 
-static void bound_projection_pass(struct calibration *x, struct stream *stream, const struct application *a, float *row,
+static void bound_projection_pass(struct calibration *x, const struct stream *stream, const struct application *a, float *row,
                                   int tap)
 {
     size_t first, end, columns = 0;
@@ -1686,7 +1699,7 @@ static void bound_projection_pass(struct calibration *x, struct stream *stream, 
     }
     check(columns && columns % QUANT_GROUP == 0, "calibrate: unsupported bound projection input width %zu", columns);
     double *moment = moment_new(columns);
-    bound_pass(x, stream, a, row, tap, columns, moment, NULL);
+    bound_pass(x, stream, a, row, tap, columns, moment, NULL, NULL);
     moment_scale(moment, columns, x->rows.count * x->rows.length);
     struct prepared prepared;
     prepare(moment, columns, &prepared);
@@ -1701,15 +1714,16 @@ static void bound_projection_pass(struct calibration *x, struct stream *stream, 
     quant_prepared_free(&prepared);
 }
 
-static void quantize_bound(struct calibration *x, struct word_cache *cache, const struct expert_options *options)
+static void check_bound_calibration(const struct calibration *x, size_t first, size_t end,
+                                    const struct expert_options *options)
 {
     const struct composition *c = x->c;
-    const size_t L = x->rows.length, W = x->m->width, N = x->rows.count * L;
+    const size_t L = x->rows.length;
     check(x->q->values.mapped && c->residual.kind == RESIDUAL_HYPER && c->run_count == c->layers
-          && !c->loop.passes && x->rows.ids && L && N && L <= c->context,
+          && !c->loop.passes && x->rows.ids && L && x->rows.count && L <= c->context,
           "calibrate: expected mapped hyper blocks and complete rows within dense scope");
     check(options && !options->targets, "calibrate: bound decoder requires routed expert fitting without router refit");
-    for (size_t i = 0; i < x->q->count; ++i) {
+    for (size_t i = first; i < end; ++i) {
         const struct matrix_entry *e = c->matrices + i;
         const struct tensor *t = e->binding->tensor;
         if (t && t->rank == 3) continue;  // the expert fitter validates its collection
@@ -1717,6 +1731,29 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
               && ((x->q->bits[i] >= 2 && x->q->bits[i] <= 6) || x->q->bits[i] == 8),
               "calibrate: unsupported bound matrix shape or width for %s", e->label);
     }
+}
+
+static void bound_application_codes(struct calibration *x, const struct application *a, const struct stream *input,
+                                    const struct stream *output, float *row, float *inputs,
+                                    const struct expert_options *options)
+{
+    bound_projection_pass(x, input, a, row, TAP_Q);
+    bound_projection_pass(x, input, a, row, TAP_O);
+    bound_pass(x, input, a, row, TAP_MLP, x->m->width, NULL, inputs, NULL);
+    quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
+    if (memory_budget) scratch_drop(inputs);
+    bound_pass(x, input, a, row, -1, 0, NULL, NULL, output);
+    for (size_t i = composition_matrix_begin(x->c, a->layer); i < composition_matrix_begin(x->c, a->layer + 1); ++i) {
+        check(x->q->packed[i], "calibrate: missing codes for %s", x->c->matrices[i].label);
+        quantized_release(x->q, i);
+    }
+}
+
+static void quantize_bound(struct calibration *x, struct word_cache *cache, const struct expert_options *options)
+{
+    const struct composition *c = x->c;
+    const size_t L = x->rows.length, W = x->m->width, N = x->rows.count * L;
+    check_bound_calibration(x, 0, x->q->count, options);
     x->store = &bound_store;
     if (calibrate_cache) bound_cache_context(x);
     head_done(x, head_codes(x, cache));
@@ -1743,16 +1780,7 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
             x->hits = false;
         }
         check(!calibrate_cache_only, "cache-only: missing bound layer %u", l);
-        bound_projection_pass(x, &x->stream, a, row, TAP_Q);
-        bound_projection_pass(x, &x->stream, a, row, TAP_O);
-        bound_pass(x, &x->stream, a, row, TAP_MLP, W, NULL, inputs);
-        quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
-        if (memory_budget) scratch_drop(inputs);
-        bound_pass(x, &x->stream, a, row, -1, 0, NULL, NULL);
-        for (size_t i = composition_matrix_begin(c, a->layer); i < composition_matrix_begin(c, a->layer + 1); ++i) {
-            check(x->q->packed[i], "calibrate: missing codes for %s", c->matrices[i].label);
-            quantized_release(x->q, i);
-        }
+        bound_application_codes(x, a, &x->stream, &x->stream, row, inputs, options);
         if (calibrate_cache) segment_store(x, &segment);
         fprintf(stderr, "quantize: bound layer %u (%.1f s)\n", l, seconds() - segment.start);
     }
@@ -1766,21 +1794,10 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
 
 // ---- The loop ----
 
-void quantize_model(struct reference *reference, struct rows calibration, const unsigned *bits, struct quantized_model *q,
-                    struct word_cache *cache, const struct expert_options *experts)
+static void quantized_arrays(struct quantized_model *q, const struct model *m, const unsigned *bits,
+                             const struct expert_options *experts)
 {
-    const struct model *m = reference->model;
     const struct composition *c = m->composition;
-    memset(q, 0, sizeof(*q));
-    // The FP32 weights become q->values and are replaced matrix by matrix: one copy of the model in memory.
-    q->values = *reference;
-    reference->model = NULL, reference->inkling = NULL;
-    struct calibration x = {.m = m, .c = c, .q = q, .rows = calibration, .store = q->values.inkling ? &inkling_store : &dense_store,
-                            .fp = &q->values};
-    const bool mapped = q->values.inkling || q->values.mapped;
-    x.model_values = !mapped;
-    check(!calibrate_cache || mapped, "--cache: a mapped reference only (not with --reconstruct)");
-    check(!calibrate_cache_only || (calibrate_cache && !cache), "cache-only: requires persistent calibration records");
     q->count = c->matrix_count;
     q->bits = checked_malloc(q->count * sizeof(unsigned));
     memcpy(q->bits, bits, q->count * sizeof(unsigned));
@@ -1801,12 +1818,69 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
             q->expert_bits[i] = experts->bits ? experts->bits[i] : bits[matrix];
         }
         q->values.expert_bits = q->expert_bits;
+    }
+}
+
+void quantize_bound_stage(const struct bound_calibration_stage *stage, struct quantized_model *q)
+{
+    const struct model *m = stage->model;
+    const struct composition *c = m->composition;
+    const struct application *a = stage->application;
+    check(!calibrate_cache && !calibrate_cache_only && c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 &&
+          !c->tied && m->experts, "quantize-layer: the stage requires separate embeddings and bound routed experts");
+    *q = (struct quantized_model){.values = {.model = m, .mapped = true}};
+    quantized_arrays(q, m, stage->bits, stage->options);
+    q->values.packed = q->packed, q->values.bits = q->bits;
+    if (memory_budget) q->values.code_owner = q;
+    struct calibration x = {.m = m, .c = c, .q = q, .rows = stage->rows, .store = &bound_store, .fp = &q->values,
+                            .ple_bundle = stage->ple};
+    const size_t first = a ? composition_matrix_begin(c, a->layer) : q->count - 1;
+    const size_t end = a ? composition_matrix_begin(c, a->layer + 1) : q->count;
+    check_bound_calibration(&x, first, end, stage->options);
+    codes_open(q, m, first, end, stage->codes_fd);
+    const size_t L = stage->rows.length, W = m->width;
+    float *row = checked_malloc(stage->out->row_bytes);
+    if (a) {
+        size_t bytes, tap_row;
+        check(!__builtin_mul_overflow(L * W, sizeof(float), &tap_row) &&
+              !__builtin_mul_overflow(stage->rows.count, tap_row, &bytes),
+              "quantize-layer: tapped inputs overflow");
+        float *inputs = memory_budget ? scratch_map_reclaimable(bytes) : checked_malloc(bytes);
+        bound_application_codes(&x, a, stage->in, stage->out, row, inputs, stage->options);
+        if (memory_budget) scratch_unmap_reclaimable(inputs);
+        else free(inputs);
+    } else {
+        embedding_matrix(&x);
+        float *embedding = checked_malloc(L * W * sizeof(float));
+        bound_embed_rows(&x, stage->out, row, embedding, L);
+        free(embedding);
+    }
+    free(row);
+}
+
+void quantize_model(struct reference *reference, struct rows calibration, const unsigned *bits, struct quantized_model *q,
+                    struct word_cache *cache, const struct expert_options *experts)
+{
+    const struct model *m = reference->model;
+    const struct composition *c = m->composition;
+    memset(q, 0, sizeof(*q));
+    // The FP32 weights become q->values and are replaced matrix by matrix: one copy of the model in memory.
+    q->values = *reference;
+    reference->model = NULL, reference->inkling = NULL;
+    struct calibration x = {.m = m, .c = c, .q = q, .rows = calibration, .store = q->values.inkling ? &inkling_store : &dense_store,
+                            .fp = &q->values};
+    const bool mapped = q->values.inkling || q->values.mapped;
+    x.model_values = !mapped;
+    check(!calibrate_cache || mapped, "--cache: a mapped reference only (not with --reconstruct)");
+    check(!calibrate_cache_only || (calibrate_cache && !cache), "cache-only: requires persistent calibration records");
+    quantized_arrays(q, m, bits, experts);
+    if (experts && m->experts) {
         if (experts->targets) {
             check((!q->values.inkling && !experts->target_run && !experts->target_applications)
                       || (q->values.inkling && experts->target_run && experts->target_applications),
                   "router refit: expected %s targets", q->values.inkling ? "teacher application-major" : "layer-major");
             const size_t groups = q->values.inkling ? experts->target_applications : m->layers;
-            check(experts->target_values == groups * calibration.count * calibration.length * E,
+            check(experts->target_values == groups * calibration.count * calibration.length * m->experts,
                   "router refit: targets do not match the calibration rows and experts");
             q->routers = calloc(m->layers, sizeof(float *));
             check(q->routers != NULL, "out of memory");
@@ -1820,7 +1894,7 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         }
         if (!q->values.inkling || experts->targets) x.options = experts;
     }
-    if (mapped) codes_open(q, m);
+    if (mapped) codes_open(q, m, 0, q->count, stream_open(1).fd);
     if (q->values.inkling) {
         q->values.inkling->packed = q->packed;
         q->values.inkling->bits = q->bits;
