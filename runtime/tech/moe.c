@@ -313,6 +313,9 @@ static void reserve_expert_forecasts(void)
 
 static void forget_expert_forecasts(void)
 {
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (expert_scheduler.enabled) expert_scheduler_reset();
+#endif
     forecast.pending = NULL;
     if (forecast.rows) memset(forecast.rows, 0, MODEL_PLAN * sizeof(*forecast.rows));
 }
@@ -365,6 +368,124 @@ static void prefetch_next(const struct moe_c *c, const struct moe_w *next, unsig
     route_token(c, next, next_layer, x, true, &r);
     prefetch_experts(c->experts, next_layer, r.expert, limit < c->top_k ? limit : c->top_k);
 }
+
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+static bool expert_scheduler_begin(const struct moe_c *config, const struct moe_w *weights, unsigned layer,
+                                   unsigned plan, unsigned T, const struct route *actual)
+{
+    if (!expert_scheduler.decode) return false;
+    const struct expert_collection *c = config->experts;
+    const unsigned top = config->top_k;
+    const unsigned visit = plan < MODEL_PLAN ? model_expert_visit_at_plan[plan] : 0;
+    if (T != 1 || !visit || c->base || c->count != MODEL_EXPERTS ||
+        model_expert_visits[visit - 1].entry_base != expert_entry(c, layer, 0)) {
+        if (expert_scheduler.previous) expert_scheduler_reset();
+        return false;
+    }
+    const struct expert_visit *v = model_expert_visits + visit - 1;
+    const unsigned previous = expert_scheduler.previous;
+    const unsigned source = expert_scheduler.leading;
+    typeof(expert_scheduler.routes[0]) *r = expert_scheduler.routes + visit - 1;
+    const bool consecutive = previous && model_expert_visits[previous - 1].next + 1 == visit;
+    if (consecutive) {
+        const uint64_t now = mach_absolute_time();
+        const double interval = (double)(now - expert_scheduler.previous_end);
+        const double cadence = interval / expert_visit_distance(previous, visit);
+        expert_scheduler.ticks_per_run = expert_average(expert_scheduler.ticks_per_run, cadence);
+        r->arrival_ticks = expert_average(r->arrival_ticks, interval);
+        for (unsigned i = 0; i < r->predicted_count; ++i) {
+            bool matched = false;
+            for (unsigned j = 0; j < top; ++j) matched |= r->predicted[i] == actual->expert[j];
+            double *hits = &r->hits[r->method][i], *trials = &r->trials[r->method][i];
+            // Bounded, decayed sample counts keep observations relevant as routing changes.
+            *hits = 0.875 * *hits + matched;
+            *trials = 0.875 * *trials + 1;
+        }
+        r->predicted_count = 0;
+        r->source = source, r->count = top;
+        memcpy(r->experts, actual->expert, top * sizeof(*r->experts));
+    } else if (previous) expert_scheduler_reset();
+    r->config = config, r->weights = weights;
+
+    ++expert_scheduler.metrics.visits;
+    expert_scheduler.visit = visit;
+    // After initialization, only the group just visited advances its next-use cursor.
+    if (!consecutive) {
+        memset(expert_scheduler.next_group, 0, sizeof(expert_scheduler.next_group));
+        for (unsigned at = v->next; at + 1 != visit; at = model_expert_visits[at].next) {
+            const unsigned group = model_expert_visits[at].entry_base / MODEL_EXPERTS;
+            if (!expert_scheduler.next_group[group]) expert_scheduler.next_group[group] = at + 1;
+        }
+    }
+    expert_scheduler.next_group[layer] = v->next_same + 1;
+    return true;
+}
+
+static double expert_prefetch_value(double probability, double service, double window, double dispatch, double eviction)
+{
+    const double overlap = fmin(service, fmax(0, window - dispatch));
+    const double overhang = service - overlap;
+    // Unused reads spend device time; any service left at the deadline can slow the next demand.
+    return probability * overlap - (1 - probability) * service - overhang - eviction;
+}
+
+static void expert_scheduler_end(const struct expert_collection *experts, const float *x, unsigned first_expert)
+{
+    const unsigned visit = expert_scheduler.visit, next = model_expert_visits[visit - 1].next + 1;
+    const unsigned layer = model_expert_visits[next - 1].layer;
+    const uint64_t end = mach_absolute_time();
+    expert_scheduler.previous = visit, expert_scheduler.previous_end = end, expert_scheduler.leading = first_expert;
+    typeof(expert_scheduler.routes[0]) *r = expert_scheduler.routes + next - 1;
+    const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    if (tier.active <= MOE_K || (level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) goto done;
+    // The batch used at most K slots. Keep demand's K-slot floor unencumbered by speculative I/O.
+    if (!expert_prefetch_limit(tier.active - MOE_K)) goto done;
+
+    struct route routed;
+    const bool history = forecast.history && r->count && r->source == first_expert;
+    if (!r->config || r->config->experts != experts) goto done;
+    if (!history) route_token(r->config, r->weights, layer, x, true, &routed);
+    const unsigned *predicted = history ? r->experts : routed.expert;
+    const unsigned candidates = history ? r->count : r->config->top_k;
+    r->predicted_count = candidates, r->method = history;
+    memcpy(r->predicted, predicted, candidates * sizeof(*r->predicted));
+
+    pthread_mutex_lock(&tier.lock);
+    const bool busy = tier.inflight || expert_scheduler.job;
+    const unsigned samples = expert_scheduler.samples;
+    const double dispatch = expert_scheduler.dispatch_ticks, per_byte = expert_scheduler.ticks_per_byte;
+    pthread_mutex_unlock(&tier.lock);
+    if (busy) { ++expert_scheduler.metrics.denied_busy; goto done; }
+    if (!samples || !per_byte || !expert_scheduler.ticks_per_run) goto done;
+
+    const int slot = victim_slot(experts, true, false);
+    if (slot < 0) goto done;
+    const double evict = expert_slot_cost(experts, (unsigned)slot) * per_byte;
+    const double due = r->arrival_ticks > 0 ? r->arrival_ticks :
+                       expert_scheduler.ticks_per_run * expert_visit_distance(visit, next);
+    const double window = due - (mach_absolute_time() - end);
+    unsigned best = UINT_MAX;
+    double value = 0;
+    for (unsigned i = 0; i < candidates; ++i) {
+        const unsigned e = predicted[i];
+        if (expert_resident(experts, layer, e)) continue;
+        ++expert_scheduler.metrics.considered;
+        const double service = expert_transfer_bytes(experts, expert_extent(experts, layer, e)) * per_byte;
+        // Beta(1,1) prior per predictor and rank. Router mixing weights are not probabilities of future use.
+        const double probability = (1 + r->hits[r->method][i]) / (2 + r->trials[r->method][i]);
+        const double gain = expert_prefetch_value(probability, service, window, dispatch, evict);
+        if (gain > value) best = e, value = gain;
+        else if (gain <= 0) ++expert_scheduler.metrics.denied_value;
+    }
+    if (best != UINT_MAX) {
+        assign_slot((unsigned)slot, experts, layer, best);
+        tier.fetched[slot] = true;
+        read_slot((unsigned)slot, experts, expert_extent(experts, layer, best), true);
+    }
+done:
+    expert_scheduler.visit = 0;
+}
+#endif
 
 #if MODEL_GPU_HYBRID
 static struct gpu_expert_input expert_gpu_input(const struct activations *in, unsigned tokens, const unsigned *select)
@@ -451,6 +572,11 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     trace_refit_routes(layer, T, x[0], routes, c->top_k);
 #endif
     observe_successor(c, w, layer, T, routes);
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    const bool scheduled = expert_scheduler_begin(c, w, layer, plan, T, routes);
+#else
+    const bool scheduled = false;
+#endif
     unsigned K = c->top_k;
     if (T == 1 && tier.skip > 0) {  // drop cold low-weight experts; the first (largest weight) always stays
         struct route *r = routes;
@@ -499,11 +625,11 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (i == loaded) {
             group_flush(plan, out, false);  // the next batch may take its slots
             const struct expert_batch batch = issue_experts(experts, layer, used + i, count - i, where + i, pending + i,
-                                                           !i && T == 1 && next);
+                                                           !i && T == 1 && next && !scheduled);
             loaded += batch.count;
             if (!i) {
                 // Preparing activations uses fixed storage and can run while the first expert reads are in flight.
-                if (T == 1 && batch.spare_slots) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0], batch.spare_slots);
+                if (!scheduled && T == 1 && batch.spare_slots) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0], batch.spare_slots);
                 const uint64_t mark = detail_start();
                 quant_prepare(&group_x, x[0], MODEL_WIDTH, T, residual);
                 detail_end(DETAIL_QUANT, mark);
@@ -574,6 +700,9 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         group_in.tokens = group.rows;
     }
     group_flush(plan, out, true);
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (scheduled) expert_scheduler_end(experts, x[0], routes[0].expert[0]);
+#endif
 }
 
 #if MODEL_MOE_SHARED_HIDDEN

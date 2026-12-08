@@ -1,8 +1,11 @@
 // Exercise the expert-slot service and the MoE op with synthetic packed experts.
 #include <assert.h>
+#include <Block.h>
+#include <dispatch/dispatch.h>
 #include <os/os_sync_wait_on_address.h>
 
 static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_address_flags_t);
+static void fixture_dispatch_async(dispatch_queue_t, dispatch_block_t);
 
 #define TEST_EXPERT_IO
 #define MODEL_MOE_SHARED_HIDDEN 32
@@ -11,9 +14,11 @@ static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_add
 #define TUNE_EXPERT_SLOTS 2
 #define TUNE_EXPERT_PREFETCH 1
 #define os_sync_wait_on_address fixture_wait_on_address
+#define dispatch_async fixture_dispatch_async
 #define main runtime_main
 #include "../runtime/native.c"
 #undef main
+#undef dispatch_async
 #undef os_sync_wait_on_address
 
 enum { EXTENT = MODEL_EXPERT_SLOT_BYTES, TOKENS = 35 };
@@ -25,9 +30,10 @@ struct core_weights {
     uint16_t router[4][MODEL_WIDTH];
     uint16_t gate[MODEL_MOE_SHARED_HIDDEN][MODEL_WIDTH], up[MODEL_MOE_SHARED_HIDDEN][MODEL_WIDTH];
     uint16_t down[MODEL_WIDTH][MODEL_MOE_SHARED_HIDDEN], mix[MODEL_WIDTH];
+    float bias[MODEL_EXPERTS];
 };
 static struct core_weights core __attribute__((used, section("__MODEL,__weights"))) = {
-    .router = {{0x3c00}, {0xbc00}, {0xbc00}, {0x3c00}}, .mix = {0x4000},
+    .router = {{0x3c00}, {0xbc00}, {0xbc00}, {0x3c00}}, .mix = {0x4000}, .bias = {0, 0.25f},
 };
 static unsigned char packed[2 * EXTENT];
 static long owner[2];
@@ -35,6 +41,24 @@ static uint64_t used[2], ghost[MODEL_EXPERT_ENTRIES];
 static _Atomic uint32_t ready[2];
 static bool fetched[2], fake_read;
 static unsigned selected_waits;
+static bool hold_speculation;
+static dispatch_block_t delayed_speculation;
+
+static void fixture_dispatch_async(dispatch_queue_t queue, dispatch_block_t task)
+{
+    if (hold_speculation && queue == dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)) {
+        assert(!delayed_speculation);
+        delayed_speculation = Block_copy(task);
+    } else dispatch_async(queue, task);
+}
+
+static void finish_delayed_speculation(void)
+{
+    assert(delayed_speculation);
+    delayed_speculation();
+    Block_release(delayed_speculation);
+    delayed_speculation = NULL;
+}
 
 static int fixture_wait_on_address(void *address, uint64_t value, size_t size, os_sync_wait_on_address_flags_t flags)
 {
@@ -357,6 +381,105 @@ static void check_budget_prefetch(void)
     memory.total = memory.scratch = memory.kv = 0;
 }
 
+static void check_scheduler(void)
+{
+    static row_t input[1], expected[2], actual[1];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1;
+    const struct moe_c successor = {.experts = &collection, .top_k = 1, .sigmoid = true, .bf16_router = true, .scale = 1};
+    const struct moe_w successor_w = {0, offsetof(struct core_weights, bias)};
+    adaptive_experts.enabled = forecast.history = false;
+    kv_rewind(NULL, 0);
+    reset_slots(0, sizeof(packed));
+    moe_block(&moe_fixture, &router, NULL, 0, 0, input, 1, expected, hidden, up, 0);
+    moe_block(&successor, &successor_w, NULL, 0, 1, input, 1, expected + 1, hidden, up, 1);
+
+    assert(expert_visit_distance(1, 2) == 2 && expert_visit_distance(3, 1) == 1);
+    assert(expert_prefetch_value(1, 10, 20, 2, 0) == 10);
+    assert(expert_prefetch_value(1, 10, 9, 2, 0) == 4);   // partial overlap, positive value
+    assert(expert_prefetch_value(1, 10, 2, 2, 0) == -10); // misses its deadline entirely
+    assert(expert_prefetch_value(.5, 10, 20, 2, 1) == -1);
+    // Equal-size candidates with a good deadline diverge only by route confidence.
+    assert(expert_prefetch_value(.25, 10, 20, 2, 1) < 0 && expert_prefetch_value(.75, 10, 20, 2, 1) > 0);
+
+    for (unsigned trial = 0; trial < 3; ++trial) {
+        const unsigned cancel = trial == 1;
+        const bool busy = trial == 2;
+        reset_slots(2, EXTENT);
+        expert_scheduler = (typeof(expert_scheduler)){.enabled = true, .decode = true, .samples = 8,
+                                                      .ticks_per_byte = 1, .ticks_per_run = 1000000000};
+        expert_scheduler.routes[1] = (typeof(expert_scheduler.routes[0])){
+            .config = &successor, .weights = &successor_w, .source = cancel ? 1 : 0,
+            .count = 1, .experts = {1}, .hits = {{4}, {4}}, .trials = {{4}, {4}}};
+        forecast.history = true; // one run uses history, one falls through to the router
+        hold_speculation = true;
+        // An outstanding demand arrives before admission. This visit uses the mapped prefix.
+        assert(!tier.inflight);
+        if (busy) tier.inflight = 1;
+        const uint64_t before = expert_stats.prefetches, consumed = expert_stats.prefetch_hits;
+        const uint64_t bytes = expert_stats.bytes;
+        moe_block(&moe_fixture, &router, &next, 1, 0, input, 1, actual, hidden, up, 0);
+        assert(!memcmp(expected[0], actual[0], sizeof(row_t)));
+        if (busy) {
+            assert(expert_scheduler.metrics.denied_busy == 1 && !delayed_speculation &&
+                   !expert_scheduler.job && !expert_scheduler.queued_slot && !expert_scheduler.metrics.read_bytes &&
+                   expert_stats.bytes == bytes && expert_stats.prefetches == before);
+            tier.inflight = 0;
+            hold_speculation = false;
+            kv_rewind(NULL, 0);
+            continue;
+        }
+        assert(expert_scheduler.metrics.visits == 1 && expert_scheduler.metrics.considered == 1 &&
+               delayed_speculation && expert_scheduler.queued_slot && !tier.inflight);
+        assert(expert_scheduler.routes[1].method == !cancel && expert_scheduler.routes[1].predicted[0] == 1);
+        if (!cancel) finish_delayed_speculation();
+        // The second visit needs exactly the same bytes. With speculation still queued, its own demand
+        // read must replace the reservation, complete first and never be overwritten by the old closure.
+        moe_block(&successor, &successor_w, NULL, 0, 1, input, 1, actual, hidden, up, 1);
+        assert(!memcmp(expected[1], actual[0], sizeof(row_t)));
+        assert(expert_scheduler.metrics.cancelled_for_demand == cancel &&
+               expert_scheduler.metrics.started == 1 - cancel && expert_stats.prefetches == before + 1 - cancel);
+        assert(expert_scheduler.metrics.read_bytes == (1 - cancel) * EXTENT &&
+               expert_stats.prefetch_hits == consumed + 1 - cancel);
+        assert(expert_scheduler.routes[1].trials[!cancel][0] > 4);
+        if (cancel) finish_delayed_speculation();
+        hold_speculation = false;
+        assert(!expert_scheduler.job && !expert_scheduler.queued_slot && !tier.inflight);
+        const int slot = tier.slot_of[3];
+        assert(slot >= 0 && !memcmp(tier.slots + slot * EXTENT, packed + EXTENT, EXTENT));
+        kv_rewind(NULL, 0);
+        assert(!expert_scheduler.previous && !expert_scheduler.routes[1].count);
+    }
+
+    reset_slots(2, 0);
+    assign_slot(0, &collection, 0, 0);
+    assign_slot(1, &collection, 1, 1);
+    ++tier.stamp;
+    tier.score[0] = 1, tier.score[3] = 2;
+    expert_scheduler.decode = false;
+    assert(victim_slot(&collection, true, true) == 0);
+    expert_scheduler.decode = true;
+    expert_scheduler.routes[2] = (typeof(expert_scheduler.routes[0])){.count = 1, .experts = {0}};
+    struct route routed = {.expert = {0}};
+    assert(expert_scheduler_begin(&moe_fixture, &router, 0, 0, 1, &routed));
+    assert(expert_scheduler.next_group[0] == 3 && victim_slot(&collection, true, true) == 1 &&
+           expert_scheduler.metrics.retained == 1);
+
+    // Advance a shared group through the second visit and token wrap without rebuilding other cursors.
+    memory.level = DISPATCH_MEMORYPRESSURE_WARN;
+    expert_scheduler_end(&collection, input[0], 0);
+    for (unsigned plan = 1; plan <= 3; ++plan) {
+        assert(expert_scheduler_begin(&moe_fixture, &router, plan == 1, plan % 3, 1, &routed));
+        assert(expert_scheduler.next_group[0] == (plan == 2 ? 1u : 3u) &&
+               expert_scheduler.next_group[1] == 2);
+        expert_scheduler_end(&collection, input[0], 0);
+    }
+    memory.level = 0;
+    kv_rewind(NULL, 0);
+    assert(victim_slot(&collection, true, true) == 0);
+    expert_scheduler.enabled = expert_scheduler.decode = false;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
@@ -379,6 +502,7 @@ int main(int argc, char **argv)
     check_adaptive_timeline();
     check_adaptive_moe();
     check_budget_prefetch();
+    check_scheduler();
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
-    puts("Expert reads: exact streamed output, one victim wait, pressure, rewind and adaptive prefetch");
+    puts("Expert reads: exact streamed output, priority, pressure, rewind, adaptive and deadline prefetch");
 }

@@ -25,8 +25,22 @@ static char *capture(const struct composition *c, unsigned (*phases)(const struc
     return text;
 }
 
+static int emit_runtime_fixture(void)
+{
+    // Match TEST_EXPERT_IO's two expert groups. The norm is an application with no matrix phase.
+    struct op moe = {.tech = TECH_MOE, .p.moe = {.experts = 2, .hidden = 128, .top_k = 1}};
+    struct op norm = {.tech = TECH_NORM};
+    struct block blocks[] = {{.ops = &moe, .count = 1}, {.ops = &norm, .count = 1}};
+    struct application run[] = {{.block = 0, .layer = 0}, {.block = 1, .layer = 1}, {.block = 0, .layer = 1},
+                                {.block = 0, .layer = 0, .pass = 1}};
+    struct composition c = {.blocks = blocks, .block_count = 2, .layers = 2, .run = run, .run_count = 4};
+    emit_expert_schedule(stdout, &c, general_phases);
+    return fflush(stdout) != 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--emit-runtime")) return emit_runtime_fixture();
     const struct op moe = {.tech = TECH_MOE, .p.moe = {.experts = 4, .hidden = 128}};
     struct op first[] = {{.tech = TECH_ATTENTION}, {.tech = TECH_NORM}, moe};
     struct op skipped = {.tech = TECH_DELTANET};

@@ -78,6 +78,11 @@ build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
 build/test_expert_schedule: tests/test_expert_schedule.c src/lower/expert_schedule.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) -o $@
 
+build/fixtures/expert_schedule.h: build/test_expert_schedule Makefile
+	@mkdir -p $(@D)
+	$< --emit-runtime > $@.tmp
+	mv $@.tmp $@
+
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
@@ -140,7 +145,10 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
 build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
-	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
+
+build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
+build/test_expert_io: build/fixtures/expert_schedule.h
 
 build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_deltanet.c src/reference/tech_deltanet.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c -framework Accelerate -o $@

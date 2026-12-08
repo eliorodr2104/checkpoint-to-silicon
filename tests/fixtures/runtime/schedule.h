@@ -28,7 +28,11 @@
 #define MODEL_RESTART_MARGIN 13
 #endif
 #define MODEL_ROTATION_BLOCK_WIDTH 128
+#ifdef TEST_EXPERT_IO
+#define MODEL_PLAN 4
+#else
 #define MODEL_PLAN 1
+#endif
 #ifndef TEST_DENSE_ATTENTION_PAGES
 #define MODEL_EXPERTS 2
 #define MODEL_EXPERTS_PER_TOKEN 1
@@ -56,4 +60,8 @@ static const size_t output_norm = SIZE_MAX;
 static const struct ahead model_plan[MODEL_PLAN];
 #ifdef MODEL_EXPERTS
 static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS];
+#endif
+
+#ifdef TEST_EXPERT_IO
+#include "expert_schedule.h"
 #endif

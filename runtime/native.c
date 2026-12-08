@@ -2592,6 +2592,80 @@ static struct {
     } metrics;
 } adaptive_experts;
 
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+static struct {
+    bool enabled, decode;
+    // Main-thread state. Visit indices are one-based here so zero can mean absent.
+    unsigned visit, previous, leading;
+    uint64_t previous_end;
+    double ticks_per_run;
+    unsigned next_group[MODEL_LAYERS];         // nearest visit for each resident collection group
+    struct {
+        const struct moe_c *config;
+        const struct moe_w *weights;
+        unsigned source, count, experts[MOE_K];
+        unsigned predicted_count, predicted[MOE_K], method;
+        double hits[2][MOE_K], trials[2][MOE_K], arrival_ticks;
+    } routes[MODEL_EXPERT_VISITS];
+    // All fields shared with an I/O worker are protected by tier.lock.
+    bool job;
+    unsigned queued_slot;                      // slot + 1 until the speculative read starts
+    unsigned samples;
+    double dispatch_ticks, ticks_per_byte;
+    uint64_t started_bytes, started_reads;      // transfer to the main-thread counters at phase boundaries
+    struct {
+        uint64_t visits, considered, started, read_bytes, cancelled_for_demand, cancelled, denied_busy, denied_value, retained;
+    } metrics;
+} expert_scheduler;
+
+static unsigned expert_visit_distance(unsigned from, unsigned to)
+{
+    const unsigned a = model_expert_visits[from - 1].run, b = model_expert_visits[to - 1].run;
+    const unsigned runs = to > from ? b - a : MODEL_EXPERT_RUNS - a + b;
+    return runs ? runs : 1;
+}
+
+// A cancelled closure still owns its queue ticket but cannot read or touch a slot after this point.
+static void expert_scheduler_flush(bool demand)
+{
+    if (!expert_scheduler.enabled) return;
+    pthread_mutex_lock(&tier.lock);
+    const unsigned pending = expert_scheduler.queued_slot;
+    if (pending) {
+        expert_scheduler.queued_slot = 0;
+        expert_scheduler.metrics.cancelled_for_demand += demand;
+        expert_scheduler.metrics.cancelled += !demand;
+    }
+    const uint64_t reads = expert_scheduler.started_reads;
+    expert_stats.bytes += expert_scheduler.started_bytes;
+    expert_stats.prefetches += reads;
+    expert_scheduler.metrics.started += reads;
+    expert_scheduler.metrics.read_bytes += expert_scheduler.started_bytes;
+    expert_scheduler.started_reads = expert_scheduler.started_bytes = 0;
+    pthread_mutex_unlock(&tier.lock);
+    if (pending) {
+        const unsigned s = pending - 1;
+        tier.slot_of[tier.owner[s]] = -1;
+        tier.owner[s] = -1, tier.fetched[s] = false;
+        atomic_store_explicit(tier.ready + s, 1, memory_order_release);
+    }
+}
+
+static void expert_scheduler_reset(void)
+{
+    expert_scheduler_flush(false);
+    expert_scheduler.visit = expert_scheduler.previous = 0;
+    expert_scheduler.previous_end = 0;
+    expert_scheduler.ticks_per_run = 0;
+    memset(expert_scheduler.routes, 0, sizeof(expert_scheduler.routes));
+}
+
+static double expert_average(double previous, double sample)
+{
+    return previous > 0 ? previous + (sample - previous) / 8 : sample;
+}
+#endif
+
 static const struct expert_prefetch_tuning expert_tuning = {
 #ifdef TUNE_EXPERT_BUDGET
     TUNE_EXPERT_BUDGET, TUNE_EXPERT_BUDGET_LIMIT, TUNE_EXPERT_SLOTS, TUNE_EXPERT_PREFETCH
@@ -2771,10 +2845,42 @@ static struct weight at_address(const unsigned char *address, unsigned bits)
     return (struct weight){(size_t)((uintptr_t)address - (uintptr_t)weight_start), bits};  // weight_base undoes it
 }
 
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+static size_t expert_transfer_bytes(const struct expert_collection *c, struct weight w)
+{
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+    if (w.bits == 1) return t1_extent(c);
+#endif
+    return expert_size(c, w.bits);
+}
+
+// Use the last route at the group’s next visit as evidence of reuse. Proximity discounts later uses.
+// Legacy decay/recency still orders equal costs, including groups with no route evidence.
+static double expert_reuse(const struct expert_collection *c, unsigned s)
+{
+    if (tier.owner[s] < 0 || !expert_scheduler.visit) return 0;
+    const unsigned entry = (unsigned)tier.owner[s], next = expert_scheduler.next_group[entry / c->count];
+    if (!next) return 0;
+    const typeof(expert_scheduler.routes[0]) *r = expert_scheduler.routes + next - 1;
+    for (unsigned i = 0; i < r->count; ++i)
+        if (r->experts[i] == entry % c->count)
+            return 0.5 / expert_visit_distance(expert_scheduler.visit, next);
+    return 0;
+}
+
+static double expert_slot_cost(const struct expert_collection *c, unsigned s)
+{
+    const double reuse = expert_reuse(c, s);
+    if (!reuse) return 0;
+    const unsigned entry = (unsigned)tier.owner[s];
+    return reuse * expert_transfer_bytes(c, expert_extent(c, entry / c->count, entry % c->count));
+}
+#endif
+
 // Reads run on the global queue, many at a time (the SSD probe reached 3.4 GB/s at queue depth 4 or higher); a slot's ready word
 // turns 1 when its read is in, and its waiters wake.
 // A ternary expert's extent is read into the slot's end and unpacked forward in place (t1_unpack).
-static void read_slot(unsigned s, const struct expert_collection *c, struct weight w)
+static void read_slot(unsigned s, const struct expert_collection *c, struct weight w, bool speculative)
 {
     unsigned char *slot = tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES;
     const off_t offset = (off_t)w.offset;
@@ -2790,11 +2896,40 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
     (void)F;
 #endif
     atomic_store_explicit(tier.ready + s, 0, memory_order_relaxed);
-    expert_stats.bytes += bytes;
-    pthread_mutex_lock(&tier.lock);
-    if (tier.inflight++ == 0) tier.busy_since = mach_absolute_time();
-    pthread_mutex_unlock(&tier.lock);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    const bool sample = expert_scheduler.enabled;
+    const uint64_t submitted = sample ? mach_absolute_time() : 0;
+    if (speculative) {
+        pthread_mutex_lock(&tier.lock);
+        expert_scheduler.job = true, expert_scheduler.queued_slot = s + 1;
+        pthread_mutex_unlock(&tier.lock);
+    } else
+#else
+    (void)speculative;
+#endif
+    {
+        expert_stats.bytes += bytes;
+        pthread_mutex_lock(&tier.lock);
+        if (tier.inflight++ == 0) tier.busy_since = mach_absolute_time();
+        pthread_mutex_unlock(&tier.lock);
+    }
+    dispatch_async(dispatch_get_global_queue(speculative ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), ^{
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        if (speculative) {
+            pthread_mutex_lock(&tier.lock);
+            if (!expert_scheduler.queued_slot) {
+                expert_scheduler.job = false;
+                pthread_mutex_unlock(&tier.lock);
+                return;
+            }
+            expert_scheduler.queued_slot = 0;
+            ++expert_scheduler.started_reads;
+            expert_scheduler.started_bytes += bytes;
+            if (tier.inflight++ == 0) tier.busy_since = mach_absolute_time();
+            pthread_mutex_unlock(&tier.lock);
+        }
+        const uint64_t started = sample ? mach_absolute_time() : 0;
+#endif
         check(pread(tier.fd, slot + at, bytes, offset) == (ssize_t)bytes, "expert read failed");
 #ifdef MODEL_EXPERT_LOW_WIDTHS
         if (ternary) {
@@ -2804,11 +2939,22 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
             t1_unpack(in, MODEL_WIDTH, F, &out);
         }
 #endif
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        const uint64_t finished = sample ? mach_absolute_time() : 0;
+#endif
         pthread_mutex_lock(&tier.lock);
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        if (sample && !speculative) {
+            expert_scheduler.dispatch_ticks = expert_average(expert_scheduler.dispatch_ticks, started - submitted);
+            expert_scheduler.ticks_per_byte = expert_average(expert_scheduler.ticks_per_byte, (double)(finished - started) / bytes);
+            if (expert_scheduler.samples < 8) ++expert_scheduler.samples;
+        }
+        if (speculative) expert_scheduler.job = false;
+#endif
         if (--tier.inflight == 0)
             atomic_fetch_add_explicit(&tier.busy_ticks, mach_absolute_time() - tier.busy_since, memory_order_relaxed);
-        pthread_mutex_unlock(&tier.lock);
         atomic_store_explicit(tier.ready + s, 1, memory_order_release);
+        pthread_mutex_unlock(&tier.lock);
         os_sync_wake_by_address_all(tier.ready + s, sizeof(*tier.ready), OS_SYNC_WAKE_BY_ADDRESS_NONE);
     });
 }
@@ -2829,16 +2975,36 @@ static void expert_wait(_Atomic uint32_t *ready)  // NULL: in the prefix
 // included (the seed), older uses fading by MODEL_DECAY per token (default 0.95; 0: plain LRU). Replayed on 8,192
 // tokens per language (tools/simulate_tiers.py --policy lfu), it reads 3 / 7 / 25% fewer bytes per EN token than LRU at
 // 4.7 / 6 / 8 GiB, 12 / 17 / 52% fewer IT (decay 0.9-0.99 within 1-2 points of each other).
-static int victim_slot(bool ready_only)
+static int victim_slot(const struct expert_collection *c, bool ready_only, bool demand)
 {
     int s = -1;
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    int scheduled = -1;
+    double minimum = 0;
+#else
+    (void)c, (void)demand;
+#endif
     for (unsigned i = 0; i < tier.active; ++i) {
         if (tier.used[i] == tier.stamp || (ready_only && !atomic_load_explicit(tier.ready + i, memory_order_relaxed))) continue;
-        if (s < 0) { s = (int)i; continue; }
         const double a = tier.owner[i] < 0 ? -1 : tier.score[tier.owner[i]];
-        const double b = tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
-        if (a < b || (a == b && tier.used[i] < tier.used[s])) s = (int)i;
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        if (expert_scheduler.visit) {
+            const double cost = expert_slot_cost(c, i);
+            const double b = scheduled < 0 || tier.owner[scheduled] < 0 ? -1 : tier.score[tier.owner[scheduled]];
+            if (scheduled < 0 || cost < minimum ||
+                (cost == minimum && (a < b || (a == b && tier.used[i] < tier.used[scheduled]))))
+                scheduled = (int)i, minimum = cost;
+        }
+#endif
+        const double b = s < 0 || tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
+        if (s < 0 || a < b || (a == b && tier.used[i] < tier.used[s])) s = (int)i;
     }
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (scheduled >= 0) {
+        expert_scheduler.metrics.retained += demand && s != scheduled;
+        return scheduled;
+    }
+#endif
     return s;
 }
 
@@ -2906,6 +3072,9 @@ static void expert_fit(void)
     want = want < tier.count ? want : tier.count;
     if (want == tier.active) return;
     const bool shrink = want < tier.active;
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (shrink) expert_scheduler_flush(false);
+#endif
     const unsigned from = shrink ? want : tier.active, to = shrink ? tier.active : want;
     unsigned char *const at = tier.slots + (size_t)from * MODEL_EXPERT_SLOT_BYTES;
     const size_t bytes = (size_t)(to - from) * MODEL_EXPERT_SLOT_BYTES;
@@ -2929,6 +3098,9 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
 {
     const uint64_t mark = detail_start();
     const uint64_t waited = mark ? atomic_load_explicit(&detail_ticks[DETAIL_EXPERT_WAIT], memory_order_relaxed) : 0;
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (expert_scheduler.decode) expert_scheduler_flush(true);
+#endif
     expert_fit();
     if (forecast_next) reserve_expert_forecasts();
     ++tier.stamp;
@@ -2959,10 +3131,10 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
             }
             tier.used[s] = tier.stamp;
         } else {
-            s = victim_slot(true);
+            s = victim_slot(c, true, true);
             if (s < 0) {
                 // Every unheld slot is being filled. Wait for the normal replacement victim and leave other reads running.
-                s = victim_slot(false);
+                s = victim_slot(c, false, true);
                 check(s >= 0, "expert batch has no unheld slot");
                 expert_wait(tier.ready + s);
             }
@@ -2970,7 +3142,7 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
             if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
                 memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
             assign_slot((unsigned)s, c, layer, e);
-            read_slot((unsigned)s, c, w);
+            read_slot((unsigned)s, c, w, false);
             ++expert_stats.misses, ++missed;
         }
         ++held;
@@ -3002,11 +3174,11 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
     for (unsigned k = 0; k < n; ++k) {
         const unsigned e = list[k];
         if (expert_resident(c, layer, e)) continue;
-        const int s = victim_slot(true);
+        const int s = victim_slot(c, true, false);
         if (s < 0) return;
         assign_slot((unsigned)s, c, layer, e);
         tier.fetched[s] = true;
-        read_slot((unsigned)s, c, expert_extent(c, layer, e));
+        read_slot((unsigned)s, c, expert_extent(c, layer, e), false);
         ++expert_stats.prefetches;
     }
 }
@@ -4575,6 +4747,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     const struct expert_stats prefill_experts = expert_stats;
     const uint64_t expert_prefilled = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
 #endif
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    expert_scheduler.decode = expert_scheduler.enabled;
+#endif
     start = milliseconds();
     const bool check_bench = bench && SETTING("BENCH_VERIFY_CHECK");
     uint64_t bench_checksum = 14695981039346656037ULL;
@@ -4702,6 +4877,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         memcpy(history, ids, cached * sizeof(*ids));
     }
     double decode = milliseconds() - start;
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (expert_scheduler.enabled) expert_scheduler_reset();
+    expert_scheduler.decode = false;
+#endif
 #ifdef MODEL_EXPERTS
     if (bench_routes) {
         check(!fclose(bench_routes), "MODEL_BENCH_ROUTES: could not close trace");
@@ -4810,6 +4989,17 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         adaptive_experts.depth = 0;
         adaptive_experts.effective_bytes = 0;
     }
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+    if (expert_scheduler.enabled) {
+        const typeof(expert_scheduler.metrics) *m = &expert_scheduler.metrics;
+        printf(",\"expert_scheduler\":{\"visits\":%llu,\"considered\":%llu,\"started\":%llu,\"read_bytes\":%llu,"
+               "\"cancelled_for_demand\":%llu,\"cancelled\":%llu,\"denied_busy\":%llu,\"denied_value\":%llu,\"retained\":%llu}",
+               (unsigned long long)m->visits, (unsigned long long)m->considered, (unsigned long long)m->started,
+               (unsigned long long)m->read_bytes, (unsigned long long)m->cancelled_for_demand, (unsigned long long)m->cancelled,
+               (unsigned long long)m->denied_busy, (unsigned long long)m->denied_value, (unsigned long long)m->retained);
+        memset(&expert_scheduler.metrics, 0, sizeof(expert_scheduler.metrics));
+    }
+#endif
     memset(&expert_stats, 0, sizeof(expert_stats));
 #endif
     puts("}");
@@ -4870,6 +5060,7 @@ int main(int argc, char **argv)
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
              "For exact MoE decode, adapt expert read-ahead to the available expert bytes, pressure and completed reads.\n"
              "An explicit MODEL_PREFETCH sets the adaptive depth ceiling.\n"
+             "MODEL_EXPERT_SCHEDULER=1: deadline-based expert read-ahead during exact one-token decode on supported schedules.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_REUSE_WORKSPACE=0 uses the row pool without planning when info's workspace_plan_available is true.\n"
              "Default 1 uses the generated workspace plan where supported. MODEL_SKIP disables the plan.\n"
@@ -4951,7 +5142,7 @@ int main(int argc, char **argv)
                "\"gpu_tokens_eco\":%u,\"gpu_tokens_eco_serve\":%u,\"kv\":%u,\"verify\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
                "\"verify_long\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"verify_at\":%u,\"gpu_lacks\":\"%s\",\"kv_formats\":%u,"
                "\"expert_file_bytes\":%zu,\"expert_collections\":%u,\"generated_q4_available\":%s,\"generated_q4\":%s,"
-               "\"dspark\":%s,\"yarn_original\":%u}\n",
+               "\"dspark\":%s,\"expert_schedule_available\":%s,\"yarn_original\":%u}\n",
                (size_t)OPERAND_BYTES, (unsigned)MODEL_VOCAB, (unsigned)MODEL_READOUT, MODEL_LAYERS, MODEL_CONTEXT,
                SME_PREFILL ? "true" : "false", (unsigned)TUNE_SME_TOKENS, (unsigned)TUNE_SME_UNITS,
                (unsigned)TUNE_THREADS, (unsigned)TUNE_GPU_TOKENS, (unsigned)TUNE_GPU_TOKENS_SERVE,
@@ -4970,6 +5161,11 @@ int main(int argc, char **argv)
                (size_t)0, 0u,
 #endif
                USE_EMITTED_Q4 ? "true" : "false", generated_q4 ? "true" : "false", MODEL_DSPARK ? "true" : "false",
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+               "true",
+#else
+               "false",
+#endif
 #ifdef MODEL_YARN_ORIGINAL
                (unsigned)MODEL_YARN_ORIGINAL);
 #else
@@ -5038,7 +5234,7 @@ int main(int argc, char **argv)
     attention_pages_open(model.format, independent_requests && !attn_trace);
 #ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
     static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY",
-                                                  "MODEL_EXPERT_FILE", "MODEL_SME_CAPPED"};
+                                                  "MODEL_EXPERT_FILE", "MODEL_SME_CAPPED", "MODEL_EXPERT_SCHEDULER"};
     for (size_t i = 0; i < sizeof(EXPERT_SETTINGS) / sizeof(*EXPERT_SETTINGS); ++i)
         if (getenv(EXPERT_SETTINGS[i])) fprintf(stderr, "%s: this model has no experts; ignored\n", EXPERT_SETTINGS[i]);
 #endif
@@ -5057,6 +5253,16 @@ int main(int argc, char **argv)
     if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
         if (tier.skip != 0) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
         else adaptive_experts.enabled = tier.count && (!adaptive_experts.explicit_depth || tier.prefetch);
+    }
+    if (setting("EXPERT_SCHEDULER", 0, 1)) {
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        expert_scheduler.enabled = (bench || generate || serve) && tier.skip == 0 && tier.count > MOE_K &&
+                                   (tier.prefetch || adaptive_experts.enabled);
+        if (!expert_scheduler.enabled)
+            fputs("MODEL_EXPERT_SCHEDULER: requires exact decode, prefetch enabled and spare expert slots; using configured prefetch\n", stderr);
+#else
+        fputs("MODEL_EXPERT_SCHEDULER: no compiled expert schedule; using configured prefetch\n", stderr);
+#endif
     }
     open_expert_forecasts();
 #endif
