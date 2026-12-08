@@ -73,6 +73,7 @@ void quantized_model_free(struct quantized_model *quantized);
 // routing counts and the calibration state after it; the head and embedding under keys of their own. A compile whose
 // widths change from layer l on reuses the layers before it. Mapped references only.
 extern const char *calibrate_cache;
+extern bool calibrate_cache_only;  // lower requires complete hits and opens the cache read-only
 // Layer matrix i of the list: the slot it binds (composition.h) and the tap its input comes from (interpret.h's TAP_*),
 // or -1 for an expert collection (the MoE technology's own quantizer).
 int matrix_input(const struct model *model, size_t i, enum slot *slot);

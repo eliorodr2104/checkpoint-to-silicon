@@ -13,6 +13,7 @@ inkling=
 trap 'rm -rf "$dir" $inkling' EXIT
 export MODEL_THREADS=${MODEL_THREADS:-4} MODELC_THREADS=${MODELC_THREADS:-4}
 fail() { echo "features: $*"; exit 1; }
+python3 -B tests/check_lower_cache.py build/modelc "$looped" tests/fixtures/tiny-inkling2-projection.json || fail "cache-only lowering"
 
 # Builds: dense and MoE through lower + link (the stage path, no tune); the looped model through test_inkling_native
 # to reuse its synthetic rows, repeating prompt and linked binary.

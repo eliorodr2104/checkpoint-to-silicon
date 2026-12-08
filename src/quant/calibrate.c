@@ -32,6 +32,7 @@
 #include "sequential.h"
 
 const char *calibrate_cache;
+bool calibrate_cache_only;
 
 enum { TAPS = TAP_CARRY };  // tap slots that feed matrices (interpret.h's TAP_Q .. TAP_DOWN)
 
@@ -546,7 +547,15 @@ static bool entry_read(struct entry *e, const unsigned char key[CC_SHA256_DIGEST
 {
     key_hex(key, e->path, sizeof(e->path), kind);
     e->file = fopen(e->path, "rb");
+    check(e->file || !calibrate_cache_only, "cache-only: %s miss at %s: %s", kind, e->path, strerror(errno));
     return e->file != NULL;
+}
+
+static void entry_finish_read(struct entry *e)
+{
+    if (calibrate_cache_only)
+        check(fgetc(e->file) == EOF && !ferror(e->file), "cache-only: %s has trailing bytes or a read error", e->path);
+    fclose(e->file);
 }
 
 static void entry_write(struct entry *e, const unsigned char key[CC_SHA256_DIGEST_LENGTH], const char *kind)
@@ -584,6 +593,8 @@ static void get_codes(struct entry *e, struct quantized_model *q, size_t i)
 {
     size_t bytes;
     get(e, &bytes, sizeof(bytes));
+    if (calibrate_cache_only)
+        check(bytes == calibrate_codes_bytes(q->values.model, q, i), "cache-only: %s has a wrong byte count for matrix %zu", e->path, i);
     if (!bytes) return;
     check(!q->codes || bytes <= calibrate_codes_bytes(q->values.model, q, i), "cache: %s does not fit", e->path);
     get(e, codes_place(q, i, bytes), bytes);
@@ -748,8 +759,10 @@ static bool segment_load(struct calibration *x, struct segment *g)
         size_t first, end;
         layer_entries(x->c, l, &first, &end);
         for (size_t i = first; i < end; ++i) get_codes(&e, x->q, i);
-        bool router;
+        uint8_t router;
+        _Static_assert(sizeof(router) == sizeof(bool), "calibration record uses one byte for the router flag");
         get(&e, &router, sizeof(router));
+        check(router <= 1, "cache: %s: bad router flag", e.path);
         if (router) {
             check(x->q->routers, "cache: %s has a refit router this compile does not", e.path);
             free(x->q->routers[l]);
@@ -758,7 +771,7 @@ static bool segment_load(struct calibration *x, struct segment *g)
         if (E) get(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
     get_state(x, &e);
-    fclose(e.file);
+    entry_finish_read(&e);
     g->ready |= R_CACHED;
     return true;
 }
@@ -1341,7 +1354,7 @@ static float *head_codes(struct calibration *x, struct word_cache *cache)
     const double start = seconds();
     if (calibrate_cache && entry_read(&e, key, "matrix")) {
         get_codes(&e, q, 0);
-        fclose(e.file);
+        entry_finish_read(&e);
         if (x->model_values || cache) {  // the codes' values, bit for bit GPTQ's
             struct rotation rotation = rotation_make(W);
             unpack_matrix(q->packed[0], vocab, W, q->bits[0], &rotation, word = checked_malloc(words * sizeof(float)));
@@ -1399,7 +1412,8 @@ static void embedding_matrix(struct calibration *x)
     if (calibrate_cache) model_key(x, last, key);
     if (calibrate_cache && entry_read(&e, key, "matrix")) {
         get_codes(&e, q, last);
-        fclose(e.file);
+        entry_finish_read(&e);
+        if (calibrate_cache_only) fprintf(stderr, "quantize: embedding from the cache\n");
         if (x->model_values) {
             struct rotation rotation = rotation_make(W);
             unpack_matrix(q->packed[last], (size_t)t->shape[0], W, q->bits[last], &rotation,
@@ -1548,7 +1562,8 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         if (memory_budget) q->values.code_owner = q;
     }
     if (calibrate_cache) {
-        check(mkdir(calibrate_cache, 0755) == 0 || errno == EEXIST, "--cache: cannot create %s", calibrate_cache);
+        if (!calibrate_cache_only)
+            check(mkdir(calibrate_cache, 0755) == 0 || errno == EEXIST, "--cache: cannot create %s", calibrate_cache);
         CC_SHA256_CTX h;
         CC_SHA256_Init(&h);
         hash_bytes(&h, &calibration.count, sizeof(size_t)), hash_bytes(&h, &calibration.length, sizeof(size_t));

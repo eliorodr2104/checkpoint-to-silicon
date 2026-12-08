@@ -38,7 +38,7 @@ static int usage(bool help)
           "                  [--domain-alloc on|off|candidates] [--projection-candidates on|off] [--memory GIB]\n"
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
-          "                    [--memory GIB] [--cache DIR] [--loop-passes N]\n"
+          "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
           "       c2si gate MODEL_DIR BINARY [--corpora DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
@@ -72,6 +72,8 @@ static int usage(bool help)
           "--cache: keep each calibrated layer (its codes and the calibration state after it) in DIR under a key of what\n"
           "it depends on; a later compile reuses every layer before the first one whose widths or inputs changed, byte\n"
           "for byte (compile, quantize, lower; not with --reconstruct on).\n"
+          "lower --cache-only on: require every calibration record (and router refit inputs if enabled) in the cache.\n"
+          "Stops on a miss before calibrating or lowering. Use --cache DIR. Default off.\n"
           "--keep-build: keep the chosen schedule.h, forward.h and weights.bin (plus weights.bin.experts for MoE)\n"
           "in a new DIR, for c2si link DIR/schedule.h DIR/weights.bin OUTPUT.\n"
           "--verification: full (default) runs the full native gate. sample checks native/C agreement and scores the\n"
@@ -524,6 +526,11 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--stop")) o.stop = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--languages")) o.languages = languages_parse(argv[i + 1]);
             else if (!strcmp(argv[i], "--cache")) calibrate_cache = argv[i + 1];
+            else if (!strcmp(argv[i], "--cache-only")) {
+                check(lower_stage && (!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off")),
+                      "--cache-only: lower accepts on or off");
+                calibrate_cache_only = !strcmp(argv[i + 1], "on");
+            }
             else if (!strcmp(argv[i], "--keep-build") && !strcmp(argv[1], "compile")) o.keep_build = argv[i + 1];
             else if (!strcmp(argv[i], "--verification") && !strcmp(argv[1], "compile")) {
                 const char *mode = argv[i + 1];
@@ -570,6 +577,8 @@ int main(int argc, char **argv)
         if (bits_command) bits(&o, candidates, projections);
         else if (lower_stage) {
             check(o.output, "lower: -o DIRECTORY is required");
+            check(!calibrate_cache_only || (calibrate_cache && !o.reconstruct),
+                  "--cache-only on: requires --cache DIR and --reconstruct off");
             lower_command(&o);
         } else if (quantize_command) quantize(&o);
         else {

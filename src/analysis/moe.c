@@ -1048,6 +1048,8 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         table_file = experimental, table_key = factor_key;
     }
     const bool table = table_file && moe_load(table_file, table_key, s->moe);
+    check(table || !calibrate_cache_only, "cache-only: missing or incompatible sensitivity table %s",
+          table_file ? table_file : "(no --sensitivity file)");
     // The legacy looped sidecar contains no logits. Keep its sensitivity table and generate the targets separately.
     if (file && targets) {
         path = checked_malloc(strlen(file) + 96);
@@ -1078,6 +1080,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
             fresh = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)bytes;
             if (!fresh) close(fd);
         }
+        check(fresh || !calibrate_cache_only, "cache-only: missing or incompatible router targets %s", path);
         if (!fresh) {
             if (path) {
                 temp = checked_malloc(strlen(path) + sizeof(".XXXXXX"));
