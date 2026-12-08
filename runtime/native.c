@@ -4859,6 +4859,8 @@ int main(int argc, char **argv)
              "Where it runs: MODEL_PREFILL=auto|cpu|neon|gpu. cpu: the SME matrix unit from MODEL_SME_TOKENS prompt\n"
              "tokens where present (M4), else NEON; neon: NEON only; gpu: Metal. auto: cpu with SME (~40% less energy than\n"
              "the GPU), otherwise GPU from a prompt length measured at compile time; MODEL_GPU_TOKENS sets a GPU threshold.\n"
+             "MODEL_DELTANET_DIRECT_TOKENS=N uses the direct FP32 DeltaNet scan in blocks of at most N tokens.\n"
+             "Default 1 keeps the chunked scan for larger blocks. Tune the threshold for the deployed CPU and shape.\n"
              "MODEL_PREFILL=hybrid offloads residual reads, message gates and BF16 projections where available.\n"
              "MODEL_HYBRID_OPS selects residual reads (1), message projections (2), BF16 projections (4),\n"
              "convolutions (8), expert projections (16), and FP16 query-key dots (32). Default 0 keeps the CPU path.\n"
@@ -4957,6 +4959,10 @@ int main(int argc, char **argv)
 #endif
         return 0;
     }
+#if MODEL_DELTANET_STATES
+    delta_direct_tokens = setting("DELTANET_DIRECT_TOKENS", 1, BLOCK);
+    check(delta_direct_tokens, "MODEL_DELTANET_DIRECT_TOKENS: use at least one token");
+#endif
     memory_open();
     bool bench = !strcmp(argv[1], "bench");
     bool generate = !strcmp(argv[1], "generate");

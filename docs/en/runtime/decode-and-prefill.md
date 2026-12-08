@@ -12,6 +12,8 @@ The generated CPU driver `block_step` works in both cases. Its arguments include
 
 With many tokens, each pass can use a packed weight panel for several positions. Eligible matrix products can use SME, while the actual tile, alignment, and precision determine dispatch. Attention still reads prior context, and routing determines how many tokens each expert receives. A large prompt does not imply a large matrix product for every expert. [Kernel paths](../hardware/assembly-and-c.md) · [Expert block](../../../runtime/tech/moe.c#L308)
 
+A gated DeltaNet layer carries a recurrent matrix from one token to the next. Set `MODEL_DELTANET_DIRECT_TOKENS=N` to apply the single-token update in order to each token in prefill blocks of up to N tokens. Larger blocks use the chunked scan. Both compute the same recurrence, but group floating-point operations differently. The default is 1. Measure the crossover for the deployed head width and block length. [Scan comparison](../../measurements/qwen4-tiny-compile.json)
+
 ## Decode advances the same program a token at a time
 
 With drafting disabled, the CPU generation loop usually invokes the same forward with `T=1`. Its positions grow and the existing KV and convolution state retrieve what earlier tokens contributed. Dense projections read packed weights again. Short projections and some attention work stay on the main thread to avoid a worker round, while larger phases use the pool.

@@ -6,6 +6,7 @@ struct delta_state {
     unsigned end;
 };
 static struct delta_state delta_state[MODEL_DELTANET_STATES];
+static unsigned delta_direct_tokens = 1;
 
 static void delta_project(unsigned count, const struct weight *weight, const unsigned *rows, float *const *y,
                           const float *input, unsigned columns, unsigned T, unsigned plan)
@@ -34,6 +35,7 @@ static struct {
     float *state, *mixed, *scratch;
     size_t scratch_stride;
     unsigned T, shards;
+    bool direct;
 } delta_scan;
 
 static void delta_heads(const struct phase *phase, unsigned unit)
@@ -42,8 +44,12 @@ static void delta_heads(const struct phase *phase, unsigned unit)
     const struct deltanet_p *p = delta_scan.config;
     const unsigned h0 = (unsigned)((size_t)unit * p->v_heads / delta_scan.shards);
     const unsigned h1 = (unsigned)((size_t)(unit + 1) * p->v_heads / delta_scan.shards);
-    if (delta_scan.T == 1) {
-        deltanet_step(p, delta_scan.state, delta_scan.qkv, delta_scan.g, delta_scan.beta, delta_scan.mixed, h0, h1);
+    if (delta_scan.direct) {
+        const unsigned C = deltanet_width(p), H = p->v_heads, V = H * p->dv;
+        for (unsigned t = 0; t < delta_scan.T; ++t)
+            deltanet_step(p, delta_scan.state, delta_scan.qkv + (size_t)t * C,
+                          delta_scan.g + (size_t)t * H, delta_scan.beta + (size_t)t * H,
+                          delta_scan.mixed + (size_t)t * V, h0, h1);
     } else {
         deltanet_chunk(p, delta_scan.state, delta_scan.qkv, delta_scan.g, delta_scan.beta, delta_scan.T,
                        delta_scan.mixed, h0, h1, delta_scan.scratch + (size_t)unit * delta_scan.scratch_stride);
@@ -71,7 +77,8 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     static struct scratch workspace;
     const struct deltanet_p limit = {.dk = MODEL_DELTANET_MAX_DK, .dv = MODEL_DELTANET_MAX_DV};
     const unsigned shards = workers + 1 < H ? workers + 1 : H;
-    const size_t stride = T == 1 ? 0 : deltanet_scratch(p);
+    const bool direct = T <= delta_direct_tokens;
+    const size_t stride = direct ? 0 : deltanet_scratch(p);
     const size_t rows = 2 * ((size_t)C + V + H);
     const size_t capacity = (size_t)BLOCK * MODEL_DELTANET_ROW_FLOATS + POOL_MAX * deltanet_scratch(&limit);
     float *mixed_qkv = scratch_workspace(&workspace, ((size_t)T * rows + shards * stride) * sizeof(float),
@@ -84,7 +91,7 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     delta_project(4, input_weight, input_rows, output, input[0], MODEL_WIDTH, T, plan);
     deltanet_conv(p, vector_f32(w->conv), state->storage + tiled, position, mixed_qkv, T, qkv);
     deltanet_inputs(p, vector_f32(w->a_log), vector_f32(w->dt_bias), qkv, a, b, T, a, b);
-    delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards};
+    delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards, direct};
     if (shards == 1) delta_heads(NULL, 0);
     else tasks(delta_heads, shards);
     deltanet_gated_norm(p, vector_f32(w->norm), mixed, z, T, mixed);

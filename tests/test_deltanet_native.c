@@ -81,6 +81,11 @@ int main(void)
         delta_block(&config, &w, 1, input + t, 1, t, stepwise + t, 0);
     const float step_gap = relative_error(stepwise[0], expected[0], TOKENS * MODEL_WIDTH);
 
+    delta_direct_tokens = TOKENS;
+    delta_block(&config, &w, 0, input, TOKENS, 0, suffix, 0);
+    assert(!memcmp(suffix, stepwise, sizeof(suffix)));
+    delta_direct_tokens = 1;
+
     state_wrote(0, TOKENS);
     assert(restart_position(TOKENS, KV_FP16, 0) == TOKENS && !restart_position(6, KV_FP16, 0));
     const pid_t child = fork();

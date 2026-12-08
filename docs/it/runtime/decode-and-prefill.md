@@ -10,6 +10,8 @@ Il binario generato riceve ID di token. Per una richiesta di generazione, `run_t
 
 Con più token, ogni passaggio può usare un pannello di pesi per diverse posizioni. Le proiezioni compatibili possono sfruttare SME, secondo forma, allineamento e precisione. L’attenzione continua a leggere il contesto precedente. Il routing decide quanti token arrivano al singolo esperto. Anche con un prompt lungo, un esperto può riceverne pochi. [Percorsi dei kernel](../hardware/assembly-and-c.md) · [Blocco degli esperti](../../../runtime/tech/moe.c#L308)
 
+Un layer DeltaNet con gate conserva una matrice di stato da un token al successivo. Con `MODEL_DELTANET_DIRECT_TOKENS=N`, nei blocchi di prefill fino a N token il runtime aggiorna la matrice un token alla volta, nello stesso ordine del decode. Per i blocchi più lunghi usa la scansione a blocchi. Le due forme calcolano la stessa ricorrenza, ma raggruppano diversamente le operazioni in virgola mobile. La soglia predefinita è 1. Per sceglierla conviene misurare la larghezza delle teste e le lunghezze dei blocchi effettivamente usate. [Confronto fra le scansioni](../../measurements/qwen4-tiny-compile.json)
+
 ## Il decode esegue lo stesso programma un token alla volta
 
 Con le proposte disattivate, il ciclo CPU chiama di norma lo stesso forward con `T=1`. Le posizioni avanzano. KV e convoluzione recuperano lo stato prodotto dai token precedenti. Le proiezioni dense leggono di nuovo i pesi impacchettati. Alcune proiezioni brevi e parte dell’attenzione rimangono sul thread principale per evitare un giro di sincronizzazione. Le fasi maggiori usano il pool.
