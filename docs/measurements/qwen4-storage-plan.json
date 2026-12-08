@@ -85,6 +85,10 @@
     },
     "planned_process_tree_memory_limit_bytes": 6000000000,
     "host_and_workspace_margin_bytes": 16000000000,
+    "direct_from_inkling_forecast": {
+      "available_if_code_cleanup_frees_all_projected_bytes": 108013155740,
+      "scope": "Historical disk snapshot plus the logical size of the candidate calibration segments. Qwen3 is deferred. Check current available bytes after cleanup before starting a model download."
+    },
     "forecast_after_qwen3_bytes": {
       "available_before_cleanup": 89702400000,
       "code_cleanup_logical_unmeasured": 18310755740,
@@ -108,7 +112,7 @@
       "Authenticate each whole shard against the pinned source before use. Preserve row grouping, FP arithmetic, and exact calibration/search/gate IDs and report cohort identities.",
       "Replace the model-wide mapped input with per-layer lifetimes. Stream one aligned packed output instead of keeping a second complete codes file. Use the same immutable PLE bytes in reference and runtime.",
       "Verify the original teacher, NLL and top probabilities across all fixed rows on a bounded fixture. Gate reuse needs a verified teacher receipt accepted without reopening the complete BF16 checkpoint.",
-      "Remeasure actual APFS free space after any authorized cleanup. APFS clones do not count as releasable physical copies. Only the source-released Qwen3 case has forecast headroom."
+      "Remeasure actual APFS free space after any authorized cleanup. APFS clones do not count as releasable physical copies. The direct-from-Inkling route skips Qwen3 staging. The older post-Qwen3 cases are retained for comparison."
     ],
     "exclusions": "The phase sums cover listed payloads and carry files only. Extra activation and readout spills, final core alignment, filesystem metadata, optional calibration caches, parallel candidate builds, APFS snapshot effects and download retries require separate accounting. Recompute the timeline from the selected widths and enforce phase limits before admission."
   }

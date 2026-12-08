@@ -4,7 +4,7 @@
 
 [Consultar por estado](../../roadmap/status.md) · [Resultados de las mediciones](../measurements/results.md) · [Todos los IDs de la revisión original, de P0 a P3](../../roadmap/README.md#architectural-review)
 
-El primer paso es terminar la compilación real de Inkling 2 Mini y comprobarla con el runtime nativo. Hay que medir el decode y el prefill en frío por separado, con la misma memoria y calidad. Si solo cambia el runtime, se reutilizan los archivos ya generados. Luego siguen el contexto largo, Qwen3-30B-A3B y la composición genérica de Qwen4.
+Primero se completan las mediciones de Inkling y luego se valida Qwen4-35B-A3B. La próxima prueba compara los pesos empaquetados, el plan de ejecución y las salidas nativas del compilador por etapas con los del compilador habitual en un checkpoint pequeño. La prueba con el modelo de 35B viene después de comprobar la equivalencia y el espacio disponible. Volver a medir Qwen3-30B-A3B requeriría recuperar su checkpoint y compilar de nuevo el ejecutable.
 
 Cada ficha incluye prioridad, dependencias, criterios de aceptación en español y pruebas. `Tiny` identifica lo verificado con un modelo pequeño de prueba. `Real` corresponde al checkpoint a la escala prevista. `Implemented` indica que el código está disponible. `Complete` cierra el trabajo descrito en la ficha. `Deferred` pasa las pruebas a una fase posterior. Los tiempos de compilación y las estimaciones de velocidad sirven para comparar.
 
