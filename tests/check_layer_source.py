@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare one fragment-backed bound-text layer with the ordinary reference on an existing tiny checkpoint."""
+"""Compare fragment-backed embedding and layers with the ordinary reference on an existing tiny checkpoint."""
 
 import argparse
 from hashlib import sha256
@@ -55,21 +55,27 @@ def test(cli, checkpoint, scratch):
                                          header_sha256=sha256(header).hexdigest())
     pinned = layout / "shards.json"
     pinned.write_text(json.dumps(manifest))
-    command = ("apply-layer", layout, digest(pinned), str(layer))
-    pairs = run(*command, "--deps").decode().split("\0")
-    assert not pairs.pop()
-    needed = {}
-    for shard, tensor in zip(pairs[::2], pairs[1::2], strict=True):
-        assert owners[tensor] == shard
-        needed.setdefault(shard, []).append(tensor)
+    pin = digest(pinned)
+
+    def dependencies(stage):
+        command = ("apply-layer", layout, pin, str(stage))
+        pairs = run(*command, "--deps").decode().split("\0")
+        assert not pairs.pop()
+        needed = {}
+        for shard, tensor in zip(pairs[::2], pairs[1::2], strict=True):
+            assert owners[tensor] == shard
+            needed.setdefault(shard, []).append(tensor)
+        fragments = []
+        for i, (shard, tensors) in enumerate(needed.items()):
+            subset = scratch / f"part-{stage}-{i}.safetensors"
+            origin = manifest["shards"][shard]["source_sha256"]
+            receipt = json.loads(run("extract-shard", index, shard, origin, subset, *tensors))
+            assert receipt["source_sha256"] == origin
+            fragments.extend((shard, receipt["fragment_sha256"], subset))
+        return command, needed, fragments
+
+    command, needed, fragments = dependencies(layer)
     assert len(needed) == 2, needed
-    fragments = []
-    for i, (shard, tensors) in enumerate(needed.items()):
-        subset = scratch / f"part-{i}.safetensors"
-        origin = manifest["shards"][shard]["source_sha256"]
-        receipt = json.loads(run("extract-shard", index, shard, origin, subset, *tensors))
-        assert receipt["source_sha256"] == origin
-        fragments.extend((shard, receipt["fragment_sha256"], subset))
     assert not list(layout.glob("*.safetensors"))
 
     result = scratch / "result.f32"
@@ -89,7 +95,48 @@ def test(cli, checkpoint, scratch):
     changed.write_bytes(original_subset[:-1] + bytes([original_subset[-1] ^ 1]))
     run(*command, before, result, *fragments[:2], changed, *fragments[3:], row=ids, error="does not match the pinned fragment")
     assert not result.exists()
-    print(json.dumps(sizes))
+
+    embed, needed, embedding = dependencies("embed")
+    (weight,) = [name for tensors in needed.values() for name in tensors]
+    fragment = embedding[2].read_bytes()
+    header_bytes = struct.unpack_from("<Q", fragment)[0]
+    descriptor = json.loads(fragment[8:8 + header_bytes])[weight]
+    assert descriptor["dtype"] == "BF16" and descriptor["shape"] == [model["vocab_size"], model["hidden_size"]]
+    data = fragment[8 + header_bytes + descriptor["data_offsets"][0]:]
+    width, streams = model["hidden_size"], model["hc_count"]
+    row_count, *tokens = map(int, ids.split())
+    initial = bytearray()
+    for token in tokens[:-1]:
+        row = struct.unpack_from(f"<{width}H", data, token * width * 2)
+        initial += struct.pack(f"<{width}I", *(value << 16 for value in row)) * streams
+    before_embed = scratch / "embed.f32"
+    seed = json.loads(run(*embed, "--score", "-", before_embed, *embedding, row=ids))
+    assert before_embed.read_bytes() == initial
+    assert seed["stage"] == "embed" and seed["scored_prefix"] and seed["input_tokens"] == row_count
+    assert seed["tokens"] == row_count - 1 and seed["manifest_sha256"] == pin and seed["carry_sha256"] == digest(before_embed)
+    assert (seed["width"], seed["streams"], seed["carry_bytes"]) == (width, streams, len(initial))
+    assert seed["ids_sha256"] == sha256(struct.pack(f"<{row_count}I", *tokens)).hexdigest()
+
+    target_changed = scratch / "embed-target-changed.f32"
+    other_target = (tokens[-1] + 1) % model["vocab_size"]
+    new_target = (" ".join(map(str, (row_count, *tokens[:-1], other_target))) + "\n").encode()
+    changed_seed = json.loads(run(*embed, "--score", "-", target_changed, *embedding, row=new_target))
+    assert changed_seed["ids_sha256"] != seed["ids_sha256"] and changed_seed["carry_sha256"] == seed["carry_sha256"]
+    run(*embed, "--score", "-", result, *embedding, row=b"1 0\n", error="requires at least one input position and one target")
+    assert not result.exists()
+
+    layer_zero, _, fragments_zero = dependencies(0)
+    zero = json.loads(run(*layer_zero, "--score", f"{seed['carry_sha256']}:{before_embed}", result, *fragments_zero, row=ids))
+    scored_trace = scratch / "oracle-scored-prefix.f32"
+    prefix = f"{row_count - 1} " + " ".join(map(str, tokens[:-1])) + "\n"
+    run("hidden", checkpoint, scored_trace, row=prefix.encode())
+    assert result.read_bytes() == scored_trace.read_bytes()[:len(initial)]
+    assert zero["ids_sha256"] == seed["ids_sha256"] and zero["carry_input_sha256"] == seed["carry_sha256"]
+    result.unlink()
+    run(*layer_zero, "--score", before_embed, result, *fragments_zero, row=ids, error="requires a SHA256:/absolute/path")
+    run(*layer_zero, "--score", f"{'0' * 64}:{before_embed}", result, *fragments_zero, row=ids, error="SHA-256 mismatch for carry")
+    assert not result.exists()
+    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero)))
 
 
 if __name__ == "__main__":

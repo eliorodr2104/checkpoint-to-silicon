@@ -54,6 +54,39 @@ static unsigned number(const char *text, unsigned limit, const char *what)
     return (unsigned)value;
 }
 
+static void add_weight(struct layer_layout *layout, const struct binding *b)
+{
+    if (!b->tensor) return;
+    check(!b->row0 && !b->stride && !b->experts && b->source == SRC_PLAIN,
+          "apply-layer: unsupported tensor layout %s", b->tensor->name);
+    layout->needed[b->tensor - layout->model.tensors] = LAYER_WEIGHT;
+}
+
+static void layer_dependencies(struct layer_layout *layout, const char *stage)
+{
+    const struct model *m = &layout->model;
+    const struct composition *c = m->composition;
+    layout->needed = calloc(m->tensor_count, sizeof(*layout->needed));
+    check(layout->needed, "out of memory");
+    if (!strcmp(stage, "embed")) {
+        check(c->prologue->tech == TECH_EMBED, "apply-layer: requires an embedding prologue");
+        const struct binding *b = op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT);
+        check(b->tensor, "apply-layer: missing embedding weight");
+        add_weight(layout, b);
+        return;
+    }
+    const unsigned l = number(stage, c->layers - 1, "layer");
+    const struct application *a = layout->application = c->run + l;
+    check(a->layer == l && !a->control && !a->pass, "apply-layer: unsupported application");
+    const struct block *block = c->blocks + a->block;
+    for (unsigned i = 0; i < block->count; ++i) {
+        const struct op *o = block->ops + i;
+        for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s)
+            add_weight(layout, op_binding(c, o, (int)l, s));
+    }
+    if (c->ngram_layer && c->ngram_layer[l]) ple_layer_dependencies(m->ple, l, add_ple_dependency, layout);
+}
+
 static void load_layout(struct layer_layout *layout, const char *directory, const char *pin, const char *layer)
 {
     char *manifest_path = path_join(directory, "shards.json");
@@ -73,23 +106,7 @@ static void load_layout(struct layer_layout *layout, const char *directory, cons
     const struct composition *c = m->composition;
     check(c->layers && c->run_count == c->layers && !c->loop.passes && c->residual.kind == RESIDUAL_HYPER,
           "apply-layer: requires one independent application per stored layer");
-    const unsigned l = number(layer, c->layers - 1, "layer");
-    const struct application *application = layout->application = c->run + l;
-    check(application->layer == l && !application->control && !application->pass, "apply-layer: unsupported application");
-    const struct block *block = c->blocks + application->block;
-    layout->needed = calloc(m->tensor_count, sizeof(*layout->needed));
-    check(layout->needed, "out of memory");
-    for (unsigned i = 0; i < block->count; ++i) {
-        const struct op *o = block->ops + i;
-        for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
-            const struct binding *b = op_binding(c, o, (int)l, s);
-            if (!b->tensor) continue;
-            check(!b->row0 && !b->stride && !b->experts && b->source == SRC_PLAIN,
-                  "apply-layer: unsupported tensor layout %s", b->tensor->name);
-            layout->needed[b->tensor - m->tensors] = LAYER_WEIGHT;
-        }
-    }
-    if (c->ngram_layer && c->ngram_layer[l]) ple_layer_dependencies(m->ple, l, add_ple_dependency, layout);
+    layer_dependencies(layout, layer);
     json_free(config);
     free(manifest_path), free(config_path), free(index_path);
 }
@@ -150,12 +167,28 @@ static void write_carry(const char *path, const float *carry, size_t bytes)
     check(ok, "apply-layer: cannot publish carry %s", path);
 }
 
+static void load_carry(const char *input, float *carry, size_t bytes, bool require_pin, char digest[65])
+{
+    const bool pinned = strspn(input, "0123456789abcdef") == 64 && input[64] == ':' && input[65] == '/';
+    check(pinned || !require_pin, "apply-layer: --score requires a SHA256:/absolute/path carry input");
+    const char *path = pinned ? input + 65 : input;
+    struct mapped row = map_file(path);
+    check(row.size == bytes, "apply-layer: %s must have %zu bytes of FP32 carry", path, bytes);
+    memcpy(carry, row.data, bytes);
+    unmap_file(row);
+    sha256_bytes((const uint8_t *)carry, bytes, digest);
+    check(!pinned || !memcmp(input, digest, 64), "apply-layer: SHA-256 mismatch for carry %s", path);
+}
+
 void run_pinned_layer(const char *directory, const char *pin, const char *layer, const char *input, const char *output,
-                      char *const *arguments, size_t count)
+                      char *const *arguments, size_t count, bool scored_prefix)
 {
     struct layer_layout layout = {0};
     load_layout(&layout, directory, pin, layer);
     struct model *m = &layout.model;
+    if (input)
+        check((!strcmp(input, "-")) == !layout.application,
+              "apply-layer: use '-' as the carry input for embed, or an input carry for a numeric layer");
     struct model fragments = {0};
     struct file_hash **proof = count ? checked_malloc(count * sizeof(*proof)) : NULL;
     for (size_t i = 0; i < count; ++i) proof[i] = bind_fragment(&layout, &fragments, arguments + 3 * i);
@@ -176,20 +209,26 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         dependency_bytes[needed] += t->bytes;
     }
     if (input) {
-        unsigned tokens;
-        uint32_t *ids = read_layer_ids(m, &tokens);
+        unsigned input_tokens;
+        uint32_t *ids = read_layer_ids(m, &input_tokens);
+        check(!scored_prefix || input_tokens > 1, "apply-layer: --score requires at least one input position and one target");
+        const unsigned tokens = input_tokens - scored_prefix;
         size_t bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)m->composition->residual.streams * sizeof(float), &bytes),
               "apply-layer: carry size overflows");
-        struct mapped row = map_file(input);
-        check(row.size == bytes, "apply-layer: %s must have %zu bytes of FP32 carry", input, bytes);
         float *carry = checked_malloc(bytes);
-        memcpy(carry, row.data, bytes);
-        unmap_file(row);
         const struct reference source = {.model = m};
-        struct bound_text_layer *weights = bound_text_layer_open(&source, layout.application);
-        bound_text_apply(weights, ids, tokens, carry, NULL, false);
-        bound_text_layer_close(weights);
+        char input_sha256[65] = {0};
+        if (layout.application) {
+            load_carry(input, carry, bytes, scored_prefix, input_sha256);
+            struct bound_text_layer *weights = bound_text_layer_open(&source, layout.application);
+            bound_text_apply(weights, ids, tokens, carry, NULL, false);
+            bound_text_layer_close(weights);
+        } else {
+            float *row = checked_malloc((size_t)tokens * m->width * sizeof(*row));
+            bound_text_embed(&source, ids, tokens, carry, row);
+            free(row);
+        }
         uint64_t fragment_bytes = 0;
         for (size_t i = 0; i < count; ++i) {
             char hex[65];
@@ -198,11 +237,20 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             fragment_bytes += fragments.files[i].size;
             file_hash_free(proof[i]);
         }
+        char ids_sha256[65], output_sha256[65];
+        sha256_bytes((const uint8_t *)ids, (size_t)input_tokens * sizeof(*ids), ids_sha256);
+        sha256_bytes((const uint8_t *)carry, bytes, output_sha256);
         write_carry(output, carry, bytes);
-        printf("{\"layer\":%u,\"tokens\":%u,\"descriptors\":%zu,\"tensor_descriptor_bytes\":%llu,"
+        if (layout.application) printf("{\"layer\":%u,", layout.application->layer);
+        else fputs("{\"stage\":\"embed\",", stdout);
+        printf("\"tokens\":%u,\"input_tokens\":%u,\"scored_prefix\":%s,\"width\":%u,\"streams\":%u,\"carry_bytes\":%zu,"
+               "\"ids_sha256\":\"%s\",\"manifest_sha256\":\"%s\","
+               "\"carry_input_sha256\":\"%s\",\"carry_sha256\":\"%s\",\"descriptors\":%zu,\"tensor_descriptor_bytes\":%llu,"
                "\"weight_tensor_bytes\":%llu,\"ple_hash_tensor_bytes\":%llu,\"ple_table_tensor_bytes\":%llu,"
                "\"fragment_file_bytes\":%llu}\n",
-               layout.application->layer, tokens, m->tensor_count, (unsigned long long)descriptor_bytes,
+               tokens, input_tokens, scored_prefix ? "true" : "false", m->width, m->composition->residual.streams, bytes,
+               ids_sha256, pin, input_sha256, output_sha256,
+               m->tensor_count, (unsigned long long)descriptor_bytes,
                (unsigned long long)dependency_bytes[LAYER_WEIGHT], (unsigned long long)dependency_bytes[PLE_HASH],
                (unsigned long long)dependency_bytes[PLE_TABLE], (unsigned long long)fragment_bytes);
         free(carry), free(ids);

@@ -8,8 +8,8 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 |---|---|
 | `c2si inspect MODEL_DIR` | Read configuration and tensor metadata, validate bindings and report the model composition. |
 | `c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...` | Extract named tensors from one verified source shard into a new safetensors file. The index supplies the shard assignments. Bytes, types and shapes are preserved. |
-| `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER --deps` | Read verified metadata and list one bound-text layer's original shard and tensor names as alternating NUL-terminated fields. |
-| `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER CARRY_IN CARRY_OUT [SHARD SHA256 FRAGMENT]... < IDS` | Apply one bound-text reference layer using verified `extract-shard` fragments. |
+| `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER\|embed --deps` | Read verified metadata and list the embedding or one bound-text layer's original shard and tensor names as alternating NUL-terminated fields. |
+| `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER\|embed [--score] CARRY_IN CARRY_OUT [SHARD SHA256 FRAGMENT]... < IDS` | Build the initial carry or apply one bound-text reference layer using verified `extract-shard` fragments. |
 | `c2si tokenize MODEL_DIR [FILE]` | Tokenize a file or standard input with the checkpoint vocabulary. Emit a token count and IDs. |
 | `c2si score MODEL_DIR` | Read counted token sequences from standard input and score them against the floating-point checkpoint reference. |
 | `c2si hidden MODEL_DIR FILE` | Write the layer residuals, final normalized state and logits of an input sequence as float32 for independent comparison. |
@@ -36,7 +36,9 @@ Supply a Hugging Face model directory with `config.json`, safetensors weights (s
 
 `apply-layer` reads `shards.json` from the layout directory and checks `MANIFEST_SHA256` against its bytes. The manifest contains `schema: 1`, `config_sha256`, `index_sha256` and a `shards` object keyed by original shard name. Every shard entry gives `source_sha256`, `file_bytes` and `header_sha256`. Put `config.json` and `model.safetensors.index.json` in the layout directory. Save each original JSON header as `headers/SHARD.json`, with exactly the bytes after the original eight-byte length and before the tensor payload. The pinned file sizes and original index validate the extents without opening the original source shards.
 
-The layer number is zero-based. Input consists of one `COUNT ID...` row on standard input and one little-endian FP32 carry of shape `[COUNT, streams, width]` in `CARRY_IN`. The output is the carry after the same application the reference runs. Supply each fragment's original shard name and the digest from the saved extraction receipt. The reader validates all required bindings, fragment bytes and source pins before applying the layer. The result reports model-wide tensor descriptor storage separately from the required layer weights, PLE hash parameters, PLE table extents and actual fragment file lengths.
+The layer number is zero-based. Supply one `COUNT ID...` row on standard input. The `embed` stage takes `-` in place of `CARRY_IN` and uses the original embedding to fill the first little-endian FP32 carry. A numeric stage consumes a carry and writes the result of the same application the reference runs. Each fragment needs its original shard name and the digest from its extraction receipt.
+
+The default carry shape is `[COUNT, streams, width]`. Use `--score` for teacher scoring geometry, with the last ID as the final target and `COUNT-1` forwarded positions. Numeric stages in this mode require `SHA256:/absolute/path` for the incoming carry. Verify the same manifest, ordered ID digest and shape across stage receipts and pass each published carry digest to its successor. The ordered ID digest covers all `COUNT` little-endian uint32 IDs, including the final target. The receipt also gives model-wide descriptor, layer weight, PLE hash, PLE table and actual fragment sizes.
 
 The bound-text path works from position zero and supports one application per stored layer. PLE dependencies include that layer's original BF16 table fragments. Campaign-wide carry scheduling and reading from a published PLE bundle require separate integration.
 
