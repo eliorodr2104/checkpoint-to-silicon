@@ -16,6 +16,7 @@ struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *mani
                                                 const char *source_manifest_sha256);
 const struct ple_bundle *ple_bundle_reader_layout(const struct ple_bundle_reader *reader);
 struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *reader);
+void ple_bundle_reader_preview(struct ple_bundle_reader *reader, unsigned bits);
 void ple_bundle_reader_close(struct ple_bundle_reader *reader);
 
 // Read the requested layer's BF16 rows using its original hash parameters, then widen to a new FP32 buffer.

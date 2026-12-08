@@ -11,6 +11,7 @@ import shutil
 import struct
 import tempfile
 from unittest.mock import patch
+from check_qwen4_native import PACKED_NLL_LIMIT
 
 from check_layer_ple import digest, extract, layout_for, run
 from check_link_staged import export_fixture_teacher, gate_run
@@ -38,6 +39,9 @@ def score_summary(data, rows, predictions):
     return dict(rows=rows, scored_tokens=predictions, hits=int(hits), mean_nll=mean, sha256=sha256(data).hexdigest())
 
 
+PREVIEW_MODES = dict(MODEL_THREADS="1", MODEL_DRAFT="0", MODEL_REUSE="0", MODEL_PREFILL="neon",
+                 MODEL_DECODE="cpu", MODEL_KV="0", MODEL_DELTANET_DIRECT_TOKENS="512")
+
 SEARCH_MASK = 28
 SEARCH_ROWS, SEARCH_LENGTH, VOCAB = 54, 512, 320
 
@@ -46,7 +50,55 @@ def encode_rows(rows):
     return b"".join((str(len(row)) + " " + " ".join(map(str, row)) + "\n").encode() for row in rows)
 
 
-def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, rows):
+def row_losses(data):
+    return [(float(words[1])/int(words[2]), int(words[2])) for words in map(bytes.split, data.splitlines())
+            if words and words[0] == b"ROW"]
+
+
+def check_preview(scratch, requests, test_ids, bits, baseline):
+    # All branches start from the same authenticated carry immediately before the first PLE layer.
+    previous = scratch / "search-0/receipt.json"
+    carry = scratch / "search-0/carry.f32"
+    case = scratch / f"preview-{bits}"
+    case.mkdir()
+    for stage, original in requests:
+        args = original.copy()
+        after, search = args.index("--after"), args.index("--search")
+        out = case / f"{stage}.output"
+        args[args.index("--score")+1:after] = [pinned(carry), out]
+        args[after+1] = pinned(previous)
+        args[search+2:search+2] = ["--ple-preview-bits", str(bits)]
+        if stage == 2:
+            changed = args.copy()
+            changed[changed.index("--ple-preview-bits")+1] = "6" if bits == 4 else "4"
+            run(changed, row=test_ids, error="different PLE precision")
+            assert not out.exists()
+        raw = run(args, row=test_ids)
+        result = json.loads(raw)
+        assert result["ple_preview_bits"] == bits
+        if stage == 1:
+            assert result["ple_rows"] > 0
+            assert result["carry_sha256"] != json.loads((scratch/"search-1/receipt.json").read_bytes())["carry_sha256"]
+        if carry.parent == case:
+            carry.unlink()
+        carry, previous = out, case / f"{stage}.json"
+        previous.write_bytes(raw)
+    with patch.dict(os.environ, PREVIEW_MODES):
+        native = run([scratch / "compact-ple" / f"moved-{bits}" / "model", "score"], row=test_ids)
+    c_rows, native_rows = row_losses(carry.read_bytes()), row_losses(native)
+    assert len(c_rows) == len(native_rows) == SEARCH_ROWS
+    assert all(c[1] == native[1] == SEARCH_LENGTH-1 for c, native in zip(c_rows, native_rows, strict=True))
+    delta = max(abs(c[0]-n[0]) for c,n in zip(c_rows, native_rows, strict=True))
+    baseline_c, baseline_native = baseline
+    # Cancel the small native/C rounding difference already present with the BF16 table.
+    paired = max(abs((c[0]-bc[0]) - (n[0]-bn[0])) for c,n,bc,bn in
+                 zip(c_rows, native_rows, baseline_c, baseline_native, strict=True))
+    assert delta <= PACKED_NLL_LIMIT and paired <= PACKED_NLL_LIMIT, (bits, delta, paired)
+    return dict(bits=bits,rows=len(c_rows),max_absolute_native_delta_nat_per_token=delta,
+                max_paired_change_error_nat_per_token=paired)
+
+
+def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, rows, compact=False):
     def search_digest(values):
         body = b"".join(struct.pack("<512I", *row) for row in values)
         return sha256(struct.pack("<7I", 1, 3, 5, 6, SEARCH_LENGTH, SEARCH_MASK, len(values)) + body).hexdigest()
@@ -60,7 +112,7 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
                   calibration_ids_sha256=json.loads(entries[0].read_bytes())["ids_sha256"])
     receipt.write_text(json.dumps(record))
     incoming, previous, prior_output = "-", None, None
-    inputs = []
+    inputs, preview_requests = [], []
     for stage, quant in zip(("embed", 0, 1, 2, 3, "readout"), entries, strict=True):
         command = [cli, "apply-layer", layout, manifest, str(stage)]
         paged = ple if stage == 1 else []
@@ -73,6 +125,8 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
         previous_arg = ["--after", pinned(previous)] if previous else []
         args = [*command, "--memory", "1", "--score", incoming, out, *previous_arg,
                 "--packed", pinned(plan), pinned(quant), "--search", pinned(receipt), *paged, *operands]
+        if compact and stage in (1, 2, 3, "readout"):
+            preview_requests.append((stage, args))
         raw = run(args, row=test_ids)
         if stage == "embed":
             assert not operands
@@ -105,7 +159,7 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
             wrong[wrong.index("--packed") + 2] = pinned(quant)
             run(wrong, row=test_ids, error="different packed calibration predecessor")
             quant.write_bytes(original)
-        if prior_output:
+        if prior_output and not (compact and stage == 1):
             prior_output.unlink()
         previous = prefix / "receipt.json"
         previous.write_bytes(raw)
@@ -123,7 +177,13 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
         prior_output, incoming = out, f"{result.get('carry_sha256', '')}:{out}"
     scores = prior_output.read_bytes()
     assert scores == (oracle / "packed-search.txt").read_bytes() and result["scores_sha256"] == sha256(scores).hexdigest()
-    return dict(reference_mode="eager packed C parity", stages=inputs,
+    previews = []
+    if compact:
+        with patch.dict(os.environ, PREVIEW_MODES):
+            native = run([scratch / "compact-ple/moved-0/model", "score"], row=test_ids)
+        baseline = row_losses(scores), row_losses(native)
+        previews = [check_preview(scratch, preview_requests, test_ids, b, baseline) for b in (4, 6, 8)]
+    return dict(reference_mode="eager packed C parity", stages=inputs, compact_previews=previews,
                 **score_summary(scores, len(rows), len(rows) * (SEARCH_LENGTH - 1)))
 
 
@@ -449,10 +509,11 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
     output = {"eager": measure(eager), "stages": measurements, "lowered": packed["files"], "runtime_parity": link}
     if link:
         output["native_scores"] = native_scores
-    if search:
-        output["packed_search"] = check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, search_rows)
     if compact_ple:
         output["compact_ple"] = check_compact_ple(cli, source, scratch, layout, manifest, plan, ordered, ple, operands, staged)
+    if search:
+        output["packed_search"] = check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple,
+                                                      oracle, search_rows, compact=compact_ple)
     if retain_link:
         retain_link.mkdir()
         shutil.copytree(layout, retain_link / "layout")

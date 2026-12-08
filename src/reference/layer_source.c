@@ -337,7 +337,7 @@ struct packed_search {
     struct search_cohort cohort;
     struct rows ids;
     char pin[65];
-    unsigned domains;
+    unsigned domains, preview_bits;
 };
 
 static void check_previous_stage(const char *previous, const char *input, struct reference_carry_identity expected,
@@ -360,6 +360,15 @@ static void check_previous_stage(const char *previous, const char *input, struct
               json_number(r, "prior", -1) == search->weights.cohort.prior &&
               json_number(r, "domain_mask", -1) == search->domains,
               "apply-layer: previous packed search cohort, mask or width plan differs");
+        const struct composition *composition = expected.model->composition;
+        for (unsigned l = 0; composition->ngram_layer && l < expected.next_layer; ++l) {
+            if (!composition->ngram_layer[l]) continue;
+            const struct json *bits = json_get(r, "ple_preview_bits");
+            check((!bits && !search->preview_bits) || (bits && bits->type == JSON_NUMBER &&
+                  json_number(r, "ple_preview_bits", -1) == search->preview_bits),
+                  "apply-layer: search carry uses a different PLE precision");
+            break;
+        }
         if (expected.next_layer < expected.model->layers)
             check(receipt_string(r, "quant_stage_sha256", search->file.previous),
                   "apply-layer: incoming search carry came from a different packed calibration predecessor");
@@ -525,7 +534,10 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple, readout = layout.readout;
     const bool calibration = options.calibrate, verified = scored_prefix || calibration;
     const bool export_teacher = options.gate_rows != NULL;
-    struct packed_search search = {0};
+    check(!options.ple_bits || (options.packed && scored_prefix && !export_teacher && m->ple &&
+          (!layout.application || (m->composition->ngram_layer && !m->composition->ngram_layer[layout.application->layer]) || published_ple)),
+          "apply-layer: PLE preview requires packed search and the original bundle at each n-gram layer");
+    struct packed_search search = {.preview_bits = options.ple_bits};
     struct panels panels = {0};
     struct gate_source_identity origin = {0};
     check(!published_ple || (layout.application && m->composition->ngram_layer &&
@@ -636,7 +648,10 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             struct bound_text_layer *weights = layout.application ? bound_text_layer_open(source, layout.application) : NULL;
             struct ple_bundle_reader *reader = published_ple ?
                 ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
-            if (reader) bound_text_layer_set_ple(weights, reader);
+            if (reader) {
+                if (options.ple_bits) ple_bundle_reader_preview(reader, options.ple_bits);
+                bound_text_layer_set_ple(weights, reader);
+            }
             float *row = weights ? NULL : checked_malloc((size_t)tokens * m->width * sizeof(*row));
             for (size_t i = 0; i < ids.count; ++i) {
                 const uint32_t *sequence = ids.ids + i * ids.length;
@@ -725,6 +740,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             printf(",\"reference_id\":\"%s\",\"reference_settings_sha256\":\"%s\",\"chain_steps\":%zu", producer, settings, steps);
             if (options.previous_receipt) printf(",\"previous_receipt_sha256\":\"%.64s\"", options.previous_receipt);
         }
+        if (options.ple_bits) printf(",\"ple_preview_bits\":%u", options.ple_bits);
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         puts("}");
     }
