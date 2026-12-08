@@ -155,22 +155,27 @@ static void cpu_name(const char *brand, char *cpu, size_t size)
     snprintf(cpu, size, "apple-m%u", generation > 4 ? 4 : generation);
 }
 
-void target_probe(struct target *t)
+static void host_cpu(struct target *t)
 {
-    memset(t, 0, sizeof(*t));
     size_t size = sizeof(t->name);
     if (sysctlbyname("machdep.cpu.brand_string", t->name, &size, NULL, 0)) snprintf(t->name, sizeof(t->name), "unknown");
     cpu_name(t->name, t->cpu, sizeof(t->cpu));
+    t->i8mm = sysctl_number("hw.optional.arm.FEAT_I8MM");
+    check(t->i8mm, "target: this Mac has no FEAT_I8MM (USDOT); the runtime needs M2 or later");
+}
+
+void target_probe(struct target *t)
+{
+    memset(t, 0, sizeof(*t));
+    host_cpu(t);
     snprintf(t->source, sizeof(t->source), "probe");
-    t->sme2 = sysctl_number("hw.optional.arm.FEAT_SME2"), t->i8mm = sysctl_number("hw.optional.arm.FEAT_I8MM");
+    t->sme2 = sysctl_number("hw.optional.arm.FEAT_SME2");
     t->bf16 = sysctl_number("hw.optional.arm.FEAT_BF16");
     t->p_cores = (unsigned)sysctl_number("hw.perflevel0.physicalcpu");
     t->e_cores = (unsigned)sysctl_number("hw.perflevel1.physicalcpu");
     t->l2_p = sysctl_number("hw.perflevel0.l2cachesize"), t->l2_e = sysctl_number("hw.perflevel1.l2cachesize");
     t->line = (unsigned)sysctl_number("hw.cachelinesize"), t->page = (unsigned)sysctl_number("hw.pagesize");
     t->memory = sysctl_number("hw.memsize");
-    check(t->i8mm, "probe: this Mac has no FEAT_I8MM (USDOT); the runtime needs M2 or later");
-
     stream_bytes = (size_t)512 << 20;  // far beyond every cache
     uint8_t *buffer = checked_malloc(stream_bytes);
     memset(buffer, 1, stream_bytes);
@@ -469,6 +474,13 @@ void target_load(struct target *t, const char *spec)
     check(t->i8mm, "%s: the runtime needs FEAT_I8MM (M2 or later)", spec);
     json_free(j);
     free(text);
+}
+
+void target_for_link(struct target *t, const char *spec)
+{
+    if (strcmp(spec, "host")) return target_load(t, spec);
+    memset(t, 0, sizeof(*t));
+    host_cpu(t);
 }
 
 void target_json(FILE *out, const struct target *t)

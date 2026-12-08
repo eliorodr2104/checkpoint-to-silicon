@@ -43,4 +43,6 @@ void target_probe(struct target *target);
 void target_probe_ssd(struct target *target, const char *dir);
 // spec: "host" (probe), a named profile ("m2", "m3", "m4"), or a JSON file written by target_json.
 void target_load(struct target *target, const char *spec);
+// Resolve the linker's CPU using the same profile rules. "host" identifies the chip without benchmarking it.
+void target_for_link(struct target *target, const char *spec);
 void target_json(FILE *out, const struct target *target);

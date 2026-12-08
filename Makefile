@@ -157,6 +157,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	build/test_dspark_block
 	python3 -I tests/test_dspark_schema.py build/test_inkling
 	python3 -I tests/check_checkpoint_metadata.py build/modelc build/test_tech
+	python3 -I tests/check_link_target.py build/modelc
 	build/test_json
 	build/test_tokenizer --synthetic build build/modelc
 	build/test_quant

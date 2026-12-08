@@ -45,7 +45,7 @@ static int usage(bool help)
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
           "       c2si gate MODEL_DIR BINARY [--corpora DIR | --gate-rows DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
-          "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT\n"
+          "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
           "compile: the whole pipeline. Measures how much each matrix suffers at 3-6 bits, picks the widths under the\n"
@@ -783,8 +783,11 @@ int main(int argc, char **argv)
         check(out == stdout || fclose(out) == 0, "cannot write %s", output);
         return 0;
     }
-    if (argc == 5 && !strcmp(argv[1], "link")) {
-        emit_binary(argv[2], argv[3], argv[4], "native");
+    if (!strcmp(argv[1], "link")) {
+        if (argc != 5 && (argc != 7 || strcmp(argv[5], "--target"))) return usage(false);
+        struct target target;
+        if (argc == 7) target_for_link(&target, argv[6]);
+        emit_binary(argv[2], argv[3], argv[4], argc == 7 ? target.cpu : "native");
         return 0;
     }
     return usage(false);

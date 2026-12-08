@@ -14,7 +14,7 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | `c2si bits MODEL_DIR` | Measure or load sensitivity and select widths for a storage budget. Emit a JSON width plan. |
 | `c2si quantize MODEL_DIR BITS.json` | Fit the supplied widths against calibration data and evaluate the quantized C candidate. |
 | `c2si lower MODEL_DIR BITS.json -o DIR` | Generate the schedule and forward driver and write the core payload and any expert payload. |
-| `c2si link SCHEDULE.h WEIGHTS.bin OUTPUT` | Compile and link the native model using matching retained lowering artifacts. |
+| `c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target PROFILE]` | Compile and link the native model using matching retained lowering artifacts. |
 | `c2si probe [-o PROFILE.json] [--ssd DIR\|off]` | Measure a machine profile. The optional SSD test creates a temporary 2 GiB file. |
 | `c2si compile MODEL_DIR -o OUTPUT` | Run allocation, calibration, evaluation, lowering and linking. On a host target, tune supported execution choices. Record the validation verdict and measurements. |
 | `c2si gate MODEL_DIR BINARY` | Evaluate an existing native executable on held-out prefill and decode panels against the original checkpoint. |
@@ -62,6 +62,8 @@ When invoking a local executable, give an absolute path or a relative path conta
 `--cache DIR` retains compatible calibrated segments. `--keep-build DIR` retains the chosen schedule, forward driver, core weights and expert payload in a fresh directory. A runtime change can then be relinked with `c2si link`. For an MoE relink, keep the lowered expert payload and the output on the same clone-capable APFS volume. The linker uses `clonefile` for the expert sidecar. For a schedule change at fixed widths, `lower --bits FILE --cache DIR --cache-only on --reconstruct off` restores compatible calibrated segments and fails on a missing or invalid record. This mode skips activation carry data after validating its extent. If router refitting is enabled, its cached inputs must also be present. The two original-checkpoint references can also be reused from an authenticated compiler producer. [Cache identity and relinking](design/compiler-pipeline.md)
 
 `--target host` measures eligible choices on the current Mac and model. Named targets (`m2`, `m3`, `m4`) and saved JSON profiles use target defaults. `--prefer speed|eco` selects the preference for automatic backend choice. CPU features, threshold measurements, kernel eligibility and the request shape determine which path a particular invocation takes. Check the binary's `info` output for the available features. [Target profiles](../src/target/target.c) · [Host tuner](../src/lower/tune.c)
+
+`c2si link SCHEDULE.h WEIGHTS.bin OUTPUT --target PROFILE` selects the same CPU as `compile` for `m2`, `m3`, `m4`, `host`, or a saved JSON profile. For `host`, the relink identifies the current Mac and uses the tuning defines already in `schedule.h`. With three arguments, it uses `-mcpu=native`. [CPU selection](../src/target/target.c)
 
 ## Native interface
 
