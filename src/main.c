@@ -37,6 +37,8 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
+          "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
+          "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed --deps [--ple-bundle]\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed [--score] CARRY_IN CARRY_OUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
@@ -624,6 +626,12 @@ int main(int argc, char **argv)
     unsetenv("MallocLargeCache");
     if (argc < 2) return usage(false);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
+    if (!strcmp(argv[1], "export-ple")) {
+        if (argc == 5 && !strcmp(argv[4], "--deps")) export_ple_progressive(argv[2], argv[3], NULL, NULL);
+        else if (argc == 6) export_ple_progressive(argv[2], argv[3], argv[4], argv[5]);
+        else return usage(false);
+        return 0;
+    }
     if (!strcmp(argv[1], "extract-shard")) {
         if (argc < 7) return usage(false);
         char sha[65];

@@ -237,7 +237,7 @@ static int open_shard(const char *path, struct stat *status)
     return fd;
 }
 
-static struct json *read_shard_header(int fd, const char *path, uint64_t size, uint64_t *header)
+static char *read_shard_header_text(int fd, const char *path, uint64_t size, uint64_t *header)
 {
     uint8_t prefix[8];
     check(read_bytes(fd, prefix, sizeof(prefix), 0), "%s: incomplete safetensors header", path);
@@ -245,6 +245,12 @@ static struct json *read_shard_header(int fd, const char *path, uint64_t size, u
     check(*header <= 100000000, "%s: safetensors header exceeds 100 MB", path);
     char *text = checked_malloc(*header + 1);
     check(read_bytes(fd, (uint8_t *)text, *header, 8), "%s: incomplete safetensors header", path);
+    return text;
+}
+
+static struct json *read_shard_header(int fd, const char *path, uint64_t size, uint64_t *header)
+{
+    char *text = read_shard_header_text(fd, path, size, header);
     struct json *root = parse_header(text, *header, path);
     free(text);
     return root;
@@ -352,6 +358,32 @@ static bool sha_pin(const char *hex)
     return hex && strlen(hex) == 64 && strspn(hex, "0123456789abcdef") == 64;
 }
 
+struct file_hash *open_pinned_safetensors(const char *path, const char *expected, const char *header_pin, const char *kind,
+                                         int *opened, struct stat *status)
+{
+    check(sha_pin(expected) && (!header_pin || sha_pin(header_pin)), "%s: invalid safetensors pin", path);
+    const int fd = open_shard(path, status);
+    (void)fcntl(fd, F_NOCACHE, 1);
+    struct file_hash *proof = file_hash_record(fd, expected);
+    check(!fstat(fd, status) && status->st_size >= 8, "%s: cannot stat pinned file", path);
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buffer = checked_malloc(CHUNK);
+    char actual[65];
+    shard_digest(fd, (uint64_t)status->st_size, buffer, CHUNK, actual, path);
+    free(buffer);
+    check(!strcmp(actual, expected), "%s: SHA-256 does not match the pinned %s", path, kind);
+    if (header_pin) {
+        uint64_t bytes;
+        char *header = read_shard_header_text(fd, path, (uint64_t)status->st_size, &bytes);
+        sha256_bytes((const uint8_t *)header, bytes, actual);
+        free(header);
+        check(!strcmp(actual, header_pin), "%s: SHA-256 does not match the pinned header", path);
+    }
+    check(sha256_fd_cached(fd, actual, proof), "%s: source changed during verification", path);
+    *opened = fd;
+    return proof;
+}
+
 struct json *read_pinned_json(const char *path, const char *expected, size_t *bytes)
 {
     struct stat status;
@@ -421,18 +453,9 @@ struct file_hash *read_pinned_fragment(struct model *m, const char *path, const 
                                       const char *shard, const char *source)
 {
     struct stat status;
-    const int fd = open_shard(path, &status);
-    check(sha_pin(expected) && sha_pin(source), "%s: invalid shard or fragment pin", path);
-    (void)fcntl(fd, F_NOCACHE, 1);
-    struct file_hash *version = file_hash_record(fd, expected);
-    check(!fstat(fd, &status) && status.st_size >= 8, "%s: cannot stat fragment", path);
-    enum { CHUNK = 1 << 20 };
-    uint8_t *buffer = checked_malloc(CHUNK);
-    char actual[65];
-    shard_digest(fd, (uint64_t)status.st_size, buffer, CHUNK, actual, path);
-    free(buffer);
-    check(!strcmp(actual, expected), "%s: SHA-256 does not match the pinned fragment", path);
-    check(sha256_fd_cached(fd, actual, version), "%s: fragment changed during verification", path);
+    int fd;
+    check(sha_pin(source), "%s: invalid source shard pin", path);
+    struct file_hash *version = open_pinned_safetensors(path, expected, NULL, "fragment", &fd, &status);
     uint64_t header;
     struct json *root = read_shard_header(fd, path, (uint64_t)status.st_size, &header);
     const struct json *meta = json_get(root, "__metadata__");
@@ -521,17 +544,11 @@ uint64_t extract_checkpoint_shard(const char *index, const char *shard, const ch
         for (size_t j = 0; j < i; ++j) check(strcmp(names[i], names[j]), "extract-shard: duplicate tensor %s", names[i]);
     }
     char *path = path_sibling(index, shard);
-    const int fd = open_shard(path, &status);
-    (void)fcntl(fd, F_NOCACHE, 1);
-    // The pinned descriptor and pathname must still name this version after hashing and copying.
-    struct file_hash *version = file_hash_record(fd, expected);
-    check(!fstat(fd, &status) && status.st_size >= 8, "%s: cannot stat source shard", path);
+    int fd;
+    struct file_hash *version = open_pinned_safetensors(path, expected, NULL, "shard", &fd, &status);
     enum { CHUNK = 1 << 20 };
     uint8_t *buffer = checked_malloc(CHUNK);
     char hex[65];
-    shard_digest(fd, (uint64_t)status.st_size, buffer, CHUNK, hex, path);
-    check(!strcmp(hex, expected), "%s: SHA-256 does not match the pinned shard", path);
-    check(sha256_fd_cached(fd, hex, version), "%s: source shard changed during verification", path);
     struct shard_selection selection = {names, count, calloc(count, sizeof(*selection.extents))};
     check(selection.extents, "out of memory");
     scan_shard(&(struct metadata_scan){select_extent, &selection}, fd, path, (uint64_t)status.st_size, map, shard);

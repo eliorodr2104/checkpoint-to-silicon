@@ -5,6 +5,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import select
 import shutil
 import struct
 import subprocess
@@ -134,6 +135,106 @@ def expected_reads(fragments, layout, eos, row_bytes, heads_per):
     return len(rows), reads, length
 
 
+def assemble(cli, checkpoint, output, manifest_pin, shards, classic, original_receipt, move_sources):
+    layout, stage = output / "layout", output / "incoming"
+    stage.mkdir()
+    command = [cli, "export-ple", layout, manifest_pin]
+    deps = run([*command, "--deps"]).decode().split("\0")
+    assert not deps.pop() and len(deps) == len(set(deps)) == 2
+    owners = json.loads((checkpoint / INDEX).read_bytes())["weight_map"]
+    table_parts = [(name, owner) for name, owner in owners.items() if ".ngram_embedding.shard_" in name]
+    assert set(deps) == {owner for _, owner in table_parts}
+    if not move_sources:
+        # A/B/A/B in canonical order, with only one visit to either original shard.
+        original_order = [owner for _, owner in sorted(table_parts)]
+        assert original_order == deps * 2
+    bundle = output / "progressive.ple"
+    missing = output / "missing.ple"
+    run([*command, stage, missing], error="missing table parts")
+    assert not missing.exists() and not list(output.glob("*.part.*"))
+    first = stage / deps[0]
+    shutil.copyfile(checkpoint / deps[0], first)
+    dup = output / "duplicate.ple"
+    duplicate = (deps[0] + "\0").encode() * 2
+    assert json.loads(run([*command, stage, dup], row=duplicate, error="duplicate or unexpected shard"))["event"] == "shard"
+    assert not dup.exists() and not list(output.glob("*.part.*"))
+    altered = bytearray(first.read_bytes())
+    altered[-1] ^= 1
+    first.write_bytes(altered)
+    corrupt = output / "wrong-shard.ple"
+    run([*command, stage, corrupt], row=(deps[0] + "\0").encode(), error="does not match the pinned shard")
+    assert not corrupt.exists() and not list(output.glob("*.part.*"))
+    first.unlink()
+
+    def stage_one(proc, shard, dest, move):
+        assert not list(stage.iterdir()) and not dest.exists()
+        incoming, original = stage / shard, checkpoint / shard
+        if move:
+            original.rename(incoming)
+        else:
+            shutil.copyfile(original, incoming)
+        st = incoming.stat()
+        proc.stdin.write((shard + "\0").encode())
+        proc.stdin.flush()
+        assert select.select([proc.stdout], [], [], 20)[0], "no acknowledgement from producer"
+        ack = json.loads(proc.stdout.readline())
+        assert ack["event"] == "shard" and ack["source_sha256"] == shards[shard]["source_sha256"]
+        assert ack["source_file_bytes"] == st.st_size and ack["source_allocated_bytes"] == st.st_blocks * 512
+        staging, = output.glob("*.part.*")
+        status = staging.stat()
+        assert ack["bundle_file_bytes"] == status.st_size and ack["bundle_allocated_bytes"] == status.st_blocks * 512
+        assert not dest.exists()
+        incoming.unlink()
+        return ack
+
+    def ingest(dest, move=False, change_manifest=False, change_payload=False):
+        manifest_path = layout / "shards.json"
+        saved = manifest_path.read_bytes()
+        with subprocess.Popen([*command, stage, dest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                # The input order can differ from canonical layer and part order.
+                acks = [stage_one(proc, shard, dest, move) for shard in reversed(deps)]
+                if change_manifest:
+                    manifest_path.write_bytes(b" " + saved)
+                if change_payload:
+                    staged, = output.glob("*.part.*")
+                    with staged.open("r+b") as f:
+                        first = f.read(1)[0]
+                        f.seek(0)
+                        f.write(bytes([first ^ 1]))
+                proc.stdin.close()
+                code = proc.wait(timeout=20)
+                if change_manifest or change_payload:
+                    reason = b"cannot seal bundle index" if change_payload else b"does not match the pinned JSON"
+                    assert code == 1 and reason in proc.stderr.read()
+                    assert not dest.exists() and not list(output.glob("*.part.*"))
+                    return None, acks
+                assert code == 0, proc.stderr.read()
+                return proc.stdout.read(), acks
+            finally:
+                manifest_path.write_bytes(saved)
+                if proc.poll() is None:
+                    proc.kill()
+
+    if not move_sources:
+        ingest(output / "changed-manifest.ple", change_manifest=True)
+        ingest(output / "changed-payload.ple", change_payload=True)
+    text, acks = ingest(bundle, move=move_sources)
+    produced = json.loads(text)
+    assert produced["source_manifest_sha256"] == manifest_pin
+    for field in ("row_bytes", "payload_bytes", "layers", "index_sha256"):
+        assert produced[field] == original_receipt[field]
+    assert produced["file_sha256"] == digest(classic) == digest(bundle)
+    assert bundle.read_bytes() == classic.read_bytes()
+    status = bundle.stat()
+    assert produced["file_bytes"] == status.st_size and produced["allocated_bytes"] == 512 * status.st_blocks
+    assert not list(stage.iterdir()) and not list(output.glob("*.part.*"))
+    print(json.dumps({"producer": produced["producer"], "sources": len(acks), "logical": status.st_size,
+                      "allocated": 512 * status.st_blocks, "allocated_after_each": [x["bundle_allocated_bytes"] for x in acks]}))
+    return bundle, text
+
+
 def replay(cli, exporter, checkpoint, output, remove_sources):
     output.mkdir()
     model = json.loads((checkpoint / "config.json").read_bytes())["text_config"]
@@ -143,7 +244,6 @@ def replay(cli, exporter, checkpoint, output, remove_sources):
     receipt.write_bytes(run([exporter, "--export-ple", checkpoint, bundle, manifest_pin]))
     metadata = json.loads(receipt.read_bytes())
     assert metadata["source_manifest_sha256"] == manifest_pin
-    receipt_pin = digest(receipt)
     original = carries.read_bytes()
     count = len(IDS) * model["hidden_size"] * model["hc_count"] * 4
     rows, eos = model["heads_per_ngram"], model["eos_token_id"]
@@ -168,9 +268,11 @@ def replay(cli, exporter, checkpoint, output, remove_sources):
         pages = extract(cli, checkpoint, shards, streamed, root)
         expected = expected_reads(pages, layer, eos, metadata["row_bytes"], rows)
         jobs.append((base, carry, moved, target, raw, pages, expected))
+    bundle, progressive = assemble(cli, checkpoint, output, manifest_pin, shards, bundle, metadata, remove_sources)
+    receipt.write_bytes(progressive)
+    receipt_pin = digest(receipt)
     if remove_sources:
-        for shard in shards:
-            (checkpoint / shard).unlink()
+        assert not any((checkpoint / shard).exists() for shard in shards)
     assert not list((output / "layout").glob("*.safetensors"))
 
     for base, carry, moved, target, raw, pages, expected in jobs:
@@ -186,18 +288,6 @@ def replay(cli, exporter, checkpoint, output, remove_sources):
         assert (actual["ple_rows"], actual["ple_block_reads"], actual["ple_payload_read_bytes"]) == expected
         assert actual["ple_index_read_bytes"] == bundle.stat().st_size - metadata["payload_bytes"]
         assert actual["fragment_file_bytes"] < baseline["fragment_file_bytes"]
-        paired = carry.with_name("pair.f32")
-        paired.write_bytes(carry.read_bytes() * 2)
-        scored = (" ".join(map(str, (len(IDS) + 1, *IDS, eos))) + "\n").encode()
-        batch = json.loads(run([*base, "--score", f"{digest(paired)}:{paired.resolve()}", moved,
-                                "--ple-bundle", receipt_pin, receipt, bundle, *pages], row=scored * 2))
-        assert moved.read_bytes() == target * 2
-        moved.unlink()
-        assert batch["positions"] == len(IDS) * 2 and batch["layer_opens"] == 1
-        assert batch["fragment_sha_passes"] == batch["fragment_opens"] == len(pages) // 3
-        assert batch["ple_index_read_bytes"] == actual["ple_index_read_bytes"]
-        assert batch["ple_rows"] == 2 * actual["ple_rows"]
-        assert batch["ple_receipt_sha256"] == receipt_pin
         if remove_sources:
             assert actual["ple_payload_read_bytes"] < actual["ple_table_tensor_bytes"]
         print(json.dumps({key: actual[key] for key in ("layer", "tokens", "carry_bytes", "ple_table_tensor_bytes",

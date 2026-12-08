@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,14 +316,94 @@ static int ple_extent_fd(const struct model *model, const struct ple_extent *par
     return -1;
 }
 
-static bool export_ple_pages(const struct model *model, int output, struct ple_bundle *bundle, char *file_hex)
+struct mapped_ple_pages {
+    const struct model *model;
+    size_t piece, used, available;
+    int fd;
+    struct stat status;
+};
+
+static bool read_mapped_ple_page(void *context, unsigned char *buffer, size_t bytes, uint64_t offset)
+{
+    (void)offset;
+    struct mapped_ple_pages *pages = context;
+    const struct ple_manifest *manifest = pages->model->ple;
+    for (size_t got = 0; got < bytes;) {
+        if (pages->piece >= manifest->count) return false;
+        const struct ple_extent *part = manifest->parts + pages->piece;
+        if (!pages->used) {
+            pages->available = (size_t)part->rows * manifest->row_bytes;
+            pages->fd = ple_extent_fd(pages->model, part, pages->available);
+            if (pages->fd < 0 || fstat(pages->fd, &pages->status) || !S_ISREG(pages->status.st_mode) ||
+                pages->status.st_size < 0 || part->offset > (uint64_t)pages->status.st_size ||
+                pages->available > (uint64_t)pages->status.st_size - part->offset) return false;
+        }
+        const size_t left = pages->available - pages->used;
+        const size_t take = left < bytes - got ? left : bytes - got;
+        if (!ngram_read_all(pages->fd, buffer + got, take, (off_t)(part->offset + pages->used))) return false;
+        pages->used += take, got += take;
+        if (pages->used == pages->available) {
+            struct stat after;
+            const struct stat *before = &pages->status;
+            if (fstat(pages->fd, &after) || before->st_size != after.st_size ||
+                before->st_mtimespec.tv_sec != after.st_mtimespec.tv_sec ||
+                before->st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec ||
+                before->st_ctimespec.tv_sec != after.st_ctimespec.tv_sec ||
+                before->st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec) return false;
+            ++pages->piece, pages->used = 0;
+        }
+    }
+    return true;
+}
+
+struct staged_ple_part {
+    const char *owner;
+    uint64_t destination, bytes;
+    bool received;
+    unsigned char digest[NGRAM_DIGEST_BYTES];
+};
+
+struct staged_ple_pages {
+    int fd;
+    struct staged_ple_part *parts;
+    size_t count, next;
+    uint64_t used;
+    CC_SHA256_CTX hash;
+};
+
+static bool read_staged_ple_page(void *context, unsigned char *buffer, size_t bytes, uint64_t offset)
+{
+    struct staged_ple_pages *pages = context;
+    if (!ngram_read_all(pages->fd, buffer, bytes, (off_t)offset)) return false;
+    for (size_t pos = 0; pos < bytes;) {
+        if (pages->next == pages->count) return false;
+        const struct staged_ple_part *part = pages->parts + pages->next;
+        if (offset + pos != part->destination + pages->used) return false;
+        if (!pages->used) CC_SHA256_Init(&pages->hash);
+        const uint64_t left = part->bytes - pages->used;
+        const size_t n = left < bytes - pos ? (size_t)left : bytes - pos;
+        CC_SHA256_Update(&pages->hash, buffer + pos, (CC_LONG)n);
+        pos += n;
+        pages->used += n;
+        if (pages->used == part->bytes) {
+            unsigned char actual[NGRAM_DIGEST_BYTES];
+            CC_SHA256_Final(actual, &pages->hash);
+            if (memcmp(actual, part->digest, sizeof(actual))) return false;
+            ++pages->next;
+            pages->used = 0;
+        }
+    }
+    return true;
+}
+
+typedef bool (*ple_page_source)(void *, unsigned char *, size_t, uint64_t);
+
+static bool export_ple_pages(int output, struct ple_bundle *bundle, ple_page_source read_page, void *source,
+                            bool write_payload, char *file_hex)
 {
     enum { CHUNK = 1 << 20 };
     unsigned char *buffer = checked_malloc(CHUNK);
     unsigned char hashes[CHUNK / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES];
-    size_t piece = 0, used = 0, available = 0;
-    int input = -1;
-    struct stat source = {0};
     CC_SHA256_CTX hash, file_hash;
     CC_SHA256_Init(&hash);
     if (file_hex) CC_SHA256_Init(&file_hash);
@@ -332,45 +413,26 @@ static bool export_ple_pages(const struct model *model, int output, struct ple_b
         const size_t bytes = (size_t)layer->rows * bundle->row_bytes;
         for (size_t at = 0; at < bytes && ok;) {
             const size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
-            for (size_t got = 0; got < n && ok;) {
-                const struct ple_extent *part = model->ple->parts + piece;
-                if (!used) {
-                    available = (size_t)part->rows * bundle->row_bytes;
-                    input = ple_extent_fd(model, part, available);
-                    if (input < 0 || fstat(input, &source) || !S_ISREG(source.st_mode) ||
-                        source.st_size < 0 || part->offset > (uint64_t)source.st_size ||
-                        available > (uint64_t)source.st_size - part->offset) { ok = false; break; }
-                }
-                const size_t take = available - used < n - got ? available - used : n - got;
-                ok = ngram_read_all(input, buffer + got, take, (off_t)(part->offset + used));
-                used += take, got += take;
-                if (ok && used == available) {
-                    struct stat after;
-                    ok = !fstat(input, &after) && source.st_size == after.st_size &&
-                         source.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
-                         source.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
-                         source.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec &&
-                         source.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
-                    ++piece, used = 0;
-                }
-            }
-            if (!ok) break;
+            const uint64_t pos = layer->offset + at;
+            if (!(ok = read_page(source, buffer, n, pos))) break;
             size_t index = 0;
             for (size_t start = 0; start < n; start += NGRAM_FILE_BLOCK) {
                 const unsigned length = (unsigned)(n - start < NGRAM_FILE_BLOCK ? n - start : NGRAM_FILE_BLOCK);
                 CC_SHA256(buffer + start, length, hashes + index);
                 index += NGRAM_DIGEST_BYTES;
             }
-            const uint64_t pos = layer->offset + at;
-            ok = write_at(output, buffer, n, (off_t)pos) &&
+            ok = (!write_payload || write_at(output, buffer, n, (off_t)pos)) &&
                  write_at(output, hashes, index, (off_t)(bundle->payload + pos / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES));
             CC_SHA256_Update(&hash, hashes, (CC_LONG)index);
             if (file_hex) CC_SHA256_Update(&file_hash, buffer, (CC_LONG)n);
             at += n;
         }
-        if (file_hex && bytes % NGRAM_FILE_BLOCK) {
+        if (ok && file_hex && bytes % NGRAM_FILE_BLOCK) {
             static const unsigned char zeros[NGRAM_FILE_BLOCK];
-            CC_SHA256_Update(&file_hash, zeros, (CC_LONG)(NGRAM_FILE_BLOCK - bytes % NGRAM_FILE_BLOCK));
+            const size_t pad = NGRAM_FILE_BLOCK - bytes % NGRAM_FILE_BLOCK;
+            if (!write_payload)
+                ok = ngram_read_all(output, buffer, pad, (off_t)(layer->offset + bytes)) && !memcmp(buffer, zeros, pad);
+            CC_SHA256_Update(&file_hash, zeros, (CC_LONG)pad);
         }
     }
     CC_SHA256_Final(bundle->digest, &hash);
@@ -388,7 +450,7 @@ static bool export_ple_pages(const struct model *model, int output, struct ple_b
         for (unsigned i = 0; i < sizeof(digest); ++i) snprintf(file_hex + 2 * i, 3, "%02x", digest[i]);
     }
     free(buffer);
-    return ok && piece == model->ple->count && !used;
+    return ok;
 }
 
 static uint64_t ple_layout(const struct ple_manifest *manifest, struct ple_bundle_layer *layers)
@@ -441,8 +503,10 @@ struct ple_bundle export_ple_bundle(const struct model *model, const char *path,
     check(fd >= 0, "PLE: cannot stage %s: %s", path, strerror(errno));
     (void)fcntl(fd, F_NOCACHE, 1);
     char file_hex[65];
+    struct mapped_ple_pages source = {.model = model};
     bool ok = !ftruncate(fd, (off_t)bundle.bytes) &&
-              export_ple_pages(model, fd, &bundle, file_hash ? file_hex : NULL) && !fsync(fd);
+              export_ple_pages(fd, &bundle, read_mapped_ple_page, &source, true, file_hash ? file_hex : NULL) &&
+              source.piece == model->ple->count && !source.used && !fsync(fd);
     // Keep an open descriptor across rename to attest the published inode and its post-rename timestamp.
     const int pin = ok && file_hash ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
     if (file_hash && pin < 0) ok = false;
@@ -454,4 +518,149 @@ struct ple_bundle export_ple_bundle(const struct model *model, const char *path,
     free(temporary);
     check(ok, "PLE: cannot publish %s (source, write or sync failed)", path);
     return bundle;
+}
+
+// The standalone producer owns one staging file. A rejected shard or receipt removes the unpublished output.
+static char *pending_ple;
+static void discard_pending_ple(void)
+{
+    if (pending_ple) unlink(pending_ple);
+}
+
+static void copy_shard_ple(int output, int fd, const struct ple_manifest *manifest, const char *owner,
+                           struct staged_ple_part *parts, unsigned char *buffer, size_t capacity)
+{
+    for (size_t j = 0; j < manifest->count; ++j) {
+        struct staged_ple_part *part = parts + j;
+        if (strcmp(part->owner, owner)) continue;
+        const struct ple_extent *extent = manifest->parts + j;
+        const uint64_t bytes = part->bytes;
+        CC_SHA256_CTX hash;
+        CC_SHA256_Init(&hash);
+        for (uint64_t at = 0; at < bytes;) {
+            const size_t n = bytes - at < capacity ? (size_t)(bytes - at) : capacity;
+            check(ngram_read_all(fd, buffer, n, (off_t)(extent->offset + at)) &&
+                  write_at(output, buffer, n, (off_t)(part->destination + at)),
+                  "export-ple: cannot stage %s", extent->name);
+            CC_SHA256_Update(&hash, buffer, (CC_LONG)n);
+            at += n;
+        }
+        CC_SHA256_Final(part->digest, &hash);
+        part->received = true;
+    }
+}
+
+static void report_progressive_ple(const struct ple_bundle *bundle, const char *manifest_pin, const char *file_hex,
+                                   const struct stat *status)
+{
+    printf("{\"event\":\"bundle\",\"schema\":1,\"producer\":\"c2si export-ple\",\"source_manifest_sha256\":\"%s\","
+           "\"row_bytes\":%u,\"payload_bytes\":%" PRIu64 ",\"file_bytes\":%zu,\"allocated_bytes\":%" PRIu64
+           ",\"file_sha256\":\"%s\",\"index_sha256\":\"",
+           manifest_pin, bundle->row_bytes, bundle->payload, bundle->bytes, (uint64_t)status->st_blocks * 512, file_hex);
+    for (unsigned i = 0; i < sizeof(bundle->digest); ++i) printf("%02x", bundle->digest[i]);
+    fputs("\",\"layers\":[", stdout);
+    for (unsigned i = 0; i < bundle->layer_count; ++i) {
+        const struct ple_bundle_layer *layer = bundle->layers + i;
+        printf("%s{\"layer\":%u,\"offset\":%" PRIu64 ",\"rows\":%" PRIu64 "}",
+               i ? "," : "", layer->layer, layer->offset, layer->rows);
+    }
+    puts("]}");
+    check(!ferror(stdout) && !fflush(stdout), "export-ple: cannot write receipt");
+}
+
+void export_ple_progressive(const char *layout, const char *pin, const char *source, const char *output)
+{
+    char *receipt = path_join(layout, "shards.json"), *config_path = path_join(layout, "config.json");
+    char *index_path = path_join(layout, "model.safetensors.index.json");
+    struct json *record = read_pinned_json(receipt, pin, NULL);
+    check(json_number(record, "schema", -1) == 1, "export-ple: unsupported source manifest schema");
+    struct json *config = read_pinned_json(config_path, json_string(record, "config_sha256", ""), NULL);
+    struct json *index = read_pinned_json(index_path, json_string(record, "index_sha256", ""), NULL);
+    const struct json *shards = json_get(record, "shards"), *owners = json_get(index, "weight_map");
+    struct ple_manifest manifest;
+    read_ple_pinned_metadata(layout, index, shards, config, &manifest, NULL, NULL);
+    check(manifest.count, "export-ple: source has no PLE tables");
+    struct ple_bundle bundle = describe_ple_bundle(&manifest);
+    struct staged_ple_part *parts = checked_malloc(manifest.count * sizeof(*parts));
+    for (unsigned l = 0; l < bundle.layer_count; ++l) {
+        uint64_t destination = bundle.layers[l].offset;
+        for (unsigned k = 0; k < manifest.parts_per_layer; ++k) {
+            const size_t j = (size_t)l * manifest.parts_per_layer + k;
+            parts[j] = (struct staged_ple_part){.owner = json_string(owners, manifest.parts[j].name, ""),
+                .destination = destination, .bytes = manifest.parts[j].rows * manifest.row_bytes};
+            check(*parts[j].owner, "export-ple: no source shard for %s", manifest.parts[j].name);
+            destination += parts[j].bytes;
+        }
+    }
+    if (!source) {
+        for (size_t j = 0; j < manifest.count; ++j) {
+            bool seen = false;
+            for (size_t k = 0; k < j && !seen; ++k) seen = !strcmp(parts[k].owner, parts[j].owner);
+            if (!seen) fwrite(parts[j].owner, 1, strlen(parts[j].owner) + 1, stdout);
+        }
+        check(!ferror(stdout) && !fflush(stdout), "export-ple: cannot write dependencies");
+    } else {
+        struct stat status;
+        check(lstat(output, &status) && errno == ENOENT, "export-ple: output %s must be a new file", output);
+        check(!atexit(discard_pending_ple), "export-ple: cannot register staging cleanup");
+        char *temporary = checked_malloc(strlen(output) + sizeof(".part.XXXXXX"));
+        sprintf(temporary, "%s.part.XXXXXX", output);
+        int staged = mkstemp(temporary);
+        check(staged >= 0, "export-ple: cannot stage %s", output);
+        pending_ple = temporary;
+        check(!ftruncate(staged, (off_t)bundle.bytes), "export-ple: cannot size staged %s", output);
+        (void)fcntl(staged, F_NOCACHE, 1);
+        enum { CHUNK = 1 << 20 };
+        unsigned char *buffer = checked_malloc(CHUNK);
+        size_t ingested = 0, capacity = 0;
+        char *owner = NULL;
+        ssize_t length;
+        while ((length = getdelim(&owner, &capacity, '\0', stdin)) >= 0) {
+            check(length > 1 && !owner[length - 1], "export-ple: expected a NUL-terminated source shard name");
+            size_t needed = 0;
+            for (size_t j = 0; j < manifest.count; ++j)
+                needed += !parts[j].received && !strcmp(parts[j].owner, owner);
+            check(needed, "export-ple: duplicate or unexpected shard %s", owner);
+            const struct json *shard = json_get(shards, owner);
+            char *path = path_join(source, owner);
+            const char *source_sha = json_string(shard, "source_sha256", "");
+            struct stat original;
+            int fd;
+            struct file_hash *proof = open_pinned_safetensors(path, source_sha, json_string(shard, "header_sha256", ""),
+                                                            "shard", &fd, &original);
+            check(json_number(shard, "file_bytes", -1) == (double)original.st_size,
+                  "export-ple: source size differs from the pinned manifest for %s", owner);
+            copy_shard_ple(staged, fd, &manifest, owner, parts, buffer, CHUNK);
+            char verified[65];
+            check(sha256_fd_cached(fd, verified, proof) && sha256_file_cached(path, verified, proof),
+                  "export-ple: source shard changed during copy %s", owner);
+            check(!close(fd), "export-ple: cannot close source %s", owner);
+            file_hash_free(proof);
+            check(!fsync(staged) && !fstat(staged, &status), "export-ple: cannot flush shard %s", owner);
+            ingested += needed;
+            printf("{\"event\":\"shard\",\"source_sha256\":\"%s\",\"source_file_bytes\":%" PRIu64
+                   ",\"source_allocated_bytes\":%" PRIu64 ",\"parts\":%zu,\"bundle_file_bytes\":%zu,"
+                   "\"bundle_allocated_bytes\":%" PRIu64 "}\n",
+                   source_sha, (uint64_t)original.st_size, (uint64_t)original.st_blocks * 512, ingested,
+                   bundle.bytes, (uint64_t)status.st_blocks * 512);
+            check(!ferror(stdout) && !fflush(stdout), "export-ple: cannot acknowledge source shard");
+            free(path);
+        }
+        check(!ferror(stdin) && ingested == manifest.count, "export-ple: input ended with missing table parts");
+        free(owner), free(buffer);
+        char file_hex[65];
+        struct staged_ple_pages pages = {.fd = staged, .parts = parts, .count = manifest.count};
+        check(export_ple_pages(staged, &bundle, read_staged_ple_page, &pages, false, file_hex) && pages.next == pages.count &&
+              !fsync(staged) && !fstat(staged, &status) && status.st_size == (off_t)bundle.bytes,
+              "export-ple: cannot seal bundle index");
+        check(!close(staged), "export-ple: cannot close staged bundle");
+        json_free(read_pinned_json(receipt, pin, NULL));
+        check(!renamex_np(pending_ple, output, RENAME_EXCL), "export-ple: cannot publish %s", output);
+        free(pending_ple), pending_ple = NULL;
+        report_progressive_ple(&bundle, pin, file_hex, &status);
+    }
+    free(parts), free(bundle.layers);
+    ple_manifest_free(&manifest);
+    json_free(index), json_free(config), json_free(record);
+    free(receipt), free(config_path), free(index_path);
 }

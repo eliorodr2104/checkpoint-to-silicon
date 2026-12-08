@@ -24,6 +24,8 @@ Una seconda prova ha seguito le stesse sette posizioni dall’embedding attraver
 
 Un layer PLE può leggere le righe BF16 dallo stesso file di tabelle usato dall’eseguibile nativo. Il reference controlla l’indice rispetto a una ricevuta associata al checkpoint sorgente. Verifica poi ogni blocco prima di convertirne i valori in FP32. In una prova con due layer, per 37 token ciascun layer ha letto 98.304 byte dalla propria tabella di 148.480 byte. In entrambi i casi tutti i 75.776 byte dello stato in uscita coincidevano con il reference. Il conteggio misura i byte logici richiesti e include le letture ripetute quando gruppi successivi di token usano lo stesso blocco. [Prove di lettura e di corruzione dei dati](../../../tests/check_layer_ple.py)
 
+Il compilatore può produrre il file con `c2si export-ple` aprendo uno shard sorgente alla volta. Copia i byte BF16 nelle posizioni definitive prima di rilasciare lo shard. Durante la lettura finale confronta ogni intervallo con la sua sorgente e completa l’indice dei blocchi. Fornendo gli shard del tiny in ordine inverso, l’export ha prodotto esattamente lo stesso file ottenuto con tutto il checkpoint aperto.
+
 ## 2. Adattare i dati prima di generare codice
 
 Il compilatore tokenizza i corpora locali e misura il checkpoint originale su righe riservate al gate. Altre righe guidano la ricerca. Quelle di calibrazione espongono le attivazioni che entrano nelle proiezioni. Per Qwen denso, la sensibilità stima l’effetto di larghezze da 3 a 6 bit. `allocate_widths` usa le stime per distribuire un budget di spazio.

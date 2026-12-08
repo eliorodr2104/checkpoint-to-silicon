@@ -14,6 +14,10 @@ size_t read_checkpoint_metadata(const char *directory, safetensors_metadata_fn v
 
 struct json;
 struct file_hash;
+struct stat;
+// Verify the contents and optionally the original header of the returned open descriptor.
+struct file_hash *open_pinned_safetensors(const char *path, const char *expected, const char *header_pin, const char *kind,
+                                         int *opened, struct stat *status);
 struct json *read_pinned_json(const char *path, const char *sha256, size_t *bytes);
 // Read the original headers and pinned file sizes from a layer-major staging directory.
 size_t read_pinned_headers(const char *directory, const struct json *index, const struct json *shards,

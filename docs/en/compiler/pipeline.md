@@ -24,6 +24,8 @@ A subsequent test followed the same seven positions from the embedding through a
 
 A PLE layer can read its BF16 rows from the same table file used by the native executable. The reference checks the table index against a receipt tied to the source checkpoint. It then verifies each block before widening its values to FP32. In a two-layer fixture, each layer read 98,304 bytes from its 148,480-byte table for 37 tokens. The full 75,776-byte output state matched the reference in both layers. These are logical bytes requested. When successive token groups reuse the same block, the count includes every read. [Replay and corruption tests](../../../tests/check_layer_ple.py)
 
+The compiler can produce this file one source shard at a time with `c2si export-ple`. It copies the original BF16 bytes into their final positions before releasing the shard. In a final read it checks every copied range against the source, then seals the block index. Feeding the tiny fixture’s shards in reverse order produced exactly the same file as exporting from the fully open checkpoint.
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.
