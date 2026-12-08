@@ -1,0 +1,184 @@
+"""Checkpoint-free tests for the chat workspace tools."""
+
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from frontend.chat.workspace_tools import MAX_OUTPUT_BYTES, MAX_READ_BYTES, WorkspaceTools
+
+
+class WorkspaceToolsTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix='.workspace-tools-test-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / 'workspace'
+        self.root.mkdir()
+        self.tools = WorkspaceTools(self.root)
+        self.approve = Mock(return_value=True)
+
+    def run_tool(self, name, **args):
+        return self.tools.execute(name, args, self.approve)
+
+    def test_schemas_and_unknown_arguments(self):
+        schemas = {tool['function']['name']: tool['function']['parameters'] for tool in self.tools.schemas}
+        self.assertEqual(set(schemas), {'list_files', 'read_file', 'write_file'})
+        self.assertTrue(all(not schema['additionalProperties'] for schema in schemas.values()))
+        self.assertTrue(self.run_tool('execute', command='pwd').startswith('Error:'))
+        self.assertTrue(self.run_tool('list_files', extra=1).startswith('Error:'))
+        self.assertTrue(self.run_tool('list_files', limit=True).startswith('Error:'))
+        self.assertTrue(self.tools.execute('read_file', [], self.approve).startswith('Error:'))
+        self.approve.assert_not_called()
+
+    def test_list_direct_children_and_skip_link_and_git(self):
+        (self.root / 'b').mkdir()
+        (self.root / 'b' / 'nested').touch()
+        (self.root / 'a.txt').write_text('one')
+        (self.root / '.git').mkdir()
+        (self.root / 'link.txt').symlink_to(self.root / 'a.txt')
+        os.mkfifo(self.root / 'pipe')
+        self.assertEqual(self.run_tool('list_files'), 'a.txt\nb/')
+        self.assertEqual(self.run_tool('list_files', path='b'), 'nested')
+        self.assertEqual(self.run_tool('list_files', limit=1), 'a.txt\n[Listing truncated.]')
+
+    def test_read_range_and_bounds(self):
+        file = self.root / 'a.txt'
+        file.write_text('a\nb\nc\nd')
+        self.assertEqual(self.run_tool('read_file', path='a.txt', start_line=2, end_line=3),
+                         'a.txt (lines 2-3 of 4)\nb\nc\n')
+        self.assertIn('past the end', self.run_tool('read_file', path='a.txt', start_line=5))
+        self.assertTrue(self.run_tool('read_file', path='a.txt', start_line=False).startswith('Error:'))
+        self.assertTrue(self.run_tool('read_file', path='a.txt', end_line=201).startswith('Error:'))
+        file.write_text('á' * MAX_OUTPUT_BYTES)
+        clipped = self.run_tool('read_file', path='a.txt')
+        self.assertIn('Output truncated', clipped)
+        self.assertLessEqual(len(clipped.encode()), MAX_OUTPUT_BYTES)
+        with file.open('wb') as stream:
+            stream.truncate(MAX_READ_BYTES + 1)
+        self.assertIn('byte limit', self.run_tool('read_file', path='a.txt'))
+
+    def test_reject_binary_or_escape_terminal_controls(self):
+        file = self.root / 'a.txt'
+        for raw in (b'a\0b', b'\xf1'):
+            file.write_bytes(raw)
+            self.assertTrue(self.run_tool('read_file', path='a.txt').startswith('Error:'))
+            self.assertTrue(self.run_tool('write_file', path='a.txt', content='valid').startswith('Error:'))
+        self.approve.assert_not_called()
+        file.write_bytes(b'\x1b[2J\n')
+        self.assertNotIn('\x1b', self.run_tool('read_file', path='a.txt'))
+        self.assertIn('\\u{1b}', self.run_tool('read_file', path='a.txt'))
+
+    def test_refuse_traversal_symlinks_hardlinks_git_and_special_files(self):
+        outside = self.base / 'outside'
+        outside.mkdir()
+        secret = outside / 'secret.txt'
+        secret.write_text('keep')
+        (self.root / 'escape').symlink_to(outside, target_is_directory=True)
+        (self.root / 'file-link').symlink_to(secret)
+        (self.root / '.git').write_text('gitdir: ../outside\n')
+        os.link(secret, self.root / 'hard-link')
+        os.mkfifo(self.root / 'pipe')
+        for path in ('../outside/secret.txt', str(secret), 'escape/secret.txt', 'file-link', 'hard-link',
+                     '.git', './.GIT/config', 'nested/../file', 'pipe', 'a\0b', 'a\\b'):
+            with self.subTest(path=path):
+                self.assertTrue(self.run_tool('read_file', path=path).startswith('Error:'))
+                self.assertTrue(self.run_tool('write_file', path=path, content='changed').startswith('Error:'))
+        self.assertTrue(self.run_tool('list_files', path='escape').startswith('Error:'))
+        self.assertNotIn('hard-link', self.run_tool('list_files'))
+        self.assertEqual(secret.read_text(), 'keep')
+        self.approve.assert_not_called()
+
+    def test_write_only_after_explicit_confirmation(self):
+        file = self.root / 'new.txt'
+        for rejected in (False, 'yes', None):
+            self.approve.return_value = rejected
+            self.assertEqual(self.run_tool('write_file', path='new.txt', content='hello\n'), 'Write declined.')
+            self.assertFalse(file.exists())
+        self.approve.return_value = True
+        self.assertEqual(self.run_tool('write_file', path='new.txt', content='hello\n'), 'Wrote new.txt (6 bytes).')
+        preview = self.approve.call_args.args[0]
+        self.assertIn('--- /dev/null\n+++ b/new.txt\n', preview)
+        self.assertIn('+hello\n', preview)
+        self.assertEqual(file.read_bytes(), b'hello\n')
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+        self.assertEqual(list(self.root.iterdir()), [file])
+
+    def test_replaces_text_and_preserves_mode(self):
+        file = self.root / 'script'
+        file.write_bytes(b'old\n')
+        file.chmod(0o751)
+        self.assertTrue(self.run_tool('write_file', path='script', content='new').startswith('Wrote'))
+        preview = self.approve.call_args.args[0]
+        self.assertIn('-old\n+new\n\\ No newline at end of file', preview)
+        self.assertEqual(file.read_bytes(), b'new')
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o751)
+        self.approve.reset_mock()
+        self.assertTrue(self.run_tool('write_file', path='script', content='new').startswith('No changes'))
+        self.approve.assert_not_called()
+
+    def test_reject_oversized_diff_and_missing_parent(self):
+        self.assertIn('preview limit', self.run_tool('write_file', path='large.txt', content='x' * MAX_OUTPUT_BYTES))
+        self.assertTrue(self.run_tool('write_file', path='missing/new.txt', content='x').startswith('Error:'))
+        self.approve.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_reject_change_during_approval_for_existing_and_new(self):
+        file = self.root / 'a.txt'
+        for initial in (None, 'before'):
+            with self.subTest(initial=initial):
+                if initial is not None:
+                    file.write_text(initial)
+                self.approve.side_effect = lambda _: file.write_text('racing') > 0
+                self.assertIn('changed after the preview', self.run_tool('write_file', path='a.txt', content='mine'))
+                self.assertEqual(file.read_text(), 'racing')
+                self.assertEqual(list(self.root.iterdir()), [file])
+                file.unlink()
+
+    def test_reject_parent_replacement_during_approval(self):
+        folder = self.root / 'src'
+        folder.mkdir()
+        file = folder / 'a.txt'
+        file.write_text('original')
+        moved = self.base / 'moved'
+
+        def swap(_):
+            folder.rename(moved)
+            folder.symlink_to(moved, target_is_directory=True)
+            return True
+
+        self.approve.side_effect = swap
+        self.assertTrue(self.run_tool('write_file', path='src/a.txt', content='new').startswith('Error:'))
+        self.assertEqual((moved / 'a.txt').read_text(), 'original')
+        self.assertEqual(list(moved.iterdir()), [moved / 'a.txt'])
+
+    def test_two_confirmations_cannot_lose_an_update(self):
+        file = self.root / 'a.txt'
+        file.write_text('first')
+        confirm = threading.Barrier(2, timeout=5)
+        outcomes = []
+
+        def update(text):
+            def answer(_):
+                confirm.wait()
+                return True
+            outcomes.append(self.tools.execute('write_file', {'path': 'a.txt', 'content': text}, answer))
+
+        threads = [threading.Thread(target=update, args=(value,)) for value in ('second', 'third')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(6)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sum(outcome.startswith('Wrote') for outcome in outcomes), 1)
+        self.assertEqual(sum('changed after the preview' in outcome for outcome in outcomes), 1)
+        self.assertIn(file.read_text(), ('second', 'third'))
+
+
+if __name__ == '__main__':
+    unittest.main()
