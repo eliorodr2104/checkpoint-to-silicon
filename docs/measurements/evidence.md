@@ -207,6 +207,20 @@ The receipt hashes those files, the C-equivalent packed operands, the exported
 tokenizer, and the source configuration. The independent gate and the real 35B
 checkpoint remain pending. [Hashes, settings and per-domain NLL](qwen4-tiny-compile.json)
 
+A diagnostic relink of the same packed operands reproduced both archived row
+scores on the eight-token input. The first projections, convolution output
+and recurrent inputs matched byte for byte. The first difference was
+2.18e-11 in the first DeltaNet scan. Both native scans were
+within 2.69 × 10⁻¹¹ of an independent FP64 recurrence on their recorded
+inputs. At position 6 of this input, the third recurrent
+layer's rotated output-projection input straddled 57.5 and rounded to
+57 in prefill and 58 in decode. That position
+accounts for 99.87% of the row's
+NLL difference. The grouped attention output matched an independent oracle
+with the recorded keys and values rounded to FP16 within 3.54 × 10⁻⁸ in both
+modes. These results explain the mode difference for this one short input.
+[DeltaNet kernels](../../runtime/tech/deltanet.c) · [Diagnostic counters](qwen4-tiny-compile.json)
+
 With the checkpoint generator's pinned Transformers implementation and CPU
 PyTorch available, reproduce the compile from the repository root. The test
 records a receipt before returning a failure if the separate native mode
