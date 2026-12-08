@@ -20,6 +20,11 @@ struct ple_manifest {
 // A caller can consume the other tensor descriptors during the same scan through visit.
 size_t read_ple_checkpoint_metadata(const char *directory, const struct json *config, struct ple_manifest *manifest,
                                     safetensors_metadata_fn visit, void *context);
+size_t read_ple_pinned_metadata(const char *directory, const struct json *index, const struct json *shards,
+                                const struct json *config, struct ple_manifest *manifest,
+                                safetensors_metadata_fn visit, void *context);
+void ple_layer_dependencies(const struct ple_manifest *manifest, unsigned layer,
+                            void (*visit)(void *, const char *, bool table), void *context);
 // Loads and validates only the three I64 hash arrays for a stored layer. The caller supplies in-vocabulary token IDs.
 void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct ngram_hash_p *hash);
 // The reference already has the source shards mapped. Read the bound I64 parameters and individual BF16 rows there.

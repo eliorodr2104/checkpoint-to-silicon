@@ -75,6 +75,10 @@ struct model {
 // Reads config.json and the safetensors checkpoint (single file or sharded index) of a Hugging Face directory,
 // tags every tensor and checks shapes against the config. Fails with a message on anything unsupported.
 void model_open(struct model *model, const char *directory);
+struct recipe;
+struct json;
+// Finalize a model's graph from its tensor descriptors. Bound text can use metadata-only descriptors.
+void model_bind_layout(struct model *model, const struct recipe *recipe, const struct json *config, const char *path);
 void model_close(struct model *model);
 // After the weights were copied (reference_open): the checkpoint's pages stop counting against this process.
 void model_drop_pages(const struct model *model);

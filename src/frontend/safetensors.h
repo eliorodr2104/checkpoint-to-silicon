@@ -12,6 +12,17 @@ void read_checkpoint(struct model *model);
 typedef void (*safetensors_metadata_fn)(void *context, const struct tensor *tensor, const char *path, uint64_t offset);
 size_t read_checkpoint_metadata(const char *directory, safetensors_metadata_fn visit, void *context);
 
+struct json;
+struct file_hash;
+struct json *read_pinned_json(const char *path, const char *sha256, size_t *bytes);
+// Read the original headers and pinned file sizes from a layer-major staging directory.
+size_t read_pinned_headers(const char *directory, const struct json *index, const struct json *shards,
+                           safetensors_metadata_fn visit, void *context);
+// Append mapped, verified subset tensors and keep their file pinned in model. Caller rechecks the returned proof
+// before publishing results and frees it separately from model_close.
+struct file_hash *read_pinned_fragment(struct model *model, const char *path, const char *expected,
+                                      const char *shard, const char *source);
+
 // Verify one indexed shard and publish a safetensors file of the selected tensors in request order.
 // The index and expected whole-file digest come from the caller's pinned checkpoint manifest.
 // Returns the new file's size and digest computed as the file was written.

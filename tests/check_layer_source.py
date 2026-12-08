@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Compare one fragment-backed bound-text layer with the ordinary reference on an existing tiny checkpoint."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def test(cli, checkpoint, scratch):
+    index_name = "model.safetensors.index.json"
+    index = checkpoint / index_name
+    config = checkpoint / "config.json"
+    model = json.loads(config.read_bytes())["text_config"]
+    layer = model["ple_layer_ids"][0] - 1
+    assert 0 < layer < model["num_hidden_layers"] and model["vocab_size"] > 23
+    ids = b"8 19 7 11 1 4 19 11 23\n"
+    carry_bytes = 8 * model["hidden_size"] * model["hc_count"] * 4
+    owners = json.loads(index.read_bytes())["weight_map"]
+
+    def run(*args, row=b"", error=None):
+        result = subprocess.run([cli, *args], input=row, capture_output=True, timeout=20)
+        if error is None:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode == 1 and error.encode() in result.stderr, result
+        return result.stdout
+
+    oracle = scratch / "oracle.f32"
+    run("hidden", checkpoint, oracle, row=ids)
+    carries = oracle.read_bytes()
+    before = scratch / "input.f32"
+    before.write_bytes(carries[(layer - 1) * carry_bytes:layer * carry_bytes])
+    expected = carries[layer * carry_bytes:(layer + 1) * carry_bytes]
+    assert len(expected) == carry_bytes
+
+    layout = scratch / "layout"
+    (layout / "headers").mkdir(parents=True)
+    (layout / index_name).write_bytes(index.read_bytes())
+    (layout / "config.json").write_bytes(config.read_bytes())
+    manifest = dict(schema=1, config_sha256=digest(config), index_sha256=digest(index), shards={})
+    for shard in sorted(set(owners.values())):
+        original = (checkpoint / shard).read_bytes()
+        header_bytes = struct.unpack("<Q", original[:8])[0]
+        header = original[8:8 + header_bytes]
+        (layout / "headers" / f"{shard}.json").write_bytes(header)
+        manifest["shards"][shard] = dict(file_bytes=len(original), source_sha256=sha256(original).hexdigest(),
+                                         header_sha256=sha256(header).hexdigest())
+    pinned = layout / "shards.json"
+    pinned.write_text(json.dumps(manifest))
+    command = ("apply-layer", layout, digest(pinned), str(layer))
+    pairs = run(*command, "--deps").decode().split("\0")
+    assert not pairs.pop()
+    needed = {}
+    for shard, tensor in zip(pairs[::2], pairs[1::2], strict=True):
+        assert owners[tensor] == shard
+        needed.setdefault(shard, []).append(tensor)
+    assert len(needed) == 2, needed
+    fragments = []
+    for i, (shard, tensors) in enumerate(needed.items()):
+        subset = scratch / f"part-{i}.safetensors"
+        origin = manifest["shards"][shard]["source_sha256"]
+        receipt = json.loads(run("extract-shard", index, shard, origin, subset, *tensors))
+        assert receipt["source_sha256"] == origin
+        fragments.extend((shard, receipt["fragment_sha256"], subset))
+    assert not list(layout.glob("*.safetensors"))
+
+    result = scratch / "result.f32"
+    sizes = json.loads(run(*command, before, result, *fragments, row=ids))
+    assert result.read_bytes() == expected
+    assert sizes["layer"] == layer and sizes["tokens"] == 8
+    assert sizes["tensor_descriptor_bytes"] and sizes["weight_tensor_bytes"] and sizes["ple_table_tensor_bytes"]
+    assert sizes["fragment_file_bytes"] == sum(path.stat().st_size for path in fragments[2::3])
+    result.unlink()
+    run(*command, before, result, *fragments[:3], row=ids, error="missing fragment tensor")
+    assert not result.exists()
+    run(*command, before, result, fragments[3], *fragments[1:], row=ids, error="fragment source does not match")
+    assert not result.exists()
+
+    changed = scratch / "changed.safetensors"
+    original_subset = fragments[2].read_bytes()
+    changed.write_bytes(original_subset[:-1] + bytes([original_subset[-1] ^ 1]))
+    run(*command, before, result, *fragments[:2], changed, *fragments[3:], row=ids, error="does not match the pinned fragment")
+    assert not result.exists()
+    print(json.dumps(sizes))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("c2si", type=Path)
+    parser.add_argument("tiny", type=Path)
+    parser.add_argument("--scratch", type=Path, default=Path("build"))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-source.") as output:
+        test(args.c2si.resolve(), args.tiny.resolve(), Path(output))

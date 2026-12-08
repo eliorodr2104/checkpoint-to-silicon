@@ -266,6 +266,12 @@ static void bound_model_fields(struct model *m)
         }
 }
 
+void model_bind_layout(struct model *model, const struct recipe *recipe, const struct json *config, const char *path)
+{
+    model->composition = compose(model, recipe, config, path);
+    if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) bound_model_fields(model);
+}
+
 void model_open(struct model *model, const char *directory)
 {
     memset(model, 0, sizeof(*model));
@@ -283,9 +289,8 @@ void model_open(struct model *model, const char *directory)
     model->tagged = checked_malloc(model->tensor_count * sizeof(*model->tagged));
     for (size_t i = 0; i < model->tensor_count; ++i) model->tagged[i] = tag(model->tensors + i);
     if (!model->roles_absent) validate(model);  // a nested config has no role tags: its composition is the check
-    model->composition = compose(model, recipe, config, path);
+    model_bind_layout(model, recipe, config, path);
     if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        bound_model_fields(model);
         const struct composition *c = model->composition;
         for (unsigned l = 0; c->ngram_layer && l < c->layers; ++l)
             if (c->ngram_layer[l]) {

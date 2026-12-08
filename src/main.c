@@ -23,6 +23,7 @@
 #include "ir/model.h"
 #include "reference/reference.h"
 #include "reference/bound_text.h"
+#include "reference/layer_source.h"
 #include "target/target.h"
 
 static int usage(bool help)
@@ -36,6 +37,8 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER --deps\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER CARRY_IN CARRY_OUT [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -627,6 +630,14 @@ int main(int argc, char **argv)
         printf("{\"source_sha256\":\"%s\",\"fragment_sha256\":\"%s\",\"fragment_bytes\":%llu}\n",
                argv[4], sha, (unsigned long long)bytes);
         check(!fflush(stdout), "extract-shard: cannot write receipt");
+        return 0;
+    }
+    if (!strcmp(argv[1], "apply-layer")) {
+        if (argc == 6 && !strcmp(argv[5], "--deps"))
+            run_pinned_layer(argv[2], argv[3], argv[4], NULL, NULL, NULL, 0);
+        else if (argc >= 10 && (argc - 7) % 3 == 0)
+            run_pinned_layer(argv[2], argv[3], argv[4], argv[5], argv[6], argv + 7, (size_t)(argc - 7) / 3);
+        else return usage(false);
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {

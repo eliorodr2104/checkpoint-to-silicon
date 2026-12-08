@@ -106,16 +106,24 @@ static int by_layer_piece(const void *p, const void *q)
     return compare_unsigned(a->piece, b->piece);
 }
 
-size_t read_ple_checkpoint_metadata(const char *directory, const struct json *config, struct ple_manifest *manifest,
-                                    safetensors_metadata_fn visit, void *context)
+static size_t read_ple_source_metadata(const char *directory, const struct json *index, const struct json *shards,
+                                       safetensors_metadata_fn visit, void *context)
+{
+    return index ? read_pinned_headers(directory, index, shards, visit, context)
+                 : read_checkpoint_metadata(directory, visit, context);
+}
+
+static size_t read_ple_metadata(const char *directory, const struct json *index, const struct json *shards,
+                                const struct json *config, struct ple_manifest *manifest,
+                                safetensors_metadata_fn visit, void *context)
 {
     *manifest = (struct ple_manifest){0};
     const struct json *text = json_get(config, "text_config");
     if (!text) text = config;
     const struct json *layers = json_get(text, "ple_layer_ids");
-    if (!layers) return read_checkpoint_metadata(directory, visit, context);
+    if (!layers) return read_ple_source_metadata(directory, index, shards, visit, context);
     check(layers->type == JSON_ARRAY, "PLE: expected ple_layer_ids array");
-    if (!layers->count) return read_checkpoint_metadata(directory, visit, context);
+    if (!layers->count) return read_ple_source_metadata(directory, index, shards, visit, context);
 
     const unsigned layer_count = count_field(json_number(text, "num_hidden_layers", 0), "num_hidden_layers");
     const unsigned order = count_field(json_number(text, "ngram_size", 0), "ngram_size");
@@ -149,7 +157,7 @@ size_t read_ple_checkpoint_metadata(const char *directory, const struct json *co
         check(manifest->layers[i].id != manifest->layers[i - 1].id, "PLE: duplicate layer id");
 
     struct ple_reader reader = {manifest, count, visit, context};
-    const size_t files = read_checkpoint_metadata(directory, bind_ple_extent, &reader);
+    const size_t files = read_ple_source_metadata(directory, index, shards, bind_ple_extent, &reader);
     check(manifest->count == count, "PLE: expected %zu table parts, found %zu", count, manifest->count);
     qsort(manifest->parts, count, sizeof(*manifest->parts), by_layer_piece);
     for (size_t i = 0; i < count; ++i) {
@@ -165,6 +173,28 @@ size_t read_ple_checkpoint_metadata(const char *directory, const struct json *co
         for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p)
             check(manifest->layers[i].hash[p].path, "PLE: layer %u missing I64 parameter %s", manifest->layers[i].id, hash_names[p]);
     return files;
+}
+
+size_t read_ple_checkpoint_metadata(const char *directory, const struct json *config, struct ple_manifest *manifest,
+                                    safetensors_metadata_fn visit, void *context)
+{
+    return read_ple_metadata(directory, NULL, NULL, config, manifest, visit, context);
+}
+
+size_t read_ple_pinned_metadata(const char *directory, const struct json *index, const struct json *shards,
+                                const struct json *config, struct ple_manifest *manifest,
+                                safetensors_metadata_fn visit, void *context)
+{
+    return read_ple_metadata(directory, index, shards, config, manifest, visit, context);
+}
+
+void ple_layer_dependencies(const struct ple_manifest *manifest, unsigned layer,
+                            void (*visit)(void *, const char *, bool table), void *context)
+{
+    const struct ple_layer *stored = find_ple_layer(manifest, layer);
+    for (unsigned i = 0; i < PLE_HASH_ARRAYS; ++i) visit(context, stored->hash[i].name, false);
+    for (size_t j = 0; j < manifest->count; ++j)
+        if (manifest->parts[j].layer == layer) visit(context, manifest->parts[j].name, true);
 }
 
 static void decode_ple_i64(const uint8_t *bytes, unsigned count, uint64_t *out, const char *name)

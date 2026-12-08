@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -129,20 +130,13 @@ static bool relative_shard(const struct json *entry)
     }
 }
 
-static const struct json *load_weight_map(const char *index, struct json **root, bool validate)
+static const struct json *weight_map(const struct json *root, const char *index, bool validate)
 {
-    size_t size;
-    char *text = read_text(index, &size);
-    check(!validate || !memchr(text, '\0', size), "%s: NUL inside shard index", index);
-    const char *error = NULL;
-    *root = json_parse(text, &error);
-    check(*root, "%s: %s", index, error);
-    free(text);
-    const struct json *map = json_get(*root, "weight_map");
+    const struct json *map = json_get(root, "weight_map");
     check(map && map->type == JSON_OBJECT, "%s: no weight_map", index);
     if (validate)
-        for (size_t i = 0; i < (*root)->count; ++i)
-            check(json_get(*root, (*root)->items[i].key) == (*root)->items + i, "%s: duplicate index member", index);
+        for (size_t i = 0; i < root->count; ++i)
+            check(json_get(root, root->items[i].key) == root->items + i, "%s: duplicate index member", index);
     for (size_t i = 0; i < map->count; ++i) {
         const struct json *entry = map->items + i;
         check(entry->type == JSON_STRING, "%s: weight_map entry is not a file name", index);
@@ -152,6 +146,34 @@ static const struct json *load_weight_map(const char *index, struct json **root,
         }
     }
     return map;
+}
+
+static const struct json *load_weight_map(const char *index, struct json **root, bool validate)
+{
+    size_t size;
+    char *text = read_text(index, &size);
+    check(!validate || !memchr(text, '\0', size), "%s: NUL inside shard index", index);
+    const char *error = NULL;
+    *root = json_parse(text, &error);
+    check(*root, "%s: %s", index, error);
+    free(text);
+    return weight_map(*root, index, validate);
+}
+
+static size_t read_indexed_shards(const char *directory, const struct json *map, shard_fn shard, void *context)
+{
+    size_t files = 0;
+    for (size_t i = 0; i < map->count; ++i) {  // each shard once, in first-use order
+        const char *name = map->items[i].string;
+        bool seen = false;
+        for (size_t j = 0; j < i && !seen; ++j) seen = !strcmp(map->items[j].string, name);
+        if (seen) continue;
+        char *path = path_join(directory, name);
+        shard(context, path, map, name);
+        ++files;
+        free(path);
+    }
+    return files;
 }
 
 static size_t read_shards(const char *directory, shard_fn shard, void *context, bool metadata)
@@ -166,16 +188,7 @@ static size_t read_shards(const char *directory, shard_fn shard, void *context, 
         check(file_exists(index), "%s: no model.safetensors or model.safetensors.index.json", directory);
         struct json *root;
         const struct json *map = load_weight_map(index, &root, metadata);
-        for (size_t i = 0; i < map->count; ++i) {  // each shard once, in first-use order
-            const char *name = map->items[i].string;
-            bool seen = false;
-            for (size_t j = 0; j < i && !seen; ++j) seen = !strcmp(map->items[j].string, name);
-            if (seen) continue;
-            char *path = path_join(directory, name);
-            shard(context, path, map, name);
-            ++files;
-            free(path);
-        }
+        files = read_indexed_shards(directory, map, shard, context);
         json_free(root);
     }
     free(single);
@@ -224,18 +237,23 @@ static int open_shard(const char *path, struct stat *status)
     return fd;
 }
 
-static void scan_shard(const struct metadata_scan *scan, int fd, const char *path, uint64_t size,
-                       const struct json *map, const char *name)
+static struct json *read_shard_header(int fd, const char *path, uint64_t size, uint64_t *header)
 {
     uint8_t prefix[8];
     check(read_bytes(fd, prefix, sizeof(prefix), 0), "%s: incomplete safetensors header", path);
-    const uint64_t header = header_size(prefix, size, path);
-    check(header <= 100000000, "%s: safetensors header exceeds 100 MB", path);
-    char *text = checked_malloc(header + 1);
-    check(read_bytes(fd, (uint8_t *)text, header, 8), "%s: incomplete safetensors header", path);
-    struct json *root = parse_header(text, header, path);
+    *header = header_size(prefix, size, path);
+    check(*header <= 100000000, "%s: safetensors header exceeds 100 MB", path);
+    char *text = checked_malloc(*header + 1);
+    check(read_bytes(fd, (uint8_t *)text, *header, 8), "%s: incomplete safetensors header", path);
+    struct json *root = parse_header(text, *header, path);
     free(text);
+    return root;
+}
 
+static void scan_layout(const struct metadata_scan *scan, const struct json *root, const char *path,
+                        uint64_t size, uint64_t header, const struct json *map, const char *name)
+{
+    check(size >= 8 && header <= size - 8, "%s: safetensors header exceeds the pinned file size", path);
     const uint64_t available = size - 8 - header;
     struct tensor_extent *extents = checked_malloc(root->count * sizeof(*extents));
     size_t count = 0, expected = 0;
@@ -265,6 +283,14 @@ static void scan_shard(const struct metadata_scan *scan, int fd, const char *pat
         for (size_t i = 0; i < count; ++i)
             scan->visit(scan->context, &extents[i].tensor, path, 8 + header + extents[i].offset);
     free(extents);
+}
+
+static void scan_shard(const struct metadata_scan *scan, int fd, const char *path, uint64_t size,
+                       const struct json *map, const char *name)
+{
+    uint64_t header;
+    struct json *root = read_shard_header(fd, path, size, &header);
+    scan_layout(scan, root, path, size, header, map, name);
     json_free(root);
 }
 
@@ -319,6 +345,107 @@ static void shard_digest(int fd, uint64_t bytes, uint8_t *buffer, size_t capacit
         at += n;
     }
     finish_digest(&hash, hex);
+}
+
+static bool sha_pin(const char *hex)
+{
+    return hex && strlen(hex) == 64 && strspn(hex, "0123456789abcdef") == 64;
+}
+
+struct json *read_pinned_json(const char *path, const char *expected, size_t *bytes)
+{
+    struct stat status;
+    const int fd = open_shard(path, &status);
+    check(sha_pin(expected) && status.st_size <= 100000000, "%s: invalid JSON size or SHA-256 pin", path);
+    const size_t size = (size_t)status.st_size;
+    char *text = checked_malloc(size + 1), hex[65];
+    check(read_bytes(fd, (uint8_t *)text, size, 0), "%s: cannot read pinned JSON", path);
+    close(fd);
+    sha256_bytes((const uint8_t *)text, size, hex);
+    check(!strcmp(hex, expected), "%s: SHA-256 does not match the pinned JSON", path);
+    struct json *root = parse_header(text, size, path);
+    free(text);
+    if (bytes) *bytes = size;
+    return root;
+}
+
+struct pinned_headers {
+    const struct json *shards;
+    struct metadata_scan scan;
+};
+
+static void pinned_header(void *context, const char *path, const struct json *map, const char *name)
+{
+    const struct pinned_headers *headers = context;
+    const struct json *shard = json_get(headers->shards, name);
+    check(shard, "%s: no pinned header", path);
+    check(sha_pin(json_string(shard, "source_sha256", "")), "%s: invalid source shard pin", path);
+    const struct json *length = json_get(shard, "file_bytes");
+    check(length, "%s: missing pinned file size", path);
+    const uint64_t size = header_number(length, path, "source file bytes");
+    char *header_path = checked_malloc(strlen(path) + sizeof(".json"));
+    sprintf(header_path, "%s.json", path);
+    size_t bytes;
+    struct json *root = read_pinned_json(header_path, json_string(shard, "header_sha256", ""), &bytes);
+    scan_layout(&headers->scan, root, header_path, size, bytes, map, name);
+    json_free(root);
+    free(header_path);
+}
+
+size_t read_pinned_headers(const char *directory, const struct json *index, const struct json *shards,
+                           safetensors_metadata_fn visit, void *context)
+{
+    const struct json *map = weight_map(index, directory, true);
+    check(shards && shards->type == JSON_OBJECT && shards->count, "%s: missing pinned shards", directory);
+    char *headers = path_join(directory, "headers");
+    const size_t count = read_indexed_shards(headers, map, pinned_header, &(struct pinned_headers){shards, {visit, context}});
+    free(headers);
+    check(count == shards->count, "%s: extra or duplicate pinned shard", directory);
+    return count;
+}
+
+struct mapped_fragment { struct model *model; const uint8_t *data; };
+
+static void map_fragment_tensor(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
+{
+    (void)path;
+    const struct mapped_fragment *fragment = context;
+    struct model *m = fragment->model;
+    m->tensors = checked_realloc(m->tensors, (m->tensor_count + 1) * sizeof(*m->tensors));
+    struct tensor *t = m->tensors + m->tensor_count++;
+    *t = *tensor;
+    t->name = checked_strdup(tensor->name), t->data = fragment->data + offset;
+}
+
+struct file_hash *read_pinned_fragment(struct model *m, const char *path, const char *expected,
+                                      const char *shard, const char *source)
+{
+    struct stat status;
+    const int fd = open_shard(path, &status);
+    check(sha_pin(expected) && sha_pin(source), "%s: invalid shard or fragment pin", path);
+    (void)fcntl(fd, F_NOCACHE, 1);
+    struct file_hash *version = file_hash_record(fd, expected);
+    check(!fstat(fd, &status) && status.st_size >= 8, "%s: cannot stat fragment", path);
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buffer = checked_malloc(CHUNK);
+    char actual[65];
+    shard_digest(fd, (uint64_t)status.st_size, buffer, CHUNK, actual, path);
+    free(buffer);
+    check(!strcmp(actual, expected), "%s: SHA-256 does not match the pinned fragment", path);
+    check(sha256_fd_cached(fd, actual, version), "%s: fragment changed during verification", path);
+    uint64_t header;
+    struct json *root = read_shard_header(fd, path, (uint64_t)status.st_size, &header);
+    const struct json *meta = json_get(root, "__metadata__");
+    check(!strcmp(shard, json_string(meta, "c2si_source_shard", "")) &&
+          !strcmp(source, json_string(meta, "c2si_source_sha256", "")), "%s: fragment source does not match the pinned shard", path);
+    const uint8_t *data = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(data != MAP_FAILED, "%s: cannot map pinned fragment", path);
+    struct mapped_fragment fragment = {m, data};
+    scan_layout(&(struct metadata_scan){map_fragment_tensor, &fragment}, root, path, (uint64_t)status.st_size, header, NULL, NULL);
+    json_free(root);
+    m->files = checked_realloc(m->files, (m->file_count + 1) * sizeof(*m->files));
+    m->files[m->file_count++] = (struct mapped){data, (size_t)status.st_size, fd};
+    return version;
 }
 
 static void write_header_string(FILE *header, const char *name)
@@ -382,7 +509,7 @@ static bool copy_extents(FILE *out, CC_SHA256_CTX *hash, int fd, const struct sh
 uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
                                   char *const *names, size_t count, char fragment_sha[65])
 {
-    check(count && strlen(expected) == 64 && strspn(expected, "0123456789abcdef") == 64,
+    check(count && sha_pin(expected),
           "extract-shard: expected at least one tensor and a lowercase SHA-256");
     struct stat status;
     check(lstat(output, &status) && errno == ENOENT, "extract-shard: output %s must be a new file", output);
