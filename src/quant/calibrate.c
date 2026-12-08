@@ -29,6 +29,7 @@
 
 #include "../common/util.h"
 #include "../frontend/nvfp4.h"
+#include "../frontend/ple.h"
 #include "../reference/bound_text.h"
 #include "../reference/inkling.h"
 #include "sequential.h"
@@ -73,7 +74,7 @@ enum carry_field { STATE_BLOCKS, STATE_PRE_BLOCKS, STATE_PREVIOUS, STATE_PASS, S
 
 // A store defines how calibration reads and runs the reference weights.
 struct store {
-    bool streamed;       // the carry is the stream alone (residual sum): rows on disk, row by row
+    bool streamed;       // the carry is the stream alone: rows on disk, row by row
     bool layer_values;   // quantized layer matrices go back into the store as values (else read from their codes)
     void (*apply)(struct calibration *x, const struct application *a, struct carry *carry, const struct interpret_taps *taps);
     void (*open)(struct calibration *x, unsigned layer);       // its matrices widened, as they were (quantize)
@@ -113,6 +114,7 @@ struct calibration {
     size_t cached_carry_bytes;
     unsigned cached_carry[STATE_FIELDS];
     unsigned char rows_hash[CC_SHA256_DIGEST_LENGTH];
+    unsigned char bound_hash[CC_SHA256_DIGEST_LENGTH];
 };
 
 // ---- The composition's view: an entry's op and slot, a slot's input ----
@@ -609,8 +611,8 @@ static void get_codes(struct entry *e, struct quantized_model *q, size_t i)
 {
     size_t bytes;
     get(e, &bytes, sizeof(bytes));
-    if (calibrate_cache_only)
-        check(bytes == calibrate_codes_bytes(q->values.model, q, i), "cache-only: %s has a wrong byte count for matrix %zu", e->path, i);
+    if (calibrate_cache_only || q->values.model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
+        check(bytes == calibrate_codes_bytes(q->values.model, q, i), "cache: %s has a wrong byte count for matrix %zu", e->path, i);
     if (!bytes) return;
     check(!q->codes || bytes <= calibrate_codes_bytes(q->values.model, q, i), "cache: %s does not fit", e->path);
     get(e, codes_place(q, i, bytes), bytes);
@@ -626,6 +628,36 @@ static void hash_applications(CC_SHA256_CTX *h, const struct application *run, u
     }
 }
 
+// Hash the bound decoder's configuration and the PLE rows its exact calibration requests actually fetch. The table
+// is external to the composition's weight bindings, and other table rows cannot affect a calibration record.
+static void bound_cache_context(struct calibration *x)
+{
+    CC_SHA256_CTX h;
+    CC_SHA256_Init(&h);
+    static const char version[] = "bound text calibration 1";
+    hash_bytes(&h, version, sizeof(version));
+    hash_applications(&h, x->c->run, x->c->run_count);
+    char digest[65], *config = path_join(x->m->directory, "config.json");
+    sha256_file(config, digest);
+    hash_bytes(&h, digest, sizeof(digest));
+    free(config);
+    const struct ple_manifest *ple = x->m->ple;
+    if (ple) {
+        const size_t columns = (ple->order - 1) * ple->heads_per * ple->row_bytes / sizeof(uint16_t);
+        const size_t L = x->rows.length;
+        for (unsigned l = 0; l < x->c->layers; ++l) {
+            if (!x->c->ngram_layer || !x->c->ngram_layer[l]) continue;
+            for (size_t r = 0; r < x->rows.count; ++r) {
+                float *features = bound_text_ple_inputs(x->m, l, x->rows.ids + r * L, (unsigned)L);
+                hash_bytes(&h, features, L * columns * sizeof(float));
+                free(features);
+            }
+            model_drop_pages(x->m);
+        }
+    }
+    CC_SHA256_Final(x->bound_hash, &h);
+}
+
 // The key of a model-level matrix: its width, its tensor and, for the head, what its input moment depends on (every
 // layer and the calibration rows).
 static void model_key(const struct calibration *x, size_t i, unsigned char key[CC_SHA256_DIGEST_LENGTH])
@@ -639,6 +671,7 @@ static void model_key(const struct calibration *x, size_t i, unsigned char key[C
     hash_binding(&h, x->m, x->c->matrices[i].binding);
     if (!i) {
         hash_bytes(&h, x->rows_hash, sizeof(x->rows_hash));
+        if (x->c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) hash_bytes(&h, x->bound_hash, sizeof(x->bound_hash));
         if (x->c->loop.passes) hash_applications(&h, x->c->run, x->c->run_count);
         for (unsigned k = 0; k < sizeof(x->c->model_bindings) / sizeof(*x->c->model_bindings); ++k)
             hash_binding(&h, x->m, x->c->model_bindings + k);
@@ -685,6 +718,7 @@ static void chain_start(struct calibration *x)
     const char *factor = quant_factor_variant();
     if (factor) hash_bytes(&h, factor, strlen(factor) + 1);
     hash_bytes(&h, x->rows_hash, sizeof(x->rows_hash));
+    if (x->c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) hash_bytes(&h, x->bound_hash, sizeof(x->bound_hash));
     const struct expert_options *o = x->options;
     const bool route = o != NULL;
     hash_bytes(&h, &route, sizeof(route));
@@ -704,10 +738,11 @@ static void chain_start(struct calibration *x)
 
 static void put_state(struct calibration *x, struct entry *e)
 {
-    const size_t W = x->m->width, L = x->rows.length;
+    const size_t W = x->m->width;
     if (x->store->streamed) {
-        float *row = checked_malloc(L * W * sizeof(float));
-        for (size_t r = 0; r < x->rows.count; ++r) stream_read(&x->stream, r, 1, row), put(e, row, L * W * sizeof(float));
+        const size_t bytes = x->stream.row_bytes;
+        float *row = checked_malloc(bytes);
+        for (size_t r = 0; r < x->rows.count; ++r) stream_read(&x->stream, r, 1, row), put(e, row, bytes);
         free(row);
         return;
     }
@@ -723,10 +758,11 @@ static void put_state(struct calibration *x, struct entry *e)
 
 static void get_state(struct calibration *x, struct entry *e)
 {
-    const size_t W = x->m->width, L = x->rows.length;
+    const size_t W = x->m->width;
     if (x->store->streamed) {
-        float *row = checked_malloc(L * W * sizeof(float));
-        for (size_t r = 0; r < x->rows.count; ++r) get(e, row, L * W * sizeof(float)), stream_write(&x->stream, r, 1, row);
+        const size_t bytes = x->stream.row_bytes;
+        float *row = checked_malloc(bytes);
+        for (size_t r = 0; r < x->rows.count; ++r) get(e, row, bytes), stream_write(&x->stream, r, 1, row);
         free(row);
         return;
     }
@@ -736,7 +772,7 @@ static void get_state(struct calibration *x, struct entry *e)
     carry_clear(s);
     unsigned counts[5];
     get(e, counts, sizeof(counts));
-    *s = (struct carry){.T = T, .L = L, .mapped_bytes = mapped_bytes, .B = B, .n = counts[0], .pre_n = counts[1],
+    *s = (struct carry){.T = T, .L = x->rows.length, .mapped_bytes = mapped_bytes, .B = B, .n = counts[0], .pre_n = counts[1],
                         .previous_count = counts[2], .pass = counts[3]};
     check(s->n <= x->m->layers + 2 && s->previous_count <= CARRY_PREVIOUS, "cache: %s: bad state", e->path);
     get(e, s->h = carry_buffer(s, W), bytes);
@@ -781,7 +817,9 @@ static void skip_state(struct calibration *x, struct entry *e, const struct segm
         matrices += state[STATE_BLOCKS] + state[STATE_PREVIOUS] + state[STATE_HAS_PRE];
     }
     const size_t tokens = carry_product(x->rows.count, x->rows.length, e);
-    const size_t bytes = carry_product(carry_product(tokens, x->m->width, e), sizeof(float), e);
+    const size_t streams = x->c->residual.kind == RESIDUAL_HYPER ? x->c->residual.streams : 1;
+    const size_t width = carry_product(x->m->width, streams, e);
+    const size_t bytes = carry_product(carry_product(tokens, width, e), sizeof(float), e);
     const size_t extent = carry_product(matrices, bytes, e);
     const off_t at = ftello(e->file);
     struct stat st;
@@ -1631,7 +1669,7 @@ static float *bound_final(struct calibration *x)
     return out;
 }
 
-static const struct store bound_store = {.final = bound_final};
+static const struct store bound_store = {.streamed = true, .final = bound_final};
 
 static void bound_projection_pass(struct calibration *x, struct stream *stream, const struct application *a, float *row,
                                   int tap)
@@ -1671,7 +1709,6 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
           && !c->loop.passes && x->rows.ids && L && N && L <= c->context,
           "calibrate: expected mapped hyper blocks and complete rows within dense scope");
     check(options && !options->targets, "calibrate: bound decoder requires routed expert fitting without router refit");
-    check(!calibrate_cache && !calibrate_cache_only, "calibrate: persistent bound decoder records are unavailable");
     for (size_t i = 0; i < x->q->count; ++i) {
         const struct matrix_entry *e = c->matrices + i;
         const struct tensor *t = e->binding->tensor;
@@ -1681,27 +1718,44 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
               "calibrate: unsupported bound matrix shape or width for %s", e->label);
     }
     x->store = &bound_store;
+    if (calibrate_cache) bound_cache_context(x);
     head_done(x, head_codes(x, cache));
     if (!c->tied) embedding_matrix(x);
 
-    float *row = checked_malloc(L * W * c->residual.streams * sizeof(float));
-    float *inputs = checked_malloc(N * W * sizeof(float));
-    struct stream stream = bound_rows(x, row, inputs, L);
+    float *row = NULL, *inputs = NULL;
+    if (!calibrate_cache_only) {
+        row = checked_malloc(L * W * c->residual.streams * sizeof(float));
+        inputs = checked_malloc(N * W * sizeof(float));
+        x->stream = bound_rows(x, row, inputs, L);
+    }
+    if (calibrate_cache) chain_start(x);
     for (unsigned j = 0; j < c->run_count; ++j) {
         const struct application *a = c->run + j;
-        const double start = seconds();
-        bound_projection_pass(x, &stream, a, row, TAP_Q);
-        bound_projection_pass(x, &stream, a, row, TAP_O);
-        bound_pass(x, &stream, a, row, TAP_MLP, W, NULL, inputs);
+        unsigned l = a->layer;
+        struct segment segment = {.a0 = j, .a1 = j + 1, .index = j, .layers = &l, .count = 1, .start = seconds()};
+        if (calibrate_cache) {
+            segment_key(x, &segment);
+            if (x->hits && segment_load(x, &segment)) {
+                fprintf(stderr, "quantize: bound layer %u from cache\n", l);
+                continue;
+            }
+            x->hits = false;
+        }
+        check(!calibrate_cache_only, "cache-only: missing bound layer %u", l);
+        bound_projection_pass(x, &x->stream, a, row, TAP_Q);
+        bound_projection_pass(x, &x->stream, a, row, TAP_O);
+        bound_pass(x, &x->stream, a, row, TAP_MLP, W, NULL, inputs);
         quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
-        bound_pass(x, &stream, a, row, -1, 0, NULL, NULL);
+        bound_pass(x, &x->stream, a, row, -1, 0, NULL, NULL);
         for (size_t i = composition_matrix_begin(c, a->layer); i < composition_matrix_begin(c, a->layer + 1); ++i) {
             check(x->q->packed[i], "calibrate: missing codes for %s", c->matrices[i].label);
             quantized_release(x->q, i);
         }
-        fprintf(stderr, "quantize: bound layer %u (%.1f s)\n", a->layer, seconds() - start);
+        if (calibrate_cache) segment_store(x, &segment);
+        fprintf(stderr, "quantize: bound layer %u (%.1f s)\n", l, seconds() - segment.start);
     }
-    stream_close(&stream);
+    if (calibrate_cache_only) fprintf(stderr, "cache-only: skipped %zu bytes of bound calibration carry\n", x->cached_carry_bytes);
+    else stream_close(&x->stream);
     free(inputs), free(row);
     timers_report("quantize");
 }
@@ -1772,10 +1826,6 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         q->values.packed = q->packed, q->values.bits = q->bits;
         if (memory_budget) q->values.code_owner = q;
     }
-    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        quantize_bound(&x, cache, experts);
-        return;
-    }
     if (calibrate_cache) {
         if (!calibrate_cache_only)
             check(mkdir(calibrate_cache, 0755) == 0 || errno == EEXIST, "--cache: cannot create %s", calibrate_cache);
@@ -1786,6 +1836,10 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         CC_SHA256_Final(x.rows_hash, &h);
     }
 
+    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        quantize_bound(&x, cache, experts);
+        return;
+    }
     // The head (and the tied embedding), on the reference's final hidden states, beside the loop when it can be; a
     // separate embedding to nearest.
     struct head_thread head;

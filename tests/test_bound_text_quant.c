@@ -10,7 +10,8 @@
 // Run on the 4-layer, 4-expert vendor-layout tiny checkpoint. The qualification harness supplies that fixture.
 int main(int argc, char **argv)
 {
-    check(argc == 2, "usage: test_bound_text_quant QWEN4_TINY_CHECKPOINT");
+    check(argc == 2 || argc == 3, "usage: test_bound_text_quant QWEN4_TINY_CHECKPOINT [EMPTY_CACHE_DIRECTORY]");
+    if (argc == 3) calibrate_cache = argv[2];
     struct model m;
     model_open(&m, argv[1]);
     const struct composition *c = m.composition;
@@ -83,5 +84,19 @@ int main(int argc, char **argv)
     assert(compiled.tokens == T - 1 && isfinite(compiled.nll) && compiled.nll != checkpoint_head.nll);
     printf("bound decoder: %zu packed entries, %zu predictions, NLL %.6f teacher %.6f\n",
            count, compiled.tokens, compiled.nll / compiled.tokens, teacher.nll / teacher.tokens);
+    if (calibrate_cache) for (unsigned strict = 0; strict <= 1; ++strict) {
+        struct quantized_model reused;
+        calibrate_cache_only = strict;
+        reference_map(&fp, &m);
+        quantize_model(&fp, calibration, widths, &reused, NULL, &options);
+        for (size_t i = 0; i < count; ++i) {
+            assert(reused.packed_bytes[i] == q.packed_bytes[i]);
+            assert(!memcmp(reused.packed[i], q.packed[i], q.packed_bytes[i]));
+        }
+        assert(!memcmp(reused.expert_uses, q.expert_uses, expert_count * sizeof(*q.expert_uses)));
+        const struct score warm = reference_score(&reused.values, heldout, T);
+        assert(warm.nll == compiled.nll && warm.tokens == compiled.tokens && warm.hits == compiled.hits);
+        quantized_model_free(&reused);
+    }
     free(widths), quantized_model_free(&q), reference_close(&fp), model_close(&m);
 }

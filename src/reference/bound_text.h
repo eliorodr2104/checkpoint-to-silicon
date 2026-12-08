@@ -17,6 +17,8 @@ void bound_text_forward(const struct model *model, const uint32_t *ids, unsigned
 void bound_text_reference_forward(const struct reference *reference, const uint32_t *ids, unsigned tokens,
                                    float *merged, FILE *trace);
 void bound_text_embed(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry, float *row);
+// PLE's actual fetched features, before its projected key/value, for a single row.
+float *bound_text_ple_inputs(const struct model *model, unsigned layer, const uint32_t *ids, unsigned tokens);
 void bound_text_merge(const struct model *model, unsigned tokens, const float *carry, float *merged);
 struct bound_text_layer *bound_text_layer_open(const struct reference *reference, const struct application *application);
 void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,

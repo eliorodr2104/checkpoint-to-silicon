@@ -30,7 +30,7 @@ static struct matrix read_weight(const struct tensor *t, float **owned)
     return (struct matrix){view, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
 }
 
-static float *ple_embeddings(const struct model *m, unsigned layer, const uint32_t *ids, unsigned tokens)
+float *bound_text_ple_inputs(const struct model *m, unsigned layer, const uint32_t *ids, unsigned tokens)
 {
     const struct ple_manifest *manifest = m->ple;
     check(manifest && manifest->parts_per_layer, "reference: missing PLE table");
@@ -151,7 +151,7 @@ void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids,
     const struct model *m = layer->reference->model;
     const struct composition *c = m->composition;
     const unsigned l = layer->application->layer;
-    float *embedding = c->ngram_layer && c->ngram_layer[l] ? ple_embeddings(m, l, ids, tokens) : NULL;
+    float *embedding = c->ngram_layer && c->ngram_layer[l] ? bound_text_ple_inputs(m, l, ids, tokens) : NULL;
     const struct layer_weights weights = {.slot = layer->slot, .expert = bound_expert, .context = layer,
                                           .widths = layer->widths, .ngram_embeddings = embedding};
     struct carry carry = {.T = tokens, .L = tokens, .h = row};
