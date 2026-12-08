@@ -18,7 +18,9 @@
 
 #include <Accelerate/Accelerate.h>
 
+#include "../src/common/json.h"
 #include "../src/common/util.h"
+#include "../src/frontend/ple.h"
 #include "../src/reference/tech_deltanet.h"
 #include "../src/reference/tech_dspark.h"
 #include "../src/reference/tech_hyper.h"
@@ -400,6 +402,38 @@ static void row_extents(void)
     puts("test_tech: n-gram extents reuse and close descriptors, preserve ordered rows, and reject truncation");
 }
 
+static void ple_checkpoint_rows(const char *directory)
+{
+    char *config_path = path_join(directory, "config.json");
+    char *text = read_text(config_path, NULL);
+    struct json *config = json_parse(text, NULL);
+    assert(config);
+    struct ple_manifest manifest;
+    assert(read_ple_checkpoint_metadata(directory, config, &manifest, NULL, NULL) == 2);
+    assert(manifest.count == 3 && manifest.parts_per_layer == 3 && manifest.row_bytes == 256);
+    struct ngram_part parts[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct ple_extent *part = manifest.parts + i;
+        assert(part->layer == 1 && part->piece == i && part->offset <= INT64_MAX);
+        parts[i] = (struct ngram_part){part->path, (off_t)part->offset, part->rows};
+    }
+    struct ngram_table table;
+    assert(ngram_open_parts(&table, parts, 3, manifest.row_bytes, 4096));
+    assert(table.extents[0].fd == table.extents[2].fd && table.extents[0].fd != table.extents[1].fd);
+    const uint64_t ids[] = {4, 2, 0, 1, 3, 2};
+    unsigned char rows[sizeof(ids) / sizeof(*ids)][256];
+    ngram_fetch_async(&table, ids, sizeof(ids) / sizeof(*ids), rows);
+    assert(ngram_wait(&table));
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); ++i)
+        for (unsigned b = 0; b < sizeof(rows[i]); ++b) assert(rows[i][b] == ids[i]);
+    assert(table.stats.reads == 3 && table.stats.bytes == 5 * 256);
+    ngram_close(&table);
+    ple_manifest_free(&manifest);
+    json_free(config);
+    free(text), free(config_path);
+    puts("test_tech: checkpoint PLE manifest drives a BF16 lookup across both files");
+}
+
 // ---------------------------------------------------------------- microbenchmarks
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 
@@ -575,8 +609,12 @@ int main(int argc, char **argv)
         row_extents();
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "--ple-rows")) {
+        ple_checkpoint_rows(argv[2]);
+        return 0;
+    }
     if (argc < 2) {
-        fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark | --ngram-rows\n"
+        fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark | --ngram-rows | --ple-rows DIR\n"
                         "  RECORDS: tools/check_tech.py's output\n");
         return 2;
     }

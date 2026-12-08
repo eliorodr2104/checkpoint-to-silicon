@@ -14,7 +14,7 @@
 #include "eval/eval.h"
 #include "lower/lower.h"
 #include "frontend/corpus.h"
-#include "frontend/safetensors.h"
+#include "frontend/ple.h"
 #include "frontend/tokenizer.h"
 #include "quant/block.h"
 #include "quant/sequential.h"
@@ -444,14 +444,18 @@ static void inspect_metadata(const char *directory)
     struct json *config = json_parse(text, &error);
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
     struct metadata_totals total = {0};
-    const size_t files = read_checkpoint_metadata(directory, count_tensor_metadata, &total);
+    struct ple_manifest ple;
+    const size_t files = read_ple_checkpoint_metadata(directory, config, &ple, count_tensor_metadata, &total);
     const char *type = json_string(config, "model_type", "unknown");
     const char *text_type = json_string(json_get(config, "text_config"), "model_type", "");
     printf("scope        safetensors metadata only\n");
     printf("model_type   %s\n", type);
     if (*text_type) printf("text_type    %s\n", text_type);
     printf("tensors      %zu in %zu file(s), %llu data bytes\n", total.tensors, files, (unsigned long long)total.bytes);
+    if (ple.count)
+        printf("ple          %zu BF16 parts, %u bytes per row\n", ple.count, ple.row_bytes);
     printf("verification forward unchecked, lowering unchecked\n");
+    ple_manifest_free(&ple);
     json_free(config);
     free(text), free(path);
 }

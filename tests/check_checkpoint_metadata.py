@@ -17,6 +17,7 @@ def safetensors(path, descriptors, payload):
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("test_tech", nargs="?", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve()
 
@@ -105,8 +106,42 @@ def run():
         assert f"{len(shapes)} in 1 file(s), {end} data bytes" in inspect()
         standard = cli("inspect", folder)
         assert "tied with the head" in standard and "metadata only" not in standard
+        direct.unlink()
 
-    print("checkpoint metadata: shard index, BF16/I64 extents, malformed and truncated sources, gated execution")
+        config["text_config"].update(num_hidden_layers=2, ple_layer_ids=[2], ngram_size=2, heads_per_ngram=1,
+                                     ple_embed_dim=128, split_ngram_parts=3)
+        (folder / "config.json").write_text(json.dumps(config))
+        parts = [part.replace("shard_0", f"shard_{i}") for i in range(3)]
+        desc_a = {parts[2]: {"dtype": "BF16", "shape": [1, 128], "data_offsets": [0, 256]},
+                  parts[0]: {"dtype": "BF16", "shape": [2, 128], "data_offsets": [256, 768]}}
+        desc_b = {parts[1]: {"dtype": "BF16", "shape": [2, 128], "data_offsets": [0, 512]}}
+        a_bytes = bytes([4] * 256 + [0] * 256 + [1] * 256)
+        b_bytes = bytes([2] * 256 + [3] * 256)
+        safetensors(a, desc_a, a_bytes)
+        safetensors(b, desc_b, b_bytes)
+        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name, parts[0]: a.name}}))
+        assert "3 BF16 parts, 256 bytes per row" in inspect()
+        if args.test_tech:
+            lookup = subprocess.run([args.test_tech.resolve(), "--ple-rows", folder], check=True, capture_output=True,
+                                    text=True, timeout=15)
+            assert "checkpoint PLE manifest drives a BF16 lookup across both files" in lookup.stdout
+
+        desc_b[parts[1]]["shape"] = [4, 64]  # same payload length, incompatible row width
+        safetensors(b, desc_b, b_bytes)
+        inspect("PLE: BF16 row geometry disagrees with config")
+        desc_b[parts[1]]["shape"] = [2, 128]
+        safetensors(b, desc_b, b_bytes)
+        wrong_name = parts[0].replace("layers.1", "layers.0")
+        desc_a[wrong_name] = desc_a.pop(parts[0])
+        safetensors(a, desc_a, a_bytes)
+        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name, wrong_name: a.name}}))
+        inspect("PLE: wrong layer or missing/duplicate part")
+        desc_a.pop(wrong_name)
+        safetensors(a, desc_a, a_bytes[:256])
+        index.write_text(json.dumps({"weight_map": {parts[2]: a.name, parts[1]: b.name}}))
+        inspect("PLE: expected 3 table parts, found 2")
+
+    print("checkpoint metadata: shard index, BF16/I64 extents, PLE bindings, malformed sources, gated execution")
 
 
 if __name__ == "__main__":

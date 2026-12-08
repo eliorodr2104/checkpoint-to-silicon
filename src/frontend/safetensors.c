@@ -242,8 +242,9 @@ static void metadata_shard(void *context, const char *path, const struct json *m
         end += extents[i].tensor.bytes;
     }
     check(end == available, "%s: trailing data after tensor extents", path);
-    for (size_t i = 0; i < count; ++i)
-        scan->visit(scan->context, &extents[i].tensor, path, 8 + header + extents[i].offset);
+    if (scan->visit)
+        for (size_t i = 0; i < count; ++i)
+            scan->visit(scan->context, &extents[i].tensor, path, 8 + header + extents[i].offset);
     free(extents);
     json_free(root);
 }
