@@ -50,6 +50,7 @@ struct delta_w {
     struct weight qkv, z, a, b, out;  // bits 0: a BF16 matrix kept in the core payload
     size_t conv, a_log, dt_bias, norm;
 };
+struct hyper_w { size_t norm, down, up, inject; };
 struct ffn_w { struct weight gate, up, down; };
 struct message_w { size_t down, forget, gain, query; };  // a message gate: BF16 down, forget, gain; its read's F32 query
 struct moe_w { size_t router, bias; };  // the router (FP16, or BF16 with moe_c.bf16_router) [experts][width]; its F32
@@ -3112,6 +3113,9 @@ static inline uint64_t attention_detail_start(void)
 #endif
 #if MODEL_DELTANET_STATES
 #include "tech/deltanet_driver.c"
+#endif
+#if MODEL_HYPER_STREAMS
+#include "tech/hyper_driver.c"
 #endif
 #include "tech/sme_attention.c"
 #include "tech/ffn.c"

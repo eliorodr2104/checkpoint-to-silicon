@@ -76,6 +76,9 @@ build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/te
 build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_deltanet.c src/reference/tech_deltanet.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c -framework Accelerate -o $@
 
+build/test_hyper_native: tests/test_hyper_native.c src/reference/tech_hyper.c src/reference/tech_hyper.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_hyper.c -framework Accelerate -o $@
+
 build/test_pool_wait: tests/test_pool_wait.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
@@ -119,11 +122,12 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan 
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check build/test_deltanet_native build/test_message_schedule build/test_expert_io build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
 	build/test_deltanet_native
+	build/test_hyper_native
 	build/test_attention_pages
 	build/test_tune_cache
 	build/test_score_rows

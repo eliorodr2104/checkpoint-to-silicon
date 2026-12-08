@@ -45,7 +45,8 @@ static bool product_slot(enum slot s)
 {
     return s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
            || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN
-           || s == SLOT_DELTA_QKV || s == SLOT_DELTA_Z || s == SLOT_DELTA_A || s == SLOT_DELTA_B || s == SLOT_DELTA_OUT;
+           || s == SLOT_DELTA_QKV || s == SLOT_DELTA_Z || s == SLOT_DELTA_A || s == SLOT_DELTA_B || s == SLOT_DELTA_OUT
+           || s == SLOT_HYPER_DOWN || s == SLOT_HYPER_UP || s == SLOT_HYPER_INJECT;
 }
 
 static float element(const struct tensor *t, uint64_t i)
@@ -133,7 +134,8 @@ static void put_op(struct payload *p, const struct quantized_model *q, const str
                    const struct readout_order *words)
 {
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
-        const bool norm_offset = o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM);
+        const bool norm_offset = s == SLOT_HYPER_NORM
+                                 || (o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         put(p, q, c, op_binding(c, o, layer, s), s, layer, words, norm_offset);
     }
 }
@@ -154,6 +156,18 @@ static void vector_of(FILE *f, const struct composition *c, const struct op *o, 
 {
     const size_t at = offset_of(bound(c, o, layer, s));
     at == SIZE_MAX ? fputs("SIZE_MAX", f) : fprintf(f, "%zu", at);
+}
+
+static void hyper_weights(FILE *f, const struct composition *c, const struct op *o, int layer)
+{
+    const enum slot slots[] = {SLOT_HYPER_NORM, SLOT_HYPER_DOWN, SLOT_HYPER_UP, SLOT_HYPER_INJECT};
+    for (unsigned j = 0; j < sizeof(slots) / sizeof(*slots); ++j) {
+        const struct placed *w = placed_of(bound(c, o, layer, slots[j]));
+        check(j == 3 && layer < 0 ? !w : w && !w->bits,
+              "lower: hyper read %s: missing BF16 projection, quantized parameter or final injection", o->label);
+        fputs(j ? ", " : "{", f), vector_of(f, c, o, layer, slots[j]);
+    }
+    fputs("}", f);
 }
 
 // Attention's q, k/v and o, DeltaNet's input and output projections, and a barrier for unknown expert matrices.
@@ -294,21 +308,77 @@ static unsigned ring_channels(const struct op *o)
     return o->tech == TECH_CONV ? o->p.conv.channels : 0;
 }
 
+enum hyper_buffer { HYPER_UNUSED, HYPER_ROW, HYPER_INJECTION };
+
+static void check_hyper_shape(const struct composition *c, const struct op *o)
+{
+    const struct hyper_connection_p *h = &o->p.hyper;
+    check(h->streams && h->streams == c->residual.streams && (uint64_t)h->streams * c->width <= UINT_MAX
+              && !(c->width % 16) && h->rank && !(h->rank % 8) && isfinite(h->eps) && h->eps > 0,
+          "lower: hyper %s: invalid stream geometry, norm epsilon or BF16 projection rank", o->label);
+}
+
+static void hyper_buffer_kinds(const struct composition *c, const struct block *k, enum hyper_buffer buffers[BUFFERS])
+{
+    for (unsigned i = 0; i < k->count; ++i) {
+        const struct op *o = k->ops + i;
+        const unsigned in = o->in[0], in1 = o->in[1], out = o->out[0], out1 = o->out[1];
+        check(in < BUFFERS && in1 < BUFFERS && out < BUFFERS && out1 < BUFFERS && !o->in[2] && !o->out[2],
+              "lower: hyper block %s: invalid buffer indexing at %s", k->name, o->label);
+        switch (o->tech) {
+        case TECH_HYPER_READ:
+            check_hyper_shape(c, o);
+            check(!in && !in1 && out && out1 && out != out1
+                      && buffers[out] != HYPER_INJECTION && buffers[out1] != HYPER_ROW,
+                  "lower: hyper read %s: expected carry input, row output and separate injection output", o->label);
+            buffers[out] = HYPER_ROW, buffers[out1] = HYPER_INJECTION;
+            break;
+        case TECH_HYPER_WRITE:
+            check_hyper_shape(c, o);
+            check(!out && !out1 && buffers[in] == HYPER_ROW && buffers[in1] == HYPER_INJECTION,
+                  "lower: hyper write %s: expected a row and initialized injection with carry output", o->label);
+            break;
+        case TECH_NORM: case TECH_MOE: case TECH_DELTANET: case TECH_ATTENTION:
+            check(buffers[in] == HYPER_ROW && !in1 && !out1 && out && buffers[out] != HYPER_INJECTION
+                      && (o->tech != TECH_ATTENTION || o->p.attention.inputs == 1),
+                  "lower: hyper mixer %s: expected initialized row input and row output", o->label);
+            buffers[out] = HYPER_ROW;
+            break;
+        default:
+            check(false, "lower: technology %s (op %s) is not in the hyper driver yet", tech_name(o->tech), o->label);
+        }
+    }
+}
+
 static void check_general(const struct composition *c)
 {
     check(c->prologue_count >= 1 && c->prologue[0].tech == TECH_EMBED && (c->prologue_count == 1 || c->prologue[1].tech == TECH_NORM),
           "lower: the general driver takes an embedding and an optional norm before the first layer");
     const unsigned e = c->epilogue_count;
-    check(e >= 2 && c->epilogue[e - 1].tech == TECH_UNEMBED && c->epilogue[e - 2].tech == TECH_NORM
-              && (e == 2 || (e == 3 && c->epilogue[0].tech == TECH_READ)),
-          "lower: the general driver takes an optional read, a norm and the readout after the last layer");
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
+    if (hyper) {
+        const struct op *merge = c->epilogue, *head = merge + 1;
+        check(c->prologue_count == 1 && e == 2 && merge->tech == TECH_HYPER_READ && head->tech == TECH_UNEMBED
+                  && !merge->in[0] && !merge->in[1] && !merge->in[2] && merge->out[0] && merge->out[0] < BUFFERS
+                  && !merge->out[1] && !merge->out[2] && head->in[0] == merge->out[0],
+              "lower: the hyper driver requires embedding, final hyper merge and readout");
+        check_hyper_shape(c, merge);
+        for (unsigned a = 0; a < c->run_count; ++a)
+            check(!c->run[a].control && !c->run[a].pass, "lower: the hyper carry has no loop controller");
+    } else {
+        check(e >= 2 && c->epilogue[e - 1].tech == TECH_UNEMBED && c->epilogue[e - 2].tech == TECH_NORM
+                  && (e == 2 || (e == 3 && c->epilogue[0].tech == TECH_READ)),
+              "lower: the general driver takes an optional read, a norm and the readout after the last layer");
+    }
     unsigned window = 0;
     for (unsigned b = 0; b < c->block_count; ++b) {
+        if (hyper) hyper_buffer_kinds(c, c->blocks + b, (enum hyper_buffer[BUFFERS]){0});
         unsigned mixers = 0;
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             check(o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_MESSAGE || o->tech == TECH_ATTENTION
-                      || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE || o->tech == TECH_DELTANET,
+                      || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE || o->tech == TECH_DELTANET
+                      || (hyper && (o->tech == TECH_HYPER_READ || o->tech == TECH_HYPER_WRITE)),
                   "lower: technology %s (op %s) is not in the general driver yet", tech_name(o->tech), o->label);
             check(o->tech != TECH_CONV || o->p.conv.channels == c->width, "lower: conv %s: not over the width", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
@@ -469,11 +539,32 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                        const uint8_t *calls, const struct row_step *steps, unsigned slots, unsigned baseline)
 {
     char name[96], field[96];
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
     c_name(name, sizeof(name), k->name, NULL);
     fprintf(f, "\nstatic void %sblock_%s(struct carry *s, const struct run_entry *r, struct compiled_model *model, unsigned T,\n"
-               "                     unsigned position)\n{\n    const struct block_%s *w = blocks_%s + r->row;\n"
-               "    row_t *b[%d] = {s->h};\n    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n",
-            slots ? "planned_" : "", name, name, name, BUFFERS);
+               "                     unsigned position)\n{\n    const struct block_%s *w = blocks_%s + r->row;\n",
+            slots ? "planned_" : "", name, name, name);
+    if (hyper) {
+        enum hyper_buffer buffers[BUFFERS] = {0};
+        hyper_buffer_kinds(c, k, buffers);
+        unsigned rows = 0, injects = 0;
+        for (unsigned i = 1; i < BUFFERS; ++i) {
+            rows += buffers[i] == HYPER_ROW;
+            injects += buffers[i] == HYPER_INJECTION;
+        }
+        fprintf(f, "    row_t *b[%d] = {0};\n    float *inject[%d] = {0};\n"
+                   "    float *storage = hyper_rows_storage(%u, %u, T);\n    (void)position;\n",
+                BUFFERS, BUFFERS, rows, injects);
+        unsigned row = 0, injection = 0;
+        for (unsigned i = 1; i < BUFFERS; ++i) {
+            if (buffers[i] == HYPER_ROW)
+                fprintf(f, "    b[%u] = (row_t *)storage + (size_t)%u * T;\n", i, row++);
+            else if (buffers[i] == HYPER_INJECTION)
+                fprintf(f, "    inject[%u] = storage + ((size_t)%u * MODEL_WIDTH + (size_t)%u * MODEL_HYPER_STREAMS) * T;\n",
+                        i, rows, injection++);
+        }
+    } else fprintf(f, "    row_t *b[%d] = {s->h};\n", BUFFERS);
+    fputs("    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n", f);
     if (slots)
         fprintf(f, "    // Compiler-assigned row slots for this visit (%u before reuse, excluding kernel-private scratch).\n"
                    "    row_t *scratch[%u];\n"
@@ -487,8 +578,15 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
         snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
         char constant[96];
         snprintf(constant, sizeof(constant), "%s_o%u", k->name, i), c_name(constant, sizeof(constant), constant, NULL);
-        emit_block_rows(f, o, calls[i], step);
+        if (!hyper) emit_block_rows(f, o, calls[i], step);
         switch (o->tech) {
+        case TECH_HYPER_READ:
+            fprintf(f, "    hyper_read_rows(&%s, &w->%s, s->hyper, 0, T, b[%u], inject[%u]);\n",
+                    constant, field, o->out[0], o->out[1]);
+            break;
+        case TECH_HYPER_WRITE:
+            fprintf(f, "    hyper_write(&%s, s->hyper, b[%u][0], inject[%u], T);\n", constant, o->in[0], o->in[1]);
+            break;
         case TECH_READ:
             fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
                     field, o->p.read.queries, o->out[0], o->out[1], o->out[2], o->label);
@@ -549,10 +647,12 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
         }
         ring += ring_channels(o), plan_in += plan_entries(o);
     }
-    fputs("    s->h = b[0];\n", f);
-    if (slots)
-        fprintf(f, "    for (unsigned j = 0; j < %u; ++j) give(scratch[j]);\n", slots);
-    else fprintf(f, "    for (int i = 1; i < %d; ++i) give(b[i]);\n", BUFFERS);
+    if (!hyper) {
+        fputs("    s->h = b[0];\n", f);
+        if (slots)
+            fprintf(f, "    for (unsigned j = 0; j < %u; ++j) give(scratch[j]);\n", slots);
+        else fprintf(f, "    for (int i = 1; i < %d; ++i) give(b[i]);\n", BUFFERS);
+    }
     fputs("}\n", f);
 }
 
@@ -561,19 +661,23 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
     check_general(c);
+    if (hyper) reuse = false;  // the width-only row planner does not model the injection buffers
     check(m->stop_count, "lower: no end-of-sequence token in the model's configuration");
     // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
     unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
     const struct attention_p *rope = NULL;
     unsigned delta_dk = 0, delta_dv = 0;
     size_t delta_workspace = 0;
+    unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0;
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             if (o->tech == TECH_CONV) taps = o->p.conv.taps > taps ? o->p.conv.taps : taps;
             if (o->tech == TECH_MOE) hidden = (o->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
             if (o->tech == TECH_MESSAGE) rank = o->p.message.rank;
+            if (o->tech == TECH_HYPER_READ && o->p.hyper.rank > hyper_rank) hyper_rank = o->p.hyper.rank;
             if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
                 const size_t rows = 2 * (delta_channels(d) + (size_t)d->v_heads * (d->value_width + 1));
@@ -666,19 +770,20 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(out, "lower: cannot write %s", schedule_path);
     const char *setting = getenv("MODELC_BLOCK_PROGRAM");
     const bool program = setting && !strcmp(setting, "1");
-    check(!program || !recurrent, "lower: MODELC_BLOCK_PROGRAM does not support a DeltaNet state");
+    check(!program || (!recurrent && !hyper), "lower: MODELC_BLOCK_PROGRAM does not support a DeltaNet or hyper carry");
     if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
     unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
     if (rope && c->context < context) context = c->context;
-    const struct op *final_norm = c->epilogue + c->epilogue_count - 2;
+    const struct op *final_norm = hyper ? NULL : c->epilogue + c->epilogue_count - 2;
+    const float norm_eps = hyper ? c->epilogue[0].p.hyper.eps : final_norm->p.norm.eps;
     fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
                  "#define MODEL_HEAD_WIDTH %u\n#define MODEL_Q %u\n#define MODEL_KV %u\n#define MODEL_LAYERS %u\n"
                  "#define MODEL_VOCAB %u\n#define MODEL_CONTEXT %u\n#define MODEL_NORM_EPS %.9ef\n#define MODEL_ATTENTION_SCALE %.9ef\n"
                  "#define OPERAND_BYTES %zu\n",
             c->width, hidden, heads, kv_heads, head, heads * head, kv_heads * head, c->layers, c->readout, context,
-            final_norm->p.norm.eps, 1 / sqrt((double)head), p.position);
+            norm_eps, 1 / sqrt((double)head), p.position);
     fprintf(out, "#define MODEL_KV_LAYERS %u\n#define MODEL_RING_STATES %u\n#define MODEL_RING_SLOTS %u\n"
                  "#define MODEL_CONV_RING_SLOTS %u\n#define MODEL_CONV_FLOATS %zu\n"
                  "#define MODEL_RELATIVE_MAX %u\n#define MODEL_DYNAMIC_MAX %u\n",
@@ -687,7 +792,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         fprintf(out, "#define MODEL_DELTANET_STATES %u\n#define MODEL_DELTANET_ROW_FLOATS %zu\n"
                      "#define MODEL_DELTANET_MAX_DK %u\n#define MODEL_DELTANET_MAX_DV %u\n",
                 recurrent, delta_workspace, delta_dk, delta_dv);
-    emit_dspark(out, m);
+    if (hyper)
+        fprintf(out, "#define MODEL_HYPER_STREAMS %u\n#define MODEL_HYPER_RANK_MAX %u\n#define MODEL_HYPER_BUFFERS %u\n",
+                c->residual.streams, hyper_rank, BUFFERS);
+    else emit_dspark(out, m);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
     if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
     signs(out, "WIDTH", "width", c->width);
@@ -708,6 +816,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(head_at && head_at->bits && embed_at && embed_at->bits, "lower: the head and the embedding are quantized matrices");
     fprintf(out, "static const struct weight embedding = {%zu, %u}, head = {%zu, %u};\nstatic const size_t output_norm = SIZE_MAX;\n",
             embed_at->offset, embed_at->bits, head_at->offset, head_at->bits);
+    if (hyper) {
+        fputs("static const struct hyper_w final_merge = ", out);
+        hyper_weights(out, c, c->epilogue, -1);
+        fputs(";\n", out);
+    }
 
     // Per block kind its struct (field o<i>_<label> per op that reads weights) and one row per stored layer of that kind.
     char name[96], field[96];
@@ -723,6 +836,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_CONV) fprintf(out, " size_t %s;", field);
             else if (o->tech == TECH_ATTENTION) fprintf(out, " struct attention_w %s;", field);
             else if (o->tech == TECH_DELTANET) fprintf(out, " struct delta_w %s;", field);
+            else if (o->tech == TECH_HYPER_READ) fprintf(out, " struct hyper_w %s;", field);
             else if (o->tech == TECH_MESSAGE) fprintf(out, " struct message_w %s;", field);
             else if (o->tech == TECH_MOE) fprintf(out, " struct moe_w %s;", field);
         }
@@ -734,12 +848,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             const char *comma = "";
             for (unsigned i = 0; i < k->count; ++i) {
                 const struct op *o = k->ops + i;
-                if (o->tech == TECH_WRITE) continue;
+                if (o->tech == TECH_WRITE || o->tech == TECH_HYPER_WRITE) continue;
                 fputs(comma, out), comma = ", ";
                 switch (o->tech) {
                 case TECH_READ: vector_of(out, c, o, l, SLOT_READ_QUERIES); break;
                 case TECH_NORM: vector_of(out, c, o, l, SLOT_NORM_WEIGHT); break;
                 case TECH_CONV: vector_of(out, c, o, l, SLOT_CONV_WEIGHT); break;
+                case TECH_HYPER_READ: hyper_weights(out, c, o, l); break;
                 case TECH_MESSAGE: {
                     static const enum slot s[] = {SLOT_MESSAGE_DOWN, SLOT_MESSAGE_FORGET, SLOT_MESSAGE_GAIN, SLOT_MESSAGE_QUERY};
                     for (int j = 0; j < 4; ++j) fputs(j ? ", " : "{", out), vector_of(out, c, o, l, s[j]);
@@ -843,7 +958,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(f, "lower: cannot write %s", forward);
     if (kernels.q4.count) emit_q4_forward(f, &kernels.q4);
     const char *coalesce = getenv("MODELC_COALESCE_READ_NORM");
-    const bool coalesce_norm = coalesce && !strcmp(coalesce, "1");
+    const bool coalesce_norm = !hyper && coalesce && !strcmp(coalesce, "1");
     const bool emitted_rms = kernels.rms.tile.rows != 0;
     const char *norm = emitted_rms ? "emitted_norm_rows" : "norm_rows";
     if (reuse) fputs("#define MODEL_REUSE_WORKSPACE 1\n", f);
@@ -868,6 +983,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                         bound(c, o, l, SLOT_GATE) ? "true" : "false", bound(c, o, l, SLOT_SINK) ? "true" : "false",
                         bound(c, o, l, SLOT_K_DYNAMIC) ? "true" : "false", a->q_gate_packed ? " | ATTENTION_PACKED_Q_GATE" : "",
                         a->rope != ROPE_NONE ? " | ATTENTION_FIXED_ROPE" : "");
+            } else if (o->tech == TECH_HYPER_READ || o->tech == TECH_HYPER_WRITE) {
+                fprintf(f, "static const struct hyper_p %s = {%u, MODEL_WIDTH, %u, %.9ef};\n",
+                        name, o->p.hyper.streams, o->p.hyper.rank, o->p.hyper.eps);
             } else if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
                 fprintf(f, "static const struct deltanet_p %s = {%u, %u, %u, %u, %u, %u, %.9ef, %s};\n",
@@ -879,6 +997,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 fprintf(f, "_Static_assert(%u <= MODEL_EXPERTS_PER_TOKEN, \"%s: the routes' bound\");\n", o->p.moe.top_k, name);
             }
         }
+    if (hyper)
+        fprintf(f, "static const struct hyper_p final_merge_shape = {%u, MODEL_WIDTH, %u, %.9ef};\n",
+                c->residual.streams, c->epilogue[0].p.hyper.rank, c->epilogue[0].p.hyper.eps);
     fputs("struct run_entry { unsigned block, row, layer, control, state, plan; size_t conv; const struct moe_w *next; unsigned next_layer; };\n"
           "static float conv_state[MODEL_CONV_FLOATS], moe_hidden[BLOCK][MODEL_HIDDEN], moe_up[BLOCK][MODEL_HIDDEN];\n", f);
     bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
@@ -936,16 +1057,22 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
           "static void block_run(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
           "                      float *logits, bool all, struct score_pass *score)\n{\n"
           "    check(T && T <= BLOCK, \"invalid block\");\n    kv_grow(model, position + T);\n    state_wrote(position, T);\n"
-          "    struct carry s = {0};\n    s.h = take();\n    for (unsigned t = 0; t < T; ++t) embed(ids[t], s.h[t]);\n", f);
+          "    struct carry s = {0};\n", f);
+    if (hyper)
+        fputs("    row_t *embedded = (row_t *)hyper_rows_storage(1, 0, T);\n"
+              "    for (unsigned t = 0; t < T; ++t) embed(ids[t], embedded[t]);\n"
+              "    s.hyper = hyper_begin(embedded, T);\n", f);
+    else fputs("    s.h = take();\n    for (unsigned t = 0; t < T; ++t) embed(ids[t], s.h[t]);\n", f);
     if (c->prologue_count == 2) {
         fprintf(f, "    %s(s.h, ", norm), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
         fprintf(f, ", %.9ef, T, s.h);\n", c->prologue[1].p.norm.eps);
     }
-    fputs("    const bool capture = mtp_capture_active();\n"
-          "    for (unsigned a = 0; a < MODEL_RUN; ++a) {\n        const struct run_entry *r = model_run + a;\n"
-          "        carry_control(&s, r->control, T);\n"
-          "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n"
-          "        switch (r->block) {\n", f);
+    fputs(hyper ? "    const bool capture = false;\n" : "    const bool capture = mtp_capture_active();\n", f);
+    fputs("    for (unsigned a = 0; a < MODEL_RUN; ++a) {\n        const struct run_entry *r = model_run + a;\n", f);
+    if (!hyper)
+        fputs("        carry_control(&s, r->control, T);\n"
+              "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n", f);
+    fputs("        switch (r->block) {\n", f);
     for (unsigned b = 0; b < c->block_count; ++b) {
         c_name(name, sizeof(name), c->blocks[b].name, NULL);
         unsigned used = 0;
@@ -967,23 +1094,31 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     }
     free(planned_blocks);
     fputs("        }\n    }\n    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"
-          "        const unsigned first = capture ? 0 : read_first;\n        row_t *x = take();\n", f);
-    if (c->epilogue_count == 3) {
-        fputs("        residual_read(&s, s.h, ", f), vector_of(f, c, c->epilogue, -1, SLOT_READ_QUERIES);
-        fputs(", 1, first, T - first, &x);\n", f);
-    } else fputs("        memcpy(x, s.h + first, (T - first) * sizeof(row_t));\n", f);
-    fprintf(f, "        %s(x, ", norm), vector_of(f, c, final_norm, -1, SLOT_NORM_WEIGHT);
-    fprintf(f, ", %.9ef, T - first, x);\n"
-               "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(MODEL_RUN, x, T);\n#endif\n"
-               "        if (logits || score) {\n            upcoming = pool_after(MODEL_PLAN - 1, 1);\n"
+          "        const unsigned first = capture ? 0 : read_first;\n", f);
+    if (hyper) {
+        fputs("        row_t *x = (row_t *)hyper_rows_storage(1, 0, T - first);\n"
+              "        hyper_read_rows(&final_merge_shape, &final_merge, s.hyper, first, T - first, x, NULL);\n", f);
+    } else {
+        fputs("        row_t *x = take();\n", f);
+        if (c->epilogue_count == 3) {
+            fputs("        residual_read(&s, s.h, ", f), vector_of(f, c, c->epilogue, -1, SLOT_READ_QUERIES);
+            fputs(", 1, first, T - first, &x);\n", f);
+        } else fputs("        memcpy(x, s.h + first, (T - first) * sizeof(row_t));\n", f);
+        fprintf(f, "        %s(x, ", norm), vector_of(f, c, final_norm, -1, SLOT_NORM_WEIGHT);
+        fprintf(f, ", %.9ef, T - first, x);\n"
+                   "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(MODEL_RUN, x, T);\n#endif\n", final_norm->p.norm.eps);
+    }
+    fprintf(f, "        if (logits || score) {\n            upcoming = pool_after(MODEL_PLAN - 1, 1);\n"
                "            if (score) score_readout(x + read_first - first, T - read_first, %.9ef, score);\n"
-               "            else readout_capped(x + read_first - first, T - read_first, logits, %.9ef);\n        }\n"
-               "        give(x);\n#if MODEL_DSPARK\n        if (capture) mtp_capture_finish(position, T);\n#endif\n"
-               "    }\n    carry_free(&s);\n}\n\n"
-               "static void block_step(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
-               "                       float *logits, bool all)\n{\n"
-               "    block_run(model, ids, T, position, logits, all, NULL);\n}\n",
-            final_norm->p.norm.eps, c->logit_cap, c->logit_cap);
+               "            else readout_capped(x + read_first - first, T - read_first, logits, %.9ef);\n        }\n",
+            c->logit_cap, c->logit_cap);
+    if (!hyper) fputs("        give(x);\n#if MODEL_DSPARK\n        if (capture) mtp_capture_finish(position, T);\n#endif\n", f);
+    fputs("    }\n", f);
+    if (!hyper) fputs("    carry_free(&s);\n", f);
+    fputs("}\n\n"
+          "static void block_step(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position,\n"
+          "                       float *logits, bool all)\n{\n"
+          "    block_run(model, ids, T, position, logits, all, NULL);\n}\n", f);
     if (kernels.q4.count) fputs("#endif\n", f);
     check(fclose(f) == 0, "lower: cannot write %s", forward);
     free(binding_row), free(first_visit), free(row_count);

@@ -52,6 +52,9 @@ static void give(row_t *b)
 
 struct carry {
     row_t *h, *B[MODEL_LAYERS + 2], *pre_h, *previous[CARRY_SOURCES];
+#if MODEL_HYPER_STREAMS
+    float *hyper;  // [tokens][streams][width], independent of the width-only block residual
+#endif
     const row_t *normalized_previous;
     unsigned n, pre_n, previous_count;
 };
