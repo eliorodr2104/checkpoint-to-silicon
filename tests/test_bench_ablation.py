@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_ablation as ablation
+from pareto import archive
 from test_pareto import report as compile_report
 
 
@@ -128,6 +129,18 @@ class BenchAblation(unittest.TestCase):
             ablation.run_ablation(self.args(control=[("MODEL_REUSE_WORKSPACE", "0")], change=("MODEL_REUSE_WORKSPACE", "1")))
         self.assertFalse(self.log.exists())
 
+    def test_equal_weight_host_identity_probe(self):
+        hardware = {"model": "Mac16,1", "cpu": "Apple M4"}
+        with patch.object(ablation.platform, "system", return_value="Darwin"), \
+             patch.object(ablation.subprocess, "check_output", return_value="Mac16,1\nApple M4\n") as sysctl:
+            self.assertEqual(ablation.plan_hardware(), hardware)
+            self.assertEqual(sysctl.call_args.args[0], ("/usr/sbin/sysctl", "-n", "hw.model", "machdep.cpu.brand_string"))
+            sysctl.side_effect = subprocess.TimeoutExpired("sysctl", 1)
+            self.assertIsNone(ablation.plan_hardware())
+        with patch.object(ablation.platform, "system", return_value="Linux"), patch.object(ablation.subprocess, "check_output") as sysctl:
+            self.assertIsNone(ablation.plan_hardware())
+            sysctl.assert_not_called()
+
     def test_prefetch_ablation_requires_and_retains_native_counts(self):
         controls = [("MODEL_UNIT_BYTES", "1"), ("MODEL_ATTN_TOP_PAGES", "1"), ("MODEL_ATTN_PREFETCH", "0")]
         args = self.args(control=controls, change=("MODEL_ATTN_PREFETCH", "1"), warmup=0, reps=1)
@@ -227,16 +240,25 @@ class BenchAblation(unittest.TestCase):
             path = binary.with_suffix(".json")
             path.write_text(json.dumps(data))
             paths.append(path)
-        args = self.args(candidate=candidate, plan_reports=paths, change=None, experts=None, reps=1, warmup=0)
-        with patch.dict(os.environ, {"MOCK_PLAN_PAIR": "1", "MOCK_DIVERGE": "1"}):
+        args = self.args(candidate=candidate, plan_reports=paths, change=None, experts=None, reps=2, warmup=0)
+        hardware = {"model": "Mac16,1", "cpu": "Apple M4"}
+        with patch.dict(os.environ, {"MOCK_PLAN_PAIR": "1", "MOCK_DIVERGE": "1"}), \
+             patch.object(ablation, "plan_hardware", return_value=hardware) as probe:
             report = ablation.run_ablation(args)
             self.assertEqual(report["comparison"], "equal-weight-plans")
+            self.assertEqual(report["host"]["hardware"], hardware)
+            probe.assert_called_once()
             self.assertTrue(report["independent_full_gate_required"])
             self.assertFalse(report["cross_plan_logit_checksum_equal"])
             self.assertEqual(report["weight_payload_bytes"], 4)
-            self.assertEqual([x["role"] for x in report["samples"]], list("ABBA"))
+            self.assertEqual([x["role"] for x in report["samples"]], list("ABBAABBA"))
             self.assertEqual([x["role"] for x in report["repeatability_checks"]], list("ABBA"))
             self.assertNotEqual(report["artifacts"]["A"]["sidecar"], report["artifacts"]["B"]["sidecar"])
+            receipt = self.root / "receipt.json"
+            receipt.write_text(json.dumps(report))
+            ranked = archive(paths, "mock", {}, None, None, (), {}, ablations=[receipt], ablation_phase="decode")
+            self.assertEqual(ranked["rejected_receipts"], [])
+            self.assertEqual(ranked["cohorts"][0]["frontier"], [str(paths[1])])
             side.write_bytes(b"X")
             with self.assertRaisesRegex(ValueError, "does not match the expert sidecar"):
                 ablation.run_ablation(args)
@@ -253,7 +275,7 @@ class BenchAblation(unittest.TestCase):
             paths[1].write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "different checkpoint, target or search cohorts"):
                 ablation.run_ablation(args)
-        self.assertEqual(len(self.calls()), 8)
+        self.assertEqual(len(self.calls()), 12)
 
     def test_reject_bad_checksum_workload_or_control(self):
         with patch.dict(os.environ, {"MOCK_DIVERGE": "1"}):

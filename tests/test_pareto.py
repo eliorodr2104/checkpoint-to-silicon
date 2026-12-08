@@ -34,6 +34,55 @@ def report(weights, losses, checkpoint="0"):
     }
 
 
+def plan(index, loss):
+    value = report(100, {"en": loss, "code": loss})
+    value["sha256"].update(binary=f"{index:064x}", payload=f"{index + 10:064x}", experts=f"{index + 20:064x}")
+    value["verification"] = {"native_c_agrees": True}
+    return value
+
+
+def ablation(a, b, decode=(2, 3), prefill=(-2, -3)):
+    cap = 64 << 20
+    case = {
+        "schema": 1, "comparison": "equal-weight-plans", "mode": "teacher-forced", "process": "fresh-per-request",
+        "order": "ABBA", "repetitions": len(decode), "warmup_per_variant": 1, "max_load": None,
+        "host": {"platform": "macOS", "architecture": "arm64", "hardware": {"model": "Mac16,1", "cpu": "Apple M4"}},
+        "energy_meter": None, "timeout_seconds": 300,
+        "weight_payload_bytes": 100, "memory_budget_bytes": cap, "memory_budget_bytes_by_role": {"A": cap, "B": cap},
+        "input": {"sha256": "f" * 64, "prompt_tokens": 64, "continuation_tokens": 16, "generation_limit": None},
+        "artifacts": {}, "controls": {}, "repeatability_checks": [], "samples": [],
+    }
+    for role, value in zip("AB", (a, b)):
+        sha = value["sha256"]
+        path = f"{role}.experts"
+        case["artifacts"][role] = {
+            "binary": {"sha256": sha["binary"]}, "core": {"sha256": sha["payload"], "bytes": 60},
+            "sidecar": {"path": path, "sha256": sha["experts"], "bytes": 40},
+            "search_cohort": dict(value["search_cohort"]), "weight_payload_bytes": 100,
+        }
+        case["controls"][role] = {"MODEL_EXPERT_FILE": path, "MODEL_MEMORY": "64M", "MODEL_THREADS": "4",
+                                  "MODEL_REUSE": "0", "MODEL_DRAFT": "0", "MODEL_SKIP": "0", "MODEL_KV": "0",
+                                  "MODEL_BENCH_STEP": "1", "MODEL_PREFILL": "neon", "MODEL_DECODE": "cpu", "MODEL_SME_DECODE": "0"}
+
+    def sample(role):
+        return {"role": role, "native": {"prompt_tokens": 64, "decode_steps": 16, "reused_tokens": 0,
+                                        "memory_budget_bytes": cap, "weights_bytes": 60}}
+
+    for role in "ABBA":
+        proof = sample(role)
+        checksum = ("a" if role == "A" else "b") * 16
+        proof["native"]["bench_checksum"] = checksum
+        proof["output"] = {"bench_checksum": checksum, "generated_tokens": 0}
+        case["repeatability_checks"].append(proof)
+    for block, (p, d) in enumerate(zip(prefill, decode), 1):
+        for position, role in enumerate("ABBA", 1):
+            timed = sample(role)
+            timed.update(block=block, position=position)
+            timed["native"].update(prefill_ms=10 + (p if role == "B" else 0), decode_ms=20 + (d if role == "B" else 0))
+            case["samples"].append(timed)
+    return case
+
+
 class ParetoTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -166,6 +215,82 @@ class ParetoTest(unittest.TestCase):
         fast = self.write("fast", data)
         _, result = self.run_archive("--metric", "decode-tps", slow, fast)
         self.assertEqual(result["cohorts"][0]["frontier"], [fast])
+
+    def test_paired_phase_axis_and_role_reversal(self):
+        a, b = plan(1, 1), plan(2, 2)
+        a["passed_quality_gate"], b["passed_quality_gate"] = False, True
+        paths = [self.write("a", a), self.write("b", b)]
+        first = self.write("ab", ablation(a, b))
+        second = self.write("ba", ablation(b, a, decode=(-1, -2), prefill=(2, 3)))
+        cases = ["--ablation", first, "--ablation", second, *paths]
+        _, result = self.run_archive("--ablation-phase", "decode", *cases)
+        group, = result["cohorts"]
+        self.assertEqual(group["frontier"], paths[:1])
+        self.assertEqual(group["ablation"]["pairs"][0]["b_minus_a_ms"], [2, 3, 1, 2])
+        _, result = self.run_archive("--ablation-phase", "prefill", *cases)
+        self.assertEqual(result["cohorts"][0]["frontier"], paths)
+
+    def test_abba_inversion_and_missing_pair_keep_candidates(self):
+        a, b, c = plan(1, 1), plan(2, 2), plan(3, 3)
+        paths = [self.write("a", a), self.write("b", b), self.write("c", c)]
+        case = self.write("pair", ablation(a, b, decode=(4, -1)))
+        args = ["--ablation-phase", "decode", "--ablation", case, *paths]
+        _, result = self.run_archive(*args)
+        group, = result["cohorts"]
+        self.assertEqual(group["frontier"], paths)
+        self.assertEqual(group["ablation"]["pairs"][0]["range_ms"], [-1, 4])
+        self.assertEqual(group["ablation"]["equal_byte_pairs_with_evidence"], 1)
+        self.assertEqual(group["ablation"]["equal_byte_pairs_without_evidence"], 2)
+        self.write("pair", ablation(a, b, decode=(4, 1)))
+        _, result = self.run_archive(*args)
+        self.assertEqual(result["cohorts"][0]["frontier"], [paths[0], paths[2]])
+
+    def test_unmatched_or_incomplete_paired_evidence(self):
+        a, b = plan(1, 1), plan(2, 2)
+        paths = [self.write("a", a), self.write("b", b)]
+        for field in ("binary", "core", "sidecar", "cohort", "proof", "budget", "blocks", "order", "host"):
+            with self.subTest(field=field):
+                case = ablation(a, b)
+                if field in ("binary", "core", "sidecar"):
+                    case["artifacts"]["B"][field]["sha256"] = "4" * 64
+                elif field == "cohort":
+                    case["artifacts"]["B"]["search_cohort"]["ids_sha256"] = "4" * 64
+                elif field == "proof":
+                    case["repeatability_checks"][-1]["output"]["bench_checksum"] = "e" * 16
+                elif field == "budget":
+                    case["samples"][3]["native"]["memory_budget_bytes"] *= 2
+                elif field == "blocks":
+                    case["repetitions"] = 1
+                    case["samples"] = case["samples"][:4]
+                elif field == "host":
+                    case["host"]["hardware"] = None
+                else:
+                    case["samples"][0], case["samples"][1] = case["samples"][1], case["samples"][0]
+                _, result = self.run_archive("--ablation-phase", "decode", "--ablation", self.write(field, case), *paths)
+                self.assertEqual(result["cohorts"][0]["frontier"], paths)
+                self.assertEqual(len(result["rejected_receipts"]), 1)
+                self.assertEqual(result["cohorts"][0]["ablation"]["equal_byte_pairs_without_evidence"], 1)
+
+    def test_receipts_from_different_workloads_cannot_supply_one_frontier(self):
+        a, b = plan(1, 1), plan(2, 2)
+        paths = [self.write("a", a), self.write("b", b)]
+        first = self.write("first", ablation(a, b))
+        for field in ("input", "hardware"):
+            with self.subTest(field=field):
+                second = ablation(a, b)
+                if field == "input":
+                    second["input"]["sha256"] = "4" * 64
+                else:
+                    second["host"]["hardware"]["cpu"] = "Apple M4 Pro"
+                _, result = self.run_archive("--ablation-phase", "decode", "--ablation", first,
+                                             "--ablation", self.write("second", second), *paths)
+                self.assertEqual(result["cohorts"][0]["frontier"], paths)
+                self.assertEqual(len(result["rejected_receipts"]), 2)
+
+    def test_cyclic_paired_evidence_keeps_the_cycle(self):
+        candidates = [{"report": key, "weight_bytes": 100, "search_delta_ppl_pct": {"en": 1}} for key in "ABCD"]
+        evidence = {("A", "B"), ("B", "C"), ("C", "A"), ("A", "D")}
+        self.assertEqual(pareto.frontier(candidates, (), paired_latency=evidence), list("ABC"))
 
     def test_modeled_cost_dominates_only_beyond_both_residuals(self):
         faster = {"report": "faster", "weight_bytes": 100, "search_delta_ppl_pct": {"en": 2},

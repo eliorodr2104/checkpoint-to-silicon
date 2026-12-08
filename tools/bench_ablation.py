@@ -224,6 +224,18 @@ def host_conditions():
     return sample
 
 
+def plan_hardware():
+    if platform.system() == "Darwin":
+        try:
+            values = subprocess.check_output(("/usr/sbin/sysctl", "-n", "hw.model", "machdep.cpu.brand_string"),
+                                             stderr=subprocess.DEVNULL, text=True, timeout=1).strip().splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if len(values) == 2 and all(value.strip() for value in values):
+            return dict(zip(("model", "cpu"), (value.strip() for value in values)))
+    return None
+
+
 def numbers(rows, name):
     result = rows.get(name)
     if type(result) is not int or result < 0:
@@ -545,6 +557,7 @@ def run_ablation(args, *, receipts=None, row=None):
         "paired_delta_b_minus_a": {key: {"blocks": values, "summary": describe(values)} for key, values in paired.items()},
     }
     if plan_reports:
+        result["host"]["hardware"] = plan_hardware()
         result.update(comparison="equal-weight-plans", weight_payload_bytes=weight_payload_bytes,
                       cross_plan_logit_checksum_equal=outputs["A"] == outputs["B"],
                       repeatability_checks=proof, independent_full_gate_required=True)
