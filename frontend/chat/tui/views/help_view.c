@@ -1,0 +1,64 @@
+#include "core/platform.h"
+#include "views/help_view.h"
+
+#include <curses.h>
+
+#include "app/app.h"
+#include "views/draw.h"
+#include "views/viewport.h"
+
+static void help_lines(const struct app *app, struct viewport *view)
+{
+    static const struct { const wchar_t *heading, *text; } sections[] = {
+        {L"Navigation", L"Tab, F2 or a click on the model opens its picker beside the prompt.\n"
+            L"F3 or /settings opens effort, RAM budget and context window.\n"
+            L"Type / for commands. Arrows select, Tab completes, Enter runs, Esc closes.\n"
+            L"Up / Down selects a model. Enter opens it. Esc goes back.\n"
+            L"PgUp / PgDn scrolls chat, a tool preview, or this help."},
+        {L"Chat", L"Enter sends your prompt.\n"
+            L"Ctrl-T or /think shows or hides model reasoning for all turns in this session.\n"
+            L"/reset starts a new session. Ctrl-C cancels a response and starts a new session.\n"
+            L"Ctrl-D or /quit exits. F1 or /help opens this help."},
+        {L"Workspace tools", L"When a tool asks to make a change, review the preview.\n"
+            L"Press y to approve that action or n to decline it."},
+    };
+    for (size_t i = 0; i < sizeof(sections) / sizeof(*sections); i++) {
+        viewport_wrap(view, sections[i].heading, wcslen(sections[i].heading), A_BOLD);
+        viewport_wrap(view, sections[i].text, wcslen(sections[i].text), A_NORMAL);
+        viewport_line(view, NULL, 0, A_NORMAL);
+    }
+    viewport_line(view, L"Project folder", wcslen(L"Project folder"), A_BOLD);
+    viewport_wrap(view, app->workspace_label.data, app->workspace_label.len, A_NORMAL);
+}
+
+void help_view_draw(struct app *app)
+{
+    curs_set(0);
+    attron(A_BOLD);
+    draw_label(0, 1, L"C2Si  Help");
+    attroff(A_BOLD);
+    if (LINES < 4 || COLS < 4) return;
+    struct viewport view = {.row = 2, .rows = LINES - 3, .width = COLS - 2, .x = 1};
+    help_lines(app, &view);
+    const size_t bottom = view.line > (size_t)view.rows ? view.line - (size_t)view.rows : 0;
+    if (app->help_top > bottom) app->help_top = bottom;
+    view.line = 0;
+    view.start = app->help_top;
+    view.paint = true;
+    help_lines(app, &view);
+    draw_label(LINES - 1, 1, L"Esc Close  ↑/↓ Scroll");
+}
+
+void help_view_handle_key(struct app *app, wint_t key, bool special)
+{
+    const size_t page = LINES > 4 ? (size_t)(LINES - 4) : 1;
+    if ((special && key == KEY_F(1)) || (!special && key == 27)) {
+        app->help = false;
+        if (app->confirm) app->discard_input = true;
+    } else if (special && (key == KEY_UP || key == KEY_PPAGE)) {
+        const size_t step = key == KEY_UP ? 1 : page;
+        app->help_top = app->help_top > step ? app->help_top - step : 0;
+    } else if (special && (key == KEY_DOWN || key == KEY_NPAGE)) {
+        app->help_top += key == KEY_DOWN ? 1 : page;
+    }
+}

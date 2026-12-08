@@ -1,0 +1,106 @@
+#include "core/platform.h"
+#include "views/chat_view.h"
+
+#include <curses.h>
+#include <string.h>
+
+#include "app/actions.h"
+#include "app/app.h"
+#include "backend/child.h"
+#include "views/command_menu.h"
+#include "views/composer_view.h"
+#include "views/draw.h"
+#include "views/header_view.h"
+#include "views/help_view.h"
+#include "views/menu_list.h"
+#include "views/model_picker.h"
+#include "views/status_bar.h"
+#include "views/transcript_view.h"
+
+void chat_view_draw(struct app *app)
+{
+    if (LINES < 8 || COLS < 12) {
+        curs_set(0);
+        draw_label(0, 0, L"Resize terminal");
+        return;
+    }
+    const int width = COLS - 2;
+    const int model_row = LINES - 1;
+    const int divider = LINES - 3;
+    size_t matches[COMMAND_COUNT];
+    const size_t count = app->picker ? app->model_count : command_menu_matches(app, matches);
+    const int rows = menu_rows(count);
+    const int menu_top = divider - rows;
+    header_view_draw(app);
+    transcript_view_draw(app, 2, menu_top > 2 ? menu_top - 2 : 0, width);
+    if (rows) {
+        if (app->picker) model_picker_draw(app, menu_top, rows);
+        else command_menu_draw(app, menu_top, rows, matches);
+    }
+    attron(A_DIM);
+    (void)mvhline(divider, 1, ACS_HLINE, width);
+    if (rows) draw_label(divider, 2, app->picker ? L" Models · Enter select · Esc " : L" Commands · Tab complete · Enter run ");
+    attroff(A_DIM);
+    status_bar_draw(app, model_row, width);
+    composer_view_draw(app);
+}
+
+// Mouse click on the status bar or a menu row. Returns true if a menu row was chosen, with *enter set.
+static bool chat_view_click(struct app *app, size_t suggestions, bool *enter)
+{
+    MEVENT click;
+    if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED) || app->confirm || LINES < 8 || COLS < 12)
+        return false;
+    if (status_bar_click(app, click.y, click.x)) return false;
+    const int rows = menu_rows(app->picker ? app->model_count : suggestions);
+    const int end = LINES - 3;
+    if (!rows || click.y < end - rows || click.y >= end) return false;
+    size_t *choice = app->picker ? &app->selected : &app->suggestion;
+    *choice = first_choice(*choice, rows) + (size_t)(click.y - end + rows);
+    *enter = true;
+    return true;
+}
+
+void chat_view_handle_key(struct app *app, wint_t key, bool special)
+{
+    if (special && key == KEY_F(3) && !app->confirm) { app_open_settings(app, -1); return; }
+    if (special && key == KEY_F(1)) { app_open_help(app); return; }
+    bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));
+    size_t matches[COMMAND_COUNT];
+    const size_t n = command_menu_matches(app, matches);
+    if (special && key == KEY_MOUSE && !chat_view_click(app, n, &enter)) return;
+    if (app->picker) { model_picker_handle_key(app, key, special, enter); return; }
+    if (!special && key == 20) {
+        app->show_reasoning = !app->show_reasoning;
+        return;
+    }
+    if (special && (key == KEY_PPAGE || key == KEY_NPAGE)) {
+        const size_t page = app->history_rows > 1 ? app->history_rows - 1 : 1;
+        if (key == KEY_PPAGE) {
+            app->top = app->top > page ? app->top - page : 0;
+            app->follow = false;
+        } else {
+            app->top += page;
+            app->follow = app->top >= app->shown;
+        }
+        return;
+    }
+    if (app->confirm) {
+        if (!special && (key == 'y' || key == 'Y' || key == 'n' || key == 'N')) {
+            const bool yes = key == 'y' || key == 'Y';
+            if (child_enqueue(&app->child, yes ? "YES" : "NO", app->nonce, strlen(app->nonce))) {
+                app_clear_confirmation(app);
+                app->status = L"Waiting for backend";
+            }
+        }
+        return;
+    }
+    if (n && command_menu_handle_key(app, key, special, enter, matches, n)) return;
+    if ((special && key == KEY_F(2)) || (!special && key == '\t')) {
+        model_picker_open(app);
+        return;
+    }
+    app->suggestion = 0;
+    app->dismiss_suggestions = false;
+    composer_view_edit(app, key, special);
+}

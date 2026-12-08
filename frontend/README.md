@@ -4,7 +4,7 @@
 |---|---|---|
 | [Compiler](compiler/) | `build/c2si`, implemented in [src/main.c](../src/main.c) | Inspect a local checkpoint, compile it and evaluate a binary. `compiler/` is the location for the future interactive compiler TUI. |
 | [Chat](chat/run.py) | `python3 frontend/chat/run.py --binary BINARY --model MODEL_DIR --chat` | Read the tokenizer and chat template, render conversation turns, send token IDs to the binary and stream its output. It supports a single prompt, interactive chat and optional metrics. The plain CLI remains available for scripts. |
-| [Terminal chat](chat/app.py) | `c2si` in the project directory (after `make install-cli`) | Start a local session with the first compiled model in the catalog. The C interface uses system ncurses. Inkling can list, read and propose changes to files. |
+| [Terminal chat](chat/app.py) | `c2si` in the project directory (after `make install-cli`) | Start a local session with the first compiled model in the catalog. The C interface ([chat/tui](chat/tui/)) uses system ncurses. Inkling can list, read and propose changes to files. |
 
 The row below the input shows the model, Settings and context usage. Tab, F2 or a click on the model opens its picker. F3 or `/settings` opens session settings. Use `/effort`, `/ram` and `/context` for direct access. For example, `/ram 4` assigns a 4 GiB budget to the native runtime and `/context 8192` sets an 8,192-token limit if the model supports it. The operating system's resident memory can differ from the budget. Changes apply between turns and preserve the conversation and draft.
 

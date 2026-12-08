@@ -17,10 +17,9 @@ PYTHON ?= python3
 WORKSPACE ?= $(CURDIR)
 BINDIR ?= $(HOME)/.local/bin
 .PHONY: chat-ui chat test-chat install-cli
-chat-ui: build/chat-ui
-
-build/chat-ui: frontend/chat/tui.c | build
-	$(CC) -std=c17 -O2 -Wall -Wextra -Werror $< -lncurses -o $@
+# The terminal interface is a self-contained C project with its own Makefile.
+chat-ui: | build
+	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build"
 
 install-cli: chat-ui
 	"$(PYTHON)" frontend/install_command.py "$(BINDIR)"
