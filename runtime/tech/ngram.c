@@ -2,6 +2,7 @@
 // Read rows with pread and F_NOCACHE on the global queue, as for streamed experts. Duplicate rows within a
 // prompt are read once. The service does not keep a persistent row cache.
 #include "ngram.h"
+#include "ngram_sidecar.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -33,13 +34,13 @@ static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, con
     }
 }
 
-static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
-                             unsigned align)
+static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_part *parts, unsigned count,
+                                     unsigned row_bytes, unsigned align, unsigned round)
 {
     memset(t, 0, sizeof(*t));
     size_t block_bytes;
-    if (!parts || !count || !row_bytes || !align || align % row_bytes || align % 4096 ||
-        __builtin_mul_overflow((size_t)NGRAM_ROUND, (size_t)align, &block_bytes)) return false;
+    if (!parts || !count || !row_bytes || !align || align % row_bytes || align % 4096 || !round ||
+        round > NGRAM_ROUND || __builtin_mul_overflow((size_t)round, (size_t)align, &block_bytes)) return false;
     t->extents = calloc(count, sizeof(*t->extents));
     if (!t->extents) return false;
     for (unsigned i = 0; i < count; ++i) {
@@ -59,14 +60,41 @@ static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *par
             return ngram_close(t), false;
         t->rows += part->rows;
     }
-    t->row_bytes = row_bytes, t->align = align;
+    t->row_bytes = row_bytes, t->align = align, t->round = round;
     void *blocks = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (blocks == MAP_FAILED) return ngram_close(t), false;
     t->blocks = blocks;
-    t->entries = malloc(NGRAM_ROUND * sizeof(*t->entries)), t->reads = malloc(NGRAM_ROUND * sizeof(*t->reads));
-    t->got = malloc(NGRAM_ROUND * sizeof(*t->got));
+    t->entries = malloc((size_t)round * sizeof(*t->entries)), t->reads = malloc((size_t)round * sizeof(*t->reads));
+    t->got = malloc((size_t)round * sizeof(*t->got));
     t->group = dispatch_group_create();
     if (!t->entries || !t->reads || !t->got || !t->group) return ngram_close(t), false;
+    return true;
+}
+
+static bool ngram_open_parts(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
+                             unsigned align)
+{
+    return ngram_open_parts_batched(t, parts, count, row_bytes, align, NGRAM_ROUND);
+}
+
+static bool ngram_open_published(struct ngram_table *t, const struct ngram_part *parts, unsigned count, unsigned row_bytes,
+                                 unsigned round, uint64_t payload, const unsigned char expected[NGRAM_DIGEST_BYTES])
+{
+    const size_t index = ngram_index_bytes(payload);
+    if (!index || !ngram_open_parts_batched(t, parts, count, row_bytes, NGRAM_FILE_BLOCK, round)) return false;
+    const int fd = t->extents[0].fd;
+    if (!ngram_file_size(fd, payload, index)) return ngram_close(t), false;
+    uint64_t end = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct ngram_extent *e = &t->extents[i];
+        if (e->fd != fd || (uint64_t)e->offset != end || end >= payload ||
+            e->end - e->first > (payload - end) / row_bytes) return ngram_close(t), false;
+        const uint64_t bytes = (e->end - e->first) * row_bytes;
+        end += (bytes + NGRAM_FILE_BLOCK - 1) / NGRAM_FILE_BLOCK * NGRAM_FILE_BLOCK;
+    }
+    if (end != payload) return ngram_close(t), false;
+    t->digests = malloc(index);
+    if (!t->digests || !ngram_read_index(fd, payload, index, expected, t->digests)) return ngram_close(t), false;
     return true;
 }
 
@@ -85,10 +113,10 @@ static void ngram_close(struct ngram_table *t)
         dispatch_release(t->group);
 #endif
     }
-    if (t->blocks) munmap(t->blocks, (size_t)NGRAM_ROUND * t->align);
+    if (t->blocks) munmap(t->blocks, (size_t)t->round * t->align);
     for (unsigned i = 0; i < t->extent_count; ++i)
         if (t->extents[i].owns_fd) close(t->extents[i].fd);
-    free(t->extents), free(t->entries), free(t->reads), free(t->got), free(t->pending);
+    free(t->digests), free(t->extents), free(t->entries), free(t->reads), free(t->got), free(t->pending);
     memset(t, 0, sizeof(*t));
 }
 
@@ -103,7 +131,7 @@ static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n,
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!t->extent_count || (size_t)n > SIZE_MAX / t->row_bytes) return false;
     for (unsigned r0 = 0; r0 < n;) {
-        const unsigned m = n - r0 < NGRAM_ROUND ? n - r0 : NGRAM_ROUND;
+        const unsigned m = n - r0 < t->round ? n - r0 : t->round;
         struct ngram_entry *e = t->entries;
         for (unsigned i = 0; i < m; ++i) {
             if (rows[r0 + i] >= t->rows) return false;
@@ -134,10 +162,17 @@ static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n,
         const unsigned align = t->align;
         const struct ngram_read *reads = t->reads;
         ssize_t *got = t->got;
+        const unsigned char *digests = t->digests;
         dispatch_apply(blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
             const struct ngram_read *read = &reads[i];
             do got[i] = pread(read->fd, buffer + i * align, read->bytes, read->offset);
             while (got[i] < 0 && errno == EINTR);
+            if (digests && got[i] == read->bytes) {
+                unsigned char hash[NGRAM_DIGEST_BYTES];
+                CC_SHA256(buffer + i * align, read->bytes, hash);
+                const size_t block = (size_t)read->offset / NGRAM_FILE_BLOCK;
+                if (memcmp(hash, digests + block * NGRAM_DIGEST_BYTES, sizeof(hash))) got[i] = -1;
+            }
         });
         for (unsigned i = 0; i < blocks; ++i) {
             if (got[i] != reads[i].bytes) return false;
@@ -179,10 +214,15 @@ static bool ngram_wait(struct ngram_table *t)
 
 static void ngram_widen(const uint16_t *bf16, size_t count, float *out)
 {
-    for (size_t i = 0; i < count; i += 8) {
+    size_t i = 0;
+    for (; count - i >= 8; i += 8) {
         const uint16x8_t v = vld1q_u16(bf16 + i);
         vst1q_f32(out + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(v), 16)));
         vst1q_f32(out + i + 4, vreinterpretq_f32_u32(vshll_high_n_u16(v, 16)));
+    }
+    for (; i < count; ++i) {
+        const uint32_t bits = (uint32_t)bf16[i] << 16;
+        memcpy(out + i, &bits, sizeof(bits));
     }
 }
 

@@ -51,6 +51,9 @@ struct delta_w {
     size_t conv, a_log, dt_bias, norm;
 };
 struct hyper_w { size_t norm, down, up, inject; };
+#include "tech/ngram_hash.h"
+struct ple_w { size_t key, value, norm_key, norm_query, norm_conv, conv; };
+struct ple_layer_desc { unsigned layer; uint64_t offset, rows; struct ngram_hash_p hash; };
 struct ffn_w { struct weight gate, up, down; };
 struct message_w { size_t down, forget, gain, query; };  // a message gate: BF16 down, forget, gain; its read's F32 query
 struct moe_w { size_t router, bias; };  // the router (FP16, or BF16 with moe_c.bf16_router) [experts][width]; its F32
@@ -84,6 +87,13 @@ struct moe_c {
 // MoE layer's experts).
 struct ahead { unsigned count, rows[4], cols; struct weight weight[4]; bool gated; };
 #include "schedule.h"
+#ifndef MODEL_PLE_FORMAT
+#define MODEL_PLE_FORMAT 0
+#endif
+#if MODEL_PLE_FORMAT && MODEL_PLE_FORMAT != 1
+#error Unsupported PLE sidecar format
+#endif
+
 #include "tech/expf.h"
 // State sizes come from schedule.h: MODEL_KV_LAYERS positional KV states (one
 // per application of an attention without a window, any KV format), MODEL_RING_STATES window rings of MODEL_RING_SLOTS
@@ -3118,6 +3128,10 @@ static inline uint64_t attention_detail_start(void)
 #if MODEL_HYPER_STREAMS
 #include "tech/hyper_driver.c"
 #endif
+#if MODEL_PLE_FORMAT
+#include "tech/ngram_driver.c"
+#endif
+#define MODEL_FORWARD_ONLY (MODEL_DELTANET_STATES || MODEL_PLE_FORMAT)
 #include "tech/sme_attention.c"
 #include "tech/ffn.c"
 #include "tech/loop.c"
@@ -3291,7 +3305,7 @@ static unsigned restart_position(unsigned position, unsigned format, unsigned ma
             break;
         }
     // DeltaNet keeps only the terminal state. An earlier boundary needs a full replay.
-    if (MODEL_DELTANET_STATES && position != state_written) return 0;
+    if (MODEL_FORWARD_ONLY && position != state_written) return 0;
     // The compact adjustment can move the restart outside a convolution or sliding-attention ring.
     if (position < state_written && state_written - position > margin) return 0;
     return position;
@@ -4368,7 +4382,7 @@ static void ensure_history(void)
 
 static bool verify_prefix_safe(const struct compiled_model *model, unsigned prompt, unsigned count)
 {
-    if (MODEL_DELTANET_STATES) return false;
+    if (MODEL_FORWARD_ONLY) return false;
     // Keep only immutable positional rows. A KIVI group must already be complete, and changing YaRN can
     // rotate retained keys in place. Compact also has a two-group FP16 working ring.
     if (model->format == KV_COMPACT || (model->format == KV_KIVI && prompt % KIVI_GROUP)
@@ -4462,9 +4476,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     // exact boundary can skip the whole prompt. bench never reuses or keeps prompt state.
     const char *drafts = !bench ? SETTING("DRAFT") : NULL;
     const char *mtp_dir = !bench && limit > 1 && (!drafts || strcmp(drafts, "0")) ? SETTING("MTP_DIR") : NULL;
-    if (MODEL_DELTANET_STATES) {
-        check(!drafts || !strcmp(drafts, "0"), "MODEL_DRAFT: a DeltaNet state cannot rewind speculative tokens");
-        check(!mtp_dir || !*mtp_dir, "MODEL_MTP_DIR: a DeltaNet state cannot rewind speculative tokens");
+    if (MODEL_FORWARD_ONLY) {
+        check(!drafts || !strcmp(drafts, "0"), "MODEL_DRAFT: this model state cannot rewind speculative tokens");
+        check(!mtp_dir || !*mtp_dir, "MODEL_MTP_DIR: this model state cannot rewind speculative tokens");
     }
     bool using_mtp = false;
     if (mtp_dir && *mtp_dir) {
@@ -4478,7 +4492,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #endif
     }
     const char *reuse = SETTING("REUSE");
-    const bool may_reuse = !MODEL_DELTANET_STATES && !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
+    const bool may_reuse = !MODEL_FORWARD_ONLY && !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
     const bool exact_block = reuse && !strcmp(reuse, "exact-block");
     const bool exact_only = exact_block || (reuse && !strcmp(reuse, "exact"));
     const bool exact = may_reuse && exact_prompt_replay(drafts, sampler);
@@ -4576,7 +4590,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         // Speculative decoding with prompt lookup: when the last tokens occurred before, the tokens that followed are
         // verified in one pass of draft + 1 tokens (~1.4x a token at 4 drafts). Their number is chosen per step
         // (choose_depth); MODEL_DRAFT=N takes N whenever the lookup finds them, 0: off.
-        unsigned most = MODEL_DELTANET_STATES ? 0 : !drafts ? DRAFT_MAX
+        unsigned most = MODEL_FORWARD_ONLY ? 0 : !drafts ? DRAFT_MAX
                         : !strcmp(drafts, "0") ? 0 : number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7");
 #if GPU_PREFILL
         if (gpu_decode) most = 0;
@@ -4733,6 +4747,12 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     printf(",\"rss_bytes\":%llu,\"compressed_bytes\":%llu,\"memory_bytes\":%llu,\"memory_budget_bytes\":%zu,\"memory_pressure\":%u",
            (unsigned long long)vm.resident_size, (unsigned long long)vm.compressed,
            (unsigned long long)(vm.resident_size + vm.compressed), memory.total, (unsigned)memory.level);
+#if MODEL_PLE_FORMAT
+    printf(",\"ple_rows\":%llu,\"ple_reads\":%llu,\"ple_read_bytes\":%llu,\"ple_read_ms\":%.3f",
+           (unsigned long long)ple_table.stats.rows, (unsigned long long)ple_table.stats.reads,
+           (unsigned long long)ple_table.stats.bytes, ple_table.stats.ms);
+    memset(&ple_table.stats, 0, sizeof(ple_table.stats));
+#endif
     if (page_profile) {
         profile_vm("prefill", prompt - reused, &before_prefill, &after_prefill);
         profile_vm("decode", decode_tokens, &after_prefill, &u);
@@ -4886,6 +4906,10 @@ int main(int argc, char **argv)
         fputs("{\"block_program_available\":false,", stdout);
 #endif
         printf("\"workspace_plan_available\":%s,", MODEL_HAS_WORKSPACE_PLAN ? "true" : "false");
+#if MODEL_PLE_FORMAT
+        printf("\"ple_file_bytes\":%zu,\"ple_layers\":%u,\"ple_index_sha256\":\"%s\",",
+               (size_t)MODEL_PLE_FILE_BYTES, (unsigned)MODEL_PLE_LAYERS, MODEL_PLE_INDEX_SHA256);
+#endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
         fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
 #endif
@@ -4993,6 +5017,9 @@ int main(int argc, char **argv)
     if (SETTING("YARN")) fputs("MODEL_YARN: this model has no dynamic YaRN (no RoPE, or RoPE scaled otherwise); ignored\n", stderr);
 #endif
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
+#if MODEL_PLE_FORMAT
+    ple_open();
+#endif
 #ifdef MODEL_EXPERTS
     open_experts(&model);
     if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
@@ -5127,7 +5154,7 @@ int main(int argc, char **argv)
     if (score) score_plan(&model, ids);
     else if (serve) {
         keep_weights();
-        if (MODEL_DELTANET_STATES && SETTING("VERBOSE"))
+        if (MODEL_FORWARD_ONLY && SETTING("VERBOSE"))
             fputs("serve: recurrent state replays the prompt on each request\n", stderr);
         else if (MODEL_RESTART_MARGIN != UINT_MAX && SETTING("VERBOSE"))
             fprintf(stderr, "serve: prompt reuse within %u positions of the last turn's end (rings of the last positions)\n",

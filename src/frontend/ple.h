@@ -25,3 +25,15 @@ void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct n
 void load_mapped_ple_hash(const struct model *model, unsigned layer, struct ngram_hash_p *hash);
 const struct tensor *ple_mapped_part(const struct model *model, const struct ple_extent *extent);
 void ple_manifest_free(struct ple_manifest *manifest);
+
+struct ple_bundle {
+    size_t bytes;
+    uint64_t payload;
+    unsigned row_bytes, layer_count;
+    struct ple_bundle_layer { unsigned layer; uint64_t offset, rows; } *layers;
+    unsigned char digest[32];
+};
+// Publish ordered BF16 layer extents and their authenticated block index, without materializing the embeddings.
+// A caller owns the returned layers array and emits the layout and digest in the schedule.
+size_t ple_bundle_bytes(const struct ple_manifest *manifest);
+struct ple_bundle export_ple_bundle(const struct model *model, const char *path);

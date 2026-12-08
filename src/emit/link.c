@@ -4,6 +4,7 @@
 #include "link.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include "../common/json.h"
 #include "../common/util.h"
 #include "../lower/quant_emit.h"
+#include "../../runtime/tech/ngram_sidecar.h"
 
 // The linker reads runtime sources from RUNTIME_DIR, set by the Makefile. Keep that source tree available
 // when invoking the compiler.
@@ -30,7 +32,7 @@ static void write_file(const char *path, const char *text, size_t size)
     check(file && fwrite(text, 1, size, file) == size && fclose(file) == 0, "cannot write %s", path);
 }
 
-static bool schedule_dimension(const char *text, const char *name, size_t *dimension)
+static bool schedule_dimension(const char *text, const char *name, size_t maximum, size_t *dimension)
 {
     char define[64];
     const size_t length = (size_t)snprintf(define, sizeof(define), "#define %s ", name);
@@ -43,7 +45,7 @@ static bool schedule_dimension(const char *text, const char *name, size_t *dimen
             errno = 0;
             const unsigned long n = strtoul(value, &end, 10);
             while (*end == ' ' || *end == '\t' || *end == '\r') ++end;
-            if (errno || !n || n > UINT_MAX || (*end && *end != '\n')) return false;
+            if (errno || !n || n > maximum || (*end && *end != '\n')) return false;
             *dimension = (size_t)n;
             found = true;
         }
@@ -63,9 +65,9 @@ static void copy_forward(const char *schedule_copy, const char *schedule, const 
         if (marker != prefix) fputs("link: kept existing driver with unmatched emitted Q4 markers\n", stderr);
         else if (!marker) {
             if (!driver || !strstr(driver, "static void block_step(")
-                || !schedule_dimension(schedule, "MODEL_WIDTH", &width)
-                || !schedule_dimension(schedule, "MODEL_Q", &query)
-                || !schedule_dimension(schedule, "MODEL_HIDDEN", &hidden)) {
+                || !schedule_dimension(schedule, "MODEL_WIDTH", UINT_MAX, &width)
+                || !schedule_dimension(schedule, "MODEL_Q", UINT_MAX, &query)
+                || !schedule_dimension(schedule, "MODEL_HIDDEN", UINT_MAX, &hidden)) {
                 fputs("link: retained Q4 emission skipped for unrecognized schedule or driver\n", stderr);
             } else {
                 q4 = plan_q4(width, query, hidden);
@@ -169,6 +171,49 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
     free(dims);
 }
 
+static bool ple_link_digest(const char *schedule, size_t *payload, unsigned char digest[NGRAM_DIGEST_BYTES])
+{
+    if (!strstr(schedule, "#define MODEL_PLE_FORMAT ")) return false;
+    const char prefix[] = "#define MODEL_PLE_INDEX_SHA256 \"";
+    const char *hex = strstr(schedule, prefix);
+    if (hex) hex += sizeof(prefix) - 1;
+    const char *end = hex ? strchr(hex, '"') : NULL;
+    size_t format;
+    check(schedule_dimension(schedule, "MODEL_PLE_FORMAT", UINT_MAX, &format) && format == 1 &&
+          schedule_dimension(schedule, "MODEL_PLE_PAYLOAD_BYTES", SIZE_MAX, payload) && ngram_index_bytes(*payload) &&
+          end && end - hex == 2 * NGRAM_DIGEST_BYTES && ngram_decode_digest(hex, digest),
+          "link: invalid PLE bundle descriptor");
+    return true;
+}
+
+static void link_ple(const char *weights, const char *output, size_t payload, const unsigned char digest[NGRAM_DIGEST_BYTES])
+{
+    char *source = checked_malloc(strlen(weights) + sizeof(".ple")), *dest = checked_malloc(strlen(output) + sizeof(".ple"));
+    sprintf(source, "%s.ple", weights), sprintf(dest, "%s.ple", output);
+    const int fd = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat input, existing;
+    check(fd >= 0 && !fstat(fd, &input) && S_ISREG(input.st_mode), "link: missing regular PLE sidecar %s", source);
+    const size_t index = ngram_index_bytes(payload);
+    const bool same = !stat(dest, &existing) && input.st_dev == existing.st_dev && input.st_ino == existing.st_ino;
+    if (same) check(ngram_read_index(fd, payload, index, digest, NULL), "link: PLE index does not match the schedule");
+    else {
+        char *directory = path_sibling(dest, ".ple-link.XXXXXX");
+        check(mkdtemp(directory), "link: cannot stage PLE sidecar for %s: %s", output, strerror(errno));
+        char *staging = path_join(directory, "sidecar");
+        const int cloned = fclonefileat(fd, AT_FDCWD, staging, 0), clone_error = errno;
+        const int copy = cloned ? -1 : open(staging, O_RDONLY | O_CLOEXEC);
+        const bool valid = copy >= 0 && ngram_read_index(copy, payload, index, digest, NULL);
+        if (copy >= 0) close(copy);
+        const bool published = valid && !rename(staging, dest);
+        unlink(staging), rmdir(directory);
+        free(staging), free(directory);
+        check(!cloned, "link: cannot clone %s to %s: %s", source, dest, strerror(clone_error));
+        check(published, "link: cannot publish %s (index mismatch or rename failed)", dest);
+    }
+    close(fd);
+    free(source), free(dest);
+}
+
 void runtime_link(const struct runtime *r, const char *schedule, const char *weights, const char *output)
 {
     // native.c includes "schedule.h" and lower's driver "forward.h" (next to the schedule, when lower generated one):
@@ -180,6 +225,9 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     size_t size, forward_size = 0;
     char *text = read_text(schedule, &size);
     const bool dspark = strstr(text, "#define MODEL_DSPARK 1\n") != NULL;
+    size_t ple_payload = 0;
+    unsigned char ple_digest[NGRAM_DIGEST_BYTES];
+    const bool ple = ple_link_digest(text, &ple_payload, ple_digest);
     char *driver = file_exists(forward) ? read_text(forward, &forward_size) : NULL;
     write_file(schedule_copy, text, size);
     copy_forward(schedule_copy, text, forward_copy, driver, forward_size);
@@ -219,6 +267,7 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     remove(copy);
     check(access(experts, F_OK) || clonefile(experts, copy, 0) == 0, "cannot clone %s to %s: %s", experts, copy, strerror(errno));
     free(experts), free(copy);
+    if (ple) link_ple(weights, output, ple_payload, ple_digest);
 
     // The binary must report exactly the payload it embeds.
     struct mapped payload = map_file(weights);

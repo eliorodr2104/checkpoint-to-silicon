@@ -5,12 +5,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "../../runtime/tech/ngram_hash.h"
+#include "../../runtime/tech/ngram_sidecar.h"
 #include "../common/json.h"
 
 enum { PLE_MULTIPLIERS, PLE_SIZES, PLE_OFFSETS, PLE_HASH_ARRAYS };
@@ -249,4 +251,134 @@ void ple_manifest_free(struct ple_manifest *manifest)
     free(manifest->parts);
     free(manifest->layers);
     *manifest = (struct ple_manifest){0};
+}
+
+static bool write_at(int fd, const unsigned char *data, size_t length, off_t at)
+{
+    while (length) {
+        const ssize_t n = pwrite(fd, data, length, at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n, at += n, length -= (size_t)n;
+    }
+    return true;
+}
+
+static int ple_extent_fd(const struct model *model, const struct ple_extent *part, size_t length)
+{
+    const struct tensor *tensor = ple_mapped_part(model, part);
+    for (size_t i = 0; i < model->file_count; ++i) {
+        const struct mapped file = model->files[i];
+        if (part->offset <= file.size && length <= file.size - (size_t)part->offset &&
+            file.data + (size_t)part->offset == tensor->data) return file.fd;
+    }
+    return -1;
+}
+
+static bool export_ple_pages(const struct model *model, int output, struct ple_bundle *bundle)
+{
+    enum { CHUNK = 1 << 20 };
+    unsigned char *buffer = checked_malloc(CHUNK);
+    unsigned char hashes[CHUNK / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES];
+    size_t piece = 0, used = 0, available = 0;
+    int input = -1;
+    struct stat source = {0};
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    bool ok = true;
+    for (unsigned l = 0; l < bundle->layer_count && ok; ++l) {
+        const struct ple_bundle_layer *layer = bundle->layers + l;
+        const size_t bytes = (size_t)layer->rows * bundle->row_bytes;
+        for (size_t at = 0; at < bytes && ok;) {
+            const size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
+            for (size_t got = 0; got < n && ok;) {
+                const struct ple_extent *part = model->ple->parts + piece;
+                if (!used) {
+                    available = (size_t)part->rows * bundle->row_bytes;
+                    input = ple_extent_fd(model, part, available);
+                    if (input < 0 || fstat(input, &source) || !S_ISREG(source.st_mode) ||
+                        source.st_size < 0 || part->offset > (uint64_t)source.st_size ||
+                        available > (uint64_t)source.st_size - part->offset) { ok = false; break; }
+                }
+                const size_t take = available - used < n - got ? available - used : n - got;
+                ok = ngram_read_all(input, buffer + got, take, (off_t)(part->offset + used));
+                used += take, got += take;
+                if (ok && used == available) {
+                    struct stat after;
+                    ok = !fstat(input, &after) && source.st_size == after.st_size &&
+                         source.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+                         source.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
+                         source.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec &&
+                         source.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
+                    ++piece, used = 0;
+                }
+            }
+            if (!ok) break;
+            size_t index = 0;
+            for (size_t start = 0; start < n; start += NGRAM_FILE_BLOCK) {
+                const unsigned length = (unsigned)(n - start < NGRAM_FILE_BLOCK ? n - start : NGRAM_FILE_BLOCK);
+                CC_SHA256(buffer + start, length, hashes + index);
+                index += NGRAM_DIGEST_BYTES;
+            }
+            const uint64_t pos = layer->offset + at;
+            ok = write_at(output, buffer, n, (off_t)pos) &&
+                 write_at(output, hashes, index, (off_t)(bundle->payload + pos / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES));
+            CC_SHA256_Update(&hash, hashes, (CC_LONG)index);
+            at += n;
+        }
+    }
+    CC_SHA256_Final(bundle->digest, &hash);
+    free(buffer);
+    return ok && piece == model->ple->count && !used;
+}
+
+static uint64_t ple_layout(const struct ple_manifest *manifest, struct ple_bundle_layer *layers)
+{
+    check(manifest->layer_count && manifest->layer_count <= UINT_MAX && manifest->row_bytes &&
+          !(NGRAM_FILE_BLOCK % manifest->row_bytes), "PLE: unsupported runtime table layout");
+    uint64_t payload = 0;
+    for (unsigned l = 0; l < manifest->layer_count; ++l) {
+        const struct ple_layer *layer = manifest->layers + l;
+        check(layer->rows && payload <= INT64_MAX - (NGRAM_FILE_BLOCK - 1) &&
+              layer->rows <= (INT64_MAX - payload - (NGRAM_FILE_BLOCK - 1)) / manifest->row_bytes,
+              "PLE: runtime table too large");
+        const uint64_t bytes = layer->rows * manifest->row_bytes;
+        if (layers) layers[l] = (struct ple_bundle_layer){layer->id, payload, layer->rows};
+        payload += (bytes + NGRAM_FILE_BLOCK - 1) / NGRAM_FILE_BLOCK * NGRAM_FILE_BLOCK;
+    }
+    return payload;
+}
+
+static size_t ple_file_bytes(uint64_t payload)
+{
+    const size_t index = ngram_index_bytes(payload);
+    check(index && payload <= SIZE_MAX - index, "PLE: invalid runtime table size");
+    return (size_t)payload + index;
+}
+
+size_t ple_bundle_bytes(const struct ple_manifest *manifest)
+{
+    return manifest ? ple_file_bytes(ple_layout(manifest, NULL)) : 0;
+}
+
+struct ple_bundle export_ple_bundle(const struct model *model, const char *path)
+{
+    const struct ple_manifest *manifest = model->ple;
+    if (!manifest) return (struct ple_bundle){0};
+    struct ple_bundle bundle = {.row_bytes = manifest->row_bytes, .layer_count = (unsigned)manifest->layer_count,
+                                .layers = checked_malloc(manifest->layer_count * sizeof(*bundle.layers))};
+    bundle.payload = ple_layout(manifest, bundle.layers);
+    bundle.bytes = ple_file_bytes(bundle.payload);
+    char *temporary = checked_malloc(strlen(path) + sizeof(".part.XXXXXX"));
+    sprintf(temporary, "%s.part.XXXXXX", path);
+    const int fd = mkstemp(temporary);
+    check(fd >= 0, "PLE: cannot stage %s: %s", path, strerror(errno));
+    (void)fcntl(fd, F_NOCACHE, 1);
+    bool ok = !ftruncate(fd, (off_t)bundle.bytes) && export_ple_pages(model, fd, &bundle) && !fsync(fd);
+    if (close(fd)) ok = false;
+    if (ok) ok = !rename(temporary, path);
+    if (!ok) unlink(temporary);
+    free(temporary);
+    check(ok, "PLE: cannot publish %s (source, write or sync failed)", path);
+    return bundle;
 }

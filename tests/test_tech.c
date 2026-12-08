@@ -678,10 +678,42 @@ static void ple_checkpoint_rows(const char *directory)
         for (unsigned b = 0; b < sizeof(rows[i]); ++b) assert(rows[i][b] == packed[i]);
     assert(table.stats.reads == 3 && table.stats.bytes == 32 * 256);
     ngram_close(&table);
+
+    struct model mapped = {.directory = checked_strdup(directory), .ple = &manifest};
+    read_checkpoint(&mapped);
+    char *staging = path_join(directory, "weights.bin.ple"), *published = path_join(directory, "moved-bin.ple");
+    struct ple_bundle bundle = export_ple_bundle(&mapped, staging);
+    mapped.ple = NULL;
+    model_close(&mapped);
+    assert(bundle.layer_count == 1 && bundle.layers[0].layer == 1 && bundle.layers[0].offset == 0 &&
+           bundle.layers[0].rows == 32 && bundle.payload == NGRAM_FILE_BLOCK &&
+           bundle.bytes == NGRAM_FILE_BLOCK + NGRAM_DIGEST_BYTES);
+    assert(!rename(staging, published));
+    const struct ngram_part part = {published, 0, bundle.layers[0].rows};
+    unsigned char bad_hash[NGRAM_DIGEST_BYTES] = {0};
+    assert(!ngram_open_published(&table, &part, 1, bundle.row_bytes, 4, bundle.payload, bad_hash));
+    assert(ngram_open_published(&table, &part, 1, bundle.row_bytes, 4, bundle.payload, bundle.digest));
+    assert(table.round == 4 && !table.stats.reads);
+    assert(ngram_fetch(&table, indices, TOKENS * HEADS, rows));
+    for (unsigned i = 0; i < TOKENS * HEADS; ++i)
+        for (unsigned b = 0; b < sizeof(rows[i]); ++b) assert(rows[i][b] == packed[i]);
+    assert(table.stats.bytes == (size_t)TOKENS * HEADS / table.round * 32 * bundle.row_bytes);
+
+    const int fd = open(published, O_RDWR);
+    assert(fd >= 0);
+    const unsigned char changed = rows[0][0] ^ 1;
+    assert(pwrite(fd, &changed, 1, (off_t)(indices[0] * bundle.row_bytes)) == 1);
+    assert(!ngram_fetch(&table, indices, 1, rows));
+    ngram_close(&table);
+    assert(!ftruncate(fd, (off_t)bundle.bytes - 1) && !close(fd));
+    assert(!ngram_open_published(&table, &part, 1, bundle.row_bytes, 4, bundle.payload, bundle.digest));
+    assert(!unlink(published));
+    free(staging), free(published), free(bundle.layers);
     ple_manifest_free(&manifest);
     json_free(config);
     free(text), free(config_path);
     puts("test_tech: PLE checkpoint hash, split and reset agree with the oracle and fetch the BF16 rows");
+    puts("test_tech: relocated PLE bundle authenticates its index and fetched rows");
 }
 
 // ---------------------------------------------------------------- microbenchmarks

@@ -54,6 +54,9 @@ struct carry {
     row_t *h, *B[MODEL_LAYERS + 2], *pre_h, *previous[CARRY_SOURCES];
 #if MODEL_HYPER_STREAMS
     float *hyper;  // [tokens][streams][width], independent of the width-only block residual
+#if MODEL_PLE_FORMAT
+    const unsigned *ids;  // original IDs for the PLE hash in this carry
+#endif
 #endif
     const row_t *normalized_previous;
     unsigned n, pre_n, previous_count;

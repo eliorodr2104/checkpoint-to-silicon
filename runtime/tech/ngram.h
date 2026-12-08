@@ -26,8 +26,9 @@ struct ngram_table {
     struct ngram_extent { int fd; bool owns_fd; off_t offset; uint64_t first, end; } *extents;
     unsigned extent_count;
     uint64_t rows;
-    unsigned row_bytes, align;
-    unsigned char *blocks;                   // NGRAM_ROUND blocks of align bytes
+    unsigned row_bytes, align, round;
+    unsigned char *digests;                  // authenticated block index, only for published tables
+    unsigned char *blocks;                   // round blocks of align bytes
     struct ngram_entry { uint64_t row; uint32_t index, slot, offset; } *entries;
     struct ngram_read { int fd; off_t offset; unsigned bytes; } *reads;
     ssize_t *got;                            // per slot: the bytes read

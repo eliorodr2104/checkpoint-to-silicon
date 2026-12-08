@@ -40,6 +40,24 @@ build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
+# PLE_TINY is the local vendor tiny checkpoint directory including oracle-carries.f32.
+.PHONY: test-ple-native
+build/make_ple_fixture: tests/make_ple_fixture.c $(OBJECTS) $(HEADERS) $(wildcard runtime/tech/ngram*) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/lower/general.o build/obj/reference/bound_text.o build/obj/emit/link.o,$(OBJECTS)) $(LDLIBS) -o $@
+
+test-ple-native: build/make_ple_fixture
+	@test -n "$(PLE_TINY)" || { echo "set PLE_TINY to the local vendor tiny checkpoint" >&2; exit 1; }
+	@set -e; dir=$$(mktemp -d "$(CURDIR)/build/ple-fixture.XXXXXX"); trap 'rm -rf "$$dir"' EXIT; \
+	  mkdir "$$dir/deployed"; \
+	  ln -s "$(CURDIR)/tests/fixtures/runtime/schedule.h" "$$dir/base_schedule.h"; \
+	  ln -s "$(CURDIR)/tests/fixtures/runtime/forward.h" "$$dir/forward.h"; \
+	  MODELC_THREADS=2 VECLIB_MAXIMUM_THREADS=1 build/make_ple_fixture "$(PLE_TINY)" "$$dir"; \
+	  $(CC) $(CFLAGS) -std=gnu17 -fblocks -ffp-contract=off -I"$$dir" -Wl,-dead_strip -Wl,-segprot,__MODEL,r--,r-- \
+	    -Xlinker -sectcreate -Xlinker __MODEL -Xlinker __weights -Xlinker "$$dir/weights.bin" \
+	    tests/test_ple_native.c -o "$$dir/probe"; \
+	  mv "$$dir/probe" "$$dir/probe.ple" "$$dir/deployed/"; \
+	  "$$dir/deployed/probe" "$$dir/vector.bin"
+
 runtime-check:
 	$(CC) -mcpu=native -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime -fsyntax-only runtime/native.c
 	$(CC) -mcpu=native -fblocks -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -fsyntax-only runtime/metal.m runtime/metal_loop.m

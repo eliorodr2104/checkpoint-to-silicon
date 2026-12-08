@@ -1,0 +1,69 @@
+// The PLE sidecar stores layer extents at block boundaries, then one SHA-256 per block.
+// An authenticated index permits reading only the table blocks selected by the token hashes.
+#pragma once
+
+#include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define NGRAM_FILE_BLOCK 16384
+#define NGRAM_DIGEST_BYTES CC_SHA256_DIGEST_LENGTH
+
+static inline size_t ngram_index_bytes(uint64_t payload)
+{
+    if (!payload || payload % NGRAM_FILE_BLOCK || payload > INT64_MAX) return 0;
+    const uint64_t bytes = payload / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES;
+    return bytes <= SIZE_MAX && bytes <= INT64_MAX - payload ? (size_t)bytes : 0;
+}
+
+static inline bool ngram_read_all(int fd, void *memory, size_t length, off_t at)
+{
+    unsigned char *p = memory;
+    while (length) {
+        const ssize_t got = pread(fd, p, length, at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        p += got, at += got, length -= (size_t)got;
+    }
+    return true;
+}
+
+static inline bool ngram_file_size(int fd, uint64_t payload, size_t index)
+{
+    struct stat status;
+    return index && !fstat(fd, &status) && S_ISREG(status.st_mode) && status.st_size == (off_t)(payload + index);
+}
+
+static inline bool ngram_read_index(int fd, uint64_t payload, size_t index,
+                                    const unsigned char expected[NGRAM_DIGEST_BYTES], unsigned char *digests)
+{
+    if (!ngram_file_size(fd, payload, index)) return false;
+    unsigned char buffer[NGRAM_FILE_BLOCK], digest[NGRAM_DIGEST_BYTES];
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    for (size_t at = 0; at < index;) {
+        const size_t chunk = index - at < sizeof(buffer) ? index - at : sizeof(buffer);
+        unsigned char *next = digests ? digests + at : buffer;
+        if (!ngram_read_all(fd, next, chunk, (off_t)(payload + at))) return false;
+        CC_SHA256_Update(&hash, next, (CC_LONG)chunk);
+        at += chunk;
+    }
+    CC_SHA256_Final(digest, &hash);
+    return !memcmp(expected, digest, sizeof(digest));
+}
+
+static inline bool ngram_decode_digest(const char *hex, unsigned char digest[NGRAM_DIGEST_BYTES])
+{
+    for (unsigned i = 0; i < NGRAM_DIGEST_BYTES; ++i) {
+        const char *digits = "0123456789abcdef";
+        const char *hi = *hex ? strchr(digits, *hex++) : NULL;
+        const char *lo = *hex ? strchr(digits, *hex++) : NULL;
+        if (!hi || !lo) return false;
+        digest[i] = (unsigned char)((hi - digits) * 16 + (lo - digits));
+    }
+    return true;
+}
