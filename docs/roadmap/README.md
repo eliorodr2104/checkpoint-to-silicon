@@ -63,6 +63,8 @@ Los IDs y las prioridades conservan los del documento original. Los prototipos d
 
 [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) tracks how to select expert read-ahead when the inference budget falls outside the range measured during compilation. This P1 entry comes from the fixed-weight 4, 6 and 8 GiB comparisons and extends §8.2. [Measurements](../measurements/inkling-runtime.md)
 
+The P1 follow-up uses the generated visit order and runtime read timing to decide which experts to fetch or retain. Its acceptance metric is exposed wait per decode step. [RUN-EXPERT-SCHEDULER](runtime.md#run-expert-scheduler)
+
 ### §§12.2–16 · Scope of the experiments
 
 Use the same checkpoint, calibration panels and byte budget to compare numerical plans. For generated code, compare a generic driver and a specialized driver with the same arithmetic, payload and kernels. Vary one kernel, fusion, schedule, residency policy or tuning configuration at a time. External engines require matched tokenizer, workload and quality. The global cost model in §13 combines these measurements. The 30B memory scenario in §15 remains a deployment hypothesis.

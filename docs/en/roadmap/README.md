@@ -18,6 +18,7 @@ The first experiment uses a single linked checkpoint. Separate fresh prefill fro
 - **P1 · Allocate numeric precision** · [CMP-DOMAIN-ALLOC · Allocate bits by domain](../../roadmap/compiler.md#cmp-domain-alloc) · [CMP-COST-MODEL · Measure format cost](../../roadmap/compiler.md#cmp-cost-model) · [CMP-PARETO · Compare candidate trade-offs](../../roadmap/compiler.md#cmp-pareto)
 - **P1 · Reduce decode stalls** · [RUN-EXPERT-LOCALITY · Trace routing transitions](../../roadmap/runtime.md#run-expert-locality) · [RUN-PERSISTENT-SCHED · Test persistent workers](../../roadmap/runtime.md#run-persistent-sched)
 - [RUN-PREFETCH-BUDGET · Expert prefetch depth outside the tuned memory range](../../roadmap/runtime.md#run-prefetch-budget)
+- [RUN-EXPERT-SCHEDULER · Price the time saved by each expert read](../../roadmap/runtime.md#run-expert-scheduler)
 - **P2 · Change generated computation** · [CMP-KERNEL-IR · Specialize hot kernel shapes](../../roadmap/compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE · Verify reusable fusions](../../roadmap/compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN · Reuse temporary buffers](../../roadmap/compiler.md#cmp-memory-plan)
 - **P2 · Select a schedule under pressure** · [RUN-ADAPTIVE-PLAN · Select precompiled schedules](../../roadmap/runtime.md#run-adaptive-plan)
 

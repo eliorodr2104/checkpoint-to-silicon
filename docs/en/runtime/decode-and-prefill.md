@@ -28,6 +28,26 @@ CPU decode mainly uses NEON matrix products. Supported int8-key attention can st
 
 With all selected experts enabled, streaming changes where the operands come from. `MODEL_SKIP` is an explicit approximate decode option. It can drop a cold low-weight expert and reweight the others. Pruning and ternary are separate, build-time choices. [Expert allocation](../compiler/weights/experts.md) · [Runtime expert budget](context-and-cache.md)
 
+## Which expert is worth reading now?
+
+The compiler knows when the execution schedule returns to a stored layer. In Inkling the middle twelve layers appear three times per token. Returning to a layer gives its resident experts another chance to be used. The activation at that visit still determines which experts the router selects.
+
+With `MODEL_EXPERT_SCHEDULER=1`, the runtime estimates how long a speculative read would take and how much of that time can overlap computation before the next use. If a read would take 3 ms and the runtime expects a 1 ms head start, at most 1 ms of wait can be hidden even with a perfect prediction. The policy also accounts for the cost of evicting an expert that may be needed soon. Demand reads have priority. A storage read already in progress can still compete for bandwidth.
+
+The table in a newly lowered binary maps each routing operation to its stored expert group and the next visit to that group, including wrap to the next token. `"$BIN" info` exposes `expert_schedule_available`. During decode the runtime times successive visits and learns how often each rank of a router or history forecast appears in the actual next top-k. That gives candidates with different ranks different confidence even when they occupy the same number of bytes. [Emitter](../../../src/lower/expert_schedule.c) · [Decision and feedback](../../../runtime/tech/moe.c)
+
+One scored read competes with the current cache occupant. The scheduler discounts the overlap by its estimate that the router will use the expert, charges for an unused transfer and for the part of the transfer that extends past the predicted time of use, then subtracts the estimated cost of reloading the victim. A positive estimate makes a read eligible. An urgent I/O request can still veto it. The next visit to a shared layer is known at compile time. Its timing and the experts it selects are estimates.
+
+Compare the two policies on one freshly lowered executable. `IDS` is one native token row containing the prompt and a fixed continuation. Set `PROMPT` to its prompt length. Each ABBA block reports the difference in exposed expert wait in milliseconds per decode step. Read it alongside total decode time, bytes read and the logit checksum. [ABBA](../../../tools/bench_ablation.py) · [RUN-EXPERT-SCHEDULER](../../roadmap/runtime.md#run-expert-scheduler)
+
+```sh
+python3 tools/bench_compare.py ablate --baseline "$BIN" --experts "$BIN.experts" \
+  --mode teacher-forced --input "$IDS" --prompt "$PROMPT" --threads 2 --memory 4G \
+  --control MODEL_EXPERT_SCHEDULER=0 --change MODEL_EXPERT_SCHEDULER=1
+```
+
+The experimental path applies to exact, single-token decode with a compatible visit table and spare streaming slots. It can start one speculative read at a time. `expert_scheduler.considered` counts cold candidates evaluated, `read_bytes` counts speculative transfer bytes and `cancelled_for_demand` counts queued reads withdrawn when demand arrives. `decode_experts.wait_ms` measures main-thread waiting on **all** expert reads. Use a continuation long enough to visit cold experts repeatedly. If the enabled scheduler never makes a scheduling decision, the comparison reports insufficient evidence.
+
 ## Requests, speculation, and measurement
 
 `serve` keeps a process open and can reuse a retained prefix for eligible requests. Generated token IDs are determined by greedy choice or sampling. Speculation proposes more tokens using prompt lookup, or DSpark on an eligible Inkling build with `MODEL_MTP_DIR=DIR` and FP16 KV (`MODEL_KV=0`). The target verifies proposals together in one pass. Proposal cost, expert reads and how many tokens the target accepts determine the speed benefit. `MODEL_DRAFT=0` gives a one-token generation baseline. [Verification loop](../../../runtime/native.c#L4003) · [DSpark state](../../../runtime/tech/mtp.c)

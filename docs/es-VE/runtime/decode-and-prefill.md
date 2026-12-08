@@ -28,6 +28,26 @@ La CPU usa principalmente productos NEON para decodificar. La atención con clav
 
 Con todos los expertos elegidos habilitados, la lectura bajo demanda cambia de dónde vienen los operandos. `MODEL_SKIP` activa un modo aproximado de decodificación que puede omitir un experto fuera de memoria con peso bajo y volver a normalizar los demás. La poda y el ternario son decisiones de compilación distintas. [Asignación de expertos](../compiler/weights/experts.md) · [Presupuesto del runtime](context-and-cache.md)
 
+## ¿Cuál experto conviene leer ahora?
+
+El compilador sabe cuándo el programa volverá a una capa almacenada. En Inkling las doce capas centrales se recorren tres veces por token. Al volver a una capa, un experto que siga en RAM puede aprovecharse de nuevo. La selección concreta depende de las activaciones que reciba el enrutador en esa visita.
+
+Con `MODEL_EXPERT_SCHEDULER=1`, el entorno de ejecución estima la duración de la lectura y cuánto trabajo puede adelantar antes de necesitar los pesos. Si leer un experto toma 3 ms y el cálculo permite adelantar 1 ms, incluso una predicción perfecta solo puede ahorrar 1 ms de espera. La decisión también toma en cuenta el costo de desalojar a un experto que podría hacer falta pronto. Las lecturas que el cálculo ya necesita tienen prioridad. Una lectura en curso todavía puede competir por el ancho de banda.
+
+La tabla que genera el compilador vincula cada operación de enrutamiento con su grupo de pesos y con la próxima visita a ese grupo, incluso en el token siguiente. `"$BIN" info` muestra `expert_schedule_available`. Durante la decodificación se mide el tiempo entre visitas y se registra con qué frecuencia el candidato de cada posición aparece entre los expertos que realmente selecciona el enrutador. El registro distingue las predicciones del enrutador de las basadas en el historial. Dos expertos del mismo tamaño pueden recibir estimaciones de confianza distintas. [Generación de la tabla](../../../src/lower/expert_schedule.c) · [Decisión y evaluación](../../../runtime/tech/moe.c)
+
+Cada lectura candidata compite con el experto que ocupa el espacio en caché. El entorno de ejecución pondera el tiempo que puede solapar con el cálculo por la probabilidad de usar al experto. Descuenta el costo de una transferencia inútil, la parte que podría terminar después del consumo previsto y el costo estimado de volver a cargar al experto desalojado. Un saldo positivo permite considerar la lectura. Una solicitud urgente todavía puede impedirla. La posición de la próxima visita a una capa compartida se conoce al compilar. El momento de la visita y los expertos seleccionados son estimaciones.
+
+La comparación usa un solo ejecutable generado con el nuevo calendario. `IDS` contiene una fila de tokens en el formato nativo con el prompt y una continuación fija. `PROMPT` indica la longitud del prompt en tokens. Por cada bloque ABBA el informe muestra la diferencia en milisegundos de espera por paso de decodificación. Conviene leerla junto con el tiempo total de decodificación, los bytes leídos y la suma de comprobación de los logits. [ABBA](../../../tools/bench_ablation.py) · [RUN-EXPERT-SCHEDULER](../../roadmap/runtime.md#run-expert-scheduler)
+
+```sh
+python3 tools/bench_compare.py ablate --baseline "$BIN" --experts "$BIN.experts" \
+  --mode teacher-forced --input "$IDS" --prompt "$PROMPT" --threads 2 --memory 4G \
+  --control MODEL_EXPERT_SCHEDULER=0 --change MODEL_EXPERT_SCHEDULER=1
+```
+
+La política experimental se aplica a la decodificación exacta de un token por paso cuando hay una tabla de visitas compatible y espacios disponibles para cargar expertos. Puede iniciar una lectura especulativa a la vez. `expert_scheduler.considered` cuenta los candidatos evaluados que requieren una lectura, `read_bytes` los bytes de las lecturas especulativas iniciadas y `cancelled_for_demand` las lecturas retiradas de la cola al llegar una solicitud del cálculo. `decode_experts.wait_ms` mide la espera del hilo principal por **todas** las lecturas de expertos. La continuación debe ser lo bastante larga para volver a encontrar expertos ausentes de la caché. Si la política activa nunca toma una decisión, la comparación indica que falta evidencia.
+
 ## Solicitudes, propuestas y medición
 
 `serve` mantiene abierto el proceso y puede reutilizar un prefijo guardado para solicitudes compatibles. El identificador nuevo se escoge de forma greedy o por muestreo. La decodificación especulativa puede proponer tokens mediante una búsqueda en el prompt o usar DSpark en una compilación Inkling compatible con `MODEL_MTP_DIR=DIR` y KV FP16 (`MODEL_KV=0`). El modelo principal verifica las propuestas juntas en una sola pasada. La velocidad depende del costo de proponer, las lecturas de expertos y cuántos tokens acepta el modelo principal. `MODEL_DRAFT=0` da una base de generación de un token por paso. [Ciclo de verificación](../../../runtime/native.c#L4003) · [Estado de DSpark](../../../runtime/tech/mtp.c)

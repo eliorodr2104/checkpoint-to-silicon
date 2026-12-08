@@ -26,6 +26,26 @@ In decode la CPU usa soprattutto prodotti NEON. L’attenzione con chiavi int8 c
 
 Con tutti gli esperti selezionati attivi, lo streaming cambia la provenienza degli operandi. `MODEL_SKIP` abilita una modalità approssimata in decode. Può saltare un esperto non residente con peso basso e rinormalizzare gli altri. Potatura e ternario sono scelte di compilazione distinte. [Allocazione degli esperti](../compiler/weights/experts.md) · [Budget del runtime](context-and-cache.md)
 
+## Quale esperto conviene leggere adesso?
+
+Il compilatore sa quando il programma tornerà su un layer memorizzato. In Inkling i dodici layer centrali vengono visitati tre volte per token. Alla visita successiva un esperto ancora in RAM può servire di nuovo. La scelta precisa dipende però dalle attivazioni che il router riceverà in quel momento.
+
+Con `MODEL_EXPERT_SCHEDULER=1` il runtime stima la durata della lettura e quanto lavoro potrà eseguire prima che servano i pesi. Se leggere un esperto richiede 3 ms e il calcolo offre 1 ms di anticipo, anche una previsione perfetta può nascondere al massimo 1 ms di attesa. Nella decisione pesa anche il costo di espellere un esperto che potrebbe servire a breve. Le letture richieste dal calcolo hanno priorità. Una lettura già avviata sul dispositivo può ancora contendere la banda.
+
+La tabella emessa dal lowering collega ciascuna operazione di routing al gruppo di pesi e alla sua visita successiva, anche nel token seguente. `"$BIN" info` espone `expert_schedule_available`. Durante il decode il runtime misura l’intervallo tra le visite e registra quanto spesso il primo, il secondo o un altro candidato del previsore entra davvero nel top-k successivo. Lo fa separatamente per il router e per la previsione basata sulla storia. Due esperti della stessa dimensione possono quindi ricevere stime di affidabilità diverse. [Generazione della tabella](../../../src/lower/expert_schedule.c) · [Decisione e riscontro](../../../runtime/tech/moe.c)
+
+Ogni lettura candidata compete con l’esperto che occupa lo slot. Il runtime pesa il tempo che può sovrapporre al calcolo con la probabilità di usare l’esperto. Sottrae il costo di un trasferimento inutile, la parte che rischia di finire dopo il consumo previsto e il costo stimato di ricaricare la vittima. Un saldo positivo rende la lettura ammissibile. Una richiesta urgente può comunque impedirla. La posizione della prossima visita a un layer condiviso è nota alla compilazione. Il suo istante e gli esperti selezionati restano stime.
+
+Per confrontare le politiche si usa un unico eseguibile prodotto con il nuovo lowering. `IDS` contiene una riga di token nel formato nativo con prompt e continuazione fissa. `PROMPT` è il numero di token del prompt. Per ogni blocco ABBA il rapporto mostra la differenza di attesa degli esperti in millisecondi per passo di decode. Va letta insieme al tempo totale di decode, ai byte letti e al checksum dei logit. [ABBA](../../../tools/bench_ablation.py) · [RUN-EXPERT-SCHEDULER](../../roadmap/runtime.md#run-expert-scheduler)
+
+```sh
+python3 tools/bench_compare.py ablate --baseline "$BIN" --experts "$BIN.experts" \
+  --mode teacher-forced --input "$IDS" --prompt "$PROMPT" --threads 2 --memory 4G \
+  --control MODEL_EXPERT_SCHEDULER=0 --change MODEL_EXPERT_SCHEDULER=1
+```
+
+Il percorso sperimentale si applica al decode esatto di un token alla volta, con una tabella di visite compatibile e slot di streaming disponibili. Può avviare una lettura speculativa alla volta. `expert_scheduler.considered` conta i candidati valutati che richiedono I/O, `read_bytes` i byte delle letture speculative avviate e `cancelled_for_demand` le letture ancora in coda annullate all’arrivo della domanda. `decode_experts.wait_ms` misura l’attesa del thread principale per **tutte** le letture degli esperti. Serve una continuazione abbastanza lunga da incontrare ripetutamente esperti assenti dalla cache. Se lo scheduler attivo non prende decisioni, il confronto segnala che manca evidenza.
+
 ## Richieste, proposte e misure
 
 `serve` tiene aperto il processo e può riusare il prefisso conservato per richieste compatibili. Il nuovo ID si sceglie in modo greedy o con campionamento. Il decode speculativo può proporre token dal prompt, oppure usare DSpark su Inkling idoneo con `MODEL_MTP_DIR=DIR` e KV FP16 (`MODEL_KV=0`). Il modello principale verifica le proposte in un passaggio. Per la velocità contano costo delle proposte, letture degli esperti e numero di token accettati. `MODEL_DRAFT=0` dà una base di generazione a un token per passo. [Ciclo di verifica](../../../runtime/native.c#L4003) · [Stato DSpark](../../../runtime/tech/mtp.c)

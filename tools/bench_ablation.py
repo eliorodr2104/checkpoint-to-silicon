@@ -35,7 +35,7 @@ WEIGHT_SECTION = b"__weights".ljust(16, b"\0")
 VARIANT_SETTINGS = {
     "MODEL_BLOCK_PROGRAM", "MODEL_ADAPTIVE_PLAN", "MODEL_ATTEND_MAIN", "MODEL_CACHE_MESSAGE_SOURCES", "MODEL_DECAY", "MODEL_DECODE", "MODEL_FUSE_MESSAGE", "MODEL_MESSAGE_CHAIN",
     "MODEL_ATTN_HIERARCHY", "MODEL_ATTN_PREFETCH", "MODEL_GENERATED_Q4", "MODEL_GPU_TOKENS",
-    "MODEL_HYBRID_OPS", "MODEL_POOL_WFET", "MODEL_PREFER", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY", "MODEL_PREFETCH_KB",
+    "MODEL_EXPERT_SCHEDULER", "MODEL_HYBRID_OPS", "MODEL_POOL_WFET", "MODEL_PREFER", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY", "MODEL_PREFETCH_KB",
     "MODEL_PREFILL", "MODEL_SLOTS", "MODEL_SMALL_KB", "MODEL_SME_CAPPED", "MODEL_SME_CHAIN", "MODEL_SME_DECODE",
     "MODEL_SME_FUSED", "MODEL_SME_INT16", "MODEL_SME_INT8_FROM", "MODEL_SME_LUTI", "MODEL_SME_TABLES",
     "MODEL_SME_TOKENS", "MODEL_SME_UNITS", "MODEL_SME_WIDE", "MODEL_SPIN_US", "MODEL_SPLIT_TOKENS",
@@ -309,26 +309,40 @@ def measure(binary, args, settings, request, cap, continuation, core_bytes, chec
             raise ValueError("native bench did not provide its logit checksum")
         output["bench_checksum"] = value
     _, energy = one_json(events, "ENERGY ", required=bool(args.energy_meter and not checksum))
-    attention = {}
+    diagnostics = {}
     if settings.get("MODEL_ATTN_PREFETCH", "0") != "0":
         _, hints = one_json(events, "ATTENTION_PREFETCH ")
         for key in ("steps", "kv_head_pages", "read_hints"):
             if not numbers(hints, key):
                 raise ValueError("requested page prefetch issued no read hints on this workload")
-        attention["attention_prefetch"] = hints
+        diagnostics["attention_prefetch"] = hints
     if settings.get("MODEL_ATTN_HIERARCHY") == "1":
         _, counters = one_json(events, "ATTENTION_HIERARCHY ")
         if not numbers(counters, "queries") or not numbers(counters, "superpage_bounds_scored"):
             raise ValueError("requested attention hierarchy did not evaluate a superpage")
         for key in ("page_bounds_scored", "page_bounds_pruned", "flat_fallbacks"):
             numbers(counters, key)
-        attention["attention_hierarchy"] = counters
+        diagnostics["attention_hierarchy"] = counters
     if settings.get("MODEL_SME_CAPPED") == "1" and not native.get("sme_capped_batches", 0):
         raise ValueError("requested softcapped SME kernel processed no expert batches")
+    if "MODEL_EXPERT_SCHEDULER" in settings:
+        policy = settings["MODEL_EXPERT_SCHEDULER"]
+        counts = native.get("expert_scheduler", {})
+        if policy not in ("0", "1"):
+            raise ValueError("MODEL_EXPERT_SCHEDULER must be 0 or 1")
+        if policy == "1" and (not counts or not numbers(counts, "visits") or
+                              not (numbers(counts, "considered") or numbers(counts, "denied_busy"))):
+            raise ValueError("expert scheduler made no prefetch decisions on this workload")
+        if policy == "0" and counts.get("visits", 0):
+            raise ValueError("expert scheduler ran in the disabled arm")
+        if not steps:
+            raise ValueError("expert scheduler comparison needs at least one decode step")
+        wait_ms = milliseconds(native.get("decode_experts", {}), "wait_ms")
+        diagnostics["expert_wait_ms_per_decode_step"] = wait_ms / steps
     prefill_ms = milliseconds(native, "prefill_ms")
     decode_ms = milliseconds(native, "decode_ms")
     return {
-        "output": output, "native": native, "energy": energy, "host_before": before, "host_after": after, **attention,
+        "output": output, "native": native, "energy": energy, "host_before": before, "host_after": after, **diagnostics,
         "request_wall_ms": finished, "process_wall_ms": wall_ms, "ttft_ms": tokens[0][0] if ids else None,
         "prefill_tokens_per_s": args.prompt * 1000 / prefill_ms if prefill_ms else None,
         "decode_tokens_per_s": steps * 1000 / decode_ms if steps and decode_ms else None,
@@ -498,6 +512,8 @@ def run_ablation(args, *, receipts=None, row=None, plan_attestation=None):
             raise ValueError(f"{artifact['path']} has no interpreted block program")
         if "MODEL_REUSE_WORKSPACE" in envs[tag] and artifact["info"].get("workspace_plan_available") is not True:
             raise ValueError(f"{artifact['path']} has no switchable block workspace plan")
+        if envs[tag].get("MODEL_EXPERT_SCHEDULER") == "1" and artifact["info"].get("expert_schedule_available") is not True:
+            raise ValueError(f"{artifact['path']} has no compiled expert visit schedule")
         if not numbers(artifact["info"], "kv_formats") & (1 << args.kv):
             raise ValueError(f"{artifact['path']} does not support requested KV format {args.kv}")
     shape = a["info"]
@@ -570,10 +586,12 @@ def run_ablation(args, *, receipts=None, row=None, plan_attestation=None):
                 summary[tag][f"{phase}_expert_{counter}"] = describe(
                     r["native"].get(f"{phase}_experts", {}).get(counter) for r in rows)
     paired = {"prefill_ms": [], "decode_ms": [], "request_wall_ms": []}
+    if "MODEL_EXPERT_SCHEDULER" in common:
+        paired["expert_wait_ms_per_decode_step"] = []
     for start in range(0, len(samples), 4):
         group = samples[start:start + 4]
         for key in paired:
-            values = [row[key] if key == "request_wall_ms" else row["native"][key] for row in group]
+            values = [row[key] if key in row else row["native"][key] for row in group]
             paired[key].append(statistics.mean(values[1:3]) - statistics.mean(values[::3]))
     result = {
         "schema": 1, "mode": args.mode, "process": "fresh-per-request", "order": "ABBA",

@@ -33,7 +33,7 @@ plan_b = plan_pair and os.path.basename(sys.argv[0]) == "candidate"
 expert_bytes = 2 if plan_b and env.get("MOCK_MORE_EXPERTS") else 1
 if mode == "info":
     print(json.dumps(dict(weights_bytes=3, expert_file_bytes=expert_bytes, vocab_size=60, readout_rows=60,
-                          layers=2, context_limit=20, kv_formats=0x3f)))
+                          layers=2, context_limit=20, kv_formats=0x3f, expert_schedule_available=not env.get("MOCK_LEGACY"))))
     sys.exit(0)
 assert env.get("QWEN_MEMORY") is None and env.get("MODEL_MTP_DIR") is None
 assert env["MODEL_DRAFT"] == "0" and env["MODEL_REUSE"] == "0"
@@ -62,6 +62,13 @@ metrics = dict(prompt_tokens=4, reused_tokens=0, memory_budget_bytes=int(env["MO
                kv_capacity_bytes=50, decode_experts=dict(read_bytes=3 * steps))
 if env.get("MODEL_SME_CAPPED") == "1" and not env.get("MOCK_NO_CAPPED"):
     metrics["sme_capped_batches"] = 2
+if "MODEL_EXPERT_SCHEDULER" in env:
+    enabled = env["MODEL_EXPERT_SCHEDULER"] == "1"
+    metrics["decode_experts"]["wait_ms"] = 4 if enabled else 12
+    if enabled:
+        busy = bool(env.get("MOCK_URGENT"))
+        metrics["expert_scheduler"] = dict(visits=8, considered=int(not (busy or env.get("MOCK_NO_CANDIDATES"))),
+                                          denied_busy=int(busy))
 if proof:
     metrics["bench_checksum"] = "093fe8298467543a" if variant == 1 and env.get("MOCK_DIVERGE") else "28bee3673e77fffa"
 print("METRICS " + json.dumps(metrics))
@@ -150,6 +157,21 @@ class BenchAblation(unittest.TestCase):
         with patch.dict(os.environ, {"MOCK_NO_PREFETCH": "1"}):
             with self.assertRaisesRegex(ValueError, "expected exactly one ATTENTION_PREFETCH line"):
                 ablation.run_ablation(args)
+
+    def test_expert_scheduler_pairs_exposed_wait_even_when_all_candidates_are_rejected(self):
+        controls = [("MODEL_UNIT_BYTES", "1"), ("MODEL_EXPERT_SCHEDULER", "0")]
+        args = self.args(control=controls, change=("MODEL_EXPERT_SCHEDULER", "1"), warmup=0, reps=1)
+        report = ablation.run_ablation(args)
+        waits = [s["expert_wait_ms_per_decode_step"] for s in report["samples"]]
+        self.assertEqual(waits, [6, 2, 2, 6])
+        self.assertEqual(report["paired_delta_b_minus_a"]["expert_wait_ms_per_decode_step"]["blocks"], [-4])
+        with patch.dict(os.environ, {"MOCK_URGENT": "1"}):
+            protected = ablation.run_ablation(args)
+            self.assertEqual(protected["samples"][1]["native"]["expert_scheduler"]["denied_busy"], 1)
+        with patch.dict(os.environ, {"MOCK_NO_CANDIDATES": "1"}), self.assertRaisesRegex(ValueError, "made no prefetch decisions"):
+            ablation.run_ablation(args)
+        with patch.dict(os.environ, {"MOCK_LEGACY": "1"}), self.assertRaisesRegex(ValueError, "no compiled expert visit schedule"):
+            ablation.run_ablation(args)
 
     def test_cap_is_the_only_change_and_native_honors_each_cap(self):
         report = ablation.run_ablation(self.args(change=None, candidate_memory="96M", reps=1, warmup=0))

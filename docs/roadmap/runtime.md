@@ -153,6 +153,17 @@
 - **Held-out M4 pilot** The six adaptive pairs reduced logical reads by 12–28%. Both 8 GiB Wiki requests stayed in reduced mode for all 752 decisions. The disabled state and pressure recovery were outside the observed pilot. Workload transitions, sustained tails and energy remain open. [Matched policy measurements](../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification)
 
 
+<a id="run-expert-scheduler"></a>
+
+## RUN-EXPERT-SCHEDULER · Schedule expert reads against their consumption time
+
+**Priority** P1 · **Models** streamed MoE, including shared layers in loops · **Area** compiler lowering and decode I/O · **Stage** validation · **Tiny** compiler schedule, native I/O policy and comparison protocol · **Real** matched runtime qualification pending · **Depends on** [RUN-EXPERT-LOCALITY](#run-expert-locality), [RUN-PREFETCH-BUDGET](#run-prefetch-budget)
+
+- **EN** Compare temporal admission and retention with the previous prefetch policy on identical weights, budgets and routes. Require matching output, report exposed main-thread wait per decode step, total decode time and bytes read. Include a repeated-layer workload and a single-pass MoE. Count a rejected speculation as a scheduling decision.
+- **IT** Confronta le politiche di lettura anticipata e di mantenimento in RAM a parità di pesi, budget e routing. Verifica l’identità dell’output e misura attesa del thread principale per passo, durata del decode e byte letti. Includi un modello con layer ripetuti e un MoE senza loop. Conta anche le letture speculative rifiutate.
+- **ES-VE** Compara las políticas de lectura anticipada y permanencia en caché con los mismos pesos, presupuesto y rutas. Verifica que la salida coincida y mide la espera del hilo principal por paso, el tiempo de decodificación y los bytes leídos. Incluye una carga con capas repetidas y un MoE de una sola pasada. Cuenta también las lecturas especulativas descartadas.
+- **Evidence** The generated test schedule drives the native slot service. A completed speculative read of 16,384 bytes is consumed once. When demand arrives before dispatch, one demand read supplies the same bytes. With demand already in flight, the policy starts zero speculative bytes. The two resulting MoE output rows match the resident reference byte for byte. [Compiler visit table](../../src/lower/expert_schedule.c) · [Generated fixture](../../tests/test_expert_schedule.c) · [Native I/O test](../../tests/test_expert_io.c) · [Controlled comparison](../../tools/bench_ablation.py) · [Usage and interpretation](../en/runtime/decode-and-prefill.md#which-expert-is-worth-reading-now)
+
 <a id="run-prefetch-budget"></a>
 
 ## RUN-PREFETCH-BUDGET · Select the expert prefetch horizon for the available runtime memory
