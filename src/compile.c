@@ -677,6 +677,7 @@ static int gate_command(const struct compile_options *o, const char *binary, con
         struct stat st;
         check(lstat(export_path, &st) < 0 && errno == ENOENT, "gate-teacher: %s must be a new file", export_path);
         check(!getenv("MODELC_REFERENCE_CACHE_FROM"), "gate-teacher: export requires a fresh checkpoint reference");
+        check(!getenv("MODELC_ROPE_SCALING"), "gate-teacher: the original reference requires MODELC_ROPE_SCALING to be unset");
     }
     struct model m;
     model_open(&m, o->model);

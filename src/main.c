@@ -42,6 +42,8 @@ static int usage(bool help)
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
+          "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -673,6 +675,16 @@ int main(int argc, char **argv)
             if (!options.scored_prefix || argc - fragments < 2) return usage(false);
             options.previous_receipt = argv[fragments + 1];
             fragments += 2;
+        }
+        if (fragments < argc && !strcmp(argv[fragments], "--gate-rows")) {
+            if (argc - fragments < 2) return usage(false);
+            options.gate_rows = argv[fragments + 1];
+            fragments += 2;
+            if (fragments < argc && !strcmp(argv[fragments], "--languages")) {
+                if (argc - fragments < 2) return usage(false);
+                options.gate_languages = languages_parse(argv[fragments + 1]);
+                fragments += 2;
+            }
         }
         if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
             if (argc - fragments < 4) return usage(false);

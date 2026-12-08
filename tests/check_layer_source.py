@@ -2,8 +2,9 @@
 """Compare fragment-backed embedding and layers with the ordinary reference on an existing tiny checkpoint."""
 
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -11,10 +12,11 @@ import tempfile
 
 
 def digest(path):
-    return sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as source:
+        return file_digest(source, "sha256").hexdigest()
 
 
-def test(cli, checkpoint, scratch):
+def test(cli, checkpoint, scratch, gate_teacher=False):
     index_name = "model.safetensors.index.json"
     index = checkpoint / index_name
     config = checkpoint / "config.json"
@@ -25,8 +27,13 @@ def test(cli, checkpoint, scratch):
     carry_bytes = 8 * model["hidden_size"] * model["hc_count"] * 4
     owners = json.loads(index.read_bytes())["weight_map"]
 
-    def run(*args, row=b"", error=None):
-        result = subprocess.run([cli, *args], input=row, capture_output=True, timeout=20)
+    environment = os.environ.copy()
+    environment.pop("MODELC_ROPE_SCALING", None)
+    environment.pop("MODELC_REFERENCE_CACHE_FROM", None)
+
+    def run(*args, row=b"", error=None, override=None):
+        result = subprocess.run([cli, *args], input=row, capture_output=True, timeout=120 if gate_teacher else 20,
+                                env=environment | (override or {}))
         if error is None:
             assert result.returncode == 0, result.stderr
         else:
@@ -45,7 +52,11 @@ def test(cli, checkpoint, scratch):
     (layout / "headers").mkdir(parents=True)
     (layout / index_name).write_bytes(index.read_bytes())
     (layout / "config.json").write_bytes(config.read_bytes())
-    manifest = dict(schema=1, config_sha256=digest(config), index_sha256=digest(index), shards={})
+    tokenizer = checkpoint / "tokenizer.json"
+    assert not (checkpoint / "tokenizer-source.json").exists(), "this fixture uses the legacy tokenizer"
+    (layout / tokenizer.name).write_bytes(tokenizer.read_bytes())
+    manifest = dict(schema=1, config_sha256=digest(config), index_sha256=digest(index),
+                    tokenizer_json_sha256=digest(tokenizer), tokenizer_fingerprint_sha256="", shards={})
     for shard in sorted(set(owners.values())):
         original = (checkpoint / shard).read_bytes()
         header_bytes = struct.unpack("<Q", original[:8])[0]
@@ -149,6 +160,9 @@ def test(cli, checkpoint, scratch):
     first_input = f"{digest(before_embed)}:{before_embed}"
     run(*layer_zero, "--score", first_input, result, "--after", seed_pin, *fragments_zero, row=new_target,
         error="ordered IDs or carry")
+    changed_threads = "1" if environment.get("VECLIB_NUM_THREADS") != "1" else "2"
+    run(*layer_zero, "--score", first_input, result, "--after", seed_pin, *fragments_zero, row=ids,
+        override={"VECLIB_NUM_THREADS": changed_threads}, error="previous reference settings differ")
     run(*command, "--score", first_input, result, "--after", seed_pin, *fragments, row=ids,
         error="does not continue the embedding and layer sequence")
     for field, value, reason in (("reference_id", "0" * 64, "source, reference"),
@@ -178,6 +192,7 @@ def test(cli, checkpoint, scratch):
         chained = json.loads(receipt)
         assert chained["previous_receipt_sha256"] == previous_sha and chained["chain_steps"] == i + 2
         assert chained["reference_id"] == seed["reference_id"]
+        assert chained["reference_settings_sha256"] == seed["reference_settings_sha256"]
         assert output.read_bytes() == trace[i * len(initial):(i + 1) * len(initial)]
         previous.write_bytes(receipt)
         current = output
@@ -281,7 +296,81 @@ def test(cli, checkpoint, scratch):
     final_carry.write_bytes(final_bytes[:-1])
     run(*epilogue, "--score", final_pin, scores, *head, row=batch_rows, error="must have")
     assert scores.read_bytes().splitlines(keepends=True) == lines and not list(scratch.glob("*.part.*"))
-    print(json.dumps(dict(layer=sizes, embed=seed, first_scored_layer=zero, batch=batch, readout=readout)))
+
+    gate_dir = scratch / "gate"
+    gate_dir.mkdir()
+    gate_rows = tuple(b"512" + b"".join(f" {i % 23}".encode() for i in range(offset, offset + 512)) + b"\n"
+                      for offset in range(5))
+    for domain, offset in (("en", 0), ("it", 0), ("code", 2), ("math", 3), ("reasoning", 4)):
+        (gate_dir / f"{domain}.ids").write_bytes(gate_rows[offset] * 64)
+    # LE64 version, gate kind, rows, row length and domain mask followed by
+    # LE32 IDs per served domain in canonical order, as in workload_cohort_hash.
+    gate_shape = (1, 2, 64, 512, 29)
+    gate_ids = b"".join(struct.pack("<512I", *map(int, gate_rows[offset].split()[1:])) * 64 for offset in (0, 2, 3, 4))
+    cohort_pin = sha256(struct.pack("<5Q", *gate_shape) + gate_ids).hexdigest()
+    teacher = scratch / "teacher.bin"
+    receipt_pin = f"{cohort_pin}:{gate_dir}"
+    args = (*epilogue, "--score", final_pin, teacher, "--after", final_receipt, "--gate-rows", receipt_pin)
+    # EN and IT have identical raw rows, leaving the full flat ID sequence unchanged.
+    assert (gate_dir / "en.ids").read_bytes() == (gate_dir / "it.ids").read_bytes()
+    run(*args, "--languages", "it", *head, error="does not match the pre-registered gate_ids_sha256")
+    code = gate_dir / "code.ids"
+    math = gate_dir / "math.ids"
+    code.write_bytes(gate_rows[3] * 64)
+    math.write_bytes(gate_rows[2] * 64)
+    run(*args, "--languages", "en", *head, error="does not match the pre-registered gate_ids_sha256")
+    code.write_bytes(gate_rows[2] * 64)
+    math.write_bytes(gate_rows[3] * 64)
+    assert not teacher.exists()
+
+    rope = {"MODELC_ROPE_SCALING": '{"rope_type":"linear","factor":2}'}
+    rope_carry = scratch / "rope-embed.f32"
+    rope_receipt = scratch / "rope-previous.json"
+    rope_receipt.write_bytes(run(*embed, "--score", "-", rope_carry, *embedding, row=ids, override=rope))
+    for l in range(model["num_hidden_layers"]):
+        apply, _, weights = dependencies(l)
+        next_carry = scratch / f"rope-layer-{l}.f32"
+        receipt = run(*apply, "--score", f"{digest(rope_carry)}:{rope_carry}", next_carry,
+                      "--after", f"{digest(rope_receipt)}:{rope_receipt}", *weights, row=ids, override=rope)
+        rope_carry.unlink()
+        rope_carry = next_carry
+        rope_receipt.write_bytes(receipt)
+    original = "the original reference requires MODELC_ROPE_SCALING to be unset"
+    run(*epilogue, "--score", f"{digest(rope_carry)}:{rope_carry}", teacher, "--after",
+        f"{digest(rope_receipt)}:{rope_receipt}", "--gate-rows", receipt_pin, "--languages", "en", *head,
+        override=rope, error=original)
+    run("gate-teacher", checkpoint, teacher, "--gate-rows", gate_dir, "--languages", "en", override=rope, error=original)
+    assert not teacher.exists()
+
+    output = dict(layer=sizes, embed=seed, first_scored_layer=zero, batch=batch, readout=readout)
+    if gate_teacher:
+        assert model["max_position_embeddings"] >= 512, "teacher equivalence requires the 512-position fixture"
+        # Both exports score four domains (English, code, math, reasoning).
+        frozen_rows = b"".join(gate_rows[offset] * 64 for offset in (0, 2, 3, 4))
+        current = scratch / "gate-embed.f32"
+        stage = scratch / "gate-stage.json"
+        stage.write_bytes(run(*embed, "--memory", "0.5", "--score", "-", current, *embedding, row=frozen_rows))
+        for l in range(model["num_hidden_layers"]):
+            apply, _, weights = dependencies(l)
+            after = scratch / f"gate-layer-{l}.f32"
+            receipt = run(*apply, "--memory", "0.5", "--score", f"{digest(current)}:{current}", after,
+                          "--after", f"{digest(stage)}:{stage}", *weights, row=frozen_rows)
+            current.unlink()
+            current = after
+            stage.write_bytes(receipt)
+        args = (*epilogue, "--memory", "0.5", "--score", f"{digest(current)}:{current}", teacher,
+                "--after", f"{digest(stage)}:{stage}", "--gate-rows", receipt_pin, "--languages", "en", *head)
+        altered_tokenizer = layout / tokenizer.name
+        altered_tokenizer.write_bytes(tokenizer.read_bytes() + b"\n")
+        run(*args, error="tokenizer JSON or codec differs")
+        altered_tokenizer.write_bytes(tokenizer.read_bytes())
+        staged = json.loads(run(*args))
+        eager_path = scratch / "teacher-eager.bin"
+        eager = json.loads(run("gate-teacher", checkpoint, eager_path, "--memory", "0.5", "--gate-rows", gate_dir, "--languages", "en"))
+        assert staged["teacher_sha256"] == eager["teacher_sha256"] == digest(teacher) == digest(eager_path)
+        assert staged["gate_ids_sha256"] == cohort_pin and staged["teacher_rows_scored_per_language"] == 64
+        output["teacher"] = staged
+    print(json.dumps(output))
 
 
 if __name__ == "__main__":
@@ -289,6 +378,7 @@ if __name__ == "__main__":
     parser.add_argument("c2si", type=Path)
     parser.add_argument("tiny", type=Path)
     parser.add_argument("--scratch", type=Path, default=Path("build"))
+    parser.add_argument("--gate-teacher", action="store_true", help="compare both complete exports on the 512-position fixture")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-source.") as output:
-        test(args.c2si.resolve(), args.tiny.resolve(), Path(output))
+        test(args.c2si.resolve(), args.tiny.resolve(), Path(output), args.gate_teacher)

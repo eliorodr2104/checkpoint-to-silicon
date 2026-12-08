@@ -66,6 +66,7 @@ struct quality { unsigned mask; double nll[PANELS][LANGUAGES][2], tokens[PANELS]
 void quality_score(struct quality *quality, struct panels *panels, const struct reference *reference,
                    const struct reference *model);
 bool local_reference_id(char id[65]);
+bool reference_settings_id(char id[65]);
 // Validate the producer executable against its SHA-256 and read its embedded reference identity.
 void producer_reference_id(const char *pinned, char id[65]);
 // Reuse the search reference NLLs and exact top-token distributions for the same checkpoint and panel rows.
@@ -109,6 +110,18 @@ struct gate_teacher gate_sample_reference(struct gate *gate, const struct panels
 // Publish a newly scored, complete teacher and its exact IDs. The caller retains the returned SHA-256 separately.
 void gate_teacher_export(const char *path, const struct gate *gate, const struct panels *panels,
                          const struct reference *reference, const char (*checkpoint)[65], char digest[65]);
+// Immutable original checkpoint identity for both mapped and fragment-backed teachers. Shards are in loader order.
+struct gate_source_identity {
+    const char (*checkpoint)[65];
+    size_t files;
+    const char *config, *index, *tokenizer, *codec;
+};
+struct rows gate_teacher_rows(const struct panels *panels);
+void gate_teacher_score_carry(struct gate *gate, const struct panels *panels, const struct reference *reference,
+                              struct rows ids, void (*read_carry)(void *, size_t, float *), void *context);
+void gate_teacher_export_source(const char *path, const struct gate *gate, const struct panels *panels,
+                                const struct reference *reference, const struct gate_source_identity *source,
+                                char digest[65]);
 // Emits metadata for the detached gate when the linked runtime exposes its actual readout mask.
 void gate_binding_json(FILE *out, const struct model *source, const char *binary, unsigned domains, size_t readout_rows,
                        const char *readout_mask);

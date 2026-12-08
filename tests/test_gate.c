@@ -12,6 +12,7 @@
 #include "../src/compile.h"
 #include "../src/eval/eval.h"
 #include "../src/frontend/corpus.h"
+#include "../src/frontend/safetensors.h"
 
 extern char **environ;
 
@@ -309,6 +310,20 @@ static void check_teacher_bytes(FILE *file, const void *expected, size_t length)
     }
 }
 
+static void check_pinned_shard_order(char (*hashes)[65], const char (*identity)[65])
+{
+    const char *error;
+    struct json *index = json_parse("{\"weight_map\":{\"first\":\"z.safetensors\",\"second\":\"a.safetensors\","
+                                    "\"last\":\"z.safetensors\"}}", &error);
+    char manifest[512];
+    snprintf(manifest, sizeof(manifest), "{\"a.safetensors\":{\"source_sha256\":\"%s\"},"
+                                        "\"z.safetensors\":{\"source_sha256\":\"%s\"}}", identity[1], identity[0]);
+    struct json *shards = json_parse(manifest, &error);
+    assert(index && shards && read_pinned_shard_hashes(index, shards, hashes) == 2);
+    assert(!memcmp(hashes, identity, 2 * sizeof(*identity)));
+    json_free(shards), json_free(index);
+}
+
 static void test_gate_teacher_export(void)
 {
     char directory[] = "build/gate-export.XXXXXX";
@@ -338,6 +353,22 @@ static void test_gate_teacher_export(void)
     gate_teacher_export(path, g, &p, &r, identity, digest);
     sha256_file(path, actual);
     assert(!strcmp(digest, actual));
+    char config_sha256[65], tokenizer_sha256[65], index_sha256[65], pinned[2][65];
+    sha256_file(config, config_sha256), sha256_file(tokenizer, tokenizer_sha256), sha256_file(index, index_sha256);
+    check_pinned_shard_order(pinned, identity);
+    const struct gate_source_identity origin = {
+        .files = 2, .checkpoint = (const char (*)[65])pinned, .config = config_sha256, .index = index_sha256,
+        .tokenizer = tokenizer_sha256, .codec = ""
+    };
+    struct model layout = m;
+    layout.directory = NULL, layout.file_count = 0;
+    const struct reference staged = {.model = &layout, .mapped = true};
+    char *staged_path = path_join(directory, "staged.bin");
+    gate_teacher_export_source(staged_path, g, &p, &staged, &origin, actual);
+    assert(!strcmp(digest, actual));
+    sha256_file(staged_path, actual);
+    assert(!strcmp(digest, actual) && !unlink(staged_path));
+    free(staged_path);
     struct workload_cohorts cohorts;
     workload_cohort_hash(&p, (struct rows){0}, NULL, &cohorts);
     FILE *file = fopen(path, "rb");

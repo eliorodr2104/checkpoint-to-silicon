@@ -22,6 +22,8 @@ struct json *read_pinned_json(const char *path, const char *sha256, size_t *byte
 // Read the original headers and pinned file sizes from a layer-major staging directory.
 size_t read_pinned_headers(const char *directory, const struct json *index, const struct json *shards,
                            safetensors_metadata_fn visit, void *context);
+// Fill shards->count digests in the same first-use order as loading the original checkpoint.
+size_t read_pinned_shard_hashes(const struct json *index, const struct json *shards, char (*hashes)[65]);
 // Append mapped, verified subset tensors and keep their file pinned in model. Caller rechecks the returned proof
 // before publishing results and frees it separately from model_close.
 struct file_hash *read_pinned_fragment(struct model *model, const char *path, const char *expected,

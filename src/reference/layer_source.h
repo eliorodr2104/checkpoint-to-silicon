@@ -5,6 +5,8 @@
 
 struct pinned_layer_options {
     bool scored_prefix, published_ple;
+    unsigned gate_languages;
+    const char *gate_rows;
     const char *previous_receipt;
     const char *ple_bundle, *ple_receipt, *ple_receipt_pin;
 };

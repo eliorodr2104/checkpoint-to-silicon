@@ -17,6 +17,7 @@
 #include "../frontend/nvfp4.h"
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
+#include "../frontend/tokenizer.h"
 #include "bound_text.h"
 #include "ple_bundle.h"
 #include "reference.h"
@@ -215,9 +216,14 @@ static void publish_carry(FILE *out, const char *path)
     pending_carry = NULL;
 }
 
+static bool pinned_path(const char *text)
+{
+    return strspn(text, "0123456789abcdef") == 64 && text[64] == ':' && text[65] == '/';
+}
+
 static FILE *open_carry_input(const char *input, size_t bytes, bool require_pin, bool *pinned)
 {
-    *pinned = strspn(input, "0123456789abcdef") == 64 && input[64] == ':' && input[65] == '/';
+    *pinned = pinned_path(input);
     check(*pinned || !require_pin, "apply-layer: --score requires a SHA256:/absolute/path carry input");
     const char *path = *pinned ? input + 65 : input;
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -237,11 +243,10 @@ static bool receipt_string(const struct json *record, const char *field, const c
 }
 
 static void check_previous_stage(const char *previous, unsigned layer, const char *manifest, const char *producer,
-                                 const char *ids_sha256, const struct rows *rows, const struct model *model,
+                                 const char *settings, const char *ids_sha256, const struct rows *rows, const struct model *model,
                                  const char *input, size_t bytes)
 {
-    check(strspn(previous, "0123456789abcdef") == 64 && previous[64] == ':' && previous[65] == '/',
-          "apply-layer: --after requires a SHA256:/absolute/path receipt");
+    check(pinned_path(previous), "apply-layer: --after requires a SHA256:/absolute/path receipt");
     char pin[65] = {0}, carry[65] = {0};
     memcpy(pin, previous, 64);
     memcpy(carry, input, 64);  // open_carry_input has checked the pin format.
@@ -253,12 +258,40 @@ static void check_previous_stage(const char *previous, unsigned layer, const cha
     check(receipt_string(r, "manifest_sha256", manifest) && receipt_string(r, "reference_id", producer) &&
           receipt_string(r, "ids_sha256", ids_sha256) && receipt_string(r, "carry_sha256", carry),
           "apply-layer: previous receipt differs in source, reference, ordered IDs or carry");
+    check(receipt_string(r, "reference_settings_sha256", settings), "apply-layer: previous reference settings differ");
     check(json_bool(r, "scored_prefix", false) && json_number(r, "rows", 0) == (double)rows->count &&
           json_number(r, "input_tokens", 0) == (double)rows->length &&
           json_number(r, "tokens", 0) == (double)(rows->length - 1) &&
           json_number(r, "width", 0) == model->width && json_number(r, "streams", 0) == model->composition->residual.streams &&
           json_number(r, "carry_bytes", 0) == (double)bytes, "apply-layer: previous scoring geometry differs");
     json_free(r);
+}
+
+static struct gate_source_identity gate_origin(const struct layer_layout *layout, const char *directory)
+{
+    struct tokenizer_source *codec = tokenizer_source_load(directory);
+    char tokenizer[65];
+    if (codec) memcpy(tokenizer, codec->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
+    else {
+        char *path = path_join(directory, "tokenizer.json");
+        sha256_file(path, tokenizer);
+        free(path);
+    }
+    check(receipt_string(layout->manifest, "tokenizer_json_sha256", tokenizer) &&
+          receipt_string(layout->manifest, "tokenizer_fingerprint_sha256", codec ? codec->profile.fingerprint : ""),
+          "apply-layer: tokenizer JSON or codec differs from the pinned source manifest");
+    tokenizer_source_free(codec);
+    const size_t files = layout->shards->count;
+    check(files && files <= SIZE_MAX / 65, "apply-layer: invalid source shard count");
+    char (*hashes)[65] = checked_malloc(files * sizeof(*hashes));
+    read_pinned_shard_hashes(layout->index, layout->shards, hashes);
+    return (struct gate_source_identity){
+        .checkpoint = (const char (*)[65])hashes, .files = files,
+        .config = json_string(layout->manifest, "config_sha256", ""),
+        .index = json_string(layout->manifest, "index_sha256", ""),
+        .tokenizer = json_string(layout->manifest, "tokenizer_json_sha256", ""),
+        .codec = json_string(layout->manifest, "tokenizer_fingerprint_sha256", "")
+    };
 }
 
 static void hash_bytes(CC_SHA256_CTX *hash, const void *pointer, size_t bytes)
@@ -321,6 +354,9 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     load_layout(&layout, directory, pin, layer);
     struct model *m = &layout.model;
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple, readout = layout.readout;
+    const bool export_teacher = options.gate_rows != NULL;
+    struct panels panels = {0};
+    struct gate_source_identity origin = {0};
     check(!published_ple || (layout.application && m->composition->ngram_layer &&
           m->composition->ngram_layer[layout.application->layer]), "apply-layer: the selected stage has no PLE");
     check(!options.previous_receipt || (scored_prefix && (layout.application || readout)),
@@ -329,6 +365,22 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         check((!strcmp(input, "-")) == (!layout.application && !readout),
               "apply-layer: use '-' as the carry input only for embed");
         check(!readout || scored_prefix, "apply-layer: readout requires --score and a pinned final carry");
+    }
+    if (export_teacher) {
+        check(input && readout && scored_prefix && options.previous_receipt,
+              "apply-layer: --gate-rows requires readout --score and --after");
+        check(!getenv("MODELC_ROPE_SCALING"), "gate-teacher: the original reference requires MODELC_ROPE_SCALING to be unset");
+        check(!getenv("MODELC_REFERENCE_CACHE_FROM"), "gate-teacher: export requires a fresh checkpoint reference");
+        check(pinned_path(options.gate_rows), "apply-layer: --gate-rows requires GATE_IDS_SHA256:/absolute/directory");
+        const unsigned readout_vocabulary = m->composition->readout < m->vocab ? m->composition->readout : m->vocab;
+        panels_open_gate_ids(&panels, options.gate_rows + 65, languages_served(m, options.gate_languages), readout_vocabulary);
+        struct workload_cohorts cohorts;
+        workload_cohort_hash(&panels, (struct rows){0}, NULL, &cohorts);
+        check(!memcmp(cohorts.gate, options.gate_rows, 64), "apply-layer: gate workload cohort does not match the pre-registered gate_ids_sha256");
+        check(!m->context || m->context >= PANEL_LENGTH, "gate-teacher: checkpoint context is shorter than the full gate rows");
+        struct stat status;
+        check(lstat(output, &status) < 0 && errno == ENOENT, "gate-teacher: %s must be a new file", output);
+        origin = gate_origin(&layout, directory);
     }
     struct model fragments = {0};
     struct file_hash **proof = count ? checked_malloc(count * sizeof(*proof)) : NULL;
@@ -356,7 +408,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         m->file_count = fragments.file_count;
         fragments.files = NULL;
         fragments.file_count = 0;
-        const struct rows ids = read_layer_ids(m, scored_prefix);
+        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix);
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
@@ -366,25 +418,31 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         struct carry_reader in = {.row_bytes = row_bytes};
         if (layout.application || readout) in.file = open_carry_input(input, bytes, scored_prefix, &pinned);
         CC_SHA256_Init(&in.sha);
-        char ids_sha256[65], producer[65];
+        char ids_sha256[65], producer[65], settings[65];
         sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), ids_sha256);
         check(!scored_prefix || local_reference_id(producer), "apply-layer: cannot identify the reference producer");
+        check(!scored_prefix || reference_settings_id(settings), "apply-layer: cannot identify the reference settings");
         if (options.previous_receipt)
             check_previous_stage(options.previous_receipt, readout ? m->layers : layout.application->layer,
-                                 pin, producer, ids_sha256, &ids, m, input, bytes);
+                                 pin, producer, settings, ids_sha256, &ids, m, input, bytes);
         FILE *out = NULL;
         struct score *scores = NULL;
+        struct gate *teacher = NULL;
         struct ple_bundle_stats ple = {0};
         const struct reference source = {.model = m};
+        struct reference reference;
         CC_SHA256_CTX output_hash;
         CC_SHA256_Init(&output_hash);
         if (readout) {
-            check(ids.count <= SIZE_MAX / sizeof(*scores), "apply-layer: too many score rows");
-            scores = checked_malloc(ids.count * sizeof(*scores));
-            struct reference reference;
             reference_map(&reference, m);
-            reference_score_bound_carry(&reference, ids, read_carry_row, &in, scores, NULL, NULL, NULL);
-            reference_close(&reference);
+            if (export_teacher) {
+                teacher = checked_malloc(sizeof(*teacher));
+                gate_teacher_score_carry(teacher, &panels, &reference, ids, read_carry_row, &in);
+            } else {
+                check(ids.count <= SIZE_MAX / sizeof(*scores), "apply-layer: too many score rows");
+                scores = checked_malloc(ids.count * sizeof(*scores));
+                reference_score_bound_carry(&reference, ids, read_carry_row, &in, scores, NULL, NULL, NULL);
+            }
         } else {
             out = open_carry_output(output);
             float *carry = checked_malloc(row_bytes);
@@ -423,13 +481,19 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             file_hash_free(proof[i]);
         }
         size_t score_bytes = 0;
-        if (readout) {
-            out = open_carry_output(output);
-            score_bytes = write_scores(out, &output_hash, scores, ids.count, tokens);
-            free(scores);
+        if (export_teacher) {
+            gate_teacher_export_source(output, teacher, &panels, &reference, &origin, output_sha256);
+            free(teacher);
+        } else {
+            if (readout) {
+                out = open_carry_output(output);
+                score_bytes = write_scores(out, &output_hash, scores, ids.count, tokens);
+                free(scores);
+            }
+            carry_digest(&output_hash, output_sha256);
+            publish_carry(out, output);
         }
-        carry_digest(&output_hash, output_sha256);
-        publish_carry(out, output);
+        if (readout) reference_close(&reference);
         if (layout.application) printf("{\"layer\":%u,", layout.application->layer);
         else printf("{\"stage\":\"%s\",", readout ? "readout" : "embed");
         printf("\"tokens\":%u,\"input_tokens\":%zu,\"scored_prefix\":%s,\"rows\":%zu,\"positions\":%zu,"
@@ -450,18 +514,23 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                (unsigned long long)ple.rows, (unsigned long long)ple.reads, (unsigned long long)ple.payload_bytes,
                (unsigned long long)ple.index_bytes);
         printf(",\"memory_budget_bytes\":%zu", memory_budget);
-        if (readout) printf(",\"scores_sha256\":\"%s\",\"score_bytes_written\":%zu", output_sha256, score_bytes);
+        if (export_teacher)
+            printf(",\"teacher_sha256\":\"%s\",\"gate_ids_sha256\":\"%.64s\",\"teacher_rows_scored_per_language\":%u",
+                   output_sha256, options.gate_rows, GATE_ROWS);
+        else if (readout) printf(",\"scores_sha256\":\"%s\",\"score_bytes_written\":%zu", output_sha256, score_bytes);
         else printf(",\"carry_sha256\":\"%s\"", output_sha256);
         if (scored_prefix) {
             const size_t steps = options.previous_receipt ? (readout ? (size_t)m->layers + 1 : (size_t)layout.application->layer + 2)
                                                          : !layout.application && !readout;
-            printf(",\"reference_id\":\"%s\",\"chain_steps\":%zu", producer, steps);
+            printf(",\"reference_id\":\"%s\",\"reference_settings_sha256\":\"%s\",\"chain_steps\":%zu", producer, settings, steps);
             if (options.previous_receipt) printf(",\"previous_receipt_sha256\":\"%.64s\"", options.previous_receipt);
         }
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         puts("}");
     }
     check(!ferror(stdout) && !fflush(stdout), "apply-layer: cannot write result");
+    panels_close(&panels);
+    free((void *)origin.checkpoint);
     free(proof), free(layout.needed);
     model_close(&fragments), model_close(m);
     json_free(layout.index), json_free(layout.manifest);

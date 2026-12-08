@@ -436,6 +436,32 @@ size_t read_pinned_headers(const char *directory, const struct json *index, cons
     return count;
 }
 
+struct shard_hashes {
+    const struct json *shards;
+    char (*hashes)[65];
+    size_t count;
+};
+
+static void pinned_shard_hash(void *context, const char *path, const struct json *map, const char *name)
+{
+    (void)path;
+    (void)map;
+    struct shard_hashes *out = context;
+    const char *digest = json_string(json_get(out->shards, name), "source_sha256", "");
+    check(out->count < out->shards->count && sha_pin(digest), "gate-teacher: missing or invalid pin for shard %s", name);
+    memcpy(out->hashes[out->count++], digest, 65);
+}
+
+size_t read_pinned_shard_hashes(const struct json *index, const struct json *shards, char (*hashes)[65])
+{
+    check(shards && shards->type == JSON_OBJECT && shards->count, "gate-teacher: missing pinned source shards");
+    const struct json *map = weight_map(index, "gate-teacher checkpoint index", true);
+    struct shard_hashes out = {.shards = shards, .hashes = hashes};
+    read_indexed_shards(".", map, pinned_shard_hash, &out);
+    check(out.count == shards->count, "gate-teacher: extra or duplicate source shard");
+    return out.count;
+}
+
 struct mapped_fragment { struct model *model; const uint8_t *data; };
 
 static void map_fragment_tensor(void *context, const struct tensor *tensor, const char *path, uint64_t offset)

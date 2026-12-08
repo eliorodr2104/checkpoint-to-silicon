@@ -393,34 +393,62 @@ bool local_reference_id(char id[65])
     return true;
 }
 
-static bool reference_key(const struct reference *r, const struct panels *p, const char (*checkpoint)[65], const uint32_t *ids,
-                          size_t rows, const char *producer, char key[65])
+enum { REFERENCE_VARIABLES = 4 };
+
+static bool reference_settings(struct utsname *host, char (*environment)[65])
 {
-    struct utsname host = {0};
-    if (uname(&host)) return false;
+    memset(host, 0, sizeof(*host));
+    if (uname(host)) return false;
+    static const char *const variables[REFERENCE_VARIABLES] = {
+        "MODELC_ROPE_SCALING", "MODELC_THREADS", "VECLIB_MAXIMUM_THREADS", "VECLIB_NUM_THREADS"
+    };
+    for (size_t i = 0; i < REFERENCE_VARIABLES; ++i) {
+        const char *value = getenv(variables[i]);
+        sha256_bytes((const uint8_t *)(value ? value : ""), value ? strlen(value) + 1 : 0, environment[i]);
+    }
+    return true;
+}
+
+bool reference_settings_id(char id[65])
+{
+    struct utsname host;
+    char environment[REFERENCE_VARIABLES][65];
+    uint8_t bytes[sizeof(host) + sizeof(environment)];
+    if (!reference_settings(&host, environment)) return false;
+    memcpy(bytes, &host, sizeof(host));
+    memcpy(bytes + sizeof(host), environment, sizeof(environment));
+    sha256_bytes(bytes, sizeof(bytes), id);
+    return true;
+}
+
+static bool reference_key(const struct reference *r, const struct panels *p, const struct gate_source_identity *source,
+                          struct rows ids, const char *producer, char key[65])
+{
+    struct utsname host;
+    char inputs[4 + REFERENCE_VARIABLES][65];
+    if (!reference_settings(&host, inputs + 4)) return false;
     const struct model *m = r->model;
     const unsigned metadata[] = {1, PANELS, LANGUAGES, PANEL_LENGTH, PANEL_ROWS, REFERENCE_TOP, p->mask, m->layers, m->vocab,
                                  m->composition->loop.passes, r->mapped, sizeof(struct quality)};
-    const char *variables[] = {"MODELC_ROPE_SCALING", "MODELC_THREADS", "VECLIB_MAXIMUM_THREADS", "VECLIB_NUM_THREADS"};
-    char inputs[4 + sizeof(variables) / sizeof(*variables)][65];
-    char *config = path_join(m->directory, "config.json");
-    sha256_file(config, inputs[0]);
-    free(config);
+    if (source->config) memcpy(inputs[0], source->config, sizeof(inputs[0]));
+    else {
+        char *config = path_join(m->directory, "config.json");
+        sha256_file(config, inputs[0]);
+        free(config);
+    }
     if (producer) producer_reference_id(producer, inputs[1]);
     else if (!local_reference_id(inputs[1])) return false;
-    sha256_bytes((const uint8_t *)ids, rows * PANEL_LENGTH * sizeof(*ids), inputs[2]);
+    sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), inputs[2]);
     if (r->folds) sha256_bytes((const uint8_t *)r->folds, m->layers * 2 * sizeof(*r->folds), inputs[3]);
     else memset(inputs[3], 0, sizeof(inputs[3]));
-    for (size_t i = 0; i < sizeof(variables) / sizeof(*variables); ++i) {
-        const char *value = getenv(variables[i]);
-        sha256_bytes((const uint8_t *)(value ? value : ""), value ? strlen(value) + 1 : 0, inputs[4 + i]);
-    }
-    const size_t fixed = sizeof(metadata) + sizeof(host) + sizeof(inputs), files = m->file_count * sizeof(*checkpoint);
+    const size_t fixed = sizeof(metadata) + sizeof(host) + sizeof(inputs);
+    check(source->files <= (SIZE_MAX - fixed) / sizeof(*source->checkpoint), "eval: too many source shards");
+    const size_t files = source->files * sizeof(*source->checkpoint);
     uint8_t *bytes = checked_malloc(fixed + files);
     memcpy(bytes, metadata, sizeof(metadata));
     memcpy(bytes + sizeof(metadata), &host, sizeof(host));
     memcpy(bytes + sizeof(metadata) + sizeof(host), inputs, sizeof(inputs));
-    memcpy(bytes + fixed, checkpoint, files);
+    if (files) memcpy(bytes + fixed, source->checkpoint, files);
     sha256_bytes(bytes, fixed + files, key);
     free(bytes);
     return true;
@@ -444,7 +472,8 @@ void quality_reference_cached(struct quality *q, struct panels *p, const struct 
     const size_t count = search_top_count(rows);
     struct search_record expected, stored;
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
-    if (!reference_key(r, p, checkpoint, ids, rows, producer, expected.key)) {
+    const struct gate_source_identity source = {.checkpoint = checkpoint, .files = r->model->file_count};
+    if (!reference_key(r, p, &source, (struct rows){ids, rows, PANEL_LENGTH}, producer, expected.key)) {
         check(!producer, "reference cache: cannot identify the original search rows");
         quality_rows(q, p, r, NULL, ids, rows);
         free(ids);
@@ -688,6 +717,61 @@ static void gate_ids(uint32_t *ids, const struct panels *p, const int *order, in
                rows * PANEL_LENGTH * sizeof(*ids));
 }
 
+static int gate_order(unsigned mask, int order[LANGUAGES])
+{
+    int n = 0;
+    for (int lang = 0; lang < LANGUAGES; ++lang)
+        if (mask >> lang & 1) order[n++] = lang;
+    return n;
+}
+
+struct rows gate_teacher_rows(const struct panels *p)
+{
+    int order[LANGUAGES];
+    const int n = gate_order(p->mask, order);
+    check(n && !(p->mask >> LANGUAGES), "gate-teacher: expected a supported domain mask");
+    for (int i = 0; i < n; ++i) check(p->gate[order[i]], "gate-teacher: missing rows for %s", language_names[order[i]]);
+    const size_t count = (size_t)n * GATE_ROWS;
+    uint32_t *ids = checked_malloc(count * PANEL_LENGTH * sizeof(*ids));
+    gate_ids(ids, p, order, n, 0, GATE_ROWS);
+    return (struct rows){ids, count, PANEL_LENGTH};
+}
+
+static void gate_place_scores(struct gate *g, const int *order, int n, size_t first, size_t rows, const struct score *a)
+{
+    uint32_t *top = g->top[0][0][0];
+    float *logp = g->logp[0][0][0];
+    // The returned rows are packed together. Move them backwards to make room for the original language gaps.
+    for (int i = n - 1; i >= 0; --i) {
+        const int lang = order[i];
+        const size_t at = (size_t)i * rows;
+        memmove(g->top[lang][first], top + at * GATE_TOP, rows * sizeof(g->top[lang][0]));
+        memmove(g->logp[lang][first], logp + at * GATE_TOP, rows * sizeof(g->logp[lang][0]));
+        for (size_t k = 0; k < rows; ++k) {
+            g->nll[lang][first + k][GATE_REFERENCE] = a[at + k].nll;
+            g->tokens[lang][first + k] = a[at + k].tokens;
+        }
+    }
+    // Packed-output staging can leave duplicates in unserved languages.
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang)
+        if (!(g->mask >> lang & 1)) memset(g->top[lang], 0, sizeof(g->top[lang])), memset(g->logp[lang], 0, sizeof(g->logp[lang]));
+}
+
+void gate_teacher_score_carry(struct gate *g, const struct panels *p, const struct reference *r, struct rows ids,
+                              void (*read_carry)(void *, size_t, float *), void *context)
+{
+    int order[LANGUAGES];
+    const int n = gate_order(p->mask, order);
+    check(n && !(p->mask >> LANGUAGES) && ids.count == (size_t)n * GATE_ROWS && ids.length == PANEL_LENGTH && !p->keep,
+          "gate-teacher: expected the complete original-reference cohort");
+    memset(g, 0, sizeof(*g));
+    g->mask = p->mask;
+    struct score *scores = checked_malloc(ids.count * sizeof(*scores));
+    reference_score_bound_carry(r, ids, read_carry, context, scores, g->top[0][0][0], g->logp[0][0][0], NULL);
+    gate_place_scores(g, order, n, 0, GATE_ROWS, scores);
+    free(scores);
+}
+
 static void gate_partial_into(struct gate *g, const struct gate_partial *part, const int *order, int n, size_t rows)
 {
     const size_t count = (size_t)n * part->batch;
@@ -708,9 +792,8 @@ static void gate_partial_into(struct gate *g, const struct gate_partial *part, c
 static struct gate_teacher gate_reference_mode(struct gate *g, const struct panels *p, const struct reference *reference,
                                                const char (*checkpoint)[65], const char *directory, bool sample)
 {
-    int order[LANGUAGES], n = 0;
-    for (int lang = 0; lang < LANGUAGES; ++lang)
-        if (p->mask >> lang & 1) order[n++] = lang;
+    int order[LANGUAGES];
+    const int n = gate_order(p->mask, order);
     const size_t batch = reference_score_batch(reference, PANEL_LENGTH - 1);
     const bool partial_ok = batch && batch < GATE_ROWS && GATE_ROWS % batch == 0;
     check(!sample || partial_ok, "eval: the gate sample must begin on a teacher batch boundary");
@@ -721,7 +804,8 @@ static struct gate_teacher gate_reference_mode(struct gate *g, const struct pane
     int cache = -1;
     if (directory) {
         gate_ids(ids, p, order, n, 0, GATE_ROWS);
-        if (reference_key(reference, p, checkpoint, ids, (size_t)n * GATE_ROWS, producer, key)) {
+        const struct gate_source_identity source = {.checkpoint = checkpoint, .files = reference->model->file_count};
+        if (reference_key(reference, p, &source, (struct rows){ids, (size_t)n * GATE_ROWS, PANEL_LENGTH}, producer, key)) {
             if (!producer) mkdir(directory, 0755);
             cache = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         }
@@ -775,25 +859,9 @@ static struct gate_teacher gate_reference_mode(struct gate *g, const struct pane
     const size_t first = hit ? batch : 0, rows = GATE_ROWS - first;
     gate_ids(ids, p, order, n, first, rows);
     struct score *a = checked_malloc((size_t)n * rows * sizeof(*a));
-    uint32_t *top = g->top[0][0][0];
-    float *logp = g->logp[0][0][0];
-    reference_score_rows(reference, ids, (size_t)n * rows, PANEL_LENGTH, a, top, logp);
-    // The returned rows are packed together. Move them backwards to make room for the original language gaps and
-    // the cached prefix of each language, then fill those prefixes from the authenticated record.
-    for (int i = n - 1; i >= 0; --i) {
-        const int lang = order[i];
-        const size_t at = (size_t)i * rows;
-        memmove(g->top[lang][first], top + at * GATE_TOP, rows * sizeof(g->top[lang][0]));
-        memmove(g->logp[lang][first], logp + at * GATE_TOP, rows * sizeof(g->logp[lang][0]));
-        for (size_t k = 0; k < rows; ++k) {
-            g->nll[lang][first + k][GATE_REFERENCE] = a[at + k].nll;
-            g->tokens[lang][first + k] = a[at + k].tokens;
-        }
-    }
+    reference_score_rows(reference, ids, (size_t)n * rows, PANEL_LENGTH, a, g->top[0][0][0], g->logp[0][0][0]);
+    gate_place_scores(g, order, n, first, rows, a);
     if (hit) gate_partial_into(g, part, order, n, batch);
-    // Packed-output staging can leave duplicates in unserved languages. A complete record has only the mask's data.
-    for (unsigned lang = 0; lang < LANGUAGES; ++lang)
-        if (!(p->mask >> lang & 1)) memset(g->top[lang], 0, sizeof(g->top[lang])), memset(g->logp[lang], 0, sizeof(g->logp[lang]));
     free(part), free(ids), free(a);
     if (cache >= 0) {
         gate_record_write(cache, full, g, full_bytes);
@@ -859,39 +927,29 @@ void gate_binding_json(FILE *out, const struct model *m, const char *binary, uns
     free(text);
 }
 
-void gate_teacher_export(const char *path, const struct gate *g, const struct panels *p, const struct reference *r,
-                         const char (*checkpoint)[65], char digest[65])
+void gate_teacher_export_source(const char *path, const struct gate *g, const struct panels *p, const struct reference *r,
+                                const struct gate_source_identity *source, char digest[65])
 {
     const struct model *m = r->model;
     const uint32_t readout = m->composition->readout;
-    check(p->mask && g->mask == p->mask && !(p->mask >> LANGUAGES) && m->file_count &&
+    check(!getenv("MODELC_ROPE_SCALING"), "gate-teacher: the original reference requires MODELC_ROPE_SCALING to be unset");
+    check(p->mask && g->mask == p->mask && !(p->mask >> LANGUAGES) && source->files && source->checkpoint &&
+          source->config && source->index && source->tokenizer && source->codec &&
           readout && readout <= m->vocab && r->mapped && !r->packed && !r->folds && !p->keep,
           "gate-teacher: expected a complete original-checkpoint teacher");
-    int order[LANGUAGES], n = 0;
-    for (int lang = 0; lang < LANGUAGES; ++lang) {
-        if (!(p->mask >> lang & 1)) continue;
-        check(p->gate[lang], "gate-teacher: missing rows for %s", language_names[lang]);
+    int order[LANGUAGES];
+    const int n = gate_order(p->mask, order);
+    for (int i = 0; i < n; ++i) {
+        const int lang = order[i];
         for (unsigned row = 0; row < GATE_ROWS; ++row)
             check(g->tokens[lang][row] == PANEL_LENGTH - 1 && isfinite(g->nll[lang][row][GATE_REFERENCE]),
                   "gate-teacher: invalid or incomplete scores for %s", language_names[lang]);
-        order[n++] = lang;
     }
-    uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(*ids));
-    gate_ids(ids, p, order, n, 0, GATE_ROWS);
-    char key[65], reference[65], config[65], tokenizer[65], index[65] = {0};
-    check(reference_key(r, p, checkpoint, ids, (size_t)n * GATE_ROWS, NULL, key) && local_reference_id(reference),
+    const struct rows ids = gate_teacher_rows(p);
+    char key[65], reference[65];
+    check(reference_key(r, p, source, ids, NULL, key) && local_reference_id(reference),
           "gate-teacher: cannot identify the original teacher");
-    free(ids);
-    char *source = path_join(m->directory, "config.json");
-    sha256_file(source, config);
-    free(source);
-    checkpoint_index_hash(m, index);
-    if (m->tokenizer_source) memcpy(tokenizer, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
-    else {
-        source = path_join(m->directory, "tokenizer.json");
-        sha256_file(source, tokenizer);
-        free(source);
-    }
+    free((void *)ids.ids);
     struct workload_cohorts cohorts;
     workload_cohort_hash(p, (struct rows){0}, NULL, &cohorts);
     char *manifest = NULL;
@@ -904,10 +962,9 @@ void gate_teacher_export(const char *path, const struct gate *g, const struct pa
                     "\"tokenizer_fingerprint_sha256\":\"%s\",\"vocabulary\":%u,\"source_readout\":%u,"
                     "\"domain_mask\":%u,\"prefill_rows\":%u,\"decode_rows\":%u,\"tokens_per_row\":%u,"
                     "\"reference_top\":%u,\"reference_batch_rows\":%zu,\"checkpoint_sha256\":[",
-            cohorts.gate, key, reference, config, index, tokenizer,
-            m->tokenizer_source ? m->tokenizer_source->profile.fingerprint : "", m->vocab, readout,
+            cohorts.gate, key, reference, source->config, source->index, source->tokenizer, source->codec, m->vocab, readout,
             p->mask, GATE_ROWS, DECODE_ROWS, PANEL_LENGTH, REFERENCE_TOP, reference_score_batch(r, PANEL_LENGTH - 1));
-    for (size_t i = 0; i < m->file_count; ++i) fprintf(header, "%s\"%s\"", i ? "," : "", checkpoint[i]);
+    for (size_t i = 0; i < source->files; ++i) fprintf(header, "%s\"%s\"", i ? "," : "", source->checkpoint[i]);
     fputs("]}\n", header);
     const bool rendered = !ferror(header);
     check(!fclose(header) && rendered && length <= UINT32_MAX, "gate-teacher: cannot render metadata");
@@ -946,6 +1003,27 @@ void gate_teacher_export(const char *path, const struct gate *g, const struct pa
     workload_digest(&sha, digest);
 }
 
+void gate_teacher_export(const char *path, const struct gate *g, const struct panels *p, const struct reference *r,
+                         const char (*checkpoint)[65], char digest[65])
+{
+    const struct model *m = r->model;
+    char config[65], index[65], tokenizer[65];
+    char *file = path_join(m->directory, "config.json");
+    sha256_file(file, config);
+    free(file);
+    checkpoint_index_hash(m, index);
+    if (m->tokenizer_source) memcpy(tokenizer, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
+    else {
+        file = path_join(m->directory, "tokenizer.json");
+        sha256_file(file, tokenizer);
+        free(file);
+    }
+    const struct gate_source_identity source = {
+        .checkpoint = checkpoint, .files = m->file_count, .config = config, .index = index, .tokenizer = tokenizer,
+        .codec = m->tokenizer_source ? m->tokenizer_source->profile.fingerprint : ""
+    };
+    gate_teacher_export_source(path, g, p, r, &source, digest);
+}
 static size_t side_rows(const struct gate *g, int side)
 {
     return side == GATE_DECODE ? g->decode_rows : GATE_ROWS;

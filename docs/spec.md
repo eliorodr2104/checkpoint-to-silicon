@@ -48,7 +48,19 @@ Place `--memory GIB` before `--score` to apply the compiler memory budget to a s
 
 To carry the provenance of a scoring run from the embedding through the decoder, retain the exact JSON emitted by each successful stage and its SHA-256. On the next numeric stage add `--after SHA256:/absolute/path/to/receipt.json` after the output path and before any PLE arguments. This verifies the immediate predecessor, its reference implementation, manifest, ordered IDs (including the targets), shape and output carry. A scoring embedding starts with `chain_steps=1`. Each verified layer adds one. A numeric stage run independently records zero. The new receipt includes the digest of the predecessor. Supply pins recorded when the trusted stages produced their receipts.
 
-The `readout` stage requires `--score` and a pinned final carry. It reads the final hyper merge and readout head through the fragment provider and uses the ordinary reference scorer. The output has one `ROW` line per input with an NLL sum, prediction count and top-1 hits, followed by the same `SCORE` total as `c2si score`. With `--after`, the receipt must come from the final layer in the chain. Publication follows verification of the full carry and fragment files. An exported gate teacher has a separate cohort and provenance contract.
+The chain also verifies `reference_settings_sha256` for the host and the four environment variables used by the normal reference cache key. Recreate any earlier stage receipts that lack this field before resuming a verified chain.
+
+The `readout` stage requires `--score` and a pinned final carry. It reads the final hyper merge and readout head through the fragment provider and uses the ordinary reference scorer. The default output has one `ROW` line per input with an NLL sum, prediction count and top-1 hits, followed by the same `SCORE` total as `c2si score`. With `--after`, the receipt must come from the final layer in the chain. Publication follows verification of the full carry and fragment files.
+
+To publish the gate teacher from a verified carry, use the same readout stage with a new output file:
+
+```sh
+c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout --memory 4 --score SHA256:/final.f32 TEACHER_OUT \
+  --after SHA256:/last-layer.json --gate-rows GATE_IDS_SHA256:/absolute/rows \
+  --languages en,it SHARD FRAGMENT_SHA256 FRAGMENT
+```
+
+Pin `gate_ids_sha256` from the pre-registered gate workload cohort. It hashes the domain mask and the canonical sequence of 64 rows of 512 IDs for each served domain. The readout checks it before scoring and takes the rows from the directory of `DOMAIN.ids` files. Feed the earlier stages those same rows in the order `en`, `it`, `code`, `math`, `reasoning`, including only served domains. The ordinary MoE domain selection applies. The layout manifest must also pin `tokenizer_json_sha256` and `tokenizer_fingerprint_sha256`. Supply the effective tokenizer files under the layout directory, including `tokenizer-source.json` for a declared codec. The fingerprint is empty for a legacy tokenizer. Original-teacher publication requires `MODELC_ROPE_SCALING` and `MODELC_REFERENCE_CACHE_FROM` to be unset. The output uses the same v1 format as `gate-teacher`. Standard output gives its SHA-256 and the pinned cohort and predecessor identities.
 
 The bound-text path works from position zero and supports one application per stored layer. PLE dependencies include that layer's original BF16 table fragments by default. Add `--ple-bundle` after `--deps` to omit the table while retaining the original three I64 hash parameters. To replay from the canonical bundle, put `--ple-bundle RECEIPT_SHA256 RECEIPT BUNDLE` before the fragment arguments.
 
