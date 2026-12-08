@@ -11,7 +11,7 @@
 #include "app/app.h"
 #include "app/loop.h"
 #include "core/signals.h"
-#include "views/theme.h"
+#include "views/shared/theme.h"
 
 int main(int argc, char **argv)
 {

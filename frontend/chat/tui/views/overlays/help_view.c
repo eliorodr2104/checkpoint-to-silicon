@@ -1,11 +1,11 @@
 #include "core/platform.h"
-#include "views/help_view.h"
+#include "views/overlays/help_view.h"
 
 #include <curses.h>
 
 #include "app/app.h"
-#include "views/draw.h"
-#include "views/viewport.h"
+#include "views/shared/draw.h"
+#include "views/shared/viewport.h"
 
 static void help_lines(const struct app *app, struct viewport *view)
 {

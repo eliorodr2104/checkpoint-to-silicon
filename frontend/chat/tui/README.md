@@ -37,26 +37,22 @@ Zed: `.zed/tasks.json` here (open this folder) and at the repository root (open 
 | `model/` | Plain data: `message`, `settings` (and its parser), `command` table, `catalog`. | `core/` |
 | `backend/` | The Python session process: spawn, frame queue, exit handling, wire decoding. | `core/` |
 | `app/` | `struct app`, applying backend frames (`session`), user intents (`actions`), key dispatch (`input`), event loop (`loop`). | all of the above, `views/` |
-| `views/` | Everything that draws or reads keys. One screen element per file pair. | `app/`, `model/`, `core/` |
+| `views/` | Everything that draws or reads keys, in one folder per section of the screen. | `app/`, `model/`, `core/` |
 | `debug/` | Mock backend and the launcher script for the debug build. Not part of the release binary. | `backend/wire`, `core/` |
 
 `core/`, `model/` and `backend/` never include `curses.h`.
 
 ## Views
 
-Each view exports `<name>_draw(app, ...)` and, if it takes input, `<name>_handle_key(app, key, special)`. A view reads `struct app`, draws, and changes state only through `app_*` and `session_*` functions or its own fields.
+`views/` has one folder per section of the screen. Each view exports `<name>_draw(app, ...)` and, if it takes input, `<name>_handle_key(app, key, special)`. A view reads `struct app`, draws, and changes state only through `app_*` and `session_*` functions or its own fields. Include paths follow the folders: `#include "views/composer/prompt_editor.h"`.
 
-| View | Role |
-|---|---|
-| `chat_view` | Main screen. Composes the views below and routes keys. |
-| `header_view` | Top row: name, project folder, status. |
-| `transcript_view`, `message_row` | Scrolling conversation, one row per message. |
-| `command_menu`, `model_picker`, `menu_list` | The list above the divider. The first two feed `menu_list`. |
-| `status_bar` | Model, Settings hint, context usage. Owns the click regions of that row. |
-| `composer_view` | Prompt line and prompt editing. |
-| `settings_sheet` | Modal settings panel. |
-| `help_view` | Full-screen help. |
-| `viewport`, `draw`, `theme` | Wrapped scrolling lines, clipped text, text attributes. |
+| Folder | Files | Role |
+|---|---|---|
+| `chat/` | `chat_view`, `header_view`, `status_bar` | Main screen. `chat_view` composes everything and routes keys. The header is the top row, the status bar is the bottom row (model, Settings hint, context usage) and owns its click regions. |
+| `transcript/` | `transcript_view`, `message_row` | The scrolling conversation, one row per message. |
+| `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The prompt line: drawing it, editing its text, and the slash-command suggestions above it. |
+| `overlays/` | `settings_sheet`, `help_view`, `model_picker` | What opens over or beside the chat: the modal settings panel, the full-screen help and the model list. |
+| `shared/` | `menu_list`, `viewport`, `draw`, `theme` | Pieces used by several sections: the selectable list, wrapped scrolling lines, clipped text, text attributes. |
 
 Screens stack as flags on `struct app`: `help` and `panel` (settings) sit above the chat view, `picker` and `confirm` change what it shows. `app/input.c` tries them in that order.
 

@@ -1,5 +1,5 @@
 #include "core/platform.h"
-#include "views/settings_sheet.h"
+#include "views/overlays/settings_sheet.h"
 
 #include <curses.h>
 #include <stdint.h>
@@ -7,9 +7,9 @@
 
 #include "app/actions.h"
 #include "app/app.h"
-#include "views/draw.h"
-#include "views/menu_list.h"
-#include "views/viewport.h"
+#include "views/shared/draw.h"
+#include "views/shared/menu_list.h"
+#include "views/shared/viewport.h"
 
 struct panel_bounds { int y, x, height, width; };
 

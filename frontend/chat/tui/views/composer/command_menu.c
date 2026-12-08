@@ -1,11 +1,11 @@
 #include "core/platform.h"
-#include "views/command_menu.h"
+#include "views/composer/command_menu.h"
 
 #include <curses.h>
 
 #include "app/actions.h"
 #include "app/app.h"
-#include "views/menu_list.h"
+#include "views/shared/menu_list.h"
 
 size_t command_menu_matches(const struct app *app, size_t matches[COMMAND_COUNT])
 {

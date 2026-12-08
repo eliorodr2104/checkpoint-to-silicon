@@ -1,9 +1,9 @@
 #include "core/platform.h"
-#include "views/menu_list.h"
+#include "views/shared/menu_list.h"
 
 #include <curses.h>
 
-#include "views/draw.h"
+#include "views/shared/draw.h"
 
 int menu_rows(size_t count)
 {

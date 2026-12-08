@@ -1,11 +1,11 @@
 #include "core/platform.h"
-#include "views/header_view.h"
+#include "views/chat/header_view.h"
 
 #include <curses.h>
 #include <wchar.h>
 
 #include "app/app.h"
-#include "views/draw.h"
+#include "views/shared/draw.h"
 
 void header_view_draw(const struct app *app)
 {

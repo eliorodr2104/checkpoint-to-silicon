@@ -1,5 +1,5 @@
 #include "core/platform.h"
-#include "views/status_bar.h"
+#include "views/chat/status_bar.h"
 
 #include <curses.h>
 #include <stdint.h>
@@ -7,8 +7,8 @@
 
 #include "app/actions.h"
 #include "app/app.h"
-#include "views/draw.h"
-#include "views/theme.h"
+#include "views/shared/draw.h"
+#include "views/shared/theme.h"
 
 static void draw_context(const struct app *app, int row, int x)
 {

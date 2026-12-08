@@ -1,19 +1,20 @@
 #include "core/platform.h"
-#include "views/chat_view.h"
+#include "views/chat/chat_view.h"
 
 #include <curses.h>
 
 #include "app/actions.h"
 #include "app/app.h"
-#include "views/command_menu.h"
-#include "views/composer_view.h"
-#include "views/draw.h"
-#include "views/header_view.h"
-#include "views/help_view.h"
-#include "views/menu_list.h"
-#include "views/model_picker.h"
-#include "views/status_bar.h"
-#include "views/transcript_view.h"
+#include "views/composer/command_menu.h"
+#include "views/composer/composer_view.h"
+#include "views/composer/prompt_editor.h"
+#include "views/shared/draw.h"
+#include "views/chat/header_view.h"
+#include "views/overlays/help_view.h"
+#include "views/shared/menu_list.h"
+#include "views/overlays/model_picker.h"
+#include "views/chat/status_bar.h"
+#include "views/transcript/transcript_view.h"
 
 void chat_view_draw(struct app *app)
 {
@@ -95,5 +96,5 @@ void chat_view_handle_key(struct app *app, wint_t key, bool special)
     }
     app->suggestion = 0;
     app->dismiss_suggestions = false;
-    composer_view_edit(app, key, special);
+    prompt_editor_handle_key(app, key, special);
 }

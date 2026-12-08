@@ -1,11 +1,11 @@
 #include "core/platform.h"
-#include "views/model_picker.h"
+#include "views/overlays/model_picker.h"
 
 #include <curses.h>
 
 #include "app/app.h"
 #include "app/session.h"
-#include "views/menu_list.h"
+#include "views/shared/menu_list.h"
 
 void model_picker_open(struct app *app)
 {

@@ -1,10 +1,10 @@
 #include "core/platform.h"
-#include "views/viewport.h"
+#include "views/shared/viewport.h"
 
 #include <curses.h>
 
 #include "core/text.h"
-#include "views/draw.h"
+#include "views/shared/draw.h"
 
 void viewport_line(struct viewport *view, const wchar_t *text, size_t length, int attr)
 {

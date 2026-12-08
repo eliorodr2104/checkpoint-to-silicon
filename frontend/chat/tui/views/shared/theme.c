@@ -1,5 +1,5 @@
 #include "core/platform.h"
-#include "views/theme.h"
+#include "views/shared/theme.h"
 
 #include <curses.h>
 

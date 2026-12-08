@@ -1,12 +1,12 @@
 #include "core/platform.h"
-#include "views/message_row.h"
+#include "views/transcript/message_row.h"
 
 #include <curses.h>
 #include <wchar.h>
 
 #include "app/app.h"
-#include "views/theme.h"
-#include "views/viewport.h"
+#include "views/shared/theme.h"
+#include "views/shared/viewport.h"
 
 void message_row_render(const struct app *app, struct viewport *view, size_t index)
 {

@@ -12,9 +12,9 @@
 #include "app/session.h"
 #include "core/signals.h"
 #include "core/sys.h"
-#include "views/chat_view.h"
-#include "views/help_view.h"
-#include "views/settings_sheet.h"
+#include "views/chat/chat_view.h"
+#include "views/overlays/help_view.h"
+#include "views/overlays/settings_sheet.h"
 
 static void service_signals(struct app *app)
 {

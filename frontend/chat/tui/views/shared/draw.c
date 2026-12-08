@@ -1,5 +1,5 @@
 #include "core/platform.h"
-#include "views/draw.h"
+#include "views/shared/draw.h"
 
 #include <curses.h>
 #include <limits.h>

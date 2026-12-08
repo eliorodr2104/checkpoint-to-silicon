@@ -1,9 +1,9 @@
 #include "core/platform.h"
-#include "views/transcript_view.h"
+#include "views/transcript/transcript_view.h"
 
 #include "app/app.h"
-#include "views/message_row.h"
-#include "views/viewport.h"
+#include "views/transcript/message_row.h"
+#include "views/shared/viewport.h"
 
 static void render(const struct app *app, struct viewport *view)
 {

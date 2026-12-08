@@ -16,7 +16,7 @@ BINDIR    ?= $(HOME)/.local/bin
 WORKSPACE ?= $(CURDIR)
 SANITIZE  ?= address,undefined
 
-SOURCES := $(filter-out debug/%,$(wildcard *.c */*.c))
+SOURCES := $(filter-out debug/%,$(wildcard *.c */*.c */*/*.c))
 
 RELEASE        := $(BUILD)/chat-ui
 RELEASE_OBJDIR := $(BUILD)/chat-ui.obj
