@@ -39,7 +39,7 @@ static const struct rotary *rotary_table(const struct attention_p *p, size_t pos
     struct rotary *r = pthread_getspecific(rotary_key);
     if (!r) check((r = calloc(2, sizeof(*r))) && pthread_setspecific(rotary_key, r) == 0, "out of memory");
     r += scale > 1;
-    const size_t pairs = p->head_dim / 2;
+    const size_t pairs = rotary_dimensions(p) / 2;
     const double gain = yarn_attention(scale);
     bool same = pairs == r->pairs && positions <= r->positions && gain == r->gain;
     for (size_t i = 0; same && i < pairs; ++i)
@@ -79,16 +79,17 @@ static void rope_rows(const void *context, size_t begin, size_t end)
     const struct rope_job *j = context;
     const struct attention_p *p = j->p;
     const size_t D = p->head_dim, Q = (size_t)p->heads * D, KV = (size_t)p->kv_heads * D;
+    const size_t rotary = rotary_dimensions(p);
     for (size_t t = begin; t < end; ++t) {
         for (size_t a = 0; a < p->heads; ++a) {
             float *head = j->q + t * Q + a * D;
             if (j->q_norm) tech_rms_row(head, j->q_norm, D, p->eps, head);
-            rope(j->rotary, head, D, t);
+            rope(j->rotary, head, rotary, t);
         }
         for (size_t a = 0; a < p->kv_heads; ++a) {
             float *head = j->k + t * KV + a * D;
             if (j->k_norm) tech_rms_row(head, j->k_norm, D, p->eps, head);
-            rope(j->rotary, head, D, t);
+            rope(j->rotary, head, rotary, t);
         }
     }
 }
@@ -114,6 +115,8 @@ static void softmax_rows(const void *context, size_t begin, size_t end)
 // Dynamic YaRN, as the runtime runs a row: past yarn_original positions, rows from yarn_original on read every key
 // and their query rotated at the row's scale (the runtime re-rotates the stored keys at the crossing); earlier rows
 // keep plain RoPE, and so do the hidden states they produce.
+static float sigmoid(float x);
+
 static void attention_rope(const struct attention_p *p, const struct matrix *w, const float *x, size_t T, float *out,
                            const struct interpret_taps *taps)
 {
@@ -128,16 +131,42 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
     const struct rotary *rotary = rotary_table(p, T, 1);
     const float scale = (float)(1 / sqrt((double)D));
     double blas = 0, t0 = seconds();
-    tech_linear(x, T, A(Q), A(Q_BIAS)->data, q);
+    float *gate = NULL;
+    if (p->q_gate_packed) {
+        gate = tech_scratch(SCRATCH_GATE, T * 2 * Q);
+        tech_linear(x, T, A(Q), NULL, gate);
+        for (size_t t = 0; t < T; ++t)
+            for (size_t h = 0; h < p->heads; ++h) {
+                const size_t at = t * Q + h * D;
+                memcpy(q + at, gate + 2 * at, D * sizeof(float));
+                memcpy(gate + at, gate + 2 * at + D, D * sizeof(float));
+            }
+    } else {
+        tech_linear(x, T, A(Q), A(Q_BIAS)->data, q);
+        if (A(GATE)->data) {
+            gate = tech_scratch(SCRATCH_GATE, T * Q);
+            tech_linear(x, T, A(GATE), NULL, gate);
+        }
+    }
     tech_linear(x, T, A(K), A(K_BIAS)->data, k);
     tech_linear(x, T, A(V), A(V_BIAS)->data, v);
     blas += seconds() - t0;
+    const float *qn = A(Q_NORM)->data, *kn = A(K_NORM)->data;
+    if (p->qk_norm_offset && (qn || kn)) {
+        float *norm = tech_scratch(SCRATCH_WEIGHTS, 2 * D);
+        for (size_t j = 0; j < D; ++j) {
+            if (qn) norm[j] = 1 + qn[j];
+            if (kn) norm[D + j] = 1 + kn[j];
+        }
+        if (qn) qn = norm;
+        if (kn) kn = norm + D;
+    }
     if (plain_rows < T) {  // the YaRN copies, before the plain rotation
         qy = checked_malloc(T * Q * sizeof(float)), ky = checked_malloc(T * KV * sizeof(float));
         memcpy(qy, q, T * Q * sizeof(float)), memcpy(ky, k, T * KV * sizeof(float));
-        parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), A(Q_NORM)->data, A(K_NORM)->data, qy, ky}, rope_rows);
+        parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), qn, kn, qy, ky}, rope_rows);
     }
-    parallel_for(T, 16, &(struct rope_job){p, rotary, A(Q_NORM)->data, A(K_NORM)->data, q, k}, rope_rows);
+    parallel_for(T, 16, &(struct rope_job){p, rotary, qn, kn, q, k}, rope_rows);
     for (size_t a = 0; a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
         const float *qa = q + a * D, *ka = k + (a / group) * D, *va = v + (a / group) * D;
         t0 = seconds();
@@ -154,6 +183,8 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
         blas += seconds() - t0;
     }
     free(qy), free(ky);
+    if (gate)
+        for (size_t j = 0; j < T * Q; ++j) mixed[j] *= sigmoid(gate[j]);
     if (taps && taps->tap) taps->tap(taps->context, TAP_O, mixed, T, Q);
     t0 = seconds();
     tech_linear(mixed, T, A(O), A(O_BIAS)->data, out);

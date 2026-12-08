@@ -298,6 +298,52 @@ for t in range(PT):  # causal_conv1d_fn with dilation: padding (taps - 1) dil, f
         pout.append(PH[t * PN + c] + gv[t][c] + silu(acc))
 put('ple.out', pout)
 
+# Qwen4MoeTextAttention: per-head Q then gate, zero-centred Q/K RMS, partial text RoPE
+# and GQA. Below the index budget every complete causal group and its incomplete tail is retained.
+GW, GH, GKV, GD, GR, GT = 6, 4, 2, 8, 4, 9
+GROUP, BUDGET, THETA = 4, 12, 10000000
+GQ = GH * GD
+ga = dict(x=rnd(GT * GW, 0.4), q=rnd(2 * GQ * GW, 0.4), k=rnd(GKV * GD * GW, 0.5),
+          v=rnd(GKV * GD * GW, 0.5), o=rnd(GW * GQ, 0.5), qn=rnd(GD, 0.3), kn=rnd(GD, 0.3))
+for key, data in ga.items():
+    put("gqa." + key, data)
+
+
+def causal_rotary(row, weights, position):
+    x = rms(row, [1 + k for k in weights], 1e-6)
+    return [x[j] * math.cos(angle) - x[GR // 2 + j] * math.sin(angle)
+            for j in range(GR // 2) for angle in [position * THETA ** (-2 * j / GR)]] + [
+            x[GR // 2 + j] * math.cos(angle) + x[j] * math.sin(angle)
+            for j in range(GR // 2) for angle in [position * THETA ** (-2 * j / GR)]] + x[GR:]
+
+
+query, gate, key, value = [], [], [], []
+for t in range(GT):
+    x_t = ga["x"][t * GW:(t + 1) * GW]
+    proj = matvec(ga["q"], 2 * GQ, GW, x_t)
+    query.append([causal_rotary(proj[h * 2 * GD:h * 2 * GD + GD], ga["qn"], t) for h in range(GH)])
+    gate.append([proj[h * 2 * GD + GD:(h + 1) * 2 * GD] for h in range(GH)])
+    k_t, v_t = [matvec(ga[kind], GKV * GD, GW, x_t) for kind in ("k", "v")]
+    key.append([causal_rotary(k_t[h * GD:(h + 1) * GD], ga["kn"], t) for h in range(GKV)])
+    value.append([v_t[h * GD:(h + 1) * GD] for h in range(GKV)])
+gqa_y = []
+for t in range(GT):
+    complete, tail = divmod(t + 1, GROUP)
+    assert complete <= BUDGET // GROUP
+    accepted = sorted([g * GROUP + j for g in reversed(range(complete)) for j in range(GROUP)]
+                      + [complete * GROUP + j for j in range(tail)])
+    assert accepted == list(range(t + 1))
+    row = []
+    for h in range(GH):
+        kv = h // (GH // GKV)
+        score = [sum(a * b for a, b in zip(query[t][h], key[s][kv])) / math.sqrt(GD) for s in accepted]
+        prob = [math.exp(s - max(score)) for s in score]
+        normalizer = sum(prob)
+        row.extend(sum(prob[s] * value[s][kv][j] for s in accepted) / normalizer * sigmoid(gate[t][h][j])
+                   for j in range(GD))
+    gqa_y.extend(matvec(ga["o"], GW, GQ, row))
+put("gqa.out", gqa_y)
+
 with open(sys.argv[1], 'wb') as f:
     for name, kind, data in records:
         f.write(name.encode().ljust(16, b'\0') + kind.encode().ljust(4, b'\0') + struct.pack('<I', len(data)))

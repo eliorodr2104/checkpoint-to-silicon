@@ -73,6 +73,9 @@ struct attention_p {
     float log_floor, log_alpha;                  // log scaling of q and r, floor 0: none
     float eps;                                   // q/k norms, value norm
     bool value_norm;                             // unweighted RMS norm of each value head
+    unsigned rotary_dim;                        // rotary prefix of each head; zero: the whole head
+    bool qk_norm_offset;                         // Q/K RMS weights store multiplier minus 1
+    bool q_gate_packed;                           // SLOT_Q holds alternate head-sized query and output-gate rows
 };
 struct conv_p { unsigned channels, taps; };
 struct ffn_p { unsigned hidden; };
@@ -151,6 +154,10 @@ void composition_features(FILE *out, const struct composition *composition);
 // The binding of an op's slot in stored layer l (model-level ops: l < 0).
 const struct binding *op_binding(const struct composition *c, const struct op *op, int layer, enum slot slot);
 // The rotary angle per position of dimension pair i (i < head_dim / 2), scaling included, as transformers computes it.
+static inline unsigned rotary_dimensions(const struct attention_p *p)
+{
+    return p->rotary_dim ? p->rotary_dim : p->head_dim;
+}
 double rope_frequency(const struct attention_p *attention, unsigned pair);
 // YaRN at scale s > 1 (arXiv 2309.00071), as transformers' _compute_yarn_parameters: pair i's frequency, and the
 // attention factor that multiplies cos and sin (0.1 ln s + 1).

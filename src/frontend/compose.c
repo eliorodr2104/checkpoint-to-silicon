@@ -35,7 +35,7 @@ const char *slot_label(enum slot s)
 
 double rope_frequency(const struct attention_p *a, unsigned i)
 {
-    const double base = pow(a->theta, -2.0 * i / a->head_dim);
+    const double base = pow(a->theta, -2.0 * i / rotary_dimensions(a));
     if (a->rope == ROPE_SCALED_LINEAR) return base / a->factor;
     if (a->rope != ROPE_SCALED_BANDS) return base;
     // Banded: long wavelengths slowed by the factor, short ones kept, a smooth blend between.
@@ -50,7 +50,7 @@ double yarn_frequency(const struct attention_p *a, double s, unsigned i)
 {
     // transformers: find_correction_range(beta_fast, beta_slow) over the original context, linear_ramp_factor, then
     // interpolation (base / s) where the ramp is 1 and extrapolation (base) where it is 0.
-    const double dim = a->head_dim, base = pow(a->theta, -2.0 * i / dim);
+    const double dim = rotary_dimensions(a), base = pow(a->theta, -2.0 * i / dim);
     double low = dim * log(a->yarn_original / (a->beta_fast * 2 * M_PI)) / (2 * log(a->theta));
     double high = dim * log(a->yarn_original / (a->beta_slow * 2 * M_PI)) / (2 * log(a->theta));
     if (a->yarn_truncate) low = floor(low), high = ceil(high);
@@ -184,6 +184,14 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
         if (r->flags & OP_LOG_SCALE) a->log_floor = (float)v[F_LOG_FLOOR], a->log_alpha = (float)v[F_LOG_ALPHA];
         a->eps = (float)v[F_EPS], a->value_norm = r->flags & OP_VALUE_NORM;
         check(a->heads && a->kv_heads && a->head_dim && a->heads % a->kv_heads == 0, "config.json: bad attention shape");
+        const double fraction = v[F_ROTARY_FRACTION];
+        if (fraction) {
+            check(a->rope != ROPE_NONE && fraction > 0 && fraction <= 1, "config.json: bad rotary prefix");
+            a->rotary_dim = (unsigned)(fraction * a->head_dim);
+            check(a->rotary_dim && a->rotary_dim % 2 == 0, "config.json: bad rotary dimension");
+        }
+        a->qk_norm_offset = r->flags & OP_QK_NORM_OFFSET;
+        a->q_gate_packed = r->flags & OP_PACKED_Q_GATE;
         break;
     }
     case TECH_CONV: o.p.conv = (struct conv_p){count_of(v, F_WIDTH), count_of(v, F_TAPS)}; break;
@@ -263,6 +271,14 @@ static bool shaped(const struct tensor *t, uint64_t rows, uint64_t columns)
 static void check_op(const struct composition *c, const struct op *o, int layer, const struct model *m)
 {
     const uint64_t W = c->width;
+    if (o->tech == TECH_ATTENTION && o->p.attention.q_gate_packed) {
+        const struct binding *q = op_binding(c, o, layer, SLOT_Q);
+        const struct attention_p *a = &o->p.attention;
+        check(q->tensor && q->source == SRC_PLAIN && !q->stride && !q->row0
+              && !op_binding(c, o, layer, SLOT_GATE)->tensor && !op_binding(c, o, layer, SLOT_Q_BIAS)->tensor
+              && shaped(q->tensor, 2ull * a->heads * a->head_dim, W),
+              "layer %d: %s needs one packed query and gate matrix and no query bias", layer, o->label);
+    }
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
         const struct binding *b = op_binding(c, o, layer, s);
         const bool required = s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
@@ -277,7 +293,7 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         switch (s) {
         case SLOT_EMBED_WEIGHT: case SLOT_UNEMBED_WEIGHT: rows = c->vocab, columns = W; break;
         case SLOT_NORM_WEIGHT: rows = W; break;
-        case SLOT_Q: rows = Q, columns = W; break;
+        case SLOT_Q: rows = a->q_gate_packed ? 2 * Q : Q, columns = W; break;
         case SLOT_K: case SLOT_V: rows = KV, columns = W; break;
         case SLOT_O: rows = W, columns = Q; break;
         case SLOT_Q_BIAS: rows = Q; break;

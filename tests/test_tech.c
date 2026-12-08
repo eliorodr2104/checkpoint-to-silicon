@@ -22,6 +22,7 @@
 #include "../src/common/json.h"
 #include "../src/common/util.h"
 #include "../src/frontend/ple.h"
+#include "../src/reference/interpret.h"
 #include "../src/reference/tech_deltanet.h"
 #include "../src/reference/tech_dspark.h"
 #include "../src/reference/tech_hyper.h"
@@ -29,10 +30,15 @@
 #define NGRAM_MAX_ORDER_REFERENCE NGRAM_MAX_ORDER
 #undef NGRAM_MAX_ORDER
 #undef NGRAM_MAX_HEADS
+// These scalar/reference and NEON helpers have distinct signatures.
+#define tech_rms native_tech_rms
+#define tech_silu native_tech_silu
 #include "../runtime/tech/deltanet.c"
 #include "../runtime/tech/hyper.c"
 #include "../runtime/tech/ngram.c"
 #include "../runtime/tech/expf.h"
+#undef tech_silu
+#undef tech_rms
 
 static bool failed;
 
@@ -73,8 +79,30 @@ static void expect(const char *what, double value, double limit)
     if (!ok) failed = true;
 }
 
+static void gated_attention_against_python(void)
+{
+    enum { W = 6, H = 4, KV = 2, D = 8, T = 9 };
+    const struct attention_p p = {
+        .heads = H, .kv_heads = KV, .head_dim = D, .inputs = 1, .rope = ROPE_PLAIN,
+        .rotary_dim = 4, .q_gate_packed = true, .qk_norm_offset = true, .theta = 10000000, .eps = 1e-6f,
+    };
+    const struct matrix weights[SLOT_CONV_WEIGHT - SLOT_Q] = {
+        [SLOT_Q - SLOT_Q] = {(float *)F("gqa.q"), 2 * H * D, W},
+        [SLOT_K - SLOT_Q] = {(float *)F("gqa.k"), KV * D, W},
+        [SLOT_V - SLOT_Q] = {(float *)F("gqa.v"), KV * D, W},
+        [SLOT_O - SLOT_Q] = {(float *)F("gqa.o"), W, H * D},
+        [SLOT_Q_NORM - SLOT_Q] = {(float *)F("gqa.qn"), D, 1},
+        [SLOT_K_NORM - SLOT_Q] = {(float *)F("gqa.kn"), D, 1},
+    };
+    const float *const input[3] = {F("gqa.x")};
+    float out[T * W];
+    tech_attention(&p, weights, input, T, T, out, NULL, false);
+    expect("gated partial-RoPE GQA vs vendor math", gap(out, F("gqa.out"), T * W), 5e-6);
+}
+
 static void reference_against_python(void)
 {
+    gated_attention_against_python();
     // Gated DeltaNet: 20 tokens, then 17 more with the state and the convolution ring carried
     const struct deltanet_shape s = {24, 2, 4, 8, 8, 4, 1e-6f, true};
     const struct deltanet_weights w = {F("dn.qkv"), F("dn.z"), F("dn.b"), F("dn.a"), F("dn.conv"), F("dn.a_log"),
@@ -643,7 +671,8 @@ int main(int argc, char **argv)
                         "  RECORDS: tools/check_tech.py's output\n");
         return 2;
     }
-    FILE *f = fopen(argv[1], "rb");
+    const bool gated_only = argc == 3 && !strcmp(argv[1], "--gated-attention");
+    FILE *f = fopen(gated_only ? argv[2] : argv[1], "rb");
     assert(f);
     fseek(f, 0, SEEK_END);
     records_size = (size_t)ftell(f);
@@ -651,6 +680,10 @@ int main(int argc, char **argv)
     records = malloc(records_size);
     assert(fread(records, 1, records_size, f) == records_size);
     fclose(f);
+    if (gated_only) {
+        gated_attention_against_python();
+        return failed;
+    }
     srand(1);
     if (argc > 2 && !strcmp(argv[2], "expf")) {
         expf_against_libm(1);
