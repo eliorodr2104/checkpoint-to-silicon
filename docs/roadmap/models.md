@@ -107,7 +107,7 @@ The estimates allow for routed teacher targets, working activations, packed scra
 
 ## MODEL-QWEN4 · Generic Qwen4-35B-A3B composition
 
-**Priority** P3 · **Models** Qwen4-35B-A3B · **Area** composition and model bring-up · **Stage** active · **Tiny** C and native compile search verified on mixed-bit fixtures, separate prefill and decode tolerance pending · **Real** tokenizer IDs and tensor descriptors verified against the pinned source, inference pending · **Depends on** [MODEL-QWEN3](#model-qwen3), disk availability for weights and build scratch
+**Priority** P3 · **Models** Qwen4-35B-A3B · **Area** composition and model bring-up · **Stage** active · **Tiny** C and native compile search verified on mixed-bit fixtures, opt-in direct DeltaNet scan passed and default chunked prefill exceeded the fixture tolerance · **Real** tokenizer IDs and tensor descriptors verified against the pinned source, inference pending · **Depends on** [MODEL-QWEN3](#model-qwen3), disk availability for weights and build scratch
 
 - **EN** After qualifying Qwen3-30B-A3B and checking space for the checkpoint and build, compose Gated DeltaNet, hyper-connections and the shared SSD n-gram service using generic technologies. Verify vendor tokenizer IDs and reference/native agreement. Keep context at 2,048 pending the indexer.
 - **IT** Dopo la qualifica di Qwen3-30B-A3B e la verifica dello spazio per checkpoint e compilazione, componi Gated DeltaNet, iperconnessioni e il servizio SSD per gli n-grammi usando tecnologie generiche. Verifica ID del tokenizer e accordo reference/nativo. Mantieni il limite di 2.048 posizioni fino all’indexer.
@@ -118,7 +118,24 @@ The pinned Qwen4-35B-A3B index and all 33 safetensors headers describe 1,466 ten
 
 A reproducible four-layer checkpoint uses the provider’s implementation with random weights, split embedding tables, three recurrent layers and one attention layer. The same eight input IDs exercise all four layers and include the end-of-sequence token. The C reference agreed with PyTorch to within 2.24 × 10⁻⁸ on intermediate states and 1.04 × 10⁻⁷ on prefill logits. Recomputing each prefix in C agreed with PyTorch’s incremental decode to within 1.79 × 10⁻⁷. The native executable built from this fixture used 1,118,768 bytes of core weights, 262,144 bytes of routed experts and a 32,832-byte PLE table. Its top token matched the packed C reference at 8/8 positions and the BF16 provider reference at 6/8. The 35B checkpoint still needs independent quality, RAM and throughput measurements. [Native results](../measurements/qwen4-tiny-native.json) [Checkpoint generator](../../tools/make_tiny_qwen4.py) · [Reference comparison](../../tests/check_bound_text_reference.py)
 
-A 512-position version of the same synthetic checkpoint covered the normal compile search. C and native evaluated 90 rows and 45,990 next-token predictions across five domains. The maximum difference between native and C with the same packed operands was 0.000007 nat/token. The separate prefill and tokenwise regression exceeded its 2e-06 nat/token tolerance. The independent gate remains pending on production weights. [Compile receipt](../measurements/qwen4-tiny-compile.json) · [Per-domain scores](../measurements/evidence.md#synthetic-qwen4-compile-at-512-positions)
+A 512-position version of the same synthetic checkpoint covered the normal compile search. C and native evaluated 90 rows and 45,990 next-token predictions across five domains. The maximum difference between native and C with the same packed operands was 0.000007 nat/token. Default chunked prefill differed from tokenwise scoring by up to 1.79 × 10⁻⁵ nat/token on the short rows and 2.95 × 10⁻⁶ at 512 positions, both above the 2 × 10⁻⁶ fixture tolerance. With `MODEL_DELTANET_DIRECT_TOKENS=512` on the same executable and payload, both score streams matched tokenwise scoring byte for byte. The independent gate remains pending on production weights. [Compile receipt](../measurements/qwen4-tiny-compile.json) · [Per-domain scores](../measurements/evidence.md#synthetic-qwen4-compile-at-512-positions)
+
+The native checker records both prefill verdicts in `result.json` before testing either. Its output directory also retains the executable, sidecars and both request files. To replay a retained trial that supports the DeltaNet threshold, run these commands against that directory. The checker uses one thread, NEON prefill and FP16 KV for all three scoring modes. [Native checker](../../tests/check_qwen4_native.py)
+
+```sh
+trial=/path/to/retained-trial
+limit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["deltanet_scans"]["direct"]["threshold_tokens"])' "$trial/result.json")
+run_score() {
+    env -i PATH="$PATH" VECLIB_MAXIMUM_THREADS=1 MODEL_THREADS=1 MODEL_PREFILL=neon \
+        MODEL_DECODE=cpu MODEL_SME_DECODE=0 MODEL_KV=0 MODEL_DRAFT=0 MODEL_SKIP=0 \
+        MODEL_GENERATED_Q4=0 MODEL_LOCK=0 MODEL_MEMORY=128M "$@" "$trial/bin" score
+}
+for ids in "$trial/ids" "$trial/score-boundary.ids"; do
+    run_score < "$ids"
+    run_score MODEL_SCORE_STEP=1 < "$ids"
+    run_score MODEL_DELTANET_DIRECT_TOKENS="$limit" < "$ids"
+done
+```
 
 On arm64, the recurrent kernel kept relative output error below 6.8 × 10⁻⁷ in its chunked fixture. The residual-stream fixture projected the final row to the same logits byte for byte whether it read the whole batch or only that row. Both tests exercise individual parts of the native decoder. [DeltaNet](../../tests/test_deltanet_native.c) · [Residual streams](../../tests/test_hyper_native.c)
 

@@ -117,15 +117,29 @@ def compare(a, b, ids):
 
 def score_scores(data, rows):
     lines = data.decode().splitlines()
-    got = [(float(f[1]), int(f[2])) for line in lines if line.startswith("ROW ") for f in (line.split(),)]
+    records = [line.split() for line in lines if line.startswith("ROW ")]
+    require(all(len(fields) >= 3 for fields in records), "incomplete native row score")
+    got = [(float(fields[1]), int(fields[2])) for fields in records]
     require(len(got) == len(rows)
             and all(count == len(row) - 1 and math.isfinite(loss) and loss >= 0
                     for (loss, count), row in zip(got, rows, strict=True)), "invalid native per-row scores")
     sums = [f for line in lines if line.startswith("SCORE ") for f in (line.split(),)]
     tokens = sum(count for _, count in got)
-    require(len(sums) == 1 and int(sums[0][2]) == tokens
+    require(len(sums) == 1 and len(sums[0]) >= 3 and int(sums[0][2]) == tokens
             and abs(float(sums[0][1]) - math.fsum(x for x, _ in got) / tokens) < 2e-12, "native SCORE does not match ROW sums")
     return [loss for loss, _ in got]
+
+
+def prefill_comparison(run, label, command, requests, rows, decode, **settings):
+    try:
+        raw = run(label, command, requests, **settings)
+        losses = score_scores(raw, rows)
+        require(len(rows) == 1 or losses[0] == losses[-1], "repeated fixture input produced different scores")
+        stepped = score_scores(decode, rows)
+        gap = max(abs(a - b) / (len(row) - 1) for a, b, row in zip(losses, stepped, rows, strict=True))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return None, dict(max_nll_gap=None, score_text_equal=None, within_limit=False, error=str(error))
+    return losses, dict(max_nll_gap=gap, score_text_equal=raw == decode, within_limit=gap <= NATIVE_MODE_LIMIT)
 
 
 def served(data):
@@ -270,9 +284,11 @@ def execute(args, rows, oracle, context, identity):
     packed = logits((reference / "packed.f32").read_bytes(), rows)
     native = [logits(run(f"logits-{i}", [binary, "logits", "1"], ids_bytes((row,))), (row,))[0] for i, row in enumerate(rows)]
     require(native[0] == native[2] and packed[0] == packed[2], "identical fixture inputs produced different logits")
-    prefill = score_scores(run("score-prefill", [binary, "score"], ids.read_bytes()), rows)
-    decode = score_scores(run("score-decode", [binary, "score"], ids.read_bytes(), MODEL_SCORE_STEP="1"), rows)
-    require(prefill[0] == prefill[2] and decode[0] == decode[2], "native scoring depends on preceding requests")
+    score = [binary, "score"]
+    short_ids = ids.read_bytes()
+    decode_raw = run("score-decode", score, short_ids, MODEL_SCORE_STEP="1")
+    decode = score_scores(decode_raw, rows)
+    require(decode[0] == decode[2], "native decode scoring depends on preceding requests")
 
     commands = [b"generate 2\n" + ids_bytes((row,)) for row in rows]
     actual = served(run("serve-rewind", [binary, "serve"], b"".join(commands), MODEL_REUSE="1"))
@@ -280,30 +296,45 @@ def execute(args, rows, oracle, context, identity):
     require(actual == cold, "recurrent serve rewind disagrees with a cold process")
 
     boundary = ((rows[0] * ((context + len(rows[0]) - 1) // len(rows[0])))[:context],)
-    prefill_boundary = score_scores(run("score-prefill-boundary", [binary, "score"], ids_bytes(boundary)), boundary)[0]
-    decode_boundary = score_scores(run("score-decode-boundary", [binary, "score"], ids_bytes(boundary),
-                                       MODEL_SCORE_STEP="1"), boundary)[0]
-    boundary_gap = abs(prefill_boundary - decode_boundary) / (context - 1)
+    boundary_ids = ids_bytes(boundary)
+    (out / "score-boundary.ids").write_bytes(boundary_ids)
+    boundary_decode_raw = run("score-decode-boundary", score, boundary_ids, MODEL_SCORE_STEP="1")
+    score_scores(boundary_decode_raw, boundary)
+    prefill, default_short = prefill_comparison(run, "score-prefill", score, short_ids, rows, decode_raw)
+    _, default_boundary = prefill_comparison(run, "score-prefill-boundary", score, boundary_ids, boundary,
+                                            boundary_decode_raw)
+    # This fixture is MoE. Its generated runtime uses the 1024-token BLOCK in runtime/native.c.
+    direct_limit = min(context, 1024)
+    direct = {"MODEL_DELTANET_DIRECT_TOKENS": str(direct_limit)}
+    _, direct_short = prefill_comparison(run, "score-prefill-direct", score, short_ids, rows, decode_raw, **direct)
+    _, direct_boundary = prefill_comparison(run, "score-prefill-direct-boundary", score, boundary_ids, boundary,
+                                           boundary_decode_raw, **direct)
 
     comparisons = []
     for i, row in enumerate(rows):
         count = len(row) - 1
         native_nll, ref_nll = nll(native[i], row), nll(packed[i], row)
         require(abs(decode[i] - native_nll) / count <= NATIVE_MODE_LIMIT, "native decode and incremental logits disagree")
-        require(max(abs(x - ref_nll) for x in (prefill[i], decode[i], native_nll)) / count <= PACKED_NLL_LIMIT,
+        require(max(abs(x - ref_nll) for x in (decode[i], native_nll)) / count <= PACKED_NLL_LIMIT,
                 "native exceeds the fixed C agreement margin on identical packed codes")
-        comparisons.append(dict(native_vs_packed=compare(native[i], packed[i], row), native_prefill_nll=prefill[i],
+        prefill_nll = prefill[i] if prefill is not None else None
+        comparisons.append(dict(native_vs_packed=compare(native[i], packed[i], row), native_prefill_nll=prefill_nll,
                                 native_decode_nll=decode[i], packed_nll=ref_nll,
-                                native_prefill_decode_gap=abs(prefill[i] - decode[i]) / count,
+                                native_prefill_decode_gap=abs(prefill_nll - decode[i]) / count if prefill is not None else None,
                                 native_decode_logits_gap=abs(decode[i] - native_nll) / count))
 
     source = compare(c_teacher[0], oracle["prefill"], rows[0])
     require(source["max_abs"] <= 2e-5, "unaltered C fixture prefill differs from the vendor BF16 oracle")
-    short_gap = max(row["native_prefill_decode_gap"] for row in comparisons)
-    mode_agrees = max(boundary_gap, short_gap) <= NATIVE_MODE_LIMIT
+    mode_agrees = default_short["within_limit"] and default_boundary["within_limit"]
+    direct_agrees = direct_short["within_limit"] and direct_boundary["within_limit"]
     measurements = dict(schema=2, entry=args.entry, context=context, checkpoint=identity, artifacts=artifacts, search=search,
-                        boundary_prefill_decode_gap=boundary_gap, short_prefill_decode_gap=short_gap,
+                        boundary_prefill_decode_gap=default_boundary["max_nll_gap"],
+                        short_prefill_decode_gap=default_short["max_nll_gap"],
                         native_modes_within_limit=mode_agrees,
+                        deltanet_scans=dict(default=dict(threshold_tokens=1, short=default_short, boundary=default_boundary,
+                                                        within_limit=mode_agrees),
+                                            direct=dict(threshold_tokens=direct_limit, short=direct_short, boundary=direct_boundary,
+                                                        within_limit=direct_agrees)),
                         settings=SETTINGS, packed_nll_limit=PACKED_NLL_LIMIT, native_mode_limit=NATIVE_MODE_LIMIT,
                         per_row=comparisons, c_source_vs_vendor=source, packed_vs_vendor=compare(packed[0], oracle["prefill"], rows[0]),
                         native_vs_vendor_decode=compare(native[0], oracle["decode"], rows[0]),
@@ -312,7 +343,11 @@ def execute(args, rows, oracle, context, identity):
     receipt.write_text(json.dumps(measurements, indent=2, allow_nan=False) + "\n")
     receipt.replace(out / "result.json")
     print(out / "result.json")
-    require(mode_agrees, "native prefill and decode exceed the fixture NLL tolerance; see result.json")
+    require(prefill is None or all(abs(a - row["packed_nll"]) / (len(ids_row) - 1) <= PACKED_NLL_LIMIT
+                                   for a, row, ids_row in zip(prefill, comparisons, rows, strict=True)),
+            "native default prefill exceeds the fixed C agreement margin on identical packed codes")
+    failures = [name for name, agrees in (("default", mode_agrees), ("direct", direct_agrees)) if not agrees]
+    require(not failures, f"DeltaNet prefill/decode check failed for {', '.join(failures)}; see result.json")
 
 
 def main():
