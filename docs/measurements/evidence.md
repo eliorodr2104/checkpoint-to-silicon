@@ -208,8 +208,8 @@ tokenizer, and the source configuration. The independent gate and the real 35B
 checkpoint remain pending. [Hashes, settings and per-domain NLL](qwen4-tiny-compile.json)
 
 A diagnostic relink of the same packed operands reproduced both archived row
-scores on the eight-token input. The first projections, convolution output
-and recurrent inputs matched byte for byte. The first difference was
+scores on the eight-token input. The first projections and the recorded
+recurrent-scan inputs matched byte for byte. The first difference was
 2.18e-11 in the first DeltaNet scan. Both native scans were
 within 2.69 × 10⁻¹¹ of an independent FP64 recurrence on their recorded
 inputs. At position 6 of this input, the third recurrent
@@ -220,6 +220,32 @@ NLL difference. The grouped attention output matched an independent oracle
 with the recorded keys and values rounded to FP16 within 3.54 × 10⁻⁸ in both
 modes. These results explain the mode difference for this one short input.
 [DeltaNet kernels](../../runtime/tech/deltanet.c) · [Diagnostic counters](qwen4-tiny-compile.json)
+
+The same scan kernels were timed separately on one CPU thread in balanced
+ABBA order. Both started from an identical nonzero recurrent state. The tiny
+case reused recorded scan inputs. The wider case used synthetic inputs.
+These medians cover the scan itself, excluding projections and end-to-end
+inference time.
+
+| Head width × value heads | Tokens | Direct scan | Chunked scan |
+|---|---:|---:|---:|
+| 32 × 4 | 7 | 15.75 µs | 41.63 µs |
+| 32 × 4 | 511 | 168.50 µs | 661.00 µs |
+| 128 × 32 | 7 | 373.17 µs | 576.67 µs |
+| 128 × 32 | 16 | 794.17 µs | 580.83 µs |
+| 128 × 32 | 32 | 1,579.00 µs | 1,334.50 µs |
+
+For the first seven recorded scan rows, the direct scan reproduced the
+tokenwise DeltaNet output byte for byte and agreed with the independent
+FP64 recurrence to within 1.92 × 10⁻¹¹. The runtime exposes
+`MODEL_DELTANET_DIRECT_TOKENS` to select the direct scan up to a measured
+block size. Its default of one keeps longer blocks on the chunked scan.
+The retained tiny fixture reproduced the archived prefill scores and
+tolerance failure at the default. A limit of seven produced identical
+prefill and tokenwise score lines on all three short rows and kept the
+archived prefill scores on the 512-position input. A limit of 512 also
+matched the tokenwise scores on that input. The timing crossover depends
+on shape and block length. [Scan timing and score comparison](qwen4-tiny-compile.json)
 
 With the checkpoint generator's pinned Transformers implementation and CPU
 PyTorch available, reproduce the compile from the repository root. The test

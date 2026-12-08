@@ -389,5 +389,148 @@
       0.00011575413469344653,
       1.1585952019999013e-07
     ]
+  },
+  "delta_scan_study": {
+    "scope": "one CPU thread, retained normalized tiny inputs and separate synthetic wider inputs, scan only",
+    "timings": "median of six samples per variant in balanced ABBA order, identical nonzero initial state for both",
+    "timing_rows": [
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 2,
+        "direct_scan_us": 3.438,
+        "chunk_scan_us": 44.875,
+        "max_abs_scan_difference": 8.07176548e-12
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 7,
+        "direct_scan_us": 15.75,
+        "chunk_scan_us": 41.625,
+        "max_abs_scan_difference": 2.18278728e-11
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 16,
+        "direct_scan_us": 21.219,
+        "chunk_scan_us": 37.906,
+        "max_abs_scan_difference": 2.91038305e-11
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 32,
+        "direct_scan_us": 31.875,
+        "chunk_scan_us": 77.25,
+        "max_abs_scan_difference": 7.45785655e-11
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 64,
+        "direct_scan_us": 24.344,
+        "chunk_scan_us": 94.906,
+        "max_abs_scan_difference": 2.03726813e-10
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 128,
+        "direct_scan_us": 44.333,
+        "chunk_scan_us": 173.5,
+        "max_abs_scan_difference": 2.03726813e-10
+      },
+      {
+        "head_width": 32,
+        "value_heads": 4,
+        "tokens": 511,
+        "direct_scan_us": 168.5,
+        "chunk_scan_us": 661.0,
+        "max_abs_scan_difference": 2.76486389e-10
+      },
+      {
+        "head_width": 128,
+        "value_heads": 32,
+        "tokens": 2,
+        "direct_scan_us": 101.0,
+        "chunk_scan_us": 549.5,
+        "max_abs_scan_difference": 3.27418093e-11
+      },
+      {
+        "head_width": 128,
+        "value_heads": 32,
+        "tokens": 7,
+        "direct_scan_us": 373.167,
+        "chunk_scan_us": 576.667,
+        "max_abs_scan_difference": 1.30967237e-10
+      },
+      {
+        "head_width": 128,
+        "value_heads": 32,
+        "tokens": 16,
+        "direct_scan_us": 794.167,
+        "chunk_scan_us": 580.833,
+        "max_abs_scan_difference": 1.74622983e-10
+      },
+      {
+        "head_width": 128,
+        "value_heads": 32,
+        "tokens": 32,
+        "direct_scan_us": 1579.0,
+        "chunk_scan_us": 1334.5,
+        "max_abs_scan_difference": 3.20142135e-10
+      },
+      {
+        "head_width": 128,
+        "value_heads": 32,
+        "tokens": 64,
+        "direct_scan_us": 3204.0,
+        "chunk_scan_us": 3504.5,
+        "max_abs_scan_difference": 5.52972779e-10
+      }
+    ],
+    "direct_scan_vs_independent_fp64": {
+      "max_abs": 1.9214098628123066e-11,
+      "rms": 2.528065566172452e-12,
+      "values_changed": 896,
+      "first_position": 0
+    },
+    "same_payload_end_to_end": {
+      "option": "MODEL_DELTANET_DIRECT_TOKENS",
+      "default_tokens": 1,
+      "short_limit_tokens": 7,
+      "direct_limit_tokens": 512,
+      "short": {
+        "chunk": {
+          "prefill_decode_gap": 1.790859285729799e-05,
+          "score_text_equal": false
+        },
+        "short_limit": {
+          "prefill_decode_gap": 0.0,
+          "score_text_equal": true
+        },
+        "direct": {
+          "prefill_decode_gap": 0.0,
+          "score_text_equal": true
+        }
+      },
+      "boundary": {
+        "chunk": {
+          "prefill_decode_gap": 2.9463149387507433e-06,
+          "score_text_equal": false
+        },
+        "short_limit": {
+          "prefill_decode_gap": 2.9463149387507433e-06,
+          "score_text_equal": false
+        },
+        "direct": {
+          "prefill_decode_gap": 0.0,
+          "score_text_equal": true
+        }
+      },
+      "native_mode_limit": 2e-06
+    }
   }
 }
