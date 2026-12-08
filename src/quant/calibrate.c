@@ -18,6 +18,7 @@
 // in one call.
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,8 @@ struct segment {
     double start;
 };
 
+enum carry_field { STATE_BLOCKS, STATE_PRE_BLOCKS, STATE_PREVIOUS, STATE_PASS, STATE_HAS_PRE, STATE_FIELDS };
+
 // A store defines how calibration reads and runs the reference weights.
 struct store {
     bool streamed;       // the carry is the stream alone (residual sum): rows on disk, row by row
@@ -106,6 +109,8 @@ struct calibration {
     unsigned char key[CC_SHA256_DIGEST_LENGTH];
     bool hits;
     double cached_seconds;
+    size_t cached_carry_bytes;
+    unsigned cached_carry[STATE_FIELDS];
     unsigned char rows_hash[CC_SHA256_DIGEST_LENGTH];
 };
 
@@ -546,15 +551,25 @@ struct entry { FILE *file; char path[1024], temporary[1040]; };
 static bool entry_read(struct entry *e, const unsigned char key[CC_SHA256_DIGEST_LENGTH], const char *kind)
 {
     key_hex(key, e->path, sizeof(e->path), kind);
-    e->file = fopen(e->path, "rb");
-    check(e->file || !calibrate_cache_only, "cache-only: %s miss at %s: %s", kind, e->path, strerror(errno));
+    if (calibrate_cache_only) {
+        const int fd = open(e->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        check(fd >= 0, "cache-only: %s miss at %s: %s", kind, e->path, strerror(errno));
+        struct stat st;
+        check(!fstat(fd, &st) && S_ISREG(st.st_mode), "cache-only: %s is not a regular cache file", e->path);
+        e->file = fdopen(fd, "rb");
+        check(e->file, "cache-only: cannot open %s: %s", e->path, strerror(errno));
+    } else e->file = fopen(e->path, "rb");
     return e->file != NULL;
 }
 
 static void entry_finish_read(struct entry *e)
 {
-    if (calibrate_cache_only)
-        check(fgetc(e->file) == EOF && !ferror(e->file), "cache-only: %s has trailing bytes or a read error", e->path);
+    if (calibrate_cache_only) {
+        const off_t at = ftello(e->file);
+        struct stat st;
+        check(at >= 0 && fgetc(e->file) == EOF && !ferror(e->file) && !fstat(fileno(e->file), &st) && st.st_size == at,
+              "cache-only: %s has trailing bytes or a read error", e->path);
+    }
     fclose(e->file);
 }
 
@@ -729,6 +744,55 @@ static void get_state(struct calibration *x, struct entry *e)
     for (unsigned k = 0; k < s->previous_count; ++k) get(e, s->previous[k] = carry_buffer(s, W), bytes);
 }
 
+static size_t carry_product(size_t a, size_t b, const struct entry *e)
+{
+    check(!a || b <= SIZE_MAX / a, "cache-only: %s: calibration carry size overflow", e->path);
+    return a * b;
+}
+
+// Every strict hit ends at the carry record. Its shape follows the application list, without embedding or running rows.
+static void skip_state(struct calibration *x, struct entry *e, const struct segment *g)
+{
+    size_t matrices = 1;
+    if (!x->store->streamed) {
+        const struct composition *c = x->c;
+        unsigned *state = x->cached_carry;
+        for (unsigned i = g->a0; i < g->a1; ++i) {
+            const struct application *a = c->run + i;
+            if (a->control & CONTROL_SAVE) state[STATE_PRE_BLOCKS] = state[STATE_BLOCKS], state[STATE_HAS_PRE] = 1;
+            if (a->control & CONTROL_RESTART) {
+                check(state[STATE_HAS_PRE] && state[STATE_BLOCKS] > state[STATE_PRE_BLOCKS],
+                      "cache-only: %s: invalid carry restart", e->path);
+                state[STATE_PREVIOUS] = state[STATE_BLOCKS] - state[STATE_PRE_BLOCKS];
+                check(state[STATE_PREVIOUS] <= CARRY_PREVIOUS, "cache-only: %s: too many saved message sources", e->path);
+                state[STATE_BLOCKS] = state[STATE_PRE_BLOCKS];
+            }
+            const struct block *b = c->blocks + a->block;
+            if (c->residual.block && a->layer % c->residual.block == 0)
+                for (unsigned j = 0; j < b->count; ++j)
+                    state[STATE_BLOCKS] += b->ops[j].tech == TECH_WRITE && b->ops[j].p.write.partial;
+            check(state[STATE_BLOCKS] <= x->m->layers + 2, "cache-only: %s: too many saved block states", e->path);
+            if (c->loop.passes && a->layer + 1u == c->loop.end) ++state[STATE_PASS];
+        }
+        unsigned saved[STATE_FIELDS];
+        get(e, saved, sizeof(saved));
+        check(!memcmp(saved, state, sizeof(saved)), "cache-only: %s: invalid calibration carry counts", e->path);
+        matrices += state[STATE_BLOCKS] + state[STATE_PREVIOUS] + state[STATE_HAS_PRE];
+    }
+    const size_t tokens = carry_product(x->rows.count, x->rows.length, e);
+    const size_t bytes = carry_product(carry_product(tokens, x->m->width, e), sizeof(float), e);
+    const size_t extent = carry_product(matrices, bytes, e);
+    const off_t at = ftello(e->file);
+    struct stat st;
+    check(at >= 0 && !fstat(fileno(e->file), &st) && st.st_size >= at, "cache-only: %s is truncated or unreadable", e->path);
+    const uintmax_t present = (uintmax_t)(st.st_size - at);
+    check(present >= extent, "cache-only: %s is truncated in the calibration carry", e->path);
+    check(present == extent, "cache-only: %s has trailing bytes or a read error", e->path);
+    check(!fseeko(e->file, st.st_size, SEEK_SET), "cache-only: cannot skip carry in %s", e->path);
+    check(extent <= SIZE_MAX - x->cached_carry_bytes, "cache-only: calibration carry size overflow");
+    x->cached_carry_bytes += extent;
+}
+
 // A segment's entry: per layer its entries' codes, its refit router and routing counts; then the state after it.
 static void segment_store(struct calibration *x, const struct segment *g)
 {
@@ -770,7 +834,8 @@ static bool segment_load(struct calibration *x, struct segment *g)
         }
         if (E) get(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
-    get_state(x, &e);
+    if (calibrate_cache_only) skip_state(x, &e, g);
+    else get_state(x, &e);
     entry_finish_read(&e);
     g->ready |= R_CACHED;
     return true;
@@ -1305,7 +1370,6 @@ static const struct pass passes[] = {
 static void run_segment(struct calibration *x, struct segment *g)
 {
     g->start = seconds();
-    g->ready = R_STATE | R_WEIGHTS;
     if (calibrate_cache) {
         segment_key(x, g);
         if (x->hits && segment_load(x, g)) {
@@ -1316,6 +1380,8 @@ static void run_segment(struct calibration *x, struct segment *g)
         }
         x->hits = false;
     }
+    check(!calibrate_cache_only, "cache-only: cannot reconstruct a missing segment");
+    g->ready = R_STATE | R_WEIGHTS;
     for (size_t k = 0; k < sizeof(passes) / sizeof(*passes); ++k) {
         const struct pass *p = passes + k;
         if (!p->applies(x, g)) continue;
@@ -1512,6 +1578,7 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     const bool mapped = q->values.inkling || q->values.mapped;
     x.model_values = !mapped;
     check(!calibrate_cache || mapped, "--cache: a mapped reference only (not with --reconstruct)");
+    check(!calibrate_cache_only || (calibrate_cache && !cache), "cache-only: requires persistent calibration records");
     q->count = c->matrix_count;
     q->bits = checked_malloc(q->count * sizeof(unsigned));
     memcpy(q->bits, bits, q->count * sizeof(unsigned));
@@ -1574,7 +1641,7 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     // The head (and the tied embedding), on the reference's final hidden states, beside the loop when it can be; a
     // separate embedding to nearest.
     struct head_thread head;
-    const bool beside = head_beside(&x);
+    const bool beside = !calibrate_cache_only && head_beside(&x);
     if (beside) head_start(&head, &x, cache);
     else head_done(&x, head_codes(&x, cache));
     if (!c->tied) embedding_matrix(&x);
@@ -1582,27 +1649,29 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     // The applications in order, a segment at a time, on the rows' state: a stream on disk (one chunk of rows in memory)
     // for a running sum, else the carry of all rows.
     const size_t W = m->width, L = calibration.length;
-    if (x.store->streamed) {
+    if (!calibrate_cache_only && x.store->streamed) {
         x.stream = stream_open(L * W * sizeof(float));
         float *row = checked_malloc(L * W * sizeof(float));
         for (size_t k = 0; k < calibration.count; ++k)
             reference_embed(&q->values, NULL, calibration.ids + k * L, L, row), stream_write(&x.stream, k, 1, row);
         free(row);
-    } else {
+    } else if (!calibrate_cache_only) {
         x.store->begin(&x, &x.carry);
         if (x.carry.mapped_bytes)
             fprintf(stderr, "quantize: keeping %zu calibration tokens in file-backed carry matrices (%zu bytes each)\n",
                     x.carry.T, x.carry.mapped_bytes);
     }
-    x.work = calloc(c->layers, sizeof(*x.work));
-    check(x.work, "out of memory");
-    for (unsigned l = 0; l < c->layers; ++l) {
-        x.work[l].place = -1, x.work[l].alias = true;
-        for (unsigned a = 0; a < c->run_count; ++a) {
-            if (c->run[a].layer != l) continue;
-            const struct block *b = c->blocks + c->run[a].block;
-            for (unsigned k = 0; k < b->count; ++k)
-                if (b->ops[k].tech == TECH_ATTENTION && b->ops[k].p.attention.inputs == 3) x.work[l].alias = false;
+    if (!calibrate_cache_only) {
+        x.work = calloc(c->layers, sizeof(*x.work));
+        check(x.work, "out of memory");
+        for (unsigned l = 0; l < c->layers; ++l) {
+            x.work[l].place = -1, x.work[l].alias = true;
+            for (unsigned a = 0; a < c->run_count; ++a) {
+                if (c->run[a].layer != l) continue;
+                const struct block *b = c->blocks + c->run[a].block;
+                for (unsigned k = 0; k < b->count; ++k)
+                    if (b->ops[k].tech == TECH_ATTENTION && b->ops[k].p.attention.inputs == 3) x.work[l].alias = false;
+            }
         }
     }
     if (calibrate_cache) chain_start(&x);
@@ -1624,7 +1693,8 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     free(layers), free(x.work);
     quant_prepared_free(&x.expert_identity);
     if (x.park.fd) stream_close(&x.park);
-    if (x.store->streamed) stream_close(&x.stream);
+    if (calibrate_cache_only) fprintf(stderr, "cache-only: skipped %zu bytes of calibration carry\n", x.cached_carry_bytes);
+    else if (x.store->streamed) stream_close(&x.stream);
     else carry_free(&x.carry);
     if (calibrate_cache) fprintf(stderr, "quantize: %.1f s of it reading the cache\n", x.cached_seconds);
     timers_report("quantize");
