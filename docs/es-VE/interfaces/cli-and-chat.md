@@ -4,6 +4,34 @@
 
 `build/c2si` lee el checkpoint y produce un ejecutable. El ejecutable recibe identificadores de tokens. El cliente de chat en Python traduce el texto a ese formato y convierte la salida de vuelta en texto. [CLI del compilador](../../../src/main.c) · [Entrada nativa](../../../runtime/native.c) · [Cliente de chat](../../../frontend/chat/run.py)
 
+## Chat en la terminal
+
+Con el entorno de Python del chat activo, ejecuta `make install-cli` una vez desde el repositorio de C2Si. Compila la interfaz con ncurses e instala el comando `c2si` en `~/.local/bin`. Luego, desde la carpeta de cualquier proyecto, ejecuta
+
+```sh
+c2si
+```
+
+El chat abre con el primer modelo detectado. En la línea debajo del campo de entrada ves el modelo activo, Settings y el contador de contexto. Abre el selector con Tab, F2, un clic en el nombre del modelo o `/models`. Selecciona con ↑/↓ y pulsa Enter. Al cambiar de modelo se inicia una sesión nueva.
+
+Abre Settings con F3 o `/settings`. Usa `/effort`, `/ram` o `/context` para ir directo al ajuste. Por ejemplo, `/ram 4` asigna un presupuesto de 4 GiB al runtime y `/context 8192` pide un límite de 8.192 tokens. Puedes llegar hasta el límite nativo del modelo. La memoria residente que mide el sistema operativo puede ser distinta del presupuesto del runtime. Los ajustes valen para la sesión y se aplican entre turnos, conservando el historial y lo que hayas escrito en el campo de entrada. El límite de contexto incluye la entrada y la respuesta. Si la conversación ya ocupa la ventana solicitada, la interfaz lo indica y conserva el límite actual.
+
+Escribe `/` y las primeras letras del comando para filtrar la lista. Usa ↑/↓ para seleccionar, Tab para completar, Enter para ejecutar y Esc para cerrar. F1 o `/help` muestra los atajos y la ruta del proyecto. `/reset` abre una sesión nueva. PgUp y PgDn desplazan el historial o la vista previa de una herramienta.
+
+Las herramientas trabajan en la carpeta desde la que abriste el chat. Inkling puede listar una carpeta, leer líneas y proponer cambios en un archivo. Cuando aparezcan las diferencias, pulsa `y` para aprobar la escritura o `n` para rechazarla.
+
+En el turno Assistant aparece `Thinking…` mientras el modelo emite razonamiento. Ctrl-T o `/think` lo muestra u oculta durante la generación y al terminar el turno. El razonamiento aparece en el mismo turno, en gris en terminales de 256 colores y atenuado en las demás. Para pedirle a Inkling que dedique más esfuerzo al razonamiento, usa `/effort low`.
+
+El contador muestra los tokens usados, el límite en uso y el porcentaje. Cuenta los tokens del prompt ya preparado con el historial y los mensajes de las herramientas, más los generados en la solicitud actual. Antes de recibir el límite, el contador muestra `n/d`.
+
+Al terminar el turno, el historial puede mostrar `Prefill` y `Decode` con sus conteos de tokens y sus velocidades. Prefill cuenta los tokens de entrada procesados, descontando el prefijo reutilizado. Decode cuenta los tokens generados después del primero, incluido el token de parada si el runtime lo emite. La velocidad se muestra cuando la fase tiene tiempo medido y tokens procesados. Si un turno hace varias solicitudes nativas para usar herramientas, el chat suma los tokens y los tiempos nativos de cada fase antes de calcular sus velocidades. El tiempo de ejecución de las herramientas y la espera de aprobación quedan fuera de esas mediciones. [Fases de ejecución del runtime](../runtime/decode-and-prefill.md)
+
+El selector busca en `data/builds/` y `build/` del repositorio de C2Si. Para listar otra carpeta de confianza sin cargar los pesos, ejecuta
+
+```sh
+c2si chat --models-dir "/path/to/models" --list
+```
+
 ## Compilar un checkpoint
 
 Ejecuta el ejemplo desde la raíz del repositorio cuando estén disponibles el compilador, el checkpoint y los corpus.
@@ -66,7 +94,7 @@ Indica el directorio del checkpoint con `--model`. El cliente busca allí los ar
 
 El cliente usa el tokenizador y la plantilla de chat del checkpoint, muestra el texto a medida que llega y mantiene un proceso nativo para los turnos greedy. Con muestreo abre un proceso `generate` por turno. Usa `--prompt` para pedir una sola respuesta o `--max-tokens` para limitarla.
 
-Una línea vacía o Ctrl-D cierra el cliente. `/reset` limpia la conversación. Las TUI del compilador y del chat están previstas. Hoy están disponibles la CLI y el cliente de terminal en Python. [Opciones del cliente](../../../frontend/chat/run.py) · [Interfaces](../../../frontend/README.md) · [Dependencias](../../../tools/requirements.txt)
+Una línea vacía o Ctrl-D cierra el cliente. `/reset` limpia la conversación. Para escoger el modelo, recorrer los mensajes y usar las herramientas del proyecto, abre el chat con ncurses descrito arriba. [Opciones del cliente](../../../frontend/chat/run.py) · [Interfaces](../../../frontend/README.md) · [Dependencias](../../../tools/requirements.txt)
 
 ## Sigue una frase desde el terminal hasta el ejecutable
 

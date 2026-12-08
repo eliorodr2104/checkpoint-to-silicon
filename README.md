@@ -57,6 +57,8 @@ build/qwen info
 python3 frontend/chat/run.py --binary build/qwen --model data/models/qwen2.5-0.5b-instruct --chat --metrics
 ```
 
+For terminal chat, run `make install-cli` once with the chat Python environment active. Then run `c2si` from the directory you want the tools to work in. The row below the prompt shows the active model, Settings and context usage. Press Tab or F2, click the model name, or use `/models` to switch. Open Settings with F3 or `/settings` to set reasoning effort, the runtime RAM budget and the context limit for the session. Ctrl-T reveals reasoning inside the Assistant turn. The chat shows native prefill and decode measurements when available. Inkling supports project reads and shows a diff before writing a file. [Terminal chat](docs/en/interfaces/cli-and-chat.md#terminal-chat)
+
 The chat tool uses `tokenizers` and `jinja2`, listed in [tools/requirements.txt](tools/requirements.txt). The native executable also accepts token IDs directly. Use `--keep-build DIR` on the compiler to retain the selected weights and schedule for a later `c2si link`. The [CLI reference](docs/spec.md) covers the other options.
 
 ## Evidence on the M4
@@ -101,7 +103,7 @@ Prompt lengths, memory settings and decode protocols differ across these builds.
 
 | Path | Purpose |
 |---|---|
-| [frontend/](frontend/) | User interfaces. The text chat client lives in `chat/`. `compiler/` is reserved for the planned compiler TUI. |
+| [frontend/](frontend/) | User interfaces. The terminal model picker and text chat client live in `chat/`. `compiler/` is reserved for the planned compiler TUI. |
 | [src/](src/) | Compiler. `frontend/` and `ir/` describe the input. `reference/`, `analysis/` and `quant/` measure and transform it. `lower/`, `target/`, `emit/` and `eval/` produce and validate the native executable. |
 | [runtime/](runtime/) | Code compiled into the model binary. `tech/` contains the shared CPU kernels. The Metal sources support eligible GPU paths. |
 | [tests/](tests/) | Unit, integration and parity tests. [fixtures/](tests/fixtures/) holds the small versioned width tables and runtime headers. |

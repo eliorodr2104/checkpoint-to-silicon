@@ -1,0 +1,238 @@
+"""Drive the compiled ncurses interface over a pseudo-terminal using a small session fixture."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+UI = Path(__file__).resolve().parents[1] / 'build/chat-ui'
+FIXTURE = '''import argparse, json, os, sys, time
+from pathlib import Path
+p = argparse.ArgumentParser()
+for name in ('binary', 'model', 'workspace'):
+    p.add_argument('--' + name)
+a = p.parse_args()
+def record(*fields):
+    with (Path(a.workspace) / 'events').open('a') as f:
+        print(json.dumps(fields), file=f)
+def send(kind, value=''):
+    print(kind + '\\t' + value.encode().hex(), flush=True)
+record('open', a.binary, os.getpid())
+effort, ram, context = 'none', 3, 512
+def settings():
+    send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768')
+send('READY', a.binary + ' · project tools')
+settings()
+for raw in sys.stdin:
+    verb, payload = raw.rstrip('\\n').split('\\t')
+    value = bytes.fromhex(payload).decode()
+    record(verb, value)
+    if verb == 'SET':
+        field, value = value.split(' ')
+        if field == 'ram' and int(value) <= 16: ram = int(value)
+        elif field == 'context' and 128 <= int(value) <= 32768: context = int(value)
+        elif field == 'effort' and value in ('none','low','high'): effort = value
+        else: send('ERROR', 'Invalid local setting')
+        settings()
+        send('DONE')
+        continue
+    if verb == 'QUIT':
+        break
+    if verb == 'SEND' and value == 'reasoning-test':
+        send('THINK')
+        send('THINK', 'internal café ')
+        send('THINK', 'reasoning')
+        send('CONTEXT', '128 512')
+        end = time.monotonic() + 5
+        while not (Path(a.workspace) / 'release-reasoning').exists():
+            if time.monotonic() >= end:
+                raise TimeoutError('PTY did not release the reasoning turn')
+            time.sleep(.01)
+        send('TEXT', 'Separate response')
+        send('STATS', 'Prefill 32 tok · 64.0 tok/s   Decode 8 tok · 4.0 tok/s')
+        send('DONE')
+    elif verb == 'SEND':
+        send('CONFIRM', 'nonce-123\\n--- a/test\\n+++ b/test\\n+hello')
+    if verb in ('YES','NO'):
+        send('TEXT', 'Saved' if verb == 'YES' else 'Declined')
+        send('DONE')
+'''
+
+
+class ChatTerminal(unittest.TestCase):
+    def test_chat_controls_and_backend_lifecycle(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-terminal-') as temp:
+            root = Path(temp)
+            backend = root / 'backend.py'
+            backend.write_text(FIXTURE)
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+                proc = subprocess.Popen([UI, sys.executable, backend, root,
+                                         'Alpha', 'first', root, 'Beta', 'second', root],
+                                        stdin=slave, stdout=slave, stderr=slave,
+                                        env={**os.environ, 'TERM':'xterm-256color', 'LC_ALL':'en_US.UTF-8'})
+            finally:
+                os.close(slave)
+            screen = bytearray()
+
+            def events():
+                path = root / 'events'
+                return [json.loads(v) for v in path.read_text().splitlines()] if path.exists() else []
+
+            def wait_for(check):
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    if check():
+                        return
+                    if select.select([master], [], [], .05)[0]:
+                        try:
+                            screen.extend(os.read(master, 16384))
+                        except OSError:
+                            break
+                if check():
+                    return
+                self.fail(f'UI did not reach expected state, events={events()} terminal={bytes(screen[-500:])!r}')
+
+            def resize(rows, columns):
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+                os.kill(proc.pid, signal.SIGWINCH)
+
+            try:
+                wait_for(lambda: b'Alpha' in screen)
+                wait_for(lambda: any(e[:2] == ['open','first'] for e in events()))
+                wait_for(lambda: b'tools' in screen.lower())
+                wait_for(lambda: b'Context n/d' in screen)
+                self.assertIn(b'F3 Settings', screen)
+                # Click the model chip on row 30 using the mouse protocol enabled by curses.
+                click = (b'\x1b[<0;2;30M\x1b[<0;2;30m' if b'1006' in screen
+                         else b'\x1b[M' + bytes([32, 34, 62]) + b'\x1b[M' + bytes([35, 34, 62]))
+                os.write(master, click)
+                wait_for(lambda: b'Beta' in screen)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
+                screen.clear()
+                os.write(master, b'/')
+                wait_for(lambda: b'Show shortcuts' in screen and b'Choose a model' in screen)
+                screen.clear()
+                os.write(master, b'mo\t')
+                wait_for(lambda: b'/models' in screen or b'dels' in screen)
+                os.write(master, b'\r')
+                wait_for(lambda: b'Beta' in screen)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
+                screen.clear()
+                os.write(master, b'draft\x1bOR')  # F3 with a draft in the composer
+                wait_for(lambda: b'Local model settings' in screen)
+                os.write(master, b'\r\x1bOB\r')
+                wait_for(lambda: ['SET', 'effort low'] in events())
+                wait_for(lambda: b'RAM budget' in screen and b'Context window' in screen)
+                screen.clear()
+                os.write(master, b'\x1bOB\r')
+                wait_for(lambda: b'Budget in GiB' in screen)
+                os.write(master, b'4\r')
+                wait_for(lambda: ['SET','ram 4'] in events())
+                resize(30, 101)
+                wait_for(lambda: b'4 GiB' in screen)
+                screen.clear()
+                os.write(master, b'\x1bOB\r8192\r')
+                wait_for(lambda: ['SET','context 8192'] in events())
+                resize(30, 100)
+                wait_for(lambda: b'8192 tokens' in screen)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'draft' in screen)
+                os.write(master, b'\x15/ram 30\r')
+                wait_for(lambda: b'Invalid local setting' in screen)
+                self.assertIn(['SET','ram 30'], events())
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
+                screen.clear()
+                reasoning = 'internal café reasoning'.encode()
+                os.write(master, b'reasoning-test\r')
+                wait_for(lambda: b'128 / 512 tokens (25.0%)' in screen)
+                self.assertIn(b'Thinking', screen)
+                self.assertNotIn(reasoning, screen)
+                os.write(master, b'\x14')  # Ctrl-T while the model is still responding
+                wait_for(lambda: reasoning in screen)
+                self.assertNotIn(b'Separate response', screen)
+                (root / 'release-reasoning').touch()
+                wait_for(lambda: b'Separate response' in screen)
+                wait_for(lambda: b'Prefill 32 tok' in screen and b'Decode 8 tok' in screen)
+                screen.clear()
+                os.write(master, b'/think\r')
+                screen.clear()
+                resize(16, 28)
+                wait_for(lambda: b'25%' in screen)
+                self.assertIn(b'F3', screen)
+                self.assertNotIn(b'internal', screen)
+                screen.clear()
+                resize(30, 100)
+                wait_for(lambda: b'Separate response' in screen)
+                screen.clear()
+                os.write(master, b'/think\r')
+                wait_for(lambda: reasoning in screen)
+                self.assertEqual([e for e in events() if e[0] == 'SEND'], [['SEND', 'reasoning-test']])
+                screen.clear()
+                os.write(master, b'/help\r')
+                wait_for(lambda: b'Project folder' in screen)
+                self.assertIn(b'Workspace tools', screen)
+                self.assertIn(str(root.parent.parent).encode(), screen)
+                os.write(master, b'\x1bOP')  # xterm F1 closes help
+                wait_for(lambda: b'128 / 512 tokens (25.0%)' in screen)
+                screen.clear()
+                os.write(master, 'caffè\r'.encode())
+                wait_for(lambda: b'+hello' in screen)
+                self.assertIn(['SEND', 'caffè'], events())
+                screen.clear()
+                os.write(master, b'\x1bOP')
+                wait_for(lambda: b'Workspace tools' in screen)
+                screen.clear()
+                os.write(master, b'y\x1bOPy')  # Approval in help and input queued at close are ignored.
+                wait_for(lambda: b'+hello' in screen)
+                self.assertFalse(any(e[0] == 'YES' for e in events()))
+                os.write(master, b'n')
+                wait_for(lambda: b'Declined' in screen)
+                self.assertIn(['NO', 'nonce-123'], events())
+                old_pid = events()[0][2]
+                screen.clear()
+                os.write(master, b'unsent draft\t')
+                wait_for(lambda: b'Beta' in screen)
+                os.write(master, b'\x1bOB\r')  # xterm application-cursor Down, then Enter
+                wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
+                wait_for(lambda: b'n/d' in screen and b'project tools' in screen)
+                self.assertNotIn(reasoning, screen)
+                new_pid = next(e[2] for e in events() if e[:2] == ['open','second'])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(old_pid, 0)
+                os.write(master, b'\r')
+                wait_for(lambda: ['SEND', 'unsent draft'] in events())
+                os.write(master, b'\x04')
+                # Darwin's terminal-mode restore waits for the PTY output to drain.
+                wait_for(lambda: proc.poll() is not None)
+                self.assertEqual(proc.wait(timeout=5), 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(new_pid, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for event in events():
+                    if event[0] == 'open':
+                        try:
+                            os.kill(event[2], signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+
+
+if __name__ == '__main__':
+    unittest.main()

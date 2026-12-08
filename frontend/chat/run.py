@@ -16,6 +16,18 @@ from frontend.chat.template import template, template_files
 from tools.model_spec import native_context, read_text_paths
 
 
+def chat_assets(folder, binary):
+    files, prefixed = assets.select(folder, binary)
+    config_path = files['tokenizer_config.json']
+    config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+    if not isinstance(config, dict):
+        raise ValueError('tokenizer_config.json must contain an object')
+    profile = qwen4.profile(config)
+    assets.verify(folder, binary, files, prefixed=prefixed, declared=bool(profile))
+    spec = read_text_paths(files['config.json'], files['generation_config.json'])
+    return files, prefixed, profile, spec
+
+
 def sampling(path, args):
     """Command-line values win; otherwise the checkpoint's generation_config.json; otherwise greedy."""
     config = json.loads(path.read_text()) if path.is_file() else {}
@@ -70,25 +82,26 @@ class Engine:
     """Runs the binary. Greedy requests share one `serve` process (weights mapped once, page cache warm);
     sampled ones start `generate`, since serve is greedy only."""
 
-    def __init__(self, binary, options):
+    def __init__(self, binary, options, *, env=None):
         self.binary, self.options, self.server = binary, options, None
+        self.environment = {} if env is None else {'env': env}
 
     def request(self, ids, max_tokens):
         header = f'{len(ids)} ' + ' '.join(map(str, ids)) + '\n'
         if self.options:
             process = subprocess.Popen([self.binary, 'generate', str(max_tokens), *self.options], text=True,
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **self.environment)
             process.stdin.write(header)
             process.stdin.close()
             return process.stdout, process
         if self.server is None or self.server.poll() is not None:
             self.server = subprocess.Popen([self.binary, 'serve'], text=True, bufsize=1,
-                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, **self.environment)
         self.server.stdin.write(f'generate {max_tokens}\n' + header)
         self.server.stdin.flush()
         return self.server.stdout, None
 
-    def stream(self, ids, max_tokens, tokenizer, out, *, stop_ids, show_reasoning, reasoning_markers=None):
+    def stream(self, ids, max_tokens, tokenizer, out, *, stop_ids, show_reasoning, reasoning_markers=None, on_token=None):
         """Print complete text chunks as tokens arrive. Reasoning stays out of the answer."""
         lines, process = self.request(ids, max_tokens)
         tokens, answer, pending, reasoning, metrics = [], [], [], [], None
@@ -99,6 +112,8 @@ class Engine:
             if label == 'TOKEN':
                 token = int(value)
                 tokens.append(token)
+                if on_token:
+                    on_token(token)
                 if token in stop_ids:
                     continue
                 if token in start or token in end:
@@ -132,10 +147,18 @@ class Engine:
             raise SystemExit('the decoder process ended without a METRICS line')
         return Reply(tokens, answer, metrics, thinking, reasoning)
 
-    def close(self):
+    def close(self, timeout=None):
         if self.server is not None:
-            self.server.stdin.close()
-            self.server.wait()
+            server, self.server = self.server, None
+            try:
+                server.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                server.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
 
 
 def paint(code, text, stream=sys.stderr):
@@ -184,14 +207,8 @@ def main():
                        for name in ('tokenizer.json', 'tokenizer-source.json', f'{binary.name}.config.json'))
     folder = args.model or (adjacent if local_bundle else ROOT / 'data/models/qwen2.5-0.5b-instruct')
     try:
-        files, prefixed = assets.select(folder, binary)
+        files, prefixed, profile, spec = chat_assets(folder, binary)
         config_path = files['tokenizer_config.json']
-        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-        if not isinstance(config, dict):
-            raise ValueError('tokenizer_config.json must contain an object')
-        profile = qwen4.profile(config)
-        assets.verify(folder, binary, files, prefixed=prefixed, declared=bool(profile))
-        spec = read_text_paths(files['config.json'], files['generation_config.json'])
     except (OSError, ValueError) as error:
         p.error(f'{folder}: {error}')
     context = spec.context

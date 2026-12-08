@@ -12,6 +12,29 @@ HEADERS := $(wildcard src/*.h src/*/*.h)
 .PHONY: all test features clean runtime-check metal-test
 all: build/c2si
 
+# The chat UI links only system ncurses. The session uses the existing chat interpreter.
+PYTHON ?= python3
+WORKSPACE ?= $(CURDIR)
+BINDIR ?= $(HOME)/.local/bin
+.PHONY: chat-ui chat test-chat install-cli
+chat-ui: build/chat-ui
+
+build/chat-ui: frontend/chat/tui.c | build
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror $< -lncurses -o $@
+
+install-cli: chat-ui
+	"$(PYTHON)" frontend/install_command.py "$(BINDIR)"
+
+test-chat: chat-ui
+	"$(PYTHON)" -B tests/test_chat_command.py
+	"$(PYTHON)" -B tests/test_chat_catalog.py
+	"$(PYTHON)" -B tests/test_workspace_tools.py
+	"$(PYTHON)" -B tests/test_chat_session.py
+	"$(PYTHON)" -B tests/test_chat_terminal.py
+
+chat: chat-ui
+	"$(PYTHON)" frontend/chat/app.py --workspace "$(WORKSPACE)"
+
 OBJECTS := $(patsubst src/%.c,build/obj/%.o,$(LIBRARY))
 REFERENCE_OBJECTS := $(filter-out build/obj/lower/% build/obj/emit/% build/obj/target/%,$(OBJECTS))
 OBJECTS += build/obj/reference_id.o
@@ -140,6 +163,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan 
 	python3 -B tests/test_expert_trace.py
 	python3 -B tests/test_context_select.py
 	python3 -B tests/test_chat_run.py
+	$(MAKE) test-chat
 	python3 -B tests/test_moe_matrix.py
 	python3 -B tests/test_bench_compare.py
 	python3 -B tests/test_qualify_draft.py

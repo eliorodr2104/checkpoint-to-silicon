@@ -4,6 +4,34 @@
 
 `build/c2si` consumes checkpoints and produces executables. The compiled executable consumes token IDs. The Python chat client translates text to and from that token interface. [Compiler CLI](../../../src/main.c) · [Native entry point](../../../runtime/native.c) · [Chat client](../../../frontend/chat/run.py)
 
+## Terminal chat
+
+With the existing chat Python environment active, run `make install-cli` once from the C2Si checkout. This builds the ncurses interface and installs the `c2si` command in `~/.local/bin`. From any project directory, run
+
+```sh
+c2si
+```
+
+The chat opens with the first discovered model. The input takes one row. The row below it shows the current model, Settings and context usage. Open the model picker with Tab, F2, a click on the model name or `/models`. Use ↑/↓ to select and Enter to open. Changing models starts a new session.
+
+Open Settings with F3 or `/settings`. Use `/effort`, `/ram` or `/context` to reach a setting directly. For example, `/ram 4` sets a 4 GiB runtime memory budget and `/context 8192` requests an 8,192-token context limit. The limit can go up to the native model maximum. The operating system's resident memory can differ from the runtime budget. Settings apply between turns in the current session and preserve the conversation and any draft. The context limit covers prompt and reply. If the conversation already fills the requested window, the chat tells you and keeps the current limit.
+
+Type `/` and start entering a command to filter the list. Use ↑/↓ to select, Tab to complete, Enter to execute or Esc to close. F1 or `/help` shows the shortcuts and the project path. `/reset` starts a fresh session. PgUp and PgDn scroll the transcript or a tool preview.
+
+The current directory is the workspace for file tools. Inkling can list a directory, read lines and propose a file edit. When it shows a diff, press `y` to approve the proposed write or `n` to decline it.
+
+The Assistant turn shows `Thinking…` while the model emits reasoning. Ctrl-T or `/think` reveals or hides the reasoning during generation and after the turn. It appears within the Assistant turn in gray on 256-color terminals and dim on other terminals. To request more reasoning from Inkling, use `/effort low`.
+
+The context counter shows used tokens, the active limit and a percentage. Used tokens include the rendered prompt with history and tool messages, plus tokens generated in the current request. The counter shows `n/d` until the backend reports a limit.
+
+After a turn the transcript can show `Prefill` and `Decode` token counts and rates. Prefill counts prompt tokens computed in that request after subtracting the reused prefix. Decode counts generated tokens after the first token, including a stop token if the native runtime emits it. A phase shows a rate when its measured time and token count are positive. When a turn makes several native requests around tool calls, the summary sums each phase's tokens and native times before computing its rate. Tool execution and approval wait times sit outside those native measurements. [Native phase definitions](../runtime/decode-and-prefill.md)
+
+The picker scans `data/builds/` and `build/` in the C2Si checkout. To list a different trusted model directory without loading any weights, run
+
+```sh
+c2si chat --models-dir "/path/to/models" --list
+```
+
 ## Compile a checkpoint
 
 Run this example from the repository root once the compiler, checkpoint and corpora are available.
@@ -66,7 +94,7 @@ With an explicit `tokenizer-source.json`, a successful compile saves the model a
 
 Pass the checkpoint directory explicitly with `--model`. The client reads unprefixed tokenizer filenames from that directory. The compiler writes companions with the output binary name as a prefix.
 
-The client uses the checkpoint's tokenizer and chat template, streams the generated text, and keeps one native process for greedy turns. Sampling uses a separate `generate` process per turn. Use `--prompt` for one reply or `--max-tokens` to limit the reply. A blank line or Ctrl-D exits. `/reset` clears the conversation. The compiler TUI and a separate chat TUI are planned. The existing interfaces are the CLI and the Python terminal client. [Client options](../../../frontend/chat/run.py) · [Interface directories](../../../frontend/README.md) · [Dependencies](../../../tools/requirements.txt)
+The client uses the checkpoint's tokenizer and chat template, streams the generated text, and keeps one native process for greedy turns. Sampling uses a separate `generate` process per turn. Use `--prompt` for one reply or `--max-tokens` to limit the reply. A blank line or Ctrl-D exits. `/reset` clears the conversation. For a model picker, scrollable chat and project tools, use the terminal chat above. [Client options](../../../frontend/chat/run.py) · [Interface directories](../../../frontend/README.md) · [Dependencies](../../../tools/requirements.txt)
 
 ## Trace one sentence from terminal to executable
 

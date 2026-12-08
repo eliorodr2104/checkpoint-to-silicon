@@ -3,9 +3,14 @@
 | Interface | Current entry point | Responsibility |
 |---|---|---|
 | [Compiler](compiler/) | `build/c2si`, implemented in [src/main.c](../src/main.c) | Inspect a local checkpoint, compile it and evaluate a binary. `compiler/` is the location for the future interactive compiler TUI. |
-| [Chat](chat/run.py) | `python3 frontend/chat/run.py --binary BINARY --model MODEL_DIR --chat` | Read the tokenizer and chat template, render conversation turns, send token IDs to the binary and stream its output. It supports a single prompt, interactive chat and optional metrics. The current text client is the starting point for the chat TUI. |
+| [Chat](chat/run.py) | `python3 frontend/chat/run.py --binary BINARY --model MODEL_DIR --chat` | Read the tokenizer and chat template, render conversation turns, send token IDs to the binary and stream its output. It supports a single prompt, interactive chat and optional metrics. The plain CLI remains available for scripts. |
+| [Terminal chat](chat/app.py) | `c2si` in the project directory (after `make install-cli`) | Start a local session with the first compiled model in the catalog. The C interface uses system ncurses. Inkling can list, read and propose changes to files. |
 
-Chat keeps reasoning on terminal stderr. Use `--show-reasoning` to include it on redirected stderr. If generation reaches the token budget or an end token before a visible answer, the client reports the reason on stderr and leaves the conversation at its last completed turn.
+The row below the input shows the model, Settings and context usage. Tab, F2 or a click on the model opens its picker. F3 or `/settings` opens session settings. Use `/effort`, `/ram` and `/context` for direct access. For example, `/ram 4` assigns a 4 GiB budget to the native runtime and `/context 8192` sets an 8,192-token limit if the model supports it. The operating system's resident memory can differ from the budget. Changes apply between turns and preserve the conversation and draft.
+
+Typing `/` opens the filtered command menu. Use ↑/↓ to select, Tab to complete, Enter to run or Esc to close. F1 or `/help` lists the controls and the project folder. When the model emits reasoning, the Assistant turn shows `Thinking…`. Ctrl-T or `/think` toggles the dimmed reasoning inside the turn. The native performance summary counts newly processed prompt tokens after reuse and generated tokens after the first token. For turns with tool calls, it sums token counts and native execution times across requests. [Terminal chat controls and measurements](../docs/en/interfaces/cli-and-chat.md#terminal-chat)
+
+The plain chat CLI sends model reasoning to terminal stderr. Use `--show-reasoning` to include it on redirected stderr. If generation reaches the token budget or an end token before a visible answer, the client reports the reason on stderr and leaves the conversation at its last completed turn.
 
 Use the [project quick start](../README.md#compile-and-use-a-local-checkpoint) for a runnable example. Inside the
 compiler, [src/frontend/](../src/frontend/) is the checkpoint reader that builds the model's internal representation.
