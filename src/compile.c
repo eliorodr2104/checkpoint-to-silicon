@@ -35,7 +35,7 @@ static void take_rows(const uint32_t *ids, size_t count, size_t first, size_t st
 
 struct rows calibration_rows(const struct model *m, const char *corpora, struct rows *english, struct rows *italian)
 {
-    struct tokenizer *t = tokenizer_open(m->directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     size_t en_count, it_count;
     uint32_t *en = corpus_tokens(t, corpora, "en", "valid", &en_count), *it = corpus_tokens(t, corpora, "it", "valid", &it_count);
     tokenizer_close(t);
@@ -457,6 +457,11 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     const size_t count = matrix_count(m);
     unsigned counts[QUANT_TABLE + 9] = {0};  // compact 2-8, table QUANT_TABLE | 3, 4
     for (size_t i = 0; i < count; ++i) ++counts[widths[i]];
+    if (m->tokenizer_source) {
+        fputs("\"tokenizer\": ", out);
+        tokenizer_profile_json(out, &m->tokenizer_source->profile);
+        fputs(",\n ", out);
+    }
     fputs("\"width_counts\": {", out);
     for (unsigned b = 2, first = 1; b <= QUANT_TABLE + 8; ++b)
         if (counts[b]) fprintf(out, "%s\"%s%u\": %u", first ? "" : ", ", b & QUANT_TABLE ? "t" : "", b & ~QUANT_TABLE, counts[b]), first = 0;
@@ -606,7 +611,8 @@ int gate_binary(const struct compile_options *o, const char *binary)
     reference_map(&r, &m);
     char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
     for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
-    if (!o->gate_rows) panels_open(&panels, o->model, o->corpora, served);
+    if (!o->gate_rows) panels_open_model(&panels, &m, o->corpora, served, true);
+    const struct tokenizer_profile codec = m.tokenizer_source ? m.tokenizer_source->profile : (struct tokenizer_profile){0};
     struct gate *gate = checked_malloc(sizeof(*gate));
     char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
@@ -642,6 +648,9 @@ int gate_binary(const struct compile_options *o, const char *binary)
         struct workload_cohorts cohorts;
         workload_cohort_hash(&panels, (struct rows){0}, NULL, &cohorts);
         fprintf(stdout, ", \"gate_input_ids_sha256\":\"%s\"", cohorts.gate);
+    } else if (codec.fingerprint[0]) {
+        fputs(", \"tokenizer\": ", stdout);
+        tokenizer_profile_json(stdout, &codec);
     }
     fputs("}\n", stdout);
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
@@ -706,8 +715,7 @@ int compile_model(const struct compile_options *o)
 
     // The gate's reference side, on the checkpoint as published (before any fold), cached per checkpoint and panel.
     struct panels panels;
-    if (search) panels_open_search(&panels, o->model, o->corpora, served);
-    else panels_open(&panels, o->model, o->corpora, served);
+    panels_open_model(&panels, &m, o->corpora, served, !search);
     panels.keep = keep;
     struct search_cohort cohort;
     search_cohort_hash(&panels, m.composition->readout, &cohort);
@@ -1165,17 +1173,13 @@ int compile_model(const struct compile_options *o)
     fputs("]", out);
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     if (producer) fprintf(out, ", \"teacher_producer\": \"%.64s\"", producer);
-    static const char *const MODEL_FILES[] = {"config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"};
+    static const char *const MODEL_FILES[] = {"config.json", "generation_config.json"};
     for (size_t i = 0; i < sizeof(MODEL_FILES) / sizeof(*MODEL_FILES); ++i) {
         char *path = path_join(o->model, MODEL_FILES[i]);
         if (file_exists(path)) sha256_file(path, hash), fprintf(out, ", \"%s\": \"%s\"", MODEL_FILES[i], hash);
-        if (agrees && i >= 2 && file_exists(path)) {  // the tokenizer files
-            char copy[1024];
-            snprintf(copy, sizeof(copy), "%s.%s", o->output, MODEL_FILES[i]);
-            check(copyfile(path, copy, NULL, COPYFILE_DATA) == 0, "cannot copy %s to %s", path, copy);
-        }
         free(path);
     }
+    tokenizer_artifacts(out, &m, agrees ? o->output : NULL);
     if (payload_hash) {
         const double started = seconds();
         const bool reused = sha256_file_reuse(weights, hash, &payload_hash);

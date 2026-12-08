@@ -44,6 +44,8 @@ struct tagged {
     int expert;  // -1 unless ROLE_EXPERT_*
 };
 
+struct tokenizer_source;
+
 struct model {
     char *directory, *model_type, *architecture;
     bool roles_absent;  // a config nested in text_config (nvfp4.c): no role tags, the composition binds by name
@@ -66,6 +68,7 @@ struct model {
     struct mapped *files;
     size_t file_count;
     struct composition *composition;  // the model as technologies (composition.h), built by model_open
+    struct tokenizer_source *tokenizer_source;  // immutable local codec selection, or NULL for legacy root assets
 };
 
 // Reads config.json and the safetensors checkpoint (single file or sharded index) of a Hugging Face directory,

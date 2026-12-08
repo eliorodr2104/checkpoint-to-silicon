@@ -73,7 +73,7 @@ void reference_routing(FILE *out, const struct reference *r, const char *corpora
     for (size_t j = 0; j < n; ++j) fprintf(out, "%s%zu", j ? ", " : "", (size_t)1 << j < E ? (size_t)1 << j : E);
     fputs("],\n \"languages\": {", out);
     // Both languages' rows in one layer-major sweep (each layer read once), counted per language.
-    struct tokenizer *t = tokenizer_open(m->directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     static const char *const LANGUAGES[] = {"en", "it"};
     size_t rows[2], all = 0;
     uint32_t *ids[2];
@@ -176,7 +176,7 @@ void inkling_routing(FILE *out, const struct inkling *k, const char *corpora, co
     fputs("], \"best\": [", out);
     for (size_t j = 0; j < n; ++j) fprintf(out, "%s%zu", j ? ", " : "", (size_t)1 << j < E ? (size_t)1 << j : E);
     fputs("],\n \"languages\": {", out);
-    struct tokenizer *t = tokenizer_open(m->directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     static const char *const LANGUAGES[] = {"en", "it"};
     size_t rows[2], all = 0;
     uint32_t *ids[2];

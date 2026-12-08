@@ -8,6 +8,7 @@
 #include "nvfp4.h"
 #include "recipes.h"
 #include "safetensors.h"
+#include "tokenizer.h"
 
 static const char *const ROLE_NAMES[ROLE_COUNT] = {
     "embedding", "head", "final_norm", "attention_norm", "ffn_norm",
@@ -247,6 +248,7 @@ void model_open(struct model *model, const char *directory)
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
     const struct recipe *recipe = recipe_for_type(json_string(config, "model_type", ""));
     read_config(model, recipe, config, path);
+    model->tokenizer_source = tokenizer_source_load(directory);
     read_checkpoint(model);
     model->tagged = checked_malloc(model->tensor_count * sizeof(*model->tagged));
     for (size_t i = 0; i < model->tensor_count; ++i) model->tagged[i] = tag(model->tensors + i);
@@ -273,5 +275,6 @@ void model_close(struct model *model)
     free(model->directory);
     free(model->model_type);
     free(model->architecture);
+    tokenizer_source_free(model->tokenizer_source);
     memset(model, 0, sizeof(*model));
 }

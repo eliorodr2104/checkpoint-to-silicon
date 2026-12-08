@@ -5,14 +5,33 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 struct tokenizer;
+struct model;
+
+enum tokenizer_asset { TOKENIZER_JSON, TOKENIZER_CONFIG, TOKENIZER_TEMPLATE, TOKENIZER_ASSETS };
+struct tokenizer_asset_data { char *bytes; size_t length; char sha256[65]; };
+struct tokenizer_profile { bool ordinary_corpus; char fingerprint[65]; };
+struct tokenizer_source {
+    struct tokenizer_profile profile;
+    struct tokenizer_asset_data assets[TOKENIZER_ASSETS];
+};
+extern const char *const tokenizer_asset_names[TOKENIZER_ASSETS];
+
+// An explicit tokenizer-source.json pins the selected local assets for this operation. NULL means legacy root files.
+struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory);
+void tokenizer_source_free(struct tokenizer_source *source);
+void tokenizer_profile_json(FILE *out, const struct tokenizer_profile *profile);
+void tokenizer_artifacts(FILE *out, const struct model *model, const char *output_prefix);
 
 struct tokenizer *tokenizer_open(const char *model_directory);
+struct tokenizer *tokenizer_open_model(const struct model *model);
 void tokenizer_close(struct tokenizer *tokenizer);
 
 // Token ids of text (UTF-8, length bytes) in a malloc'd array; returns the count.
 size_t tokenizer_encode(struct tokenizer *tokenizer, const char *text, size_t length, uint32_t **ids);
+size_t tokenizer_encode_corpus(struct tokenizer *tokenizer, const char *text, size_t length, uint32_t **ids);
 // Encode each segment separately. Only segments with allow_added recognize the declared added tokens.
 struct tokenizer_segment { const char *text; size_t length; bool allow_added; };
 size_t tokenizer_encode_segments(struct tokenizer *tokenizer, const struct tokenizer_segment *segments, size_t count,

@@ -21,7 +21,7 @@ enum { CHUNK = 16, FIT = CHUNK - 1, MARGIN = 1024 };
 // the gate rows.
 static struct rows recon_rows(const struct model *m, const char *corpora)
 {
-    struct tokenizer *t = tokenizer_open(m->directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     const size_t want = RECON_ROWS / LANGUAGES_PROSE;
     uint32_t *ids = checked_malloc((size_t)RECON_ROWS * RECON_LENGTH * sizeof(uint32_t));
     for (int lang = 0; lang < LANGUAGES_PROSE; ++lang) {

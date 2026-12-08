@@ -80,11 +80,10 @@ bool gate_near(int lang, const char *split, size_t count, size_t first, size_t l
     return false;
 }
 
-static void panels_open_mode(struct panels *p, const char *directory, const char *corpora, unsigned mask, bool with_gate)
+static void panels_open_mode(struct panels *p, struct tokenizer *t, const char *corpora, unsigned mask, bool with_gate)
 {
     memset(p, 0, sizeof(*p));
     p->mask = mask;
-    struct tokenizer *t = tokenizer_open(directory);
     for (int lang = 0; lang < LANGUAGES; ++lang) {
         if (!(mask >> lang & 1)) continue;
         p->ids[lang] = corpus_tokens(t, corpora, language_names[lang], "test", p->count + lang);
@@ -110,12 +109,17 @@ static void panels_open_mode(struct panels *p, const char *directory, const char
 
 void panels_open(struct panels *p, const char *directory, const char *corpora, unsigned mask)
 {
-    panels_open_mode(p, directory, corpora, mask, true);
+    panels_open_mode(p, tokenizer_open(directory), corpora, mask, true);
 }
 
 void panels_open_search(struct panels *p, const char *directory, const char *corpora, unsigned mask)
 {
-    panels_open_mode(p, directory, corpora, mask, false);
+    panels_open_mode(p, tokenizer_open(directory), corpora, mask, false);
+}
+
+void panels_open_model(struct panels *p, const struct model *model, const char *corpora, unsigned mask, bool with_gate)
+{
+    panels_open_mode(p, tokenizer_open_model(model), corpora, mask, with_gate);
 }
 
 static bool gate_id_row(char *line, uint32_t *ids, uint32_t vocabulary)

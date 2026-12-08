@@ -26,7 +26,7 @@ static void take(const uint32_t *ids, size_t first, size_t n, size_t length, uin
 struct rows moe_calibration(const struct model *m, const char *corpora, const size_t per_language[], struct rows *heldout,
                             uint8_t **language)
 {
-    struct tokenizer *t = tokenizer_open(m->directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     uint32_t *ids = NULL;
     size_t rows = 0;
     uint32_t *held = checked_malloc(LANGUAGES * MOE_HELD * MOE_ROW * sizeof(uint32_t));

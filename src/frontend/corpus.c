@@ -34,7 +34,7 @@ uint32_t *corpus_tokens(struct tokenizer *t, const char *directory, const char *
         length = out;
     }
     uint32_t *ids;
-    *count = tokenizer_encode(t, text, length, &ids);
+    *count = tokenizer_encode_corpus(t, text, length, &ids);
     check(*count, "corpus: %s has no text", path);
     free(text);
     free(path);
@@ -79,13 +79,47 @@ static void keep_ids(bool *keep, const uint32_t *ids, size_t count, size_t vocab
         if (ids[i] < vocab) keep[ids[i]] = true;
 }
 
+static void keep_template(struct tokenizer *t, const struct model *m, bool *keep, size_t vocab)
+{
+    for (unsigned asset = TOKENIZER_CONFIG; asset < TOKENIZER_ASSETS; ++asset) {
+        const char *text = NULL;
+        size_t length = 0;
+        char *owned = NULL, *path = NULL;
+        if (m->tokenizer_source) {
+            text = m->tokenizer_source->assets[asset].bytes;
+            length = m->tokenizer_source->assets[asset].length;
+        } else {
+            path = path_join(m->directory, tokenizer_asset_names[asset]);
+            if (file_exists(path)) text = owned = read_text(path, &length);
+        }
+        struct json *json = NULL;
+        if (text && asset == TOKENIZER_CONFIG) {
+            const char *error = NULL;
+            json = json_parse(text, &error);
+            check(json, "%s: %s", path ? path : tokenizer_asset_names[asset], error);
+            const struct json *template = json_get(json, "chat_template");
+            if (template && template->type == JSON_STRING) text = template->string, length = template->count;
+            else text = NULL;
+        }
+        const bool found = text != NULL;
+        if (found) {
+            uint32_t *ids;
+            const size_t count = tokenizer_encode(t, text, length, &ids);
+            keep_ids(keep, ids, count, vocab);
+            free(ids);
+        }
+        json_free(json);
+        free(owned), free(path);
+        if (found) break;
+    }
+}
+
 bool *vocabulary_keep(const struct model *m, const char *corpora, unsigned languages, size_t *seen)
 {
     static const uint32_t limits[CORPUS_LANGUAGES] = {0x80, 0x180, 0x80, 0x80, 0x80};
     static const char *const splits[CORPUS_LANGUAGES] = {"train", "valid", "train", "train", "train"};
-    const char *directory = m->directory;
     const size_t vocab = m->composition->readout;
-    struct tokenizer *t = tokenizer_open(directory);
+    struct tokenizer *t = tokenizer_open_model(m);
     bool *keep = checked_malloc(vocab), *corpus = calloc(vocab, 1);
     check(corpus, "out of memory");
     for (uint32_t id = 0; id < vocab; ++id) {
@@ -109,37 +143,7 @@ bool *vocabulary_keep(const struct model *m, const char *corpora, unsigned langu
         keep_ids(corpus, ids, count, vocab);
         free(ids);
     }
-    char *path = path_join(directory, "tokenizer_config.json");
-    bool template_found = false;
-    if (file_exists(path)) {
-        char *config = read_text(path, NULL);
-        const char *error = NULL;
-        struct json *root = json_parse(config, &error);
-        check(root, "%s: %s", path, error);
-        const struct json *template = json_get(root, "chat_template");
-        if (template && template->type == JSON_STRING) {
-            uint32_t *ids;
-            const size_t count = tokenizer_encode(t, template->string, template->count, &ids);
-            keep_ids(keep, ids, count, vocab);
-            free(ids);
-            template_found = true;
-        }
-        json_free(root);
-        free(config);
-    }
-    free(path);
-    if (!template_found) {
-        path = path_join(directory, "chat_template.jinja");
-        if (file_exists(path)) {
-            size_t length;
-            char *text = read_text(path, &length);
-            uint32_t *ids;
-            const size_t count = tokenizer_encode(t, text, length, &ids);
-            keep_ids(keep, ids, count, vocab);
-            free(ids), free(text);
-        }
-        free(path);
-    }
+    keep_template(t, m, keep, vocab);
     *seen = 0;
     for (size_t id = 0; id < vocab; ++id) keep[id] = keep[id] || corpus[id], *seen += corpus[id];
     free(corpus);

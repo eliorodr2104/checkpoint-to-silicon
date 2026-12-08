@@ -23,6 +23,16 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 
 Supply a Hugging Face model directory with `config.json`, safetensors weights (single file or indexed shards) and tokenizer metadata. The recipe validates tensor shapes against its operations. The corpus directory contains English and Italian splits, plus code, math and reasoning for MoE evaluation. See [supported checkpoints](en/support/matrix.md) and [corpus preparation](../tools/make_corpora.py).
 
+To select a separate local codec for a checkpoint, add `tokenizer-source.json` in the checkpoint directory:
+
+```json
+{"version": 1, "directory": "tokenizer-compat", "corpus": "ordinary"}
+```
+
+The directory is relative to the checkpoint. Use `.` for a codec staged in the checkpoint root. The selected `tokenizer.json` is required. `ordinary` treats added-token spellings in corpus text as ordinary input. `legacy` recognizes added tokens in corpora. Without a declaration, the compiler uses root `tokenizer.json` and the existing corpus policy.
+
+Calibration, routing, search, gate corpora and vocabulary selection use one snapshot of the selected tokenizer files. An explicit selection adds `tokenizer.fingerprint_sha256` to the report. That identity covers the corpus policy and the snapshot’s file digests. The report lists each selected asset under `sha256` and the compiler copies the same bytes beside the binary. Cohort hashes still describe the token IDs used in each evaluation. The standalone `tokenize` command honors the declaration for file selection and uses `--ordinary` or `--segments` to control how it encodes the supplied text.
+
 A dense build embeds core weights in the executable. A streamed MoE also needs the adjacent `OUTPUT.experts`. Available tokenizer configuration and chat-template files are copied beside the output. The default report is `OUTPUT.json`. Core payload bytes, executable size and total distribution size measure different things. A failed gate returns exit status 2. A binary that agrees with its quantized C model can remain available for diagnosis after a quality failure. [Linker](../src/emit/link.c) · [Validation and report writer](../src/compile.c)
 
 When invoking a local executable, give an absolute path or a relative path containing a slash, such as `./model` or `build/model`. The native validation process looks up a bare executable name on `PATH`. Current report output interpolates the checkpoint path and architecture into JSON strings. A double quote, backslash or newline in either value can invalidate the report. [Process launch](../src/common/util.c) · [Report writer](../src/compile.c)

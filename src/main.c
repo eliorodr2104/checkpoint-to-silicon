@@ -397,7 +397,7 @@ static void quantize(const struct compile_options *o)
     if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, NULL, &r, &s);
     struct panels panels;
     const unsigned served = languages_served(&m, o->languages);
-    panels_open(&panels, o->model, o->corpora, served);
+    panels_open_model(&panels, &m, o->corpora, served, true);
     size_t seen;
     bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, served, &seen) : NULL;
     panels.keep = keep;

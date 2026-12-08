@@ -5,10 +5,13 @@
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../src/common/json.h"
+#include "../src/compile.h"
 #include "../src/eval/eval.h"
+#include "../src/frontend/corpus.h"
 
 extern char **environ;
 
@@ -134,6 +137,102 @@ static void test_search_only_panels(void)
     panels_close(&search);
     assert(!unlink(train) && !unlink(test) && !unlink(tokenizer) && !rmdir(directory));
     free(train), free(test), free(tokenizer);
+}
+
+static void codec_tokenizer_file(const char *path, unsigned id)
+{
+    FILE *f = fopen(path, "w");
+    assert(f && fprintf(f, "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+          "{\"type\":\"Split\",\"behavior\":\"Isolated\",\"pattern\":{\"Regex\":"
+          "\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}|"
+          " ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"}},"
+          "{\"type\":\"ByteLevel\",\"use_regex\":false}]},"
+          "\"model\":{\"type\":\"BPE\",\"vocab\":{\"0\":%u,\"<\":%u,\"S\":%u,\">\":%u},\"merges\":[]},"
+          "\"added_tokens\":[{\"id\":%u,\"content\":\"<S>\"}]}",
+          id, id + 1, id + 2, id + 3, id + 4) > 0 && !fclose(f));
+}
+
+static void test_checkpoint_codec(void)
+{
+    char directory[] = "build/codec.XXXXXX";
+    assert(mkdtemp(directory));
+    char *root_json = path_join(directory, "tokenizer.json"), *source_dir = path_join(directory, "source");
+    char *declaration = path_join(directory, "tokenizer-source.json"), *selected = path_join(source_dir, "tokenizer.json");
+    assert(!mkdir(source_dir, 0700));
+    codec_tokenizer_file(root_json, 0), codec_tokenizer_file(selected, 8);
+    char *corpora[] = {path_join(directory, "wiki-valid.txt"), path_join(directory, "it-dev.conllu"),
+                      path_join(directory, "it-test.conllu"), path_join(directory, "it-train.conllu")};
+    for (unsigned i = 0; i < 4; ++i) {
+        FILE *f = fopen(corpora[i], "w");
+        assert(f && (!i || fputs("# text = ", f) >= 0));
+        for (unsigned j = 0; j < 16384; ++j) assert(fputs("<S>0", f) >= 0);
+        assert(!fclose(f));
+    }
+
+    struct model model = {.directory = directory, .vocab = 32, .width = 8};
+    assert(!tokenizer_source_load(directory));
+    struct tokenizer *legacy = tokenizer_open_model(&model);
+    size_t count;
+    uint32_t *ids = corpus_tokens(legacy, directory, "en", "valid", &count);
+    assert(count == 16384 * 2 && ids[0] == 4 && ids[1] == 0);
+    free(ids), tokenizer_close(legacy);
+
+    FILE *f = fopen(declaration, "w");
+    assert(f && fputs("{\"version\":1,\"directory\":\"source\",\"corpus\":\"ordinary\"}", f) >= 0 && !fclose(f));
+    model.tokenizer_source = tokenizer_source_load(directory);
+    assert(model.tokenizer_source && model.tokenizer_source->profile.ordinary_corpus);
+    char original[65];
+    sha256_file(selected, original);
+    // The fingerprint and data captured at open survive replacement of the selected tokenizer for subsequent jobs.
+    codec_tokenizer_file(selected, 16);
+    struct tokenizer_source *updated = tokenizer_source_load(directory);
+    assert(strcmp(model.tokenizer_source->profile.fingerprint, updated->profile.fingerprint));
+    tokenizer_source_free(updated);
+
+    struct rows calibration = calibration_rows(&model, directory, NULL, NULL);
+    assert(calibration.count == 16 && calibration.ids[0] == 9 && calibration.ids[1] == 10);
+    free((void *)calibration.ids);
+    struct panels p;
+    panels_open_model(&p, &model, directory, 1 << 1, true);
+    const uint32_t expected[] = {9, 10, 11, 8};
+    assert(!memcmp(p.ids[1], expected, sizeof(expected)) && !memcmp(p.gate[1], expected, sizeof(expected)));
+    panels_close(&p);
+
+    char *artifact = path_join(directory, "bin"), *copy = path_join(directory, "bin.tokenizer.json");
+    char *report_path = path_join(directory, "report.json");
+    FILE *report = fopen(report_path, "w+");
+    assert(report);
+    assert(fputs("{\"tokenizer\":", report) >= 0);
+    tokenizer_profile_json(report, &model.tokenizer_source->profile);
+    tokenizer_artifacts(report, &model, artifact);
+    assert(fputs("}", report) >= 0);
+    rewind(report);
+    char text[1024] = {0}, sha[65];
+    assert(fread(text, 1, sizeof(text) - 1, report) && !fclose(report));
+    struct json *record = json_parse(text, NULL);
+    assert(record && !strcmp(json_string(record, "tokenizer.json", ""), original));
+    assert(!strcmp(json_string(json_get(record, "tokenizer"), "fingerprint_sha256", ""),
+                   model.tokenizer_source->profile.fingerprint));
+    sha256_file(copy, sha);
+    assert(!strcmp(sha, original));
+    json_free(record);
+    assert(!unlink(copy) && !unlink(report_path));
+    free(artifact), free(copy), free(report_path);
+
+    f = fopen(declaration, "w");
+    assert(f && fputs("{\"version\":1,\"directory\":\"source\",\"corpus\":\"legacy\"}", f) >= 0 && !fclose(f));
+    updated = tokenizer_source_load(directory);
+    f = fopen(declaration, "w");
+    assert(f && fputs("{\"version\":1,\"directory\":\"source\",\"corpus\":\"ordinary\"}", f) >= 0 && !fclose(f));
+    struct tokenizer_source *ordinary = tokenizer_source_load(directory);
+    assert(!strcmp(updated->assets[TOKENIZER_JSON].sha256, ordinary->assets[TOKENIZER_JSON].sha256) &&
+           strcmp(updated->profile.fingerprint, ordinary->profile.fingerprint));
+    tokenizer_source_free(updated), tokenizer_source_free(ordinary), tokenizer_source_free(model.tokenizer_source);
+
+    for (unsigned i = 0; i < 4; ++i) { assert(!unlink(corpora[i])); free(corpora[i]); }
+    assert(!unlink(root_json) && !unlink(selected) && !rmdir(source_dir) && !unlink(declaration) && !rmdir(directory));
+    free(root_json), free(source_dir), free(declaration), free(selected);
+    puts("test_gate: the explicit codec snapshot controls corpus IDs, calibration, panels and artifact provenance");
 }
 
 static void test_workload_cohorts(void)
@@ -613,6 +712,10 @@ static void test_gate_ids(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
+    if (argc == 2 && !strcmp(argv[1], "checkpoint-codec")) {
+        test_checkpoint_codec();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "gate-ids")) {
         test_gate_ids();
         return 0;
@@ -648,6 +751,7 @@ int main(int argc, char **argv)
     test_search_cohort();
     test_workload_cohorts();
     test_search_only_panels();
+    test_checkpoint_codec();
     test_gate_ids();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;

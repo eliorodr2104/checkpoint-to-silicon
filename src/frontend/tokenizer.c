@@ -1,13 +1,19 @@
 #include "tokenizer.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <copyfile.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../common/json.h"
 #include "../common/table.h"
 #include "../common/util.h"
+#include "../ir/model.h"
 #include "unicode_tables.h"
 
 // The pre-split patterns we implement by hand. Qwen2 and Llama 3 differ only in how many digits a number piece takes;
@@ -28,6 +34,7 @@ struct tokenizer {
     struct added *added;  // longest first
     size_t added_count;
     bool added_first[256], nfc, o200k, word_marks, ignore_merges;  // ignore_merges: a piece in the vocabulary is one token
+    bool ordinary_corpus;
     unsigned digits;      // most digits per number piece
     char byte_char[256][3];  // byte -> UTF-8 of its byte-level character
     uint8_t byte_length[256];
@@ -178,15 +185,151 @@ static void expect(const struct json *object, const char *key, const char *value
     check(!strcmp(found, value), "tokenizer.json: unsupported %s \"%s\"", what, found);
 }
 
-struct tokenizer *tokenizer_open(const char *model_directory)
+const char *const tokenizer_asset_names[TOKENIZER_ASSETS] = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja"};
+
+static bool source_file_exists(const char *path)
 {
-    char *path = path_join(model_directory, "tokenizer.json");
-    char *text = read_text(path, NULL);
+    struct stat status;
+    if (!lstat(path, &status)) return true;
+    check(errno == ENOENT, "cannot inspect %s: %s", path, strerror(errno));
+    return false;
+}
+
+static char *read_codec_file(const char *path, size_t *length)
+{
+    struct stat status;
+    const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode), "cannot open regular codec file %s", path);
+    check(status.st_size >= 0 && (uint64_t)status.st_size < SIZE_MAX, "codec file is too large: %s", path);
+    *length = (size_t)status.st_size;
+    char *bytes = checked_malloc(*length + 1);
+    for (size_t done = 0; done < *length;) {
+        const ssize_t n = read(fd, bytes + done, *length - done);
+        if (n < 0 && errno == EINTR) continue;
+        check(n > 0, "cannot read complete codec file %s", path);
+        done += (size_t)n;
+    }
+    close(fd);
+    bytes[*length] = '\0';
+    return bytes;
+}
+
+static bool relative_codec_directory(const struct json *directory)
+{
+    if (!directory || directory->type != JSON_STRING || strlen(directory->string) != directory->count) return false;
+    if (!strcmp(directory->string, ".")) return true;
+    for (const char *p = directory->string;;) {
+        const size_t n = strcspn(p, "/");
+        if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return false;
+        if (!p[n]) return true;
+        p += n + 1;
+    }
+}
+
+struct tokenizer_source *tokenizer_source_load(const char *checkpoint_directory)
+{
+    char *path = path_join(checkpoint_directory, "tokenizer-source.json");
+    if (!source_file_exists(path)) return free(path), NULL;
+    size_t length;
+    char *text = read_codec_file(path, &length);
+    const char *error = NULL;
+    struct json *root = json_parse(text, &error);
+    check(!memchr(text, '\0', length) && root && root->type == JSON_OBJECT && root->count == 3 &&
+          json_number(root, "version", 0) == 1 && relative_codec_directory(json_get(root, "directory")),
+          "%s: expected version 1, a relative directory and corpus policy", path);
+    const struct json *policy = json_get(root, "corpus");
+    check(policy && policy->type == JSON_STRING && policy->count == strlen(policy->string) &&
+          (!strcmp(policy->string, "ordinary") || !strcmp(policy->string, "legacy")),
+          "%s: corpus policy must be ordinary or legacy", path);
+    struct tokenizer_source *source = calloc(1, sizeof(*source));
+    check(source, "out of memory");
+    source->profile.ordinary_corpus = !strcmp(policy->string, "ordinary");
+    char *directory = path_join(checkpoint_directory, json_string(root, "directory", ""));
+    json_free(root);
+    free(path), free(text);
+
+    char identity[sizeof("c2si-tokenizer-source-v1") + 1 + TOKENIZER_ASSETS * 65] = "c2si-tokenizer-source-v1";
+    const size_t policy_offset = sizeof("c2si-tokenizer-source-v1");
+    identity[policy_offset] = source->profile.ordinary_corpus;
+    for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) {
+        path = path_join(directory, tokenizer_asset_names[i]);
+        if (i == TOKENIZER_JSON || source_file_exists(path)) {
+            struct tokenizer_asset_data *asset = &source->assets[i];
+            asset->bytes = read_codec_file(path, &asset->length);
+            if (i != TOKENIZER_TEMPLATE)
+                check(!memchr(asset->bytes, '\0', asset->length), "%s: NUL inside tokenizer JSON", path);
+            sha256_bytes((const uint8_t *)asset->bytes, asset->length, asset->sha256);
+            memcpy(identity + policy_offset + 1 + i * 65, asset->sha256, 65);
+        }
+        free(path);
+    }
+    sha256_bytes((const uint8_t *)identity, sizeof(identity), source->profile.fingerprint);
+    free(directory);
+    return source;
+}
+
+void tokenizer_source_free(struct tokenizer_source *source)
+{
+    if (!source) return;
+    for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) free(source->assets[i].bytes);
+    free(source);
+}
+
+void tokenizer_profile_json(FILE *out, const struct tokenizer_profile *profile)
+{
+    fprintf(out, "{\"corpus\":\"%s\",\"fingerprint_sha256\":\"%s\"}",
+            profile->ordinary_corpus ? "ordinary" : "legacy", profile->fingerprint);
+}
+
+static void save_tokenizer_asset(const char *path, const struct tokenizer_asset_data *asset)
+{
+    char *tmp = checked_malloc(strlen(path) + sizeof(".XXXXXX"));
+    sprintf(tmp, "%s.XXXXXX", path);
+    const int fd = mkstemp(tmp);
+    check(fd >= 0, "cannot stage %s", path);
+    FILE *f = fdopen(fd, "wb");
+    bool complete = f && fwrite(asset->bytes, 1, asset->length, f) == asset->length;
+    complete = (f ? fclose(f) : close(fd)) == 0 && complete;
+    if (complete) complete = rename(tmp, path) == 0;
+    if (!complete) unlink(tmp);
+    check(complete, "cannot write %s", path);
+    free(tmp);
+}
+
+void tokenizer_artifacts(FILE *out, const struct model *model, const char *output_prefix)
+{
+    const struct tokenizer_source *source = model->tokenizer_source;
+    for (unsigned i = 0; i < TOKENIZER_ASSETS; ++i) {
+        const char *name = tokenizer_asset_names[i];
+        char sha[65], *path = NULL;
+        if (source) {
+            if (!source->assets[i].bytes) continue;
+            memcpy(sha, source->assets[i].sha256, sizeof(sha));
+        } else {
+            path = path_join(model->directory, name);
+            if (!file_exists(path)) { free(path); continue; }
+            sha256_file(path, sha);
+        }
+        fprintf(out, ", \"%s\": \"%s\"", name, sha);
+        if (output_prefix) {
+            char *copy = checked_malloc(strlen(output_prefix) + strlen(name) + 2);
+            sprintf(copy, "%s.%s", output_prefix, name);
+            if (source) save_tokenizer_asset(copy, &source->assets[i]);
+            else check(copyfile(path, copy, NULL, COPYFILE_DATA) == 0, "cannot copy %s to %s", path, copy);
+            free(copy);
+        }
+        free(path);
+    }
+}
+
+static struct tokenizer *read_tokenizer(const char *text, const char *path, size_t vocabulary, bool ordinary_corpus)
+{
     const char *error = NULL;
     struct json *root = json_parse(text, &error);
     check(root, "%s: %s", path, error);
     struct tokenizer *t = checked_malloc(sizeof(*t));
     memset(t, 0, sizeof(*t));
+    t->ordinary_corpus = ordinary_corpus;
     byte_level_tables(t);
 
     const struct json *normalizer = json_get(root, "normalizer");
@@ -219,11 +362,14 @@ struct tokenizer *tokenizer_open(const char *model_directory)
     size_t added_count = added && added->type == JSON_ARRAY ? added->count : 0;
     for (size_t i = 0; i < vocab->count; ++i) {
         double id = vocab->items[i].number;
-        check(vocab->items[i].type == JSON_NUMBER && id >= 0, "tokenizer.json: bad id for %s", vocab->items[i].key);
+        check(vocab->items[i].type == JSON_NUMBER && id >= 0 && id < vocabulary && id == (uint32_t)id,
+              "tokenizer.json: bad id for %s", vocab->items[i].key);
         if ((size_t)id >= t->count) t->count = (size_t)id + 1;
     }
     for (size_t i = 0; i < added_count; ++i) {
-        size_t id = (size_t)json_number(added->items + i, "id", -1);
+        const double number = json_number(added->items + i, "id", -1);
+        check(number >= 0 && number < vocabulary && number == (uint32_t)number, "tokenizer.json: bad added token id");
+        size_t id = (size_t)number;
         if (id + 1 > t->count) t->count = id + 1;
     }
     t->strings = checked_malloc(t->count * sizeof(*t->strings));
@@ -279,9 +425,33 @@ struct tokenizer *tokenizer_open(const char *model_directory)
     }
     table_init(&t->cache);
     json_free(root);
+    return t;
+}
+
+static struct tokenizer *open_tokenizer(const struct tokenizer_source *source, const char *directory, size_t vocabulary)
+{
+    if (source)
+        return read_tokenizer(source->assets[TOKENIZER_JSON].bytes, "selected tokenizer.json", vocabulary,
+                              source->profile.ordinary_corpus);
+    char *path = path_join(directory, tokenizer_asset_names[TOKENIZER_JSON]);
+    char *text = read_text(path, NULL);
+    struct tokenizer *t = read_tokenizer(text, path, (size_t)UINT32_MAX + 1, false);
     free(text);
     free(path);
     return t;
+}
+
+struct tokenizer *tokenizer_open(const char *directory)
+{
+    struct tokenizer_source *source = tokenizer_source_load(directory);
+    struct tokenizer *t = open_tokenizer(source, directory, (size_t)UINT32_MAX + 1);
+    tokenizer_source_free(source);
+    return t;
+}
+
+struct tokenizer *tokenizer_open_model(const struct model *model)
+{
+    return open_tokenizer(model->tokenizer_source, model->directory, model->vocab);
 }
 
 void tokenizer_close(struct tokenizer *t)
@@ -476,6 +646,12 @@ size_t tokenizer_encode_segments(struct tokenizer *t, const struct tokenizer_seg
 size_t tokenizer_encode(struct tokenizer *t, const char *text, size_t length, uint32_t **ids)
 {
     const struct tokenizer_segment segment = {text, length, true};
+    return tokenizer_encode_segments(t, &segment, 1, ids);
+}
+
+size_t tokenizer_encode_corpus(struct tokenizer *t, const char *text, size_t length, uint32_t **ids)
+{
+    const struct tokenizer_segment segment = {text, length, !t->ordinary_corpus};
     return tokenizer_encode_segments(t, &segment, 1, ids);
 }
 
