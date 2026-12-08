@@ -73,6 +73,10 @@ The original 10.91 GB executable passed all five domains in both modes. Prefill 
 
 The pass rule uses the +5% limit on the point estimates. The one-sided 95% upper bounds for code were +5.043% in prefill and +6.978% in decode. On the same first 16 code rows, prefill was +4.383% against the checkpoint and decode was +4.600%. The perplexity increase from prefill to decode on those inputs was +0.207%. [Per-row data](../../measurements/inkling-gate.json)
 
+## What happened when Inkling ran in llama.cpp at 8 GiB?
+
+On an Apple M4, C2Si and llama.cpp with the Omko IQ2_XXS GGUF each processed the same 64 Wiki input IDs and emitted 32 greedy tokens in one completed CPU arm apiece. The generated IDs differed. The first token arrived in 1.62 s and 5.23 s respectively. The remaining 31 tokens took 1.74 s and 2.44 s. A second llama.cpp load crossed the memory cap at 8,206.9 MiB of sampled process-tree RSS, so the guard stopped it and the code prompt was skipped. The run did not complete an ABBA block. The two quantizations have no matched quality result. [Timing, memory and energy receipts](../../measurements/evidence.md#inkling-external-memory-stop)
+
 ## What did the smaller tests establish?
 
 - **Compiler reuse.** One paired tiny Inkling experiment, at a 3 MB target with two workers, one BLAS thread and the gate teacher already cached, took 127.74 s cold and 39.25 s warm. The gate and runtime probes ran both times. The final executable, expert file and lowered inputs matched by SHA-256, with identical gate statistics. This measures a matched fixture and cache setup. [Cache requirements](../../roadmap/compiler.md#cmp-cache)

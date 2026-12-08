@@ -1,0 +1,229 @@
+{
+  "schema": 1,
+  "outcome": 2,
+  "qualified": false,
+  "qualifying_abba_blocks": 0,
+  "workload_status": {
+    "wiki": "physical-budget-exceeded",
+    "code": "not-run-after-memory-stop"
+  },
+  "protocol": {
+    "cpu": "Apple M4, four inference threads per engine, CPU only",
+    "common_request_context_limit": 2048,
+    "kv": "FP16",
+    "greedy": true,
+    "fresh_context": true,
+    "prompt_sha256": {
+      "draft-wiki": "d241d49d28747cfc1a2cbe99bdb055494cf77cf58df7d12e2bca049ca8a4b6e4",
+      "draft-code": "8cea6a3619a2baf6f626b8c15b263c508b6386f8d1871fa2c46626176c34fe4a"
+    },
+    "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+    "energy_scope": {
+      "helper_sha256": "294ca750c7ffd0f13eebc99eb6d4825bf805e7b95392bb60b7902fcfd65462b0",
+      "probe_sha256": "65231c2cdf531a33483eca8abfc21ceb9db169305f9e4ee2cdb2585a43ba56b2",
+      "scope": "one post-warmup request, system IOReport deltas and single-engine process rusage",
+      "memory_guard": "runner, engine and meter in the same monitored process tree"
+    },
+    "weights_and_quality_matched": false
+  },
+  "artifacts": {
+    "c2si": {
+      "binary_sha256": "13787ade49270eaa2118318a5c8caa57f30a1aba1c9df326f06fcd14864d8572",
+      "core": {
+        "bytes": 947775744,
+        "sha256": "e7b337d879c13f0fb75c8f17e98e437636d1e23372bb873ed6bf7ab6cbf91806"
+      },
+      "experts_sha256": "632a561fce5cf339b8baca99c281bd23a083bbd1832595aa8a632a577d7781f8",
+      "compiled_context": 32768,
+      "known_rows": {
+        "receipt_sha256": "cfbdacf2518c0009d4ac7b0b3cda790837a22c6376096695d10a9409158964a9",
+        "binary_sha256": "13787ade49270eaa2118318a5c8caa57f30a1aba1c9df326f06fcd14864d8572",
+        "complete": true,
+        "qualified": true
+      }
+    },
+    "native_expert_bytes": 9951903744,
+    "llama_cpp_version": "version: 1.1.0-dev (build 1, commit 59b716523)",
+    "gguf": {
+      "bytes": 10147725184,
+      "sha256": "2c06c77bb3adeb76cca0aace251a0b395e8310f4d64b5506ca022bede3453c9b",
+      "format": "Omko IQ2_XXS",
+      "publisher": "https://huggingface.co/omko-ai/Inkling-2-Mini-llama_cpp-GGUF"
+    }
+  },
+  "wiki_completed_arms_have_equal_output_ids": false,
+  "wiki": [
+    {
+      "role": "C2Si",
+      "pid": 60148,
+      "status": "completed",
+      "tokenizer_verified": null,
+      "prompt_tokens": 64,
+      "output_tokens": 32,
+      "output_ids_sha256": "885ba48b9bb67dd1de8c323e2076d7ebf5494f79bdf08ae84a42de29ebeae02b",
+      "stop": "limit",
+      "request": {
+        "prefill_ms": 1620.824333,
+        "ttft_ms": 1621.3411670178175,
+        "engine_generation_ms": 1742.772875,
+        "after_first_ms": 1742.420082911849,
+        "request_ms": 3363.825417123735,
+        "tokens_per_second_after_first": 17.79134681930105
+      },
+      "startup_to_health_ms": null,
+      "startup_with_warmup_ms": 1840.850125066936,
+      "process_tree": {
+        "peak_tree_rss_bytes": 8464089088,
+        "peak_tree_footprint_bytes": 3834732632,
+        "samples": 50,
+        "terminated_for_memory": false
+      },
+      "native_peak_rss_bytes": 8101527552,
+      "host_load_averages": {
+        "before": [
+          1.71435546875,
+          2.6845703125,
+          3.2021484375
+        ],
+        "after": [
+          2.05712890625,
+          2.7392578125,
+          3.21826171875
+        ]
+      },
+      "energy": {
+        "seconds": 3.3652,
+        "status": 0,
+        "pmgr_live": false,
+        "joules": {
+          "cpu": 0.0,
+          "gpu": 1.0915,
+          "ane": 0.0,
+          "dram": 0.0,
+          "total": 1.0915
+        },
+        "watts": {
+          "cpu": 0.0,
+          "gpu": 0.3244,
+          "ane": 0.0,
+          "dram": 0.0,
+          "total": 0.3244
+        },
+        "process": null,
+        "pid": {
+          "joules": 37.2632,
+          "watts": 11.0732,
+          "user_s": 8.4483,
+          "sys_s": 0.3997
+        }
+      }
+    },
+    {
+      "role": "llama.cpp",
+      "pid": 60206,
+      "status": "completed",
+      "tokenizer_verified": true,
+      "prompt_tokens": 64,
+      "output_tokens": 32,
+      "output_ids_sha256": "647f33d2ed7062518cac2c34f7ca4fcc4ee83d0ef37513ab94b6a7e0b894b606",
+      "stop": "limit",
+      "request": {
+        "prefill_ms": 5225.849,
+        "ttft_ms": 5226.6051669139415,
+        "engine_generation_ms": 2440.551,
+        "after_first_ms": 2440.4468331485987,
+        "request_ms": 7667.30787511915,
+        "tokens_per_second_after_first": 12.702591828236896
+      },
+      "startup_to_health_ms": 17331.71020797454,
+      "startup_with_warmup_ms": 19643.75829207711,
+      "process_tree": {
+        "peak_tree_rss_bytes": 8383447040,
+        "peak_tree_footprint_bytes": 5929939400,
+        "samples": 259,
+        "terminated_for_memory": false
+      },
+      "native_peak_rss_bytes": null,
+      "host_load_averages": {
+        "before": [
+          2.05712890625,
+          2.7392578125,
+          3.21826171875
+        ],
+        "after": [
+          2.50830078125,
+          2.77783203125,
+          3.216796875
+        ]
+      },
+      "energy": {
+        "seconds": 7.6687,
+        "status": 0,
+        "pmgr_live": false,
+        "joules": {
+          "cpu": 0.0,
+          "gpu": 2.5036,
+          "ane": 0.0,
+          "dram": 0.0,
+          "total": 2.5036
+        },
+        "watts": {
+          "cpu": 0.0,
+          "gpu": 0.3265,
+          "ane": 0.0,
+          "dram": 0.0,
+          "total": 0.3265
+        },
+        "process": null,
+        "pid": {
+          "joules": 103.3142,
+          "watts": 13.4722,
+          "user_s": 18.5223,
+          "sys_s": 2.8561
+        }
+      }
+    },
+    {
+      "role": "llama.cpp",
+      "pid": 60365,
+      "status": "stopped-during-load",
+      "tokenizer_verified": null,
+      "prompt_tokens": null,
+      "output_tokens": 0,
+      "output_ids_sha256": null,
+      "stop": null,
+      "request": null,
+      "startup_to_health_ms": null,
+      "startup_with_warmup_ms": null,
+      "process_tree": {
+        "peak_tree_rss_bytes": 8605597696,
+        "peak_tree_footprint_bytes": 196283608,
+        "samples": 30,
+        "terminated_for_memory": true
+      },
+      "native_peak_rss_bytes": null,
+      "host_load_averages": {
+        "before": [
+          2.50830078125,
+          2.77783203125,
+          3.216796875
+        ],
+        "after": null
+      },
+      "energy": null
+    }
+  ],
+  "budget_stop": {
+    "reason": "pid 60365, age 3.17 s, RSS 8206.9 MiB, footprint 149.9 MiB",
+    "cap_bytes": 8589934592,
+    "stop_bytes": 8489271296,
+    "at_threshold_sample_rss_bytes": 8605597696,
+    "bytes_above_stop": 116326400,
+    "bytes_above_cap": 15663104
+  },
+  "raw_receipt_sha256": {
+    "comparison.json": "5aca16d3dcc6660e828904590c831af737c989f06562af7c185feae041783206",
+    "draft-wiki.json": "ad5e2df8f0f5845a4b6769cd8e4cafc19011a87cb02ec3dba017ad70d3b5a34a",
+    "comparison-exit.json": "da46aefb4b504efb88215a990e3b3876f4a89d0bc91da030346960b1f2af0c05"
+  }
+}

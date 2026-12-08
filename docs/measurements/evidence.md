@@ -23,6 +23,25 @@ A separate experiment used the 296 MB q70 Qwen2.5-0.5B and Ollama's 397 MB Q4_K_
 
 CPU decode on q70 reached 185–230 tok/s with drafting disabled. Greedy drafting on eight prompts reached 280 tok/s. GPU decode reached 138 tok/s on q70 and roughly 168–172 tok/s on Ollama. Ollama on CPU reached roughly 143 tok/s. The q70 native perplexity change in this particular campaign was +4.13% EN and +4.23% IT. A matched quality result for Ollama on the same panels is outstanding. [Comparison harness](../../tools/bench_compare.py)
 
+<a id="inkling-external-memory-stop"></a>
+
+## Inkling on CPU with the same input IDs and an 8 GiB guard
+
+[Trial settings, artifact identities, timings and memory receipts](inkling-llama-comparison.json)
+
+The Apple M4 trial paired the fixed-weight C2Si runtime relink with the text-only Omko IQ2_XXS GGUF in llama.cpp `59b716523` (1.1.0-dev). Each engine used four inference threads, FP16 KV, fresh context, no drafting and greedy generation. The request ceiling was 2,048 tokens. C2Si was compiled for up to 32,768 and llama.cpp was configured for 2,048. After a separate warm-up in each process, the first arm of each engine processed the same 64 Wiki input IDs without prefix reuse and generated 32 tokens at the limit. The llama.cpp tokenizer returned the exact C2Si IDs for the raw text. Their generated IDs differed. The native relink matched ten archived score rows. The two packages used different quantizations and had no matched quality evaluation. [GGUF and source model](https://huggingface.co/omko-ai/Inkling-2-Mini-llama_cpp-GGUF/tree/dc501c2cbee752270689129b84382340142986c7)
+
+| Completed arm | Prefill, ms | First token, ms | After first token, ms | Whole request, ms | Peak tree RSS / footprint, MiB | Process energy / system GPU, J |
+|---|---:|---:|---:|---:|---:|---:|
+| C2Si | 1,620.8 | 1,621.3 | 1,742.4 | 3,363.8 | 8,072.0 / 3,657.1 | 37.2632 / 1.0915 |
+| llama.cpp | 5,225.8 | 5,226.6 | 2,440.4 | 7,667.3 | 7,995.1 / 5,655.2 | 103.3142 / 2.5036 |
+
+These are single observations. Prefill comes from each engine's counter. First-token, after-first-token and request latency are measured by the client. The after-first interval covers the remaining 31 emitted tokens. The energy window covers each complete request after warm-up. `ri_energy_nj` covers the engine process. IOReport GPU energy covers the whole host. PMGR CPU, ANE and DRAM counters did not advance, so no complete system energy was observed. One-minute load averages moved from 1.71 to 2.06 during the C2Si arm and from 2.06 to 2.51 during the llama.cpp arm. [Energy instrument](../../tools/energy.c)
+
+The second llama.cpp process was stopped during load after 3.17 s. Its tree RSS sample was **8,605,597,696 bytes** (8,206.9 MiB), 15,663,104 bytes above the 8 GiB cap. The 100 ms sampled guard uses a stop threshold of 8,489,271,296 bytes (8,096 MiB). This load crossed both limits between observations. Peak tree footprint for that attempt was 196,283,608 bytes. The process did not reach a measured request. The final C2Si arm and the code prompt were skipped. The trial produced no complete ABBA block and no qualified speed or energy comparison.
+
+The C2Si package used 947,775,744 embedded weight bytes and a 9,951,903,744-byte expert sidecar. SHA-256 prefixes are `13787ade49270eaa2` for the binary, `e7b337d879c13f0f` for embedded weights and `632a561fce5cf339` for the sidecar. The 10,147,725,184-byte GGUF begins `2c06c77bb3adeb76`. The normalized Wiki input digest begins `d241d49d28747cfc`, and generated-ID digests begin `885ba48b9bb67dd1` and `647f33d2ed706251`. The raw comparison manifest and Wiki receipt digests begin `5aca16d3dcc6660e` and `ad5e2df8f0f5845a`.
+
 ## Routed weights and trained loops
 
 | Checkpoint and payload | Workload | Result and coverage |

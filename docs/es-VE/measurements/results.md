@@ -75,6 +75,10 @@ El ejecutable original de 10,91 GB pasó la evaluación en los cinco dominios y 
 
 El límite de +5% se aplica a las estimaciones puntuales. Los límites superiores unilaterales al 95% en código fueron +5,043% para prefill y +6,978% para decode. En las mismas primeras 16 filas de código, el prefill quedó en +4,383% y el decode en +4,600% frente al checkpoint. En esas filas, el decode tuvo 0,207% más perplejidad que el prefill. [Datos de cada fila](../../measurements/inkling-gate.json)
 
+## ¿Qué ocurrió al probar Inkling con llama.cpp bajo un tope de 8 GiB?
+
+En Apple M4, C2Si y llama.cpp con el GGUF Omko IQ2_XXS completaron una solicitud por CPU cada uno. Ambos recibieron los mismos 64 identificadores de entrada de Wikipedia y generaron 32 tokens en modo greedy. Los identificadores generados fueron distintos. El primer token llegó en 1,62 s y 5,23 s, respectivamente. Los otros 31 tardaron 1,74 s y 2,44 s. Al cargar llama.cpp por segunda vez, el RSS muestreado del árbol de procesos llegó a 8.206,9 MiB. El guardián detuvo el proceso y se omitió el prompt de código. La prueba quedó sin un bloque ABBA completo. Falta comparar la calidad de las dos cuantizaciones bajo el mismo protocolo. [Tiempos, memoria y energía](../../measurements/evidence.md#inkling-external-memory-stop)
+
 ## ¿Qué comprobaron las pruebas pequeñas?
 
 - **Reutilización en el compilador.** Una prueba emparejada de tiny Inkling con objetivo de 3 MB, dos trabajadores, un hilo BLAS y referencia de evaluación ya en caché tomó 127,74 s en frío y 39,25 s en caliente. La evaluación y las pruebas de rendimiento corrieron en ambos casos. Coincidieron por SHA-256 el ejecutable final, los expertos y los archivos de lowering, con estadísticas de evaluación idénticas. La comparación cubre un modelo de prueba y condiciones de caché emparejadas. [Requisitos de las cachés](../../roadmap/compiler.md#cmp-cache)

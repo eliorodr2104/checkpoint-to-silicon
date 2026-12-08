@@ -73,6 +73,10 @@ L’eseguibile originale da 10,91 GB ha superato il gate per tutti e cinque i do
 
 La soglia del +5% si applica alle stime puntuali. Per il codice, i limiti superiori unilaterali al 95% sono +5,043% in prefill e +6,978% in decode. Sulle stesse prime 16 righe di codice, il prefill era a +4,383% e il decode a +4,600% rispetto al checkpoint. Su quelle righe la perplessità del decode era più alta dello 0,207% rispetto al prefill. [Dati per riga](../../measurements/inkling-gate.json)
 
+## Cos’è successo provando Inkling con llama.cpp a 8 GiB?
+
+Su Apple M4, C2Si e llama.cpp con il GGUF Omko IQ2_XXS hanno eseguito una richiesta CPU ciascuno, con gli stessi 64 ID di input da Wikipedia e 32 token greedy in uscita. Gli ID generati differivano. Il primo token è arrivato dopo 1,62 s e 5,23 s. Gli altri 31 hanno richiesto 1,74 s e 2,44 s. Al secondo caricamento di llama.cpp, l’RSS campionato dell’albero di processi ha raggiunto 8.206,9 MiB. Il guard ha fermato il processo e il prompt di codice non è partito. La prova non ha completato alcun blocco ABBA. Manca una valutazione di qualità abbinata tra le due quantizzazioni. [Tempi, memoria ed energia](../../measurements/evidence.md#inkling-external-memory-stop)
+
 ## Cosa hanno verificato le prove piccole?
 
 - **Riuso nel compilatore.** In una prova accoppiata su tiny Inkling con target 3 MB, due worker, un thread BLAS e riferimento del gate già in cache, 127,74 s a freddo e 39,25 s a caldo. Gate e prove prestazionali sono stati eseguiti entrambe le volte. SHA-256 coincidenti per eseguibile finale, file esperti e file del lowering, con statistiche del gate identiche. Il confronto misura un fixture e condizioni di cache abbinate. [Requisiti delle cache](../../roadmap/compiler.md#cmp-cache)
