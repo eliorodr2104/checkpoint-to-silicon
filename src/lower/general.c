@@ -70,7 +70,7 @@ static float element(const struct tensor *t, uint64_t i)
 
 // One binding into the payload, once.
 static void put(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct binding *b,
-                enum slot slot, int layer, const struct readout_order *words)
+                enum slot slot, int layer, const struct readout_order *words, bool norm_offset)
 {
     if (!b || !b->tensor || placed_of(b) || slot == SLOT_EXPERT_GATE || slot == SLOT_EXPERT_UP || slot == SLOT_EXPERT_DOWN
         || slot == SLOT_EXPERT_GATE_UP)
@@ -110,6 +110,8 @@ static void put(struct payload *p, const struct quantized_model *q, const struct
             const uint64_t n = b->row0 ? row : tensor_elements(t), first = (uint64_t)b->row0 * row;
             float *v = checked_malloc(n * sizeof(float));
             for (uint64_t i = 0; i < n; ++i) v[i] = element(t, first + i);
+            if (norm_offset)
+                for (uint64_t i = 0; i < n; ++i) v[i] = 1.f + v[i];
             x.offset = append(p, v, n * sizeof(float));
             free(v);
         }
@@ -122,7 +124,10 @@ static void put(struct payload *p, const struct quantized_model *q, const struct
 static void put_op(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct op *o, int layer,
                    const struct readout_order *words)
 {
-    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) put(p, q, c, op_binding(c, o, layer, s), s, layer, words);
+    for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
+        const bool norm_offset = o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM);
+        put(p, q, c, op_binding(c, o, layer, s), s, layer, words, norm_offset);
+    }
 }
 
 static const struct binding *bound(const struct composition *c, const struct op *o, int layer, enum slot s)
@@ -273,7 +278,15 @@ static void check_general(const struct composition *c)
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
             ++attentions;
-            check(a->rope == ROPE_NONE, "lower: attention %s: RoPE is in the dense driver only yet", o->label);
+            if (a->rope != ROPE_NONE) {
+                const unsigned rotary = rotary_dimensions(a);
+                check(a->rope == ROPE_PLAIN && !a->yarn_original && !a->window && a->inputs == 1 && c->context
+                          && !a->taps && !a->d_rel && !a->qk_clip && !a->relative_clip && !a->log_floor && !a->value_norm
+                          && isfinite(a->theta) && a->theta > 0 && rotary && !(rotary % 2) && rotary <= a->head_dim,
+                      "lower: attention %s: the general driver requires fixed plain RoPE on a positional state", o->label);
+            }
+            check(!a->q_gate_packed || (a->rope != ROPE_NONE && a->heads && a->head_dim && a->heads <= UINT_MAX / 2 / a->head_dim),
+                  "lower: attention %s: packed query/gate requires positional RoPE and a valid row count", o->label);
             check(!a->window || !window || a->window == window, "lower: attention windows of two sizes");
             if (a->window) window = a->window;
         }
@@ -499,6 +512,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(m->stop_count, "lower: no end-of-sequence token in the model's configuration");
     // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
     unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
+    const struct attention_p *rope = NULL;
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
@@ -508,6 +522,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
             check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
+            if (a->rope != ROPE_NONE) {
+                check(!rope || (a->theta == rope->theta && rotary_dimensions(a) == rotary_dimensions(rope)),
+                      "lower: general attentions must share fixed RoPE frequencies");
+                rope = a;
+            }
             heads = a->heads, head = a->head_dim, window = a->window ? a->window : window;
             kv_heads = a->kv_heads > kv_heads ? a->kv_heads : kv_heads;
             relative = a->heads * a->d_rel > relative ? a->heads * a->d_rel : relative;
@@ -586,7 +605,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
-    const unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
+    unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
+    if (rope && c->context < context) context = c->context;
     const struct op *final_norm = c->epilogue + c->epilogue_count - 2;
     fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
                  "#define MODEL_HEAD_WIDTH %u\n#define MODEL_Q %u\n#define MODEL_KV %u\n#define MODEL_LAYERS %u\n"
@@ -604,7 +624,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     signs(out, "WIDTH", "width", c->width);
     signs(out, "HIDDEN", "hidden", hidden);
     if (heads * head != c->width && heads * head != hidden) signs(out, "Q", "q", heads * head);
-    fputs("static const float model_frequency[MODEL_HEAD_WIDTH / 2] = {0};\nstatic const unsigned model_stop_ids[] = {", out);
+    if (rope) {
+        const unsigned pairs = rotary_dimensions(rope) / 2;
+        fprintf(out, "#define MODEL_GENERAL_ROTARY_PAIRS %u\nstatic const float model_frequency[MODEL_HEAD_WIDTH / 2] = {", pairs);
+        for (unsigned j = 0; j < pairs; ++j) fprintf(out, "%s%.9ef", j ? ", " : "", rope_frequency(rope, j));
+        fputs("};\n", out);
+    } else fputs("static const float model_frequency[MODEL_HEAD_WIDTH / 2] = {0};\n", out);
+    fputs("static const unsigned model_stop_ids[] = {", out);
     for (unsigned i = 0; i < m->stop_count; ++i) fprintf(out, "%s%u", i ? ", " : "", m->stop_ids[i]);
     fputs("};\n", out);
     emit_readout(out, words, c->tied);
@@ -655,15 +681,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     fputs("}", out);
                     break;
                 case TECH_ATTENTION: {
+                    const struct attention_p *a = &o->p.attention;
+                    const struct placed *query = placed_of(bound(c, o, l, SLOT_Q));
                     static const enum slot w[] = {SLOT_Q, SLOT_K, SLOT_V, SLOT_O};
                     static const enum slot v[] = {SLOT_SINK, SLOT_RELATIVE, SLOT_Q_SCALE, SLOT_RELATIVE_SCALE, SLOT_RELATIVE_PROJ,
                                                   SLOT_K_CONV, SLOT_V_CONV, SLOT_K_DYNAMIC, SLOT_V_DYNAMIC};
                     check(!bound(c, o, l, SLOT_Q_BIAS) && !bound(c, o, l, SLOT_K_BIAS) && !bound(c, o, l, SLOT_V_BIAS)
-                              && !bound(c, o, l, SLOT_Q_NORM) && !bound(c, o, l, SLOT_K_NORM) && !bound(c, o, l, SLOT_O_BIAS),
-                          "lower: attention %s: biases or q/k norms are in the dense driver only yet", o->label);
+                              && !bound(c, o, l, SLOT_O_BIAS),
+                          "lower: attention %s: biases are in the dense driver only yet", o->label);
+                    check(a->rope != ROPE_NONE || (!bound(c, o, l, SLOT_Q_NORM) && !bound(c, o, l, SLOT_K_NORM)),
+                          "lower: attention %s: q/k norms require the plain rotary path", o->label);
+                    check(a->rope == ROPE_NONE || !bound(c, o, l, SLOT_SINK), "lower: attention %s: fixed RoPE with sinks", o->label);
+                    check(!a->q_gate_packed || (!bound(c, o, l, SLOT_GATE) && query && query->bits),
+                          "lower: attention %s: the packed query/gate must be one quantized matrix", o->label);
                     fputs("{", out);
                     for (int j = 0; j < 4; ++j) fputs(j ? ", " : "", out), weight_of(out, c, o, l, w[j]);
-                    fputs(", SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, ", out);
+                    fputs(", SIZE_MAX, SIZE_MAX, SIZE_MAX, ", out);
+                    vector_of(out, c, o, l, SLOT_Q_NORM);
+                    fputs(", ", out), vector_of(out, c, o, l, SLOT_K_NORM), fputs(", ", out);
                     weight_of(out, c, o, l, SLOT_GATE);
                     for (int j = 0; j < 9; ++j) fputs(", ", out), vector_of(out, c, o, l, v[j]);
                     fputs("}", out);
@@ -686,7 +721,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech == TECH_MOE) fputs("    {0},\n", out);
             if (o->tech != TECH_ATTENTION) continue;
             const unsigned Q = heads * head, C = o->p.attention.kv_heads * head, gate = bound(c, o, l, SLOT_GATE) != NULL;
-            fprintf(out, "    {%u, {%u, %u}, %u, {", 1 + gate, Q, gate ? Q : 0, c->width);
+            fprintf(out, "    {%u, {%u, %u}, %u, {", 1 + gate, o->p.attention.q_gate_packed ? 2 * Q : Q, gate ? Q : 0, c->width);
             weight_of(out, c, o, l, SLOT_Q);
             if (gate) fputs(", ", out), weight_of(out, c, o, l, SLOT_GATE);
             fprintf(out, "}, false},\n    {2, {%u, %u}, %u, {", C, C, c->width);
@@ -732,11 +767,12 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 if (c->run[a].block == b) l = c->run[a].layer;
             if (o->tech == TECH_ATTENTION) {
                 const struct attention_p *a = &o->p.attention;
-                fprintf(f, "static const struct attention_c %s = {%u, %u, %u, %u, %u, %u, %u, %.9ef, %.9ef, %.9ef, %.9ef, %.9ef, %s, %s, %s, %s};\n",
+                fprintf(f, "static const struct attention_c %s = {%u, %u, %u, %u, %u, %u, %u, %.9ef, %.9ef, %.9ef, %.9ef, %.9ef, %s, %s, %s, %s%s%s};\n",
                         name, a->heads, a->kv_heads, a->head_dim, a->window, a->d_rel, a->extent, a->taps, a->qk_clip,
                         a->relative_clip, a->log_floor, a->log_alpha, a->eps, a->value_norm ? "true" : "false",
                         bound(c, o, l, SLOT_GATE) ? "true" : "false", bound(c, o, l, SLOT_SINK) ? "true" : "false",
-                        bound(c, o, l, SLOT_K_DYNAMIC) ? "true" : "false");
+                        bound(c, o, l, SLOT_K_DYNAMIC) ? "true" : "false", a->q_gate_packed ? " | ATTENTION_PACKED_Q_GATE" : "",
+                        a->rope != ROPE_NONE ? " | ATTENTION_FIXED_ROPE" : "");
             } else if (o->tech == TECH_MOE) {
                 const struct binding *router = bound(c, o, l, SLOT_ROUTER);
                 emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits);

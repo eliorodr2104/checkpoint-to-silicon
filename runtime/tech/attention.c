@@ -8,12 +8,12 @@ static void add_bias(float *x, size_t offset, unsigned n)
     for (unsigned i = 0; i < n; ++i) x[i] += fp16(bias[i]);
 }
 
-static void rotate_heads(float *x, unsigned heads, const float *cosine, const float *sine)
+static void rotate_heads(float *x, unsigned heads, unsigned pairs, const float *cosine, const float *sine)
 {
     for (unsigned h = 0; h < heads; ++h) {
         float *head = x + h * MODEL_HEAD_WIDTH;
-        for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
-            const unsigned k = j + MODEL_HEAD_WIDTH / 2;
+        for (unsigned j = 0; j < pairs; ++j) {
+            const unsigned k = j + pairs;
             float a = head[j], b = head[k];
             head[j] = a * cosine[j] - b * sine[j];
             head[k] = b * cosine[j] + a * sine[j];
@@ -654,8 +654,8 @@ static void step_qkv(const struct phase *p, unsigned t)
     add_bias(value, d->bias_v, MODEL_KV);
     head_norm(query, MODEL_HEADS, d->q_norm);
     head_norm(key, MODEL_KV_HEADS, d->k_norm);
-    rotate_heads(query, MODEL_HEADS, step.cosine[t], step.sine[t]);
-    rotate_heads(key, MODEL_KV_HEADS, step.cosine[t], step.sine[t]);
+    rotate_heads(query, MODEL_HEADS, MODEL_HEAD_WIDTH / 2, step.cosine[t], step.sine[t]);
+    rotate_heads(key, MODEL_KV_HEADS, MODEL_HEAD_WIDTH / 2, step.cosine[t], step.sine[t]);
     if (kv_side(step.format, 0) == KV_INT8) {
         rotate_kv(query, MODEL_HEADS, false);
         rotate_kv(key, MODEL_KV_HEADS, false);
@@ -674,11 +674,14 @@ static void step_mixed(const struct phase *p, unsigned t)
 // input, a projection over distances below extent), k/v short convolutions of taps (dynamic: plus per-token weights),
 // scaled L2 clips of q/k and of the relative values, log scaling of q and r from log_floor positions, an RMS norm of
 // each value head (eps), a sigmoid output gate and a sink logit per head.
+// Bit zero was the dynamic-convolution bool in retained lowered drivers.
+enum attention_options { ATTENTION_DYNAMIC = 1, ATTENTION_PACKED_Q_GATE = 2, ATTENTION_FIXED_ROPE = 4 };
 struct attention_c {
     unsigned heads, kv_heads, head_width;
     unsigned window, d_rel, extent, taps;
     float qk_clip, relative_clip, log_floor, log_alpha, eps;
-    bool value_norm, gate, sink, dynamic;
+    bool value_norm, gate, sink;
+    unsigned options;
 };
 
 #ifdef MODEL_DENSE_PAGE_SELECTION
@@ -1142,11 +1145,11 @@ static struct {
     const struct attention_w *w;
     unsigned position, format;
     float *query, *relative, *key, *value, *gate, (*mixed)[MODEL_Q];
+    const float *packed;
     float (*wide_key)[MODEL_KV], (*wide_value)[MODEL_KV];
 } att;
 
-// Per token after the products and convolutions: clips, log scale, value norm, the heads repeated to MODEL_KV_HEADS,
-// the int8 formats' rotation.
+// Per token after the products and convolutions: attention options, head repetition, the int8 formats' rotation.
 static void attention_prepare(const struct phase *p, unsigned t)
 {
     const uint64_t mark = attention_detail_start();
@@ -1154,6 +1157,39 @@ static void attention_prepare(const struct phase *p, unsigned t)
     const struct attention_c *c = att.c;
     const unsigned C = c->kv_heads * MODEL_HEAD_WIDTH, repeat = MODEL_KV_HEADS / c->kv_heads;
     float *q = att.query + (size_t)t * MODEL_Q, *k = att.key + (size_t)t * C, *v = att.value + (size_t)t * C;
+    if (att.packed) {
+        const float *packed = att.packed + (size_t)t * 2 * MODEL_Q;
+        float *gate = att.gate + (size_t)t * MODEL_Q;
+        for (unsigned h = 0; h < MODEL_HEADS; ++h) {
+            const unsigned at = h * MODEL_HEAD_WIDTH;
+            memcpy(q + at, packed + 2 * at, MODEL_HEAD_WIDTH * sizeof(float));
+            memcpy(gate + at, packed + 2 * at + MODEL_HEAD_WIDTH, MODEL_HEAD_WIDTH * sizeof(float));
+        }
+    }
+#ifdef MODEL_GENERAL_ROTARY_PAIRS
+    if (c->options & ATTENTION_FIXED_ROPE) {
+        const unsigned pairs = MODEL_GENERAL_ROTARY_PAIRS;
+        const float *qn = att.w->q_norm == SIZE_MAX ? NULL : vector_f32(att.w->q_norm);
+        const float *kn = att.w->k_norm == SIZE_MAX ? NULL : vector_f32(att.w->k_norm);
+        if (qn)
+            for (unsigned h = 0; h < MODEL_HEADS; ++h) {
+                float *x = q + h * MODEL_HEAD_WIDTH;
+                rms_row(x, MODEL_HEAD_WIDTH, c->eps, qn, x);
+            }
+        if (kn)
+            for (unsigned h = 0; h < c->kv_heads; ++h) {
+                float *x = k + h * MODEL_HEAD_WIDTH;
+                rms_row(x, MODEL_HEAD_WIDTH, c->eps, kn, x);
+            }
+        float cosine[MODEL_GENERAL_ROTARY_PAIRS], sine[MODEL_GENERAL_ROTARY_PAIRS];
+        for (unsigned j = 0; j < pairs; ++j) {
+            const float angle = (att.position + t) * model_frequency[j];
+            cosine[j] = cosf(angle), sine[j] = sinf(angle);
+        }
+        rotate_heads(q, MODEL_HEADS, pairs, cosine, sine);
+        rotate_heads(k, c->kv_heads, pairs, cosine, sine);
+    }
+#endif
     const float log = c->log_floor ? 1 + c->log_alpha * logf(fmaxf((float)(att.position + t + 1) / c->log_floor, 1)) : 1;
     if (c->qk_clip) scaled_clip(q, MODEL_HEADS, MODEL_HEAD_WIDTH, vector_f32(att.w->q_scale), c->qk_clip, log);
     if (c->relative_clip)
@@ -1179,7 +1215,7 @@ static void attention_finish(const struct phase *p, unsigned t)
     (void)p;
     float *out = att.mixed[t];
     if (kv_side(att.format, 1) == KV_INT8) rotate_kv(out, MODEL_HEADS, true);
-    if (!att.c->gate) return;
+    if (!att.c->gate && !att.packed) return;
     const float *gate = att.gate + (size_t)t * MODEL_Q;
     for (unsigned i = 0; i < MODEL_Q; i += 4) {  // sigmoid(gate), its expf four at a time
         const float32x4_t s = vdivq_f32(vdupq_n_f32(1), vaddq_f32(vdupq_n_f32(1), expf_libm(vnegq_f32(vld1q_f32(gate + i)))));
@@ -1226,24 +1262,31 @@ static void attention_block(const struct attention_c *c, const struct attention_
         wide_value[BLOCK][MODEL_KV], relative[BLOCK * MODEL_RELATIVE_MAX], sink[BLOCK][MODEL_HEADS],
         dynamic[2][BLOCK * MODEL_DYNAMIC_MAX];
     static kv_t own_keys[BLOCK][MODEL_KV], own_values[BLOCK][MODEL_KV];
-    static struct scratch partial_scratch;
+    static struct scratch partial_scratch, packed_scratch;
     const unsigned Q = MODEL_Q, C = c->kv_heads * c->head_width, width = MODEL_WIDTH;
     const bool ring = c->window != 0;
     const unsigned format = ring ? KV_FP16 : model->format;
+    if (c->options & ATTENTION_FIXED_ROPE)
+        check(position <= MODEL_CONTEXT && T <= MODEL_CONTEXT - position, "attention: position past the dense context limit");
+    const bool packed_gate = (c->options & ATTENTION_PACKED_Q_GATE) != 0;
+    const unsigned q_rows = packed_gate ? 2 * Q : Q;
+    const size_t packed_row_bytes = (size_t)q_rows * sizeof(float);
+    float *projected_q = packed_gate ? scratch_workspace(&packed_scratch, T * packed_row_bytes, BLOCK * packed_row_bytes) : query[0];
+    const bool dynamic_conv = (c->options & ATTENTION_DYNAMIC) != 0;
     bool shared_decode = T == 1 && qh == kh && qh == vh;
 #if SME_PREFILL
     shared_decode &= !use_sme || T < sme_tokens;  // each original phase can independently use SME
 #endif
     if (shared_decode) {
         const struct weight m[4] = {w->q, w->k, w->v, w->gate};
-        const unsigned rows[4] = {Q, C, C, Q};
-        float *y[4] = {query[0], key, value, gate[0]};
+        const unsigned rows[4] = {q_rows, C, C, Q};
+        float *y[4] = {projected_q, key, value, gate[0]};
         upcoming = pool_after(plan + 1, T);
         quant_multiply_many(c->gate ? 4 : 3, m, y, rows, qh[0], MODEL_WIDTH, T, false, INPUT_QKV);
     } else {
         const struct weight m[2] = {w->q, w->gate};
-        float *y[2] = {query[0], gate[0]};
-        const unsigned rows[2] = {Q, Q};
+        float *y[2] = {projected_q, gate[0]};
+        const unsigned rows[2] = {q_rows, Q};
         upcoming = pool_after(plan, T);
         quant_multiply_many(c->gate ? 2 : 1, m, y, rows, qh[0], MODEL_WIDTH, T, false, INPUT_QKV);
         upcoming = pool_after(plan + 1, T);
@@ -1257,7 +1300,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
             quant_multiply_many(1, &w->v, kv_out + 1, kv_rows, vh[0], MODEL_WIDTH, T, false, INPUT_QKV);
         }
     }
-    const bool joined_bf16 = shared_decode && c->taps && c->dynamic;
+    const bool joined_bf16 = shared_decode && c->taps && dynamic_conv;
     if (joined_bf16) {
         size_t offsets[4];
         unsigned rows[4], count = 0;
@@ -1277,7 +1320,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
     }
     float *k = key, *v = value;
     if (c->taps) {
-        if (c->dynamic && !joined_bf16) {
+        if (dynamic_conv && !joined_bf16) {
             const size_t m[2] = {w->k_dynamic, w->v_dynamic};
             const unsigned rows[2] = {c->kv_heads * c->taps, c->kv_heads * c->taps};
             float *y[2] = {dynamic[0], dynamic[1]};
@@ -1285,7 +1328,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
             if (kh != vh) bf16_multiply(1, m + 1, rows + 1, y + 1, vh[0], MODEL_WIDTH, T);
         }
         const uint64_t mark = detail_start();
-        if (c->dynamic) {
+        if (dynamic_conv) {
             convolve_dynamic(key, k_ring, c->kv_heads, c->head_width, c->taps, T, position, vector_f32(w->k_conv), dynamic[0], conv_key);
             convolve_dynamic(value, v_ring, c->kv_heads, c->head_width, c->taps, T, position, vector_f32(w->v_conv), dynamic[1], conv_value);
         } else {
@@ -1299,6 +1342,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
     }
     att.c = c, att.w = w, att.position = position, att.format = format, att.query = query[0], att.relative = relative;
     att.key = k, att.value = v, att.gate = gate[0], att.mixed = mixed;
+    att.packed = packed_gate ? projected_q : NULL;
     // Equal KV widths already have the required head order and stride, including for the subsequent int8 rotation.
     att.wide_key = C == MODEL_KV ? (float (*)[MODEL_KV])k : wide_key;
     att.wide_value = C == MODEL_KV ? (float (*)[MODEL_KV])v : wide_value;

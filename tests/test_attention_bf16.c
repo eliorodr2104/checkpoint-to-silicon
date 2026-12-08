@@ -1,9 +1,122 @@
 // Check exact NEON BF16 products and the SME relative-bias lane bounds without a checkpoint.
+#define TEST_GATED_GQA
 #define main runtime_main
 #include "../runtime/native.c"
 #undef main
 
 #include <assert.h>
+
+// FP32 affine multipliers as lowering stores them after adding one to the checkpoint values.
+static const float gated_norm[2][MODEL_HEAD_WIDTH] __attribute__((used, section("__MODEL,__weights"))) = {
+    {.625f, 1.125f, .875f, 1.375f, .75f, 1.5f, .9375f, 1.125f, [8 ... MODEL_HEAD_WIDTH - 1] = 1.125f},
+    {1.5f, .875f, 1.125f, .9375f, .5f, 1.25f, .625f, 1.375f, [8 ... MODEL_HEAD_WIDTH - 1] = .875f},
+};
+
+enum { GATED_TOKENS = 7, TEST_QROWS = 2 * MODEL_Q, Q4_GROUP_BYTES = 136, TEST_TILE_BYTES = 8 + MODEL_WIDTH / 64 * Q4_GROUP_BYTES };
+
+static struct weight gated_matrix(unsigned matrix, unsigned rows)
+{
+    static unsigned char packed[4][TEST_QROWS / 4][TEST_TILE_BYTES];
+    for (unsigned r = 0; r < rows; r += 4) {
+        unsigned char *tile = packed[matrix][r / 4];
+        const _Float16 units[] = {.015625f, .015625f, .015625f, .015625f};
+        memcpy(tile, units, sizeof(units));
+        for (unsigned g = 0; g < MODEL_WIDTH / 64; ++g) {
+            unsigned char *group = tile + 8 + g * Q4_GROUP_BYTES;
+            memset(group, 1, 4), memset(group + 4, 16, 4);
+            for (unsigned j = 0; j < 128; ++j) {
+                uint32_t bits = (r + 1) * 2654435761u ^ (j + 2 * g + 1) * 1664525u ^ (matrix + 1) * 12387029u;
+                bits ^= bits << 17;
+                group[8 + j] = (uint8_t)(bits >> 19);
+            }
+        }
+    }
+    return at_address(packed[matrix][0], 4);
+}
+
+static void vendor_head(float *x, const float *norm, unsigned position)
+{
+    float square = 0;
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) square += x[j] * x[j];
+    const float inverse = 1 / sqrtf(square / MODEL_HEAD_WIDTH + MODEL_NORM_EPS);
+    for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) x[j] = (x[j] * inverse) * norm[j];
+    // The pinned implementation's rotate_half operates only on the prefix of 8 channels.
+    for (unsigned j = 0; j < 4; ++j) {
+        float a = x[j], b = x[j + 4], phase = ldexpf((float)position, -3 * (int)j);
+        x[j] = a * cosf(phase) - b * sinf(phase);
+        x[j + 4] = b * cosf(phase) + a * sinf(phase);
+    }
+}
+
+static void check_gated_gqa(void)
+{
+    struct attention_w w = {.q = gated_matrix(0, TEST_QROWS), .k = gated_matrix(1, MODEL_KV),
+                            .v = gated_matrix(2, MODEL_KV), .o = gated_matrix(3, MODEL_WIDTH),
+                            .q_norm = (uintptr_t)gated_norm[0] - (uintptr_t)weight_start,
+                            .k_norm = (uintptr_t)gated_norm[1] - (uintptr_t)weight_start};
+    const struct attention_c c = {.heads = MODEL_HEADS, .kv_heads = MODEL_KV_HEADS, .head_width = MODEL_HEAD_WIDTH,
+                                  .eps = MODEL_NORM_EPS, .options = ATTENTION_FIXED_ROPE | ATTENTION_PACKED_Q_GATE};
+    row_t input[GATED_TOKENS], out[GATED_TOKENS], incremental[GATED_TOKENS];
+    for (unsigned t = 0; t < GATED_TOKENS; ++t)
+        for (unsigned j = 0; j < MODEL_WIDTH; ++j)
+            input[t][j] = ((int)((13 * j + 23 * t) % 97) - 48) * .015625f;
+    const struct weight qkv[] = {w.q, w.k, w.v};
+    const unsigned dims[] = {TEST_QROWS, MODEL_KV, MODEL_KV};
+    float packed[GATED_TOKENS][TEST_QROWS], query[GATED_TOKENS][MODEL_Q], key[GATED_TOKENS][MODEL_KV], value[GATED_TOKENS][MODEL_KV];
+    float *output[] = {packed[0], key[0], value[0]};
+    quant_multiply_many(3, qkv, output, dims, input[0], MODEL_WIDTH, GATED_TOKENS, false, INPUT_QKV);
+    assert(memcmp(packed[0], packed[1], sizeof(packed[0])) != 0);
+    for (unsigned t = 0; t < GATED_TOKENS; ++t) {
+        for (unsigned h = 0; h < MODEL_HEADS; ++h) {
+            float *x = query[t] + h * MODEL_HEAD_WIDTH;
+            memcpy(x, packed[t] + h * 2 * MODEL_HEAD_WIDTH, MODEL_HEAD_WIDTH * sizeof(float));
+            vendor_head(x, gated_norm[0], t);
+        }
+        for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) vendor_head(key[t] + h * MODEL_HEAD_WIDTH, gated_norm[1], t);
+    }
+
+    const size_t bytes = cache_bytes(KV_POSITIONS, KV_FP16);
+    struct compiled_workspace work = {.cache = kv_reserve(bytes)};
+    struct compiled_model model = {.work = &work, .context = KV_POSITIONS, .format = KV_FP16};
+    attention_block(&c, &w, &model, 0, NULL, NULL, input, input, input, GATED_TOKENS, 0, out, 0);
+    for (unsigned t = 0; t < GATED_TOKENS; ++t)
+        for (unsigned h = 0; h < MODEL_HEADS; ++h) {
+            const unsigned hq = h * MODEL_HEAD_WIDTH, hk = h / GROUP_HEADS * MODEL_HEAD_WIDTH;
+            double mass = 0, score[GATED_TOKENS];
+            for (unsigned p = 0; p <= t; ++p) {
+                double dot = 0;
+                for (unsigned d = 0; d < MODEL_HEAD_WIDTH; ++d)
+                    dot += query[t][hq + d] * (_Float16)key[p][hk + d];
+                score[p] = exp(dot * MODEL_ATTENTION_SCALE), mass += score[p];
+            }
+            for (unsigned d = 0; d < MODEL_HEAD_WIDTH; ++d) {
+                double mixed = 0;
+                for (unsigned p = 0; p <= t; ++p) mixed += score[p] * (_Float16)value[p][hk + d];
+                const double gate = 1.0 / (1 + exp(-packed[t][2 * hq + MODEL_HEAD_WIDTH + d]));
+                assert(fabsf(att.query[t * MODEL_Q + hq + d] - query[t][hq + d]) < .00001f);
+                assert(fabs(att.mixed[t][hq + d] - gate * mixed / mass) < .0001);
+            }
+        }
+    kv_rewind(&model, 0);
+    attention_block(&c, &w, &model, 0, NULL, NULL, input, input, input, 3, 0, incremental, 0);
+    for (unsigned t = 3; t < GATED_TOKENS; ++t)
+        attention_block(&c, &w, &model, 0, NULL, NULL, input + t, input + t, input + t, 1, t, incremental + t, 0);
+    for (unsigned t = 0; t < GATED_TOKENS; ++t)
+        for (unsigned j = 0; j < MODEL_WIDTH; ++j) assert(fabsf(incremental[t][j] - out[t][j]) < .0001f);
+    // Keep an old prompt, replace its suffix and decode one token at a time from the rewound cache.
+    kv_rewind(&model, 3);
+    for (unsigned t = 3; t < GATED_TOKENS; ++t)
+        for (unsigned j = 0; j < MODEL_WIDTH; ++j) input[t][j] += (int)((j + t) % 13) * .0625f;
+    for (unsigned t = 3; t < GATED_TOKENS; ++t)
+        attention_block(&c, &w, &model, 0, NULL, NULL, input + t, input + t, input + t, 1, t, incremental + t, 0);
+    kv_rewind(&model, 0);
+    attention_block(&c, &w, &model, 0, NULL, NULL, input, input, input, GATED_TOKENS, 0, out, 0);
+    for (unsigned t = 3; t < GATED_TOKENS; ++t)
+        for (unsigned j = 0; j < MODEL_WIDTH; ++j) assert(fabsf(incremental[t][j] - out[t][j]) < .0001f);
+    kv_rewind(&model, 0);
+    assert(!munmap(work.cache, bytes));
+    puts("test_attention_bf16: packed gated GQA matches half-split prefix, normalized heads and incremental FP16 KV");
+}
 
 static float fixture_value(void)
 {
@@ -302,6 +415,7 @@ static void check_relative(void)
 
 int main(void)
 {
+    check_gated_gqa();
     check_bf16();
     check_bf16_batch();
     check_message_blend();

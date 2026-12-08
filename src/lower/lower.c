@@ -320,6 +320,8 @@ static void check_driver(const struct composition *c)
             check(o->tech != TECH_MOE || o->p.moe.score == SCORE_SOFTMAX, "lower: moe %s: the standard driver requires softmax routing", o->label);
             if (o->tech == TECH_ATTENTION) {
                 const struct attention_p *a = &o->p.attention;
+                check(!a->q_gate_packed && !a->qk_norm_offset && rotary_dimensions(a) == a->head_dim,
+                      "lower: attention %s: packed query/gate, offset norms or a rotary prefix need the general driver", o->label);
                 check(a->inputs == 1 && !a->window && a->rope != ROPE_NONE && !a->taps && !a->d_rel && !a->qk_clip
                           && !a->log_floor && !a->value_norm,
                       "lower: attention %s: window, convolutions, relative bias, clips, log scaling, value norm or no RoPE are "

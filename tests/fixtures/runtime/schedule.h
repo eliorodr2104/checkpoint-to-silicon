@@ -38,13 +38,18 @@
 #define MODEL_EXPERT_ENTRIES 4
 #define MODEL_EXPERT_LOW_WIDTHS 1
 #endif
-#if defined(TEST_SME_OUTLIERS) || defined(TEST_EXPERT_IO)
+#if defined(TEST_SME_OUTLIERS) || defined(TEST_EXPERT_IO) || defined(TEST_GATED_GQA)
 static const signed char rotation_width[MODEL_WIDTH] = {[0 ... MODEL_WIDTH - 1] = 1};
 static const signed char rotation_hidden[MODEL_HIDDEN] = {[0 ... MODEL_HIDDEN - 1] = 1};
 #else
 static const signed char rotation_width[MODEL_WIDTH], rotation_hidden[MODEL_HIDDEN];
 #endif
+#ifdef TEST_GATED_GQA
+#define MODEL_GENERAL_ROTARY_PAIRS 4
+static const float model_frequency[MODEL_HEAD_WIDTH / 2] = {1, .125f, .015625f, .001953125f};
+#else
 static const float model_frequency[MODEL_HEAD_WIDTH / 2];
+#endif
 static const unsigned model_stop_ids[] = {0};
 static const struct weight embedding, head;
 static const size_t output_norm = SIZE_MAX;
