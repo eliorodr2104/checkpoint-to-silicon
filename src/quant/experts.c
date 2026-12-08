@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "../common/util.h"
 #include "../frontend/corpus.h"
@@ -972,11 +973,28 @@ static void applied_widths(void *context, unsigned worker, size_t item)
     }
 }
 
-struct applied_tap { float *x; size_t columns; };
+struct applied_input { struct stream file; float *values; };
+struct applied_tap { float *x; const struct stream *file; size_t visit, columns; };
 static void applied_tap(void *context, int slot, const float *x, size_t T, size_t columns)
 {
     struct applied_tap *a = context;
-    if (slot == TAP_MLP) memcpy(a->x, x, T * columns * sizeof(float)), a->columns = columns;
+    if (slot != TAP_MLP) return;
+    const size_t bytes = T * columns * sizeof(float);
+    if (a->file) {
+        check(bytes == a->file->row_bytes, "experts: recurring tap size changed");
+        stream_write(a->file, a->visit, 1, x);
+    } else memcpy(a->x, x, bytes);
+    a->columns = columns;
+}
+
+static const float *applied_input_view(struct applied_input *input, size_t bytes)
+{
+    if (!input->values) {
+        input->values = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, input->file.fd, 0);
+        check(input->values != MAP_FAILED, "experts: cannot map %zu bytes of recurring taps", bytes);
+        stream_close(&input->file);
+    }
+    return input->values;
 }
 
 struct router_target { const struct matrix *router; float *out; };
@@ -1015,19 +1033,29 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
     const struct model *m = r->model;
     const struct composition *comp = m->composition;
     const size_t W = m->width, E = m->experts, K = m->experts_per_token, T = c.count * c.length, L = m->layers;
+    const size_t tap_bytes = T * W * sizeof(float);
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     check(!domains || domains->language, "experts: errors by domain need the rows' domains");
     unsigned *count = calloc(L, sizeof(unsigned)), *seen = calloc(L, sizeof(unsigned));
-    float **xs = calloc(L, sizeof(float *));
-    check(count && seen && xs, "out of memory");
+    struct applied_input *inputs = calloc(L, sizeof(*inputs));
+    check(count && seen && inputs, "out of memory");
     for (unsigned a = 0; a < comp->run_count; ++a) ++count[comp->run[a].layer];
     struct inkling_state state;
     inkling_begin(k, &state, c.ids, c.count, c.length);
     for (unsigned a = 0; a < comp->run_count; ++a) {
         const double start = seconds();
         const unsigned l = comp->run[a].layer;
-        if (!xs[l]) xs[l] = scratch_map(count[l] * T * W * sizeof(float));
-        struct applied_tap tap = {xs[l] + seen[l]++ * T * W, 0};
+        const unsigned visit = seen[l]++;
+        struct applied_input *input = inputs + l;
+        // A shared mapping keeps dirty tap pages in RSS while the next pass visits the other layers.
+        // Write recurring taps without mapping them. Only the layer being scored needs a contiguous view.
+        const bool spill = memory_budget && count[l] > 1;
+        if (!visit) {
+            if (spill) input->file = stream_open(tap_bytes);
+            else input->values = scratch_map(count[l] * tap_bytes);
+        }
+        struct applied_tap tap = {.x = spill ? NULL : input->values + (size_t)visit * T * W,
+                                  .file = spill ? &input->file : NULL, .visit = visit};
         struct inkling_layer y;
         inkling_layer_open(k, l, &y);
         inkling_apply(k, &state, comp->run + a, &y, &(struct inkling_taps){applied_tap, NULL, &tap});
@@ -1045,7 +1073,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         const struct moe_p *p = &op->p.moe;
         check(p->score == SCORE_SIGMOID && p->gate_cap, "experts: the in-memory measurement takes capped sigmoid experts");
         const size_t N = count[l] * T, F = p->hidden, Fp = (F + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
-        const float *x = xs[l];
+        const float *x = applied_input_view(input, count[l] * tap_bytes);
         float *score = checked_malloc(N * E * sizeof(float)), *weight = checked_malloc(N * K * sizeof(float));
         uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
         tech_linear(x, N, &y.router, NULL, score);
@@ -1083,8 +1111,8 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         double *h = moment_new(W);
         moment_add(h, x, N, W);
         struct rotation rotation = rotation_make(W);
-        struct prepared input, identity;
-        quant_prepare(h, W, &rotation, &input);
+        struct prepared moment, identity;
+        quant_prepare(h, W, &rotation, &moment);
         rotation_free(&rotation), free(h);
         h = identity_moment(Fp), rotation = rotation_make(Fp);
         quant_prepare(h, Fp, &rotation, &identity);
@@ -1100,15 +1128,16 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         struct applied_work *work = checked_malloc(workers * sizeof(*work));
         for (unsigned i = 0; i < workers; ++i) applied_open(work + i, most, W, F, Fp);
         struct applied_job job = {k, p, l, measured, N, T, Fp, c.length, x, weight, score, chosen, fall, out, fall_out,
-                                  &input, &identity, errors, domains, codes, work};
+                                  &moment, &identity, errors, domains, codes, work};
         if (fall) ordered_for(E, workers, &job, applied_outputs, applied_commit);
         ordered_for(E, workers, &job, applied_widths, NULL);
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);
         free(work), free(score), free(weight), free(chosen), free(fall);
         if (out) scratch_unmap(out, N * W * sizeof(float)), scratch_unmap(fall_out, N * W * sizeof(float));
-        quant_prepared_free(&input), quant_prepared_free(&identity);
-        scratch_unmap(xs[l], N * W * sizeof(float)), xs[l] = NULL;
+        quant_prepared_free(&moment), quant_prepared_free(&identity);
+        scratch_unmap(input->values, count[l] * tap_bytes), input->values = NULL;
         inkling_layer_close(&y);
+        if (memory_budget) model_drop_pages(m);  // the measured widths widened the checkpoint experts again
         fprintf(stderr, "experts: layer %u measured over %u applications (%.0f s, %u workers)\n", l, count[l], seconds() - start, workers);
     }
     if (head) {
@@ -1118,5 +1147,5 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         moment_scale(head, W, T);
         free(final);
     } else inkling_state_free(k, &state);
-    free(count), free(seen), free(xs);
+    free(count), free(seen), free(inputs);
 }
