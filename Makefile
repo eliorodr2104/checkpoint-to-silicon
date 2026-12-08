@@ -25,6 +25,8 @@ build/obj/%.o: src/%.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
+build/obj/reference/ple_bundle.o: CFLAGS += -fblocks
+
 -include $(OBJECTS:.o=.d)
 
 build/modelc: src/main.c $(OBJECTS) $(HEADERS) | build

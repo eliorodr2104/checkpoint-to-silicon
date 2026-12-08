@@ -20,6 +20,8 @@ The input to `apply-layer` includes the token IDs and the incoming FP32 residual
 
 For teacher scoring, the embedding stage forwards the first seven IDs of an eight-ID row and keeps the eighth as the last prediction target. Changing only that target changes the recorded row identity while preserving the incoming state. The first layer produced the same 14,336 bytes as the full-checkpoint reference for these seven positions. The complete teacher also needs to run the remaining layers and score the final readout. [File formats and CLI](../../spec.md) · [Executable comparison](../../../tests/check_layer_source.py)
 
+A PLE layer can read its BF16 rows from the same table file used by the native executable. The reference checks the table index against a receipt tied to the source checkpoint. It then verifies each block before widening its values to FP32. In a two-layer fixture, each layer read 98,304 bytes from its 148,480-byte table for 37 tokens. The full 75,776-byte output state matched the reference in both layers. These are logical bytes requested. When successive token groups reuse the same block, the count includes every read. [Replay and corruption tests](../../../tests/check_layer_ple.py)
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.

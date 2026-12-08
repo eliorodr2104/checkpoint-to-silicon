@@ -22,6 +22,8 @@ Un checkpoint puede repartir los pesos de una capa entre varios archivos. Para e
 
 Para evaluar la calidad, el embedding procesa los primeros siete ID de una fila de ocho. El octavo es el último token que se intenta predecir. Si cambia solo ese token, cambia la huella de la fila y el estado de entrada se mantiene idéntico. En esas siete posiciones, la primera capa produjo los mismos 14.336 bytes que la referencia del checkpoint completo. Para evaluar el modelo entero falta ejecutar las demás capas y calcular las probabilidades sobre el vocabulario. [Formatos y comandos](../../spec.md) · [Prueba de comparación](../../../tests/check_layer_source.py)
 
+Una capa PLE puede leer las filas BF16 desde el mismo archivo de tablas que usa el ejecutable nativo. La implementación de referencia comprueba el índice con un registro vinculado al checkpoint de origen. Luego verifica cada bloque antes de convertir sus valores a FP32. En una prueba con dos capas y 37 tokens, cada capa leyó 98.304 bytes de su tabla de 148.480 bytes. Los 75.776 bytes del estado de salida coincidieron con la referencia en ambas capas. El contador mide los bytes lógicos solicitados e incluye las lecturas repetidas cuando grupos sucesivos de tokens usan el mismo bloque. [Pruebas de lectura y de corrupción de datos](../../../tests/check_layer_ple.py)
+
 ## 2. Ajustar los datos antes de generar código
 
 El compilador tokeniza los corpus locales y mide el checkpoint original en filas reservadas para la validación. Otras filas guían la búsqueda y las de calibración muestran las activaciones que entran a cada proyección. Para Qwen denso, la sensibilidad estima el efecto de elegir entre 3 y 6 bits por matriz. `allocate_widths` usa esas estimaciones para repartir el presupuesto de espacio.

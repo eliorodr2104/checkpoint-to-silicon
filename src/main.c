@@ -37,8 +37,9 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
-          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed --deps\n"
-          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed [--score] CARRY_IN CARRY_OUT [SHARD SHA256 FRAGMENT]... < IDS\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed --deps [--ple-bundle]\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed [--score] CARRY_IN CARRY_OUT\n"
+          "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -633,14 +634,28 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "apply-layer")) {
-        const bool scored_prefix = argc > 5 && !strcmp(argv[5], "--score");
-        const int first = 5 + scored_prefix;
-        if (argc == 6 && !strcmp(argv[5], "--deps"))
-            run_pinned_layer(argv[2], argv[3], argv[4], NULL, NULL, NULL, 0, false);
-        else if (argc >= first + 5 && (argc - first - 2) % 3 == 0)
-            run_pinned_layer(argv[2], argv[3], argv[4], argv[first], argv[first + 1], argv + first + 2,
-                             (size_t)(argc - first - 2) / 3, scored_prefix);
-        else return usage(false);
+        if (argc < 6) return usage(false);
+        struct pinned_layer_options options = {0};
+        if (!strcmp(argv[5], "--deps")) {
+            if (argc != 6 && (argc != 7 || strcmp(argv[6], "--ple-bundle"))) return usage(false);
+            options.published_ple = argc == 7;
+            run_pinned_layer(argv[2], argv[3], argv[4], NULL, NULL, NULL, 0, options);
+            return 0;
+        }
+        options.scored_prefix = !strcmp(argv[5], "--score");
+        const int first = 5 + options.scored_prefix;
+        int fragments = first + 2;
+        if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
+            if (argc - fragments < 4) return usage(false);
+            options.published_ple = true;
+            options.ple_receipt_pin = argv[fragments + 1];
+            options.ple_receipt = argv[fragments + 2];
+            options.ple_bundle = argv[fragments + 3];
+            fragments += 4;
+        }
+        if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
+        run_pinned_layer(argv[2], argv[3], argv[4], argv[first], argv[first + 1], argv + fragments,
+                         (size_t)(argc - fragments) / 3, options);
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {

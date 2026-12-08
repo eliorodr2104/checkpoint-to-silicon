@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Replay vendor tiny PLE and a two-table variant through the canonical row reader."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+from check_checkpoint_metadata import vendor_row_indices
+
+INDEX = "model.safetensors.index.json"
+BLOCK = 16_384
+IDS = (19, 7, 11, 1, 4, 19, 11, 23) * 4 + (19, 7, 11, 1, 4)
+ROW = (" ".join(map(str, (len(IDS), *IDS))) + "\n").encode()
+
+
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def split(path):
+    raw = path.read_bytes()
+    size = struct.unpack_from("<Q", raw)[0]
+    return raw[8:8 + size], raw[8 + size:]
+
+
+def make_two_tables(original, path):
+    path.mkdir()
+    config = json.loads((original / "config.json").read_bytes())
+    text = config["text_config"]
+    first, = text["ple_layer_ids"]
+    assert 1 < first < text["num_hidden_layers"]
+    text["ple_layer_ids"].append(first + 1)
+    (path / "config.json").write_text(json.dumps(config))
+    for name in ("generation_config.json", "tokenizer.json"):
+        shutil.copyfile(original / name, path / name)
+    index = json.loads((original / INDEX).read_bytes())
+    owners = index["weight_map"]
+    prefix = f".layers.{first - 1}.ple."
+    for shard in sorted(set(owners.values())):
+        raw, data = split(original / shard)
+        tensors, payload = {}, bytearray()
+
+        def append(name, shape, dtype, values):
+            tensors[name] = dict(shape=shape, dtype=dtype, data_offsets=[len(payload), len(payload) + len(values)])
+            payload.extend(values)
+
+        for name, info in json.loads(raw).items():
+            if name == "__metadata__":
+                tensors[name] = info
+                continue
+            start, end = info["data_offsets"]
+            values, shape = data[start:end], info["shape"]
+            table = prefix in name and ".ngram_embedding.shard_" in name
+            if table and name.endswith(f"shard_{text['split_ngram_parts'] - 1}.weight"):
+                shape = [shape[0] + 2048, shape[1]]
+                values += bytes(2048 * shape[1] * 2)
+            append(name, shape, info["dtype"], values)
+            if prefix in name:
+                renamed = name.replace(prefix, f".layers.{first}.ple.")
+                append(renamed, shape, info["dtype"], b"\x00\x3f" * (len(values) // 2) if table else values)
+                owners[renamed] = shard
+        header = json.dumps(tensors, separators=(",", ":")).encode()
+        header += b" " * (-len(header) % 8)
+        (path / shard).write_bytes(struct.pack("<Q", len(header)) + header + payload)
+    (path / INDEX).write_text(json.dumps(index))
+
+
+def run(command, row=b"", error=None):
+    result = subprocess.run(command, input=row, capture_output=True, timeout=20)
+    if error is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1 and error.encode() in result.stderr, result
+    return result.stdout
+
+
+def layout_for(checkpoint, output):
+    (output / "headers").mkdir(parents=True)
+    config, index = checkpoint / "config.json", checkpoint / INDEX
+    for file in (config, index):
+        shutil.copyfile(file, output / file.name)
+    manifest = dict(schema=1, config_sha256=digest(config), index_sha256=digest(index), shards={})
+    for shard in sorted(set(json.loads(index.read_bytes())["weight_map"].values())):
+        original = checkpoint / shard
+        header, _ = split(original)
+        (output / "headers" / f"{shard}.json").write_bytes(header)
+        manifest["shards"][shard] = dict(file_bytes=original.stat().st_size, source_sha256=digest(original),
+                                         header_sha256=sha256(header).hexdigest())
+    path = output / "shards.json"
+    path.write_text(json.dumps(manifest))
+    return digest(path), manifest["shards"]
+
+
+def extract(cli, checkpoint, shards, names, output):
+    fields = names.decode().split("\0")
+    assert not fields.pop()
+    by_shard = {}
+    for shard, tensor in zip(fields[::2], fields[1::2], strict=True):
+        by_shard.setdefault(shard, []).append(tensor)
+    arguments = []
+    for n, (shard, tensors) in enumerate(by_shard.items()):
+        file = output / f"part-{n}.safetensors"
+        pin = shards[shard]["source_sha256"]
+        receipt = json.loads(run([cli, "extract-shard", checkpoint / INDEX, shard, pin, file, *tensors]))
+        assert receipt["source_sha256"] == pin
+        arguments.extend((shard, receipt["fragment_sha256"], file))
+    return arguments
+
+
+def expected_reads(fragments, layout, eos, row_bytes, heads_per):
+    params = {}
+    for fragment in fragments[2::3]:
+        header, payload = split(fragment)
+        for name, desc in json.loads(header).items():
+            if ".ple_embedding." in name and desc["dtype"] == "I64":
+                start, _ = desc["data_offsets"]
+                params[name.rsplit(".", 1)[1]] = struct.unpack_from("<" + "q" * desc["shape"][0], payload, start)
+    rows = list(vendor_row_indices(IDS, eos, params["layer_multipliers"], params["ngram_heads_vocab_sizes"],
+                                   params["ngram_heads_offsets"]))
+    heads = heads_per * (len(params["layer_multipliers"]) - 1)
+    total = layout["rows"] * row_bytes
+    reads = length = 0
+    for first in range(0, len(rows), 16 * heads):
+        group = rows[first:first + 16 * heads]
+        for start in range(0, len(group), 64):
+            blocks = {row * row_bytes // BLOCK for row in group[start:start + 64]}
+            reads += len(blocks)
+            length += sum(min(BLOCK, total - at * BLOCK) for at in blocks)
+    return len(rows), reads, length
+
+
+def replay(cli, exporter, checkpoint, output, remove_sources):
+    output.mkdir()
+    model = json.loads((checkpoint / "config.json").read_bytes())["text_config"]
+    manifest_pin, shards = layout_for(checkpoint, output / "layout")
+    carries, bundle, receipt = (output / name for name in ("carries.f32", "table.ple", "table.json"))
+    run([cli, "hidden", checkpoint, carries], row=ROW)
+    receipt.write_bytes(run([exporter, "--export-ple", checkpoint, bundle, manifest_pin]))
+    metadata = json.loads(receipt.read_bytes())
+    assert metadata["source_manifest_sha256"] == manifest_pin
+    receipt_pin = digest(receipt)
+    original = carries.read_bytes()
+    count = len(IDS) * model["hidden_size"] * model["hc_count"] * 4
+    rows, eos = model["heads_per_ngram"], model["eos_token_id"]
+    eos = eos[0] if isinstance(eos, list) else eos
+    jobs = []
+    for layer in metadata["layers"]:
+        l = layer["layer"]
+        assert l > 0
+        base = [cli, "apply-layer", output / "layout", manifest_pin, str(l)]
+        root = output / str(l)
+        root.mkdir()
+        carry = root / "in.f32"
+        carry.write_bytes(original[(l - 1) * count:l * count])
+        target = original[l * count:(l + 1) * count]
+        moved = root / "carry.f32"
+        legacy = root / "fragments"
+        legacy.mkdir()
+        deps = run([*base, "--deps"])
+        raw = extract(cli, checkpoint, shards, deps, legacy)
+        streamed = run([*base, "--deps", "--ple-bundle"])
+        assert b".ngram_embedding.shard_" in deps and b".ngram_embedding.shard_" not in streamed
+        pages = extract(cli, checkpoint, shards, streamed, root)
+        expected = expected_reads(pages, layer, eos, metadata["row_bytes"], rows)
+        jobs.append((base, carry, moved, target, raw, pages, expected))
+    if remove_sources:
+        for shard in shards:
+            (checkpoint / shard).unlink()
+    assert not list((output / "layout").glob("*.safetensors"))
+
+    for base, carry, moved, target, raw, pages, expected in jobs:
+        baseline = json.loads(run([*base, carry, moved, *raw], row=ROW))
+        assert moved.read_bytes() == target
+        moved.unlink()
+        actual = json.loads(run([*base, carry, moved, "--ple-bundle", receipt_pin, receipt, bundle, *pages], row=ROW))
+        assert moved.read_bytes() == target
+        moved.unlink()
+        assert actual["ple_table_tensor_bytes"] == baseline["ple_table_tensor_bytes"]
+        assert actual["ple_hash_tensor_bytes"] == baseline["ple_hash_tensor_bytes"]
+        assert actual["manifest_sha256"] == manifest_pin and actual["ple_receipt_sha256"] == receipt_pin
+        assert (actual["ple_rows"], actual["ple_block_reads"], actual["ple_payload_read_bytes"]) == expected
+        assert actual["ple_index_read_bytes"] == bundle.stat().st_size - metadata["payload_bytes"]
+        assert actual["fragment_file_bytes"] < baseline["fragment_file_bytes"]
+        if remove_sources:
+            assert actual["ple_payload_read_bytes"] < actual["ple_table_tensor_bytes"]
+        print(json.dumps({key: actual[key] for key in ("layer", "tokens", "carry_bytes", "ple_table_tensor_bytes",
+                                                       "ple_rows", "ple_block_reads", "ple_payload_read_bytes",
+                                                       "ple_index_read_bytes")}))
+
+    base, carry, moved, _, _, pages, _ = jobs[0]
+    wrong_source = output / "wrong-source.json"
+    wrong_source.write_text(json.dumps({**metadata, "source_manifest_sha256": "0" * 64}))
+    run([*base, carry, moved, "--ple-bundle", receipt_pin, wrong_source, bundle, *pages], row=ROW,
+        error="does not match the pinned JSON")
+    assert not moved.exists()
+    run([*base, carry, moved, "--ple-bundle", digest(wrong_source), wrong_source, bundle, *pages], row=ROW,
+        error="receipt does not identify this source manifest")
+    assert not moved.exists()
+    data = bytearray(bundle.read_bytes())
+    corrupted = output / "corrupted.ple"
+    block1 = metadata["layers"][0]["offset"]
+    if len(jobs) == 2:
+        block2 = metadata["layers"][1]["offset"]
+        assert data[block1:block1 + BLOCK] != data[block2:block2 + BLOCK]
+        data[block1:block1 + BLOCK], data[block2:block2 + BLOCK] = data[block2:block2 + BLOCK], data[block1:block1 + BLOCK]
+        swapped_layout = output / "swapped.json"
+        metadata["layers"].reverse()
+        swapped_layout.write_text(json.dumps(metadata))
+        run([*base, carry, moved, "--ple-bundle", digest(swapped_layout), swapped_layout, bundle, *pages], row=ROW,
+            error="receipt extent does not match canonical layer")
+        assert not moved.exists()
+    else:
+        data[block1] ^= 1
+    corrupted.write_bytes(data)
+    run([*base, carry, moved, "--ple-bundle", receipt_pin, receipt, corrupted, *pages], row=ROW,
+        error="unreadable or unauthenticated table block")
+    assert not moved.exists()
+    data = bytearray(bundle.read_bytes())
+    data[-1] ^= 1
+    corrupted.write_bytes(data)
+    run([*base, carry, moved, "--ple-bundle", receipt_pin, receipt, corrupted, *pages], row=ROW,
+        error="truncated or unauthenticated bundle")
+    assert not moved.exists()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("c2si", type=Path)
+    parser.add_argument("test_tech", type=Path)
+    parser.add_argument("vendor_tiny", type=Path)
+    parser.add_argument("--scratch", type=Path, default=Path("build"))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-ple.") as contents:
+        root = Path(contents)
+        cli, exporter, original = args.c2si.resolve(), args.test_tech.resolve(), args.vendor_tiny.resolve()
+        replay(cli, exporter, original, root / "vendor", False)
+        doubled = root / "two-tables"
+        make_two_tables(original, doubled)
+        replay(cli, exporter, doubled, root / "two-table-replay", True)

@@ -6,6 +6,7 @@
 #include "../frontend/ple.h"
 #include "../../runtime/tech/ngram_hash.h"
 #include "interpret.h"
+#include "ple_bundle.h"
 #include "tech_hyper.h"
 #include "tech_ngram.h"
 #include "../quant/sequential.h"
@@ -76,6 +77,7 @@ struct bound_text_layer {
     const unsigned *widths;
     unsigned uniform;
     struct rotation gate_rotation, down_rotation;
+    struct ple_bundle_reader *ple_bundle;
 };
 
 static struct matrix bound_weight(const struct reference *r, const struct binding *binding, size_t i, float **owned)
@@ -147,13 +149,22 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
     return layer;
 }
 
+void bound_text_layer_set_ple(struct bound_text_layer *layer, struct ple_bundle_reader *reader)
+{
+    layer->ple_bundle = reader;
+}
+
 void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
                       const struct interpret_taps *taps, bool inputs_only)
 {
     const struct model *m = layer->reference->model;
     const struct composition *c = m->composition;
     const unsigned l = layer->application->layer;
-    float *embedding = c->ngram_layer && c->ngram_layer[l] ? bound_text_ple_inputs(m, l, ids, tokens) : NULL;
+    float *embedding = NULL;
+    if (c->ngram_layer && c->ngram_layer[l]) {
+        struct ple_bundle_reader *bundle = layer->ple_bundle;
+        embedding = bundle ? ple_bundle_features(bundle, m, l, ids, tokens) : bound_text_ple_inputs(m, l, ids, tokens);
+    }
     const struct layer_weights weights = {.slot = layer->slot, .expert = bound_expert, .context = layer,
                                           .widths = layer->widths, .ngram_embeddings = embedding};
     struct carry carry = {.T = tokens, .L = tokens, .h = row};

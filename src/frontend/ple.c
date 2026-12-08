@@ -211,7 +211,8 @@ static void read_ple_i64(const struct ple_hash_source *source, unsigned count, u
 {
     if (model) {
         const struct tensor *t = model_tensor(model, source->name);
-        check(t && t->rank == 1 && t->dtype == DTYPE_I64 && t->shape[0] == count, "PLE: invalid mapped %s", source->name);
+        check(t && t->data && t->rank == 1 && t->dtype == DTYPE_I64 && t->shape[0] == count,
+              "PLE: invalid mapped %s", source->name);
         decode_ple_i64(t->data, count, out, t->name);
         return;
     }
@@ -419,15 +420,21 @@ size_t ple_bundle_bytes(const struct ple_manifest *manifest)
     return manifest && manifest->layer_count ? ple_file_bytes(ple_layout(manifest, NULL)) : 0;
 }
 
-struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash)
+struct ple_bundle describe_ple_bundle(const struct ple_manifest *manifest)
 {
-    const struct ple_manifest *manifest = model->ple;
-    if (file_hash) *file_hash = NULL;
     if (!manifest || !manifest->layer_count) return (struct ple_bundle){0};
     struct ple_bundle bundle = {.row_bytes = manifest->row_bytes, .layer_count = (unsigned)manifest->layer_count,
                                 .layers = checked_malloc(manifest->layer_count * sizeof(*bundle.layers))};
     bundle.payload = ple_layout(manifest, bundle.layers);
     bundle.bytes = ple_file_bytes(bundle.payload);
+    return bundle;
+}
+
+struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash)
+{
+    if (file_hash) *file_hash = NULL;
+    struct ple_bundle bundle = describe_ple_bundle(model->ple);
+    if (!bundle.layer_count) return bundle;
     char *temporary = checked_malloc(strlen(path) + sizeof(".part.XXXXXX"));
     sprintf(temporary, "%s.part.XXXXXX", path);
     const int fd = mkstemp(temporary);

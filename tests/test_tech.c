@@ -652,6 +652,29 @@ static void ple_checkpoint_cut(const char *directory)
     free(text), free(path);
 }
 
+static void ple_checkpoint_export(const char *directory, const char *path, const char *source_pin)
+{
+    unsigned char digest[NGRAM_DIGEST_BYTES];
+    assert(strlen(source_pin) == sizeof(digest) * 2 && ngram_decode_digest(source_pin, digest));
+    struct model model;
+    model_open(&model, directory);
+    const struct ple_bundle bundle = export_ple_bundle(&model, path, NULL);
+    assert(bundle.layer_count);
+    printf("{\"schema\":1,\"producer\":\"test_tech export_ple_bundle\",\"source_manifest_sha256\":\"%s\","
+           "\"row_bytes\":%u,\"payload_bytes\":%" PRIu64 ",\"index_sha256\":\"",
+           source_pin, bundle.row_bytes, bundle.payload);
+    for (unsigned i = 0; i < sizeof(bundle.digest); ++i) printf("%02x", bundle.digest[i]);
+    fputs("\",\"layers\":[", stdout);
+    for (unsigned i = 0; i < bundle.layer_count; ++i) {
+        const struct ple_bundle_layer *layer = bundle.layers + i;
+        printf("%s{\"layer\":%u,\"offset\":%" PRIu64 ",\"rows\":%" PRIu64 "}",
+               i ? "," : "", layer->layer, layer->offset, layer->rows);
+    }
+    puts("]}");
+    free(bundle.layers);
+    model_close(&model);
+}
+
 static void ple_checkpoint_rows(const char *directory)
 {
     char *config_path = path_join(directory, "config.json");
@@ -977,6 +1000,10 @@ static void mixer_headers(const char *configuration, const char *const *headers,
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--export-ple")) {
+        ple_checkpoint_export(argv[2], argv[3], argv[4]);
+        return 0;
+    }
     if (argc >= 4 && !strcmp(argv[1], "--mixer-headers")) {
         mixer_headers(argv[2], (const char *const *)argv + 3, argc - 3);
         return 0;

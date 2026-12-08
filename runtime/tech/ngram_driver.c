@@ -1,7 +1,6 @@
 // The generated hyper driver feeds original token IDs and one monotone position stream to this PLE injection.
 #include "ngram.c"
 
-enum { PLE_TOKENS = 16, PLE_READ_BLOCKS = 64 };
 struct ple_state {
     uint32_t context[NGRAM_MAX_ORDER - 1];
     uint64_t first;
@@ -27,13 +26,13 @@ static void ple_open(void)
     const size_t index = ngram_index_bytes(MODEL_PLE_PAYLOAD_BYTES);
     memory_charge(index);
     memory_charge(sizeof(struct ngram_extent) * MODEL_PLE_LAYERS);
-    memory_charge((size_t)PLE_READ_BLOCKS * NGRAM_FILE_BLOCK);
-    memory_charge(PLE_READ_BLOCKS * sizeof(*ple_table.entries));
-    memory_charge(PLE_READ_BLOCKS * sizeof(*ple_table.reads));
-    memory_charge(PLE_READ_BLOCKS * sizeof(*ple_table.got));
+    memory_charge((size_t)NGRAM_PUBLISHED_ROUND * NGRAM_FILE_BLOCK);
+    memory_charge(NGRAM_PUBLISHED_ROUND * sizeof(*ple_table.entries));
+    memory_charge(NGRAM_PUBLISHED_ROUND * sizeof(*ple_table.reads));
+    memory_charge(NGRAM_PUBLISHED_ROUND * sizeof(*ple_table.got));
     unsigned char digest[NGRAM_DIGEST_BYTES];
     if (!ngram_decode_digest(MODEL_PLE_INDEX_SHA256, digest) ||
-        !ngram_open_published(&ple_table, parts, MODEL_PLE_LAYERS, MODEL_PLE_ROW_BYTES, PLE_READ_BLOCKS,
+        !ngram_open_published(&ple_table, parts, MODEL_PLE_LAYERS, MODEL_PLE_ROW_BYTES, NGRAM_PUBLISHED_ROUND,
                               MODEL_PLE_PAYLOAD_BYTES, digest)) {
         fprintf(stderr, "PLE: missing, truncated or unauthenticated sidecar %s\n", path);
         exit(EXIT_FAILURE);
@@ -63,11 +62,11 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
     }
     check(s->ring && position == s->end, "PLE: cannot resume from an earlier position without replaying the prefix");
 
-    const unsigned cap = T < PLE_TOKENS ? T : PLE_TOKENS;
+    const unsigned cap = T < NGRAM_PUBLISHED_TOKENS ? T : NGRAM_PUBLISHED_TOKENS;
     const size_t per_token = heads * sizeof(uint64_t) + (size_t)E * sizeof(uint16_t) +
                              ((size_t)E + N + p->width) * sizeof(float);
     const size_t mix_bytes = (size_t)2 * N * sizeof(float);
-    uint64_t *rows = scratch_workspace(&ple_scratch, cap * per_token + mix_bytes, PLE_TOKENS * per_token + mix_bytes);
+    uint64_t *rows = scratch_workspace(&ple_scratch, cap * per_token + mix_bytes, NGRAM_PUBLISHED_TOKENS * per_token + mix_bytes);
     float *keys = (float *)(rows + (size_t)cap * heads);
     float *values = keys + (size_t)cap * N, *embeddings = values + (size_t)cap * p->width;
     float *mix = embeddings + (size_t)cap * E;

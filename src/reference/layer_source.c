@@ -14,6 +14,7 @@
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
 #include "bound_text.h"
+#include "ple_bundle.h"
 #include "reference.h"
 
 enum layer_dependency { LAYER_WEIGHT = 1, PLE_HASH, PLE_TABLE, DEPENDENCY_COUNT };
@@ -111,7 +112,7 @@ static void load_layout(struct layer_layout *layout, const char *directory, cons
     free(manifest_path), free(config_path), free(index_path);
 }
 
-static struct file_hash *bind_fragment(struct layer_layout *layout, struct model *fragments, char *const *args)
+static struct file_hash *bind_fragment(struct layer_layout *layout, struct model *fragments, char *const *args, bool published_ple)
 {
     const char *owner = args[0], *pin = args[1], *path = args[2];
     const struct json *declared = json_get(layout->shards, owner);
@@ -127,7 +128,7 @@ static struct file_hash *bind_fragment(struct layer_layout *layout, struct model
               && expected->rank == actual->rank && !memcmp(expected->shape, actual->shape, sizeof(actual->shape)),
               "apply-layer: %s conflicts with the pinned layout for %s", path, actual->name);
         const size_t at = (size_t)(expected - layout->model.tensors);
-        if (!layout->needed[at]) continue;
+        if (!layout->needed[at] || (published_ple && layout->needed[at] == PLE_TABLE)) continue;
         struct tensor *bound = layout->model.tensors + at;
         check(!bound->data, "apply-layer: duplicate fragment weight %s", bound->name);
         bound->data = actual->data;
@@ -181,23 +182,28 @@ static void load_carry(const char *input, float *carry, size_t bytes, bool requi
 }
 
 void run_pinned_layer(const char *directory, const char *pin, const char *layer, const char *input, const char *output,
-                      char *const *arguments, size_t count, bool scored_prefix)
+                      char *const *arguments, size_t count, struct pinned_layer_options options)
 {
     struct layer_layout layout = {0};
     load_layout(&layout, directory, pin, layer);
     struct model *m = &layout.model;
+    const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple;
+    check(!published_ple || (layout.application && m->composition->ngram_layer &&
+          m->composition->ngram_layer[layout.application->layer]), "apply-layer: the selected stage has no PLE");
     if (input)
         check((!strcmp(input, "-")) == !layout.application,
               "apply-layer: use '-' as the carry input for embed, or an input carry for a numeric layer");
     struct model fragments = {0};
     struct file_hash **proof = count ? checked_malloc(count * sizeof(*proof)) : NULL;
-    for (size_t i = 0; i < count; ++i) proof[i] = bind_fragment(&layout, &fragments, arguments + 3 * i);
+    for (size_t i = 0; i < count; ++i) proof[i] = bind_fragment(&layout, &fragments, arguments + 3 * i, published_ple);
     uint64_t descriptor_bytes = 0, dependency_bytes[DEPENDENCY_COUNT] = {0};
     for (size_t i = 0; i < m->tensor_count; ++i) {
         const struct tensor *t = m->tensors + i;
         descriptor_bytes += sizeof(*t) + strlen(t->name) + 1;
         const unsigned needed = layout.needed[i];
         if (!needed) continue;
+        dependency_bytes[needed] += t->bytes;
+        if (published_ple && needed == PLE_TABLE) continue;
         if (!input) {
             const char *owner = json_string(layout.owners, t->name, "");
             check(*owner, "apply-layer: no owner for %s", t->name);
@@ -206,7 +212,6 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             continue;
         }
         check(t->data, "apply-layer: missing fragment tensor %s from %s", t->name, json_string(layout.owners, t->name, ""));
-        dependency_bytes[needed] += t->bytes;
     }
     if (input) {
         unsigned input_tokens;
@@ -219,11 +224,17 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         float *carry = checked_malloc(bytes);
         const struct reference source = {.model = m};
         char input_sha256[65] = {0};
+        struct ple_bundle_stats ple = {0};
         if (layout.application) {
             load_carry(input, carry, bytes, scored_prefix, input_sha256);
             struct bound_text_layer *weights = bound_text_layer_open(&source, layout.application);
+            struct ple_bundle_reader *reader = published_ple ?
+                ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
+            if (reader) bound_text_layer_set_ple(weights, reader);
             bound_text_apply(weights, ids, tokens, carry, NULL, false);
             bound_text_layer_close(weights);
+            ple = ple_bundle_reader_stats(reader);
+            ple_bundle_reader_close(reader);
         } else {
             float *row = checked_malloc((size_t)tokens * m->width * sizeof(*row));
             bound_text_embed(&source, ids, tokens, carry, row);
@@ -247,12 +258,17 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                "\"ids_sha256\":\"%s\",\"manifest_sha256\":\"%s\","
                "\"carry_input_sha256\":\"%s\",\"carry_sha256\":\"%s\",\"descriptors\":%zu,\"tensor_descriptor_bytes\":%llu,"
                "\"weight_tensor_bytes\":%llu,\"ple_hash_tensor_bytes\":%llu,\"ple_table_tensor_bytes\":%llu,"
-               "\"fragment_file_bytes\":%llu}\n",
+               "\"fragment_file_bytes\":%llu,\"ple_rows\":%llu,\"ple_block_reads\":%llu,"
+               "\"ple_payload_read_bytes\":%llu,\"ple_index_read_bytes\":%llu",
                tokens, input_tokens, scored_prefix ? "true" : "false", m->width, m->composition->residual.streams, bytes,
                ids_sha256, pin, input_sha256, output_sha256,
                m->tensor_count, (unsigned long long)descriptor_bytes,
                (unsigned long long)dependency_bytes[LAYER_WEIGHT], (unsigned long long)dependency_bytes[PLE_HASH],
-               (unsigned long long)dependency_bytes[PLE_TABLE], (unsigned long long)fragment_bytes);
+               (unsigned long long)dependency_bytes[PLE_TABLE], (unsigned long long)fragment_bytes,
+               (unsigned long long)ple.rows, (unsigned long long)ple.reads, (unsigned long long)ple.payload_bytes,
+               (unsigned long long)ple.index_bytes);
+        if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
+        puts("}");
         free(carry), free(ids);
     }
     check(!ferror(stdout) && !fflush(stdout), "apply-layer: cannot write result");

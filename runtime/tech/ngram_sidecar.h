@@ -12,6 +12,8 @@
 
 #define NGRAM_FILE_BLOCK 16384
 #define NGRAM_DIGEST_BYTES CC_SHA256_DIGEST_LENGTH
+#define NGRAM_PUBLISHED_ROUND 64
+#define NGRAM_PUBLISHED_TOKENS 16
 
 static inline size_t ngram_index_bytes(uint64_t payload)
 {

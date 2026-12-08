@@ -41,6 +41,9 @@ struct ple_bundle {
     struct ple_bundle_layer { unsigned layer; uint64_t offset, rows; } *layers;
     unsigned char digest[32];
 };
+// Canonical on-disk extents, also used to check a receipt before opening its table.
+// The caller owns layers. The digest is populated by the exporter.
+struct ple_bundle describe_ple_bundle(const struct ple_manifest *manifest);
 // Publish ordered BF16 layer extents and their authenticated block index, without materializing the embeddings.
 // A caller owns the returned layers array and emits the layout and digest in the schedule.
 size_t ple_bundle_bytes(const struct ple_manifest *manifest);

@@ -40,7 +40,11 @@ The layer number is zero-based. Supply one `COUNT ID...` row on standard input. 
 
 The default carry shape is `[COUNT, streams, width]`. Use `--score` for teacher scoring geometry, with the last ID as the final target and `COUNT-1` forwarded positions. Numeric stages in this mode require `SHA256:/absolute/path` for the incoming carry. Verify the same manifest, ordered ID digest and shape across stage receipts and pass each published carry digest to its successor. The ordered ID digest covers all `COUNT` little-endian uint32 IDs, including the final target. The receipt also gives model-wide descriptor, layer weight, PLE hash, PLE table and actual fragment sizes.
 
-The bound-text path works from position zero and supports one application per stored layer. PLE dependencies include that layer's original BF16 table fragments. Campaign-wide carry scheduling and reading from a published PLE bundle require separate integration.
+The bound-text path works from position zero and supports one application per stored layer. PLE dependencies include that layer's original BF16 table fragments by default. Add `--ple-bundle` after `--deps` to omit the table while retaining the original three I64 hash parameters. To replay from the canonical bundle, put `--ple-bundle RECEIPT_SHA256 RECEIPT BUNDLE` before the fragment arguments.
+
+The PLE receipt contains `schema: 1`, `source_manifest_sha256`, `producer`, `index_sha256`, `row_bytes`, `payload_bytes` and `layers: [{layer, offset, rows}, ...]`. Record the byte offsets, row counts and `MODEL_PLE_INDEX_SHA256` from the canonical exporter or its generated schedule when it writes the bundle from the pinned checkpoint. Store the source manifest pin and the receipt SHA-256 at that time. The `producer` string records where the index pin was obtained. An exploratory bundle is suitable for a campaign once its receipt is tied to that campaign's authenticated source. Computing an index digest from a bundle received for replay cannot establish that provenance.
+
+The reader checks the receipt's geometry against the pinned source layout, authenticates the appended index once, and verifies the requested blocks as it reads them. Its stage receipt records the verified PLE receipt SHA-256, index bytes, requested rows, block reads and logical payload bytes read. The full-file digest `sha256.ple` serves distribution verification. Reading selected PLE rows uses the pinned index digest.
 
 To select a separate local codec for a checkpoint, add `tokenizer-source.json` in the checkpoint directory:
 
