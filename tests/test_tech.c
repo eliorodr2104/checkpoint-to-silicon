@@ -109,7 +109,25 @@ static void gated_attention_against_python(void)
     {prefix "hc_norm.weight", record ".norm", 18, 0, 0}, \
     {prefix "input_mix_weight_down.weight", record ".down", 5, 18, 0}, \
     {prefix "input_mix_weight_up.weight", record ".up", 18, 5, 0}
-static void mixer_composition_against_python(void)
+#define MIX_MOE(prefix) \
+    {prefix "mlp.gate.weight", "sh.router", 3, 6, 0}, \
+    {prefix "mlp.experts.gate_up_proj", "sh.gu", 3, 6, 6}, \
+    {prefix "mlp.experts.down_proj", "sh.d", 3, 6, 3}, \
+    {prefix "mlp.shared_expert.gate_proj.weight", "sh.gate", 4, 6, 0}, \
+    {prefix "mlp.shared_expert.up_proj.weight", "sh.up", 4, 6, 0}, \
+    {prefix "mlp.shared_expert.down_proj.weight", "sh.down", 6, 4, 0}, \
+    {prefix "mlp.shared_expert_gate.weight", "sh.sg", 1, 6, 0}
+
+static void decoder_fixture_routes(void *data, const uint32_t *chosen, size_t T)
+{
+    const uint8_t *gold = data;
+    for (size_t j = 0; j < 2 * T; ++j) {
+        uint64_t expected;
+        memcpy(&expected, gold + j * sizeof(expected), sizeof(expected));
+        assert(chosen[j] == expected);
+    }
+}
+static void decoder_composition_against_python(bool omit_ple)
 {
     enum { W = 6, T = 9, N = 3, V = 7 };
     const char *error = NULL;
@@ -122,6 +140,8 @@ static void mixer_composition_against_python(void)
         "\"linear_value_head_dim\":3,\"linear_conv_kernel_dim\":3,\"hc_count\":3,\"hc_lowrank\":5,"
         "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"mamba_ssm_dtype\":\"float32\","
         "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":10000000,\"partial_rotary_factor\":0.5},"
+        "\"num_experts\":3,\"num_experts_per_tok\":2,\"moe_intermediate_size\":3,\"shared_expert_intermediate_size\":4,"
+        "\"ple_layer_ids\":[2],\"ple_embed_dim\":5,\"ple_conv_kernel_size\":3,\"ngram_size\":2,"
         "\"indexer_budget\":12,\"indexer_compress_ratio\":4}}", &error);
     assert(config && !error);
     const struct recipe *recipe = mixer_recipe(config);
@@ -134,6 +154,17 @@ static void mixer_composition_against_python(void)
         {MIX_0 "attn_hyper_connection.block_inject_weight.weight", "mh0.inject", N, N * W, 0},
         MIX_HYPER(MIX_1 "attn_hyper_connection.", "mh1"),
         {MIX_1 "attn_hyper_connection.block_inject_weight.weight", "mh1.inject", N, N * W, 0},
+        MIX_HYPER(MIX_0 "mlp_hyper_connection.", "mm0"),
+        {MIX_0 "mlp_hyper_connection.block_inject_weight.weight", "mm0.inject", N, N * W, 0},
+        MIX_HYPER(MIX_1 "mlp_hyper_connection.", "mm1"),
+        {MIX_1 "mlp_hyper_connection.block_inject_weight.weight", "mm1.inject", N, N * W, 0},
+        MIX_MOE(MIX_0), MIX_MOE(MIX_1),
+        {MIX_1 "ple.key_proj.weight", "mp.key", N * W, 5, 0},
+        {MIX_1 "ple.value_proj.weight", "mp.val", W, 5, 0},
+        {MIX_1 "ple.norm_key.weight", "mp.kn", N * W, 0, 0},
+        {MIX_1 "ple.norm_query.weight", "mp.qn", N * W, 0, 0},
+        {MIX_1 "ple.norm_conv.weight", "mp.cn", N * W, 0, 0},
+        {MIX_1 "ple.conv1d.weight", "mp.conv", N * W, 1, 3},
         {MIX_0 "linear_attn.in_proj_qkv.weight", "md.qkv", 28, W, 0},
         {MIX_0 "linear_attn.in_proj_z.weight", "md.z", 12, W, 0},
         {MIX_0 "linear_attn.in_proj_b.weight", "md.ab", 4, W, 0},
@@ -161,34 +192,54 @@ static void mixer_composition_against_python(void)
     }
     struct model with_tensors = {.model_type = (char *)recipe->model_type, .tensors = metadata, .tensor_count = COUNT};
     struct composition *c = compose(&with_tensors, recipe, config, "vendor mixer fixture");
-    assert(c->tensors_bound == COUNT && c->context == 12 && c->run_count == 2);
-    assert(c->residual.kind == RESIDUAL_HYPER && c->residual.streams == N);
-    float carry_values[T * N * W], logits[T * V], merged[T * W];
-    struct carry s = {.T = T, .L = T, .h = carry_values};
-    reference_hyper_expand(&(struct hyper_shape){N, W, 5, 1e-6f}, F("gqa.x"), T, carry_values);
-    for (unsigned visit = 0; visit < c->run_count; ++visit) {
-        const struct application *a = c->run + visit;
-        const struct block *k = c->blocks + a->block;
-        struct matrix slots[SLOT_COUNT] = {0};
-        assert(k->bindings <= sizeof(slots) / sizeof(*slots));
-        for (unsigned j = 0; j < k->bindings; ++j) {
-            const struct tensor *t = c->bindings[a->layer][j].tensor;
-            if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+    assert(c->tensors_bound == COUNT && c->context == 12 && c->run_count == 2 && with_tensors.norm_topk_prob);
+    assert(c->residual.kind == RESIDUAL_HYPER && c->residual.streams == N && !c->ngram_layer[0] && c->ngram_layer[1]);
+    const unsigned counts[T + 1] = {T, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    double prefix_gap = 0;
+    for (unsigned trial = 0; trial <= T; ++trial) {
+        const unsigned tokens = counts[trial];
+        float carry_values[T * N * W], logits[T * V], merged[T * W];
+        struct carry s = {.T = tokens, .L = tokens, .h = carry_values};
+        reference_hyper_expand(&(struct hyper_shape){N, W, 5, 1e-6f}, F("gqa.x"), tokens, carry_values);
+        for (unsigned visit = 0; visit < c->run_count; ++visit) {
+            const struct application *a = c->run + visit;
+            const struct block *k = c->blocks + a->block;
+            struct matrix slots[SLOT_COUNT] = {0};
+            assert(k->bindings <= sizeof(slots) / sizeof(*slots));
+            const struct op *moe = NULL;
+            for (unsigned j = 0; j < k->count; ++j)
+                if (k->ops[j].tech == TECH_MOE) moe = k->ops + j;
+            assert(moe && moe->p.moe.renormalize);
+            for (unsigned j = 0; j < k->bindings; ++j) {
+                const struct tensor *t = c->bindings[a->layer][j].tensor;
+                if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+            }
+            const struct stacked_expert_source source = {
+                op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
+                op_binding(c, moe, a->layer, SLOT_EXPERT_DOWN)->tensor,
+            };
+            const struct layer_weights weights = {.slot = slots, .expert = reference_stacked_expert, .context = &source,
+                                                  .ngram_embeddings = omit_ple ? NULL : F("mp.e")};
+            const struct interpret_taps taps = {.route = decoder_fixture_routes,
+                                                .context = (void *)record(visit ? "mm1.routes" : "mm0.routes", 'q', NULL)};
+            interpret_application(c, a, &weights, &s, &taps, false);
+            if (!trial)
+                expect(visit ? "second decoder carry vs vendor math" : "first decoder carry vs vendor math",
+                       gap(s.h, F(visit ? "mh1.carry" : "mh0.carry"), T * N * W), 5e-6);
         }
-        interpret_application(c, a, &(struct layer_weights){.slot = slots}, &s, NULL, false);
-        expect(visit ? "second mixer carry vs vendor math" : "first mixer carry vs vendor math",
-               gap(s.h, F(visit ? "mh1.carry" : "mh0.carry"), T * N * W), 5e-6);
+        const struct op *final = c->epilogue;
+        struct matrix weights[4] = {0};
+        for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
+            const struct tensor *t = op_binding(c, final, -1, slot)->tensor;
+            weights[slot - SLOT_HYPER_NORM] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+        }
+        interpret_hyper_read(&final->p.hyper, weights, s.h, W, tokens, merged, NULL);
+        const struct tensor *head = op_binding(c, final + 1, -1, SLOT_UNEMBED_WEIGHT)->tensor;
+        tech_linear(merged, tokens, &(struct matrix){(float *)head->data, V, W}, NULL, logits);
+        if (!trial) expect("decoder prefill logits vs vendor math", gap(logits, F("mh.logits"), T * V), 5e-6);
+        else prefix_gap = fmax(prefix_gap, gap(logits + (tokens - 1) * V, F("mh.logits") + (tokens - 1) * V, V));
     }
-    const struct op *final = c->epilogue;
-    struct matrix weights[4] = {0};
-    for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
-        const struct tensor *t = op_binding(c, final, -1, slot)->tensor;
-        weights[slot - SLOT_HYPER_NORM] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
-    }
-    interpret_hyper_read(&final->p.hyper, weights, s.h, W, T, merged, NULL);
-    const struct tensor *head = op_binding(c, final + 1, -1, SLOT_UNEMBED_WEIGHT)->tensor;
-    tech_linear(merged, T, &(struct matrix){(float *)head->data, V, W}, NULL, logits);
-    expect("composed mixer logits vs vendor math", gap(logits, F("mh.logits"), T * V), 5e-6);
+    expect("decoder last token for every causal prefix", prefix_gap, 5e-6);
     composition_free(c);
     json_free(config);
 }
@@ -248,7 +299,7 @@ static void reference_against_python(void)
 {
     shared_moe_against_python();
     gated_attention_against_python();
-    mixer_composition_against_python();
+    decoder_composition_against_python(false);
     // Gated DeltaNet: 20 tokens, then 17 more with the state and the convolution ring carried
     const struct deltanet_shape s = {24, 2, 4, 8, 8, 4, 1e-6f, true};
     const struct deltanet_weights w = {F("dn.qkv"), F("dn.z"), F("dn.b"), F("dn.a"), F("dn.conv"), F("dn.a_log"),
@@ -843,7 +894,8 @@ static void mixer_headers(const char *configuration, const char *const *headers,
         }
     }
     assert(c->width == 2048 && c->vocab == 248320 && c->context == 2048 && c->residual.streams == 4);
-    assert(attention == 10 && delta == 30 && c->tensors_bound == 495);
+    assert(attention == 10 && delta == 30 && c->tensors_bound == 941 && c->ngram_layer[1]);
+    for (unsigned j = 0; j < c->layers; ++j) assert(c->ngram_layer[j] == (j == 1));
     printf("test_tech: pinned headers bind %u DeltaNet and %u gated rotary mixers, %zu tensors\n", delta, attention, c->tensors_bound);
     composition_free(c);
     for (size_t i = 0; i < model.tensor_count; ++i) free(model.tensors[i].name);
@@ -871,14 +923,15 @@ int main(int argc, char **argv)
     }
     if (argc < 2) {
         fprintf(stderr, "usage: test_tech RECORDS [bench] | --dspark | --ngram-rows | --ple-rows DIR\n"
-                        "  --mixers RECORDS | --mixer-headers CONFIG HEADER...\n"
+                        "  --decoder RECORDS | --mixer-headers CONFIG HEADER...\n"
                         "  RECORDS: tools/check_tech.py's output\n");
         return 2;
     }
     const bool gated_only = argc == 3 && !strcmp(argv[1], "--gated-attention");
-    const bool mixers_only = argc == 3 && !strcmp(argv[1], "--mixers");
+    const bool decoder_only = argc == 3 && (!strcmp(argv[1], "--mixers") || !strcmp(argv[1], "--decoder")
+                                             || !strcmp(argv[1], "--decoder-missing-ple"));
     const bool shared_only = argc == 3 && !strcmp(argv[1], "--shared-moe");
-    FILE *f = fopen(gated_only || mixers_only || shared_only ? argv[2] : argv[1], "rb");
+    FILE *f = fopen(gated_only || decoder_only || shared_only ? argv[2] : argv[1], "rb");
     assert(f);
     fseek(f, 0, SEEK_END);
     records_size = (size_t)ftell(f);
@@ -890,8 +943,8 @@ int main(int argc, char **argv)
         gated_attention_against_python();
         return failed;
     }
-    if (mixers_only) {
-        mixer_composition_against_python();
+    if (decoder_only) {
+        decoder_composition_against_python(!strcmp(argv[1], "--decoder-missing-ple"));
         return failed;
     }
     if (shared_only) {

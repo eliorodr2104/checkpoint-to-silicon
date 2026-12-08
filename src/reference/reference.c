@@ -351,7 +351,7 @@ void reference_apply(const struct model *m, const struct reference_layer *y, flo
     dense_slots(c->blocks, y, m->width, slot);
     struct dense d = {m, y, NULL, NULL};
     struct carry carry = {.T = T, .L = T, .h = x};
-    interpret_application(c, &(struct application){0, 0, 0, 0}, &(struct layer_weights){slot, dense_expert, &d, y->expert_bits}, &carry,
+    interpret_application(c, &(struct application){0, 0, 0, 0}, &(struct layer_weights){.slot = slot, .expert = dense_expert, .context = &d, .widths = y->expert_bits}, &carry,
                           taps, false);
     free(slot);
     if (y->router.data && !y->packed && !(taps && taps->attention_only)) model_drop_pages(m);  // the widened experts' pages
@@ -439,7 +439,7 @@ void reference_blocks(const struct model *m, const struct reference_layer *y, fl
     const struct interpret_taps taps = {dense_tap, dense_route, &d, false};
     for (unsigned i = 0; i < b->count; ++i)
         if (b->ops[i].tech == TECH_MOE)
-            tech_moe(&b->ops[i].p.moe, slot + b->ops[i].first, &(struct layer_weights){slot, dense_expert, &d, y->expert_bits}, false, false, h, N,
+            tech_moe(&b->ops[i].p.moe, slot + b->ops[i].first, &(struct layer_weights){.slot = slot, .expert = dense_expert, .context = &d, .widths = y->expert_bits}, false, false, h, N,
                      out, &taps);
     free(slot);
     if (!y->packed) model_drop_pages(m);

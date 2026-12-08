@@ -16,7 +16,7 @@ struct model;
 struct tensor;
 
 enum tech { TECH_EMBED, TECH_NORM, TECH_ATTENTION, TECH_CONV, TECH_FFN, TECH_MOE, TECH_READ, TECH_WRITE, TECH_MESSAGE,
-            TECH_UNEMBED, TECH_HYPER_READ, TECH_HYPER_WRITE, TECH_DELTANET, TECH_COUNT };
+            TECH_UNEMBED, TECH_HYPER_READ, TECH_HYPER_WRITE, TECH_DELTANET, TECH_NGRAM, TECH_COUNT };
 
 // Binding slots, grouped by technology (slot_first[tech] .. slot_first[tech + 1]); an op's slot s is binding
 // op->first + s - slot_first[op->tech] of its layer's row. Absent tensors leave the binding empty.
@@ -38,6 +38,7 @@ enum slot {
     SLOT_HYPER_WRITE_NONE,
     SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_B, SLOT_DELTA_A, SLOT_DELTA_CONV, SLOT_DELTA_A_LOG,
     SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM, SLOT_DELTA_OUT,
+    SLOT_NGRAM_KEY, SLOT_NGRAM_VALUE, SLOT_NGRAM_KEY_NORM, SLOT_NGRAM_QUERY_NORM, SLOT_NGRAM_CONV_NORM, SLOT_NGRAM_CONV,
     SLOT_COUNT
 };
 extern const enum slot slot_first[TECH_COUNT + 1];
@@ -89,6 +90,7 @@ struct moe_p {
     bool renormalize;                            // the top-k weights to sum 1
     float scale;                                 // times the weights (1: none)
     float gate_cap, up_cap;                      // softcapped SwiGLU, 0: plain SwiGLU
+    bool shared_gate_required;                   // requires the shared output sigmoid projection
 };
 struct read_p { unsigned queries; };             // block attention residual reads: queries outputs
 struct write_p { bool partial; };                // block attention residual: the attention's write (partial sum)
@@ -101,11 +103,13 @@ struct delta_p {
     bool sigmoid_gate;
 };
 
+struct ngram_injection_p { unsigned embed, taps, dilation; float eps; };
+
 struct op {
     enum tech tech;
     union { struct norm_p norm; struct attention_p attention; struct conv_p conv; struct ffn_p ffn; struct moe_p moe;
             struct read_p read; struct write_p write; struct message_p message; struct hyper_connection_p hyper;
-            struct delta_p delta; } p;
+            struct delta_p delta; struct ngram_injection_p ngram; } p;
     uint8_t in[3], out[3];   // buffer ids within the block, BUFFER_CARRY the residual scheme's carry
     uint16_t first;          // its bindings in the layer's binding row
     const char *label;       // the recipe's name for the instance (its bindings' namespace)
@@ -138,6 +142,7 @@ struct composition {
     struct block *blocks;          unsigned block_count;
     unsigned *block_of;                                // per stored layer, its block outside loop passes >= 2
     struct application *run;       unsigned run_count;
+    bool *ngram_layer;                                // stored layers with a PLE injection, or NULL
     struct binding **bindings;                         // [stored layer][its block's bindings]; looped blocks share
     struct { enum residual kind; unsigned block, streams; } residual;
     struct { unsigned start, end, passes; } loop;      // passes 0: no loop

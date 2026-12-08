@@ -393,37 +393,6 @@ def delta_mixer(input_rows):
     return out
 
 
-carry = [x for t in range(GT) for _ in range(MS) for x in ga["x"][t * GW:(t + 1) * GW]]
-for number, mixer in enumerate((delta_mixer, gated_gqa, None)):
-    hyper = dict(norm=rnd(MW, 0.3), down=rnd(MR * MW, 0.5), up=rnd(MW * MR, 0.5))
-    if mixer:
-        hyper["inject"] = rnd(MS * MW, 0.5)
-    for name, data in hyper.items():
-        put(f"mh{number}." + name, data)
-    inputs, inject = [], []
-    for t in range(GT):
-        Hn = []
-        for h in range(MS):
-            i = h * GW
-            Hn.extend(rms(carry[t * MW + i:t * MW + i + GW],
-                          [1 + w for w in hyper["norm"][i:i + GW]], 1e-6))
-        low = [silu(v / MS) for v in matvec(hyper["down"], MR, MW, Hn)]
-        mix = [sigmoid(v) for v in matvec(hyper["up"], MW, MR, low)]
-        inputs.extend(sum(mix[h * GW + j] * Hn[h * GW + j] for h in range(MS)) / MS for j in range(GW))
-        if mixer:
-            inject.extend(2 * sigmoid(v / MS) for v in matvec(hyper["inject"], MS, MW, Hn))
-    if mixer:
-        mixed = mixer(inputs)
-        for t in range(GT):
-            for i in range(MW):
-                carry[t * MW + i] += inject[t * MS + i // GW] * mixed[t * GW + i % GW]
-        put(f"mh{number}.carry", carry)
-    else:
-        logits = rnd(GW * 7, 0.5)
-        put("mh.out", logits)
-        put("mh.logits", [v for t in range(GT) for v in matvec(logits, 7, GW, inputs[t * GW:(t + 1) * GW])])
-
-
 # Qwen4MoeTextSparseMoeBlock: packed expert rows, softmax/top-k and a gated shared expert.
 SE, SW, SF, SS, SK, ST = 3, 6, 3, 4, 2, 5
 sw = dict(x=rnd(ST * SW, 0.6), router=rnd(SE * SW, 0.4), gu=rnd(SE * 2 * SF * SW, 0.5), d=rnd(SE * SW * SF, 0.5),
@@ -462,6 +431,79 @@ sh_out, sh_experts = vendor_shared_moe(sw["x"], sw)
 put("sh.out", sh_out)
 put("sh.experts", sh_experts, 'q')
 put("sh.unscaled", vendor_shared_moe(sw["x"], sw, False)[0])
+
+# The declared second layer injects PLE before the attention mixer.
+# These feature rows stand in for the already validated separate n-gram gather.
+ME, MTAPS, MDIL = 5, 3, 2
+ple = dict(e=rnd(GT * ME, 0.4), key=rnd(MW * ME, 0.4), val=rnd(GW * ME, 0.4),
+           kn=rnd(MW, 0.3), qn=rnd(MW, 0.3), cn=rnd(MW, 0.3), conv=rnd(MW * MTAPS, 0.4))
+for name, data in ple.items():
+    put("mp." + name, data)
+
+
+def ple_group_norm(x, weights):
+    return [v for h in range(MS)
+            for v in rms(x[h * GW:(h + 1) * GW], [1 + j for j in weights[h * GW:(h + 1) * GW]], 1e-6)]
+
+
+def inject_ple(carry_rows):
+    scaled, normalized = [], []
+    for t in range(GT):
+        embed = ple["e"][t * ME:(t + 1) * ME]
+        key = ple_group_norm(matvec(ple["key"], MW, ME, embed), ple["kn"])
+        query = ple_group_norm(carry_rows[t * MW:(t + 1) * MW], ple["qn"])
+        value = matvec(ple["val"], GW, ME, embed)
+        per_stream = [sum(key[h * GW + j] * query[h * GW + j] for j in range(GW)) / math.sqrt(GW)
+                      for h in range(MS)]
+        u = [sigmoid(math.copysign(math.sqrt(max(abs(a), 1e-6)), a) if a else 0) * v
+             for a in per_stream for v in value]
+        scaled.append(u)
+        normalized.append(ple_group_norm(u, ple["cn"]))
+    for t in range(GT):
+        for j in range(MW):
+            conv = sum(ple["conv"][j * MTAPS + k] * normalized[t - (MTAPS - 1 - k) * MDIL][j]
+                       for k in range(MTAPS) if t - (MTAPS - 1 - k) * MDIL >= 0)
+            carry_rows[t * MW + j] += scaled[t][j] + silu(conv)
+
+
+def vendor_hyper(carry_rows, label, inject):
+    hyper = dict(norm=rnd(MW, 0.3), down=rnd(MR * MW, 0.5), up=rnd(MW * MR, 0.5))
+    if inject:
+        hyper["inject"] = rnd(MS * MW, 0.5)
+    for name, data in hyper.items():
+        put(label + "." + name, data)
+    inputs, gain = [], []
+    for t in range(GT):
+        hn = ple_group_norm(carry_rows[t * MW:(t + 1) * MW], hyper["norm"])
+        low = [silu(v / MS) for v in matvec(hyper["down"], MR, MW, hn)]
+        mix = [sigmoid(v) for v in matvec(hyper["up"], MW, MR, low)]
+        inputs.extend(sum(mix[h * GW + j] * hn[h * GW + j] for h in range(MS)) / MS for j in range(GW))
+        if inject:
+            gain.extend(2 * sigmoid(v / MS) for v in matvec(hyper["inject"], MS, MW, hn))
+    return inputs, gain
+
+
+def write_hyper(carry_rows, output, gain):
+    for t in range(GT):
+        for i in range(MW):
+            carry_rows[t * MW + i] += gain[t * MS + i // GW] * output[t * GW + i % GW]
+
+
+carry = [x for t in range(GT) for _ in range(MS) for x in ga["x"][t * GW:(t + 1) * GW]]
+for number, mixer in enumerate((delta_mixer, gated_gqa)):
+    if number == 1:
+        inject_ple(carry)
+    inputs, gain = vendor_hyper(carry, f"mh{number}", True)
+    write_hyper(carry, mixer(inputs), gain)
+    inputs, gain = vendor_hyper(carry, f"mm{number}", True)
+    routed, chosen = vendor_shared_moe(inputs, sw)
+    put(f"mm{number}.routes", chosen, 'q')
+    write_hyper(carry, routed, gain)
+    put(f"mh{number}.carry", carry)
+inputs, _ = vendor_hyper(carry, "mh2", False)
+logits = rnd(GW * 7, 0.5)
+put("mh.out", logits)
+put("mh.logits", [v for t in range(GT) for v in matvec(logits, 7, GW, inputs[t * GW:(t + 1) * GW])])
 
 with open(sys.argv[1], 'wb') as f:
     for name, kind, data in records:

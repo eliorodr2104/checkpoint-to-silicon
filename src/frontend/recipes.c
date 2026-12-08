@@ -74,14 +74,17 @@ enum { SLIDING = OP_LOCAL | OP_NO_ROPE | OP_VALUE_NORM, FULL = OP_THREE | OP_NO_
 
 const char rope_banded[] = "llama3";
 
-// Only the sequence mixers and their hyper streams. Full model import needs the remaining decoder technologies.
+// Text decoder bindings. Runnable model import still needs the PLE row source and native lowering.
 #define Q4 "model.language_model."
 #define Q4L Q4 "layers.%d."
 #define Q4_MIX_HYPER(path, label) \
     {path "hc_norm.weight", label, SLOT_HYPER_NORM}, {path "input_mix_weight_down.weight", label, SLOT_HYPER_DOWN}, \
     {path "input_mix_weight_up.weight", label, SLOT_HYPER_UP}
 #define Q4_MIX_BLOCK(mixer, label, flags) \
-    {OP(TECH_HYPER_READ, "hyper", 0, 0, 0, 1, 2, 0, 0, 0), OP(mixer, label, 1, 0, 0, 3, 0, 0, flags, 0), \
+    {OP(TECH_NGRAM, "ple", 0, 0, 0, 0, 0, 0, 0, 0), \
+     OP(TECH_HYPER_READ, "hyper", 0, 0, 0, 1, 2, 0, 0, 0), OP(mixer, label, 1, 0, 0, 3, 0, 0, flags, 0), \
+     OP(TECH_HYPER_WRITE, "inject", 3, 2, 0, 0, 0, 0, 0, 0), \
+     OP(TECH_HYPER_READ, "mlp_hyper", 0, 0, 0, 1, 2, 0, 0, 0), OP(TECH_MOE, "mlp", 1, 0, 0, 3, 0, 0, OP_SHARED_GATE, 0), \
      OP(TECH_HYPER_WRITE, "inject", 3, 2, 0, 0, 0, 0, 0, 0)}
 
 static const struct recipe qwen4_text_mixers = {
@@ -91,8 +94,10 @@ static const struct recipe qwen4_text_mixers = {
      {F_HYPER_STREAMS, "hc_count", 0}, {F_HYPER_RANK, "hc_lowrank", 0},
      {F_DELTA_HEADS, "linear_num_key_heads", 0}, {F_DELTA_VALUE_HEADS, "linear_num_value_heads", 0},
      {F_DELTA_KEY_WIDTH, "linear_key_head_dim", 0}, {F_DELTA_VALUE_WIDTH, "linear_value_head_dim", 0},
-     {F_DELTA_TAPS, "linear_conv_kernel_dim", 0}, {F_DENSE_INDEX_LIMIT, "indexer_budget", 0}},
-    .kind_key = "layer_types", .kind_values = {"linear_attention", "full_attention"},
+     {F_DELTA_TAPS, "linear_conv_kernel_dim", 0}, {F_DENSE_INDEX_LIMIT, "indexer_budget", 0},
+     {F_NGRAM_EMBED, "ple_embed_dim", 0}, {F_NGRAM_TAPS, "ple_conv_kernel_size", 4}, {F_NGRAM_DILATION, "ngram_size", 3},
+     {F_RENORMALIZE, "norm_topk_prob", 1}},
+    .kind_key = "layer_types", .kind_values = {"linear_attention", "full_attention"}, .ngram_layers_key = "ple_layer_ids",
     .block_of = {{0, 0}, {1, 1}},
     .blocks = {{"recurrent_mixer", Q4_MIX_BLOCK(TECH_DELTANET, "delta", OP_SIGMOID)},
                {"full_mixer", Q4_MIX_BLOCK(TECH_ATTENTION, "attn", OP_FIXED_ROPE | OP_QK_NORM_OFFSET | OP_PACKED_Q_GATE)}},
@@ -103,6 +108,18 @@ static const struct recipe qwen4_text_mixers = {
         Q4_MIX_HYPER(Q4 "hyper_connection_mixer.", "merge"),
         Q4_MIX_HYPER(Q4L "attn_hyper_connection.", "hyper"),
         {Q4L "attn_hyper_connection.block_inject_weight.weight", "hyper", SLOT_HYPER_INJECT},
+        Q4_MIX_HYPER(Q4L "mlp_hyper_connection.", "mlp_hyper"),
+        {Q4L "mlp_hyper_connection.block_inject_weight.weight", "mlp_hyper", SLOT_HYPER_INJECT},
+        {Q4L "mlp.gate.weight", "mlp", SLOT_ROUTER},
+        {Q4L "mlp.experts.gate_up_proj", "mlp", SLOT_EXPERT_GATE_UP},
+        {Q4L "mlp.experts.down_proj", "mlp", SLOT_EXPERT_DOWN},
+        {Q4L "mlp.shared_expert.gate_proj.weight", "mlp", SLOT_SHARED_GATE},
+        {Q4L "mlp.shared_expert.up_proj.weight", "mlp", SLOT_SHARED_UP},
+        {Q4L "mlp.shared_expert.down_proj.weight", "mlp", SLOT_SHARED_DOWN},
+        {Q4L "mlp.shared_expert_gate.weight", "mlp", SLOT_SHARED_EXPERT_GATE},
+        {Q4L "ple.key_proj.weight", "ple", SLOT_NGRAM_KEY}, {Q4L "ple.value_proj.weight", "ple", SLOT_NGRAM_VALUE},
+        {Q4L "ple.norm_key.weight", "ple", SLOT_NGRAM_KEY_NORM}, {Q4L "ple.norm_query.weight", "ple", SLOT_NGRAM_QUERY_NORM},
+        {Q4L "ple.norm_conv.weight", "ple", SLOT_NGRAM_CONV_NORM}, {Q4L "ple.conv1d.weight", "ple", SLOT_NGRAM_CONV},
         {Q4L "linear_attn.in_proj_qkv.weight", "delta", SLOT_DELTA_QKV},
         {Q4L "linear_attn.in_proj_z.weight", "delta", SLOT_DELTA_Z},
         {Q4L "linear_attn.in_proj_a.weight", "delta", SLOT_DELTA_A},

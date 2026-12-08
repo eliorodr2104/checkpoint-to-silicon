@@ -12,6 +12,18 @@
 
 #define M(s) (w + (SLOT_##s - SLOT_ROUTER))
 
+struct matrix reference_stacked_expert(const void *context, unsigned expert, int which, float *into)
+{
+    const struct stacked_expert_source *source = context;
+    const struct tensor *t = which == 2 ? source->down : source->gate_up;
+    check(which >= 0 && which <= 2 && t && t->rank == 3 && expert < t->shape[0],
+          "reference: invalid stacked expert access");
+    const size_t rows = which == 2 ? t->shape[1] : t->shape[1] / 2, columns = t->shape[2];
+    const size_t first = (which == 2 ? expert : 2 * (size_t)expert + (unsigned)which) * rows * columns;
+    reference_widen(t, first, rows * columns, into);
+    return (struct matrix){into, rows, columns};
+}
+
 void moe_route_softmax(float *score, size_t T, size_t E, size_t K, bool renormalize, const unsigned *widths,
                        uint32_t *chosen, float *weight)
 {
@@ -260,7 +272,8 @@ void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_
     if (F) {
         check(p->score == SCORE_SOFTMAX && sg->data && su->data && sd->data
               && sg->rows == F && sg->columns == W && su->rows == F && su->columns == W
-              && sd->rows == W && sd->columns == F && (!mix->data || (mix->rows == 1 && mix->columns == W)),
+              && sd->rows == W && sd->columns == F && (!p->shared_gate_required || mix->data)
+              && (!mix->data || (mix->rows == 1 && mix->columns == W)),
               "reference: invalid shared expert shapes");
     } else {
         check(!sg->data && !su->data && !sd->data && !mix->data, "reference: shared weights need a declared shared expert");

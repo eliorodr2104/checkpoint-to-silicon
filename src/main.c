@@ -512,8 +512,11 @@ static void inspect_metadata(const char *directory)
                 full += b->ops[i].tech == TECH_ATTENTION;
             }
         }
-        printf("text_mixers  %u recurrent, %u full, %u hyper streams, %u-position dense scope, %zu tensors\n",
-               recurrent, full, c->residual.streams, c->context, c->tensors_bound);
+        unsigned ple_layers = 0;
+        for (unsigned j = 0; j < c->layers; ++j) ple_layers += c->ngram_layer && c->ngram_layer[j];
+        printf("text_decoder %u recurrent, %u full, %u hyper streams, %u PLE injection layers, "
+               "%u-position dense scope, %zu tensors\n",
+               recurrent, full, c->residual.streams, ple_layers, c->context, c->tensors_bound);
         composition_free(c);
         for (size_t j = 0; j < mixer->tensor_count; ++j) free(mixer->tensors[j].name);
         free(mixer->tensors);

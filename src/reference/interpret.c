@@ -9,6 +9,7 @@
 #include "interpret.h"
 #include "tech_deltanet.h"
 #include "tech_hyper.h"
+#include "tech_ngram.h"
 
 void tech_linear(const float *x, size_t count, const struct matrix *w, const float *bias, float *y)
 {
@@ -105,6 +106,23 @@ static void interpret_delta(const struct delta_p *p, const struct matrix *slot, 
         reference_deltanet(&shape, &w, input + first * width, length, NULL, NULL, out + first * width);
 }
 
+static void interpret_ngram(const struct op *o, const struct matrix *slot, const struct composition *c,
+                            struct carry *s, const float *embeddings)
+{
+    check(embeddings && s->L && s->T % s->L == 0, "reference: a configured PLE layer needs prepared embedding rows");
+    const struct ngram_injection_p *p = &o->p.ngram;
+    const struct ngram_shape shape = {c->residual.streams, c->width, p->embed, p->taps, p->dilation, p->eps};
+    const size_t W = (size_t)shape.streams * shape.width;
+    float *norm = tech_scratch(SCRATCH_WEIGHTS, 3 * W);
+    for (unsigned j = 0; j < 3; ++j)
+        for (size_t k = 0; k < W; ++k)
+            norm[j * W + k] = 1 + slot[SLOT_NGRAM_KEY_NORM - SLOT_NGRAM_KEY + j].data[k];
+    const struct ngram_weights w = {slot[0].data, slot[SLOT_NGRAM_VALUE - SLOT_NGRAM_KEY].data, norm, norm + W,
+                                     norm + 2 * W, slot[SLOT_NGRAM_CONV - SLOT_NGRAM_KEY].data};
+    for (size_t first = 0; first < s->T; first += s->L)
+        reference_ngram(&shape, &w, s->h + first * W, embeddings + first * p->embed, (unsigned)s->L, NULL);
+}
+
 void interpret_application(const struct composition *c, const struct application *a, const struct layer_weights *w,
                            struct carry *s, const struct interpret_taps *taps, bool vendor)
 {
@@ -146,6 +164,12 @@ void interpret_application(const struct composition *c, const struct application
             tech_attention(&o->p.attention, x, inputs, T, L, out, taps, s->mapped_bytes != 0);
             break;
         }
+        case TECH_NGRAM:
+            if (c->ngram_layer && c->ngram_layer[a->layer]) {
+                check(hyper && in == s->h && out == s->h, "reference: PLE injection requires the hyper carry");
+                interpret_ngram(o, x, c, s, w->ngram_embeddings);
+            }
+            break;
         case TECH_DELTANET:
             check(L && L <= UINT_MAX && T % L == 0, "reference: DeltaNet needs complete independent rows");
             interpret_delta(&o->p.delta, x, in, c->width, T, (unsigned)L, out);

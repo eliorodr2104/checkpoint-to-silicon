@@ -14,13 +14,14 @@ const enum slot slot_first[TECH_COUNT + 1] = {
     [TECH_CONV] = SLOT_CONV_WEIGHT, [TECH_FFN] = SLOT_FFN_GATE, [TECH_MOE] = SLOT_ROUTER,
     [TECH_READ] = SLOT_READ_QUERIES, [TECH_WRITE] = SLOT_WRITE_NONE, [TECH_MESSAGE] = SLOT_MESSAGE_DOWN,
     [TECH_UNEMBED] = SLOT_UNEMBED_WEIGHT, [TECH_HYPER_READ] = SLOT_HYPER_NORM,
-    [TECH_HYPER_WRITE] = SLOT_HYPER_WRITE_NONE, [TECH_DELTANET] = SLOT_DELTA_QKV, [TECH_COUNT] = SLOT_COUNT,
+    [TECH_HYPER_WRITE] = SLOT_HYPER_WRITE_NONE, [TECH_DELTANET] = SLOT_DELTA_QKV,
+    [TECH_NGRAM] = SLOT_NGRAM_KEY, [TECH_COUNT] = SLOT_COUNT,
 };
 
 const char *tech_name(enum tech t)
 {
     static const char *const names[TECH_COUNT] = {"embed", "norm", "attention", "conv", "ffn", "moe", "read", "write",
-                                                  "message", "unembed", "hyper_read", "hyper_write", "deltanet"};
+                                                  "message", "unembed", "hyper_read", "hyper_write", "deltanet", "ngram"};
     return names[t];
 }
 
@@ -32,7 +33,8 @@ const char *slot_label(enum slot s)
         "weight", "gate", "up", "down", "router", "router_bias", "expert_gate", "expert_up", "expert_down",
         "expert_gate_up", "shared_gate", "shared_up", "shared_down", "shared_expert_gate", "queries", "-", "down",
         "forget", "gain", "query", "weight", "norm", "down", "up", "inject", "-",
-        "qkv", "z", "beta", "decay", "conv", "a_log", "dt_bias", "norm", "out"};
+        "qkv", "z", "beta", "decay", "conv", "a_log", "dt_bias", "norm", "out",
+        "key", "value", "key_norm", "query_norm", "conv_norm", "conv"};
     return names[s];
 }
 
@@ -203,8 +205,15 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
     case TECH_MOE:
         o.p.moe = (struct moe_p){count_of(v, F_EXPERTS), count_of(v, F_TOP_K), count_of(v, F_EXPERT_HIDDEN),
                                  count_of(v, F_SHARED_HIDDEN), r->flags & OP_SIGMOID ? SCORE_SIGMOID : SCORE_SOFTMAX,
-                                 v[F_RENORMALIZE] != 0, (float)v[F_ROUTE_SCALE], (float)v[F_GATE_CAP], (float)v[F_UP_CAP]};
+                                 v[F_RENORMALIZE] != 0, (float)v[F_ROUTE_SCALE], (float)v[F_GATE_CAP], (float)v[F_UP_CAP],
+                                 r->flags & OP_SHARED_GATE};
         check(o.p.moe.experts && o.p.moe.top_k && o.p.moe.top_k <= o.p.moe.experts, "config.json: bad experts");
+        break;
+    case TECH_NGRAM:
+        o.p.ngram = (struct ngram_injection_p){count_of(v, F_NGRAM_EMBED), count_of(v, F_NGRAM_TAPS), count_of(v, F_NGRAM_DILATION),
+                                    (float)v[F_EPS]};
+        if (!o.p.ngram.embed) o.p.ngram.embed = count_of(v, F_WIDTH);
+        check(o.p.ngram.embed && o.p.ngram.taps && o.p.ngram.dilation, "config.json: invalid n-gram injection dimensions");
         break;
     case TECH_READ: o.p.read.queries = r->n; break;
     case TECH_WRITE: o.p.write.partial = r->flags & OP_PARTIAL; break;
@@ -313,16 +322,22 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
     }
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
         const struct binding *b = op_binding(c, o, layer, s);
+        if (o->tech == TECH_NGRAM && !(layer >= 0 && c->ngram_layer && c->ngram_layer[layer])) {
+            check(!b->tensor, "layer %d: unexpected n-gram injection tensor %s", layer, b->tensor->name);
+            continue;
+        }
         const bool required = s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
                               || s == SLOT_FFN_UP || s == SLOT_FFN_DOWN || s == SLOT_ROUTER || s == SLOT_EXPERT_DOWN
                               || s == SLOT_CONV_WEIGHT || s == SLOT_EMBED_WEIGHT || s == SLOT_UNEMBED_WEIGHT
-                              || o->tech == TECH_MESSAGE || o->tech == TECH_DELTANET
+                              || o->tech == TECH_MESSAGE || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM
+                              || (o->tech == TECH_MOE && o->p.moe.shared_gate_required
+                                  && (s == SLOT_SHARED_GATE || s == SLOT_SHARED_UP || s == SLOT_SHARED_DOWN || s == SLOT_SHARED_EXPERT_GATE))
                               || (o->tech == TECH_HYPER_READ && (s != SLOT_HYPER_INJECT || layer >= 0))
                               || (o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset
                                   && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         check(b->tensor || !required, "layer %d: %s has no %s (%s)", layer, o->label, slot_label(s), m->model_type);
         if (!b->tensor) continue;
-        if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET)
+        if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM)
             check(!b->stride && !b->row0 && (b->tensor->dtype == DTYPE_BF16 || b->tensor->dtype == DTYPE_F32),
                   "tensor %s: expected a plain BF16 or F32 mixer tensor", b->tensor->name);
         if (b->stride || b->source != SRC_PLAIN) continue;
@@ -330,7 +345,7 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         const uint64_t Q = (uint64_t)a->heads * a->head_dim, KV = (uint64_t)a->kv_heads * a->head_dim;
         const struct delta_p *d = &o->p.delta;
         const struct hyper_connection_p *h = &o->p.hyper;
-        const uint64_t carry = o->tech == TECH_HYPER_READ ? W * h->streams : 0;
+        const uint64_t carry = o->tech == TECH_HYPER_READ ? W * h->streams : W * c->residual.streams;
         const uint64_t value = o->tech == TECH_DELTANET ? (uint64_t)d->v_heads * d->value_width : 0;
         const uint64_t qkv = o->tech == TECH_DELTANET ? 2ull * d->qk_heads * d->key_width + value : 0;
         uint64_t rows = 0, columns = 0;  // 0 x 0: not checked here
@@ -363,6 +378,14 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         case SLOT_DELTA_A_LOG: case SLOT_DELTA_DT_BIAS: rows = d->v_heads; break;
         case SLOT_DELTA_NORM: rows = d->value_width; break;
         case SLOT_DELTA_OUT: rows = W, columns = value; break;
+        case SLOT_NGRAM_KEY: rows = carry, columns = o->p.ngram.embed; break;
+        case SLOT_NGRAM_VALUE: rows = W, columns = o->p.ngram.embed; break;
+        case SLOT_NGRAM_KEY_NORM: case SLOT_NGRAM_QUERY_NORM: case SLOT_NGRAM_CONV_NORM: rows = carry; break;
+        case SLOT_NGRAM_CONV:
+            check(b->tensor->rank == 3 && b->tensor->shape[0] == carry
+                  && b->tensor->shape[1] == 1 && b->tensor->shape[2] == o->p.ngram.taps,
+                  "tensor %s: invalid n-gram convolution shape", b->tensor->name);
+            break;
         case SLOT_DELTA_CONV:
             check(b->tensor->rank == 3 && b->tensor->shape[0] == qkv
                   && b->tensor->shape[1] == 1 && b->tensor->shape[2] == d->taps,
@@ -376,11 +399,22 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
             for (unsigned e = 0; b->experts && e < o->p.moe.experts; ++e)
                 check(b->experts[e] && shaped(b->experts[e], down ? W : o->p.moe.hidden, down ? o->p.moe.hidden : W),
                       "layer %d: expert %u's %s is missing or does not match config.json", layer, e, slot_label(s));
+            if (!b->experts)
+                check(b->tensor->rank == 3 && b->tensor->shape[0] == o->p.moe.experts
+                      && b->tensor->shape[1] == (down ? W : o->p.moe.hidden)
+                      && b->tensor->shape[2] == (down ? o->p.moe.hidden : W),
+                      "tensor %s: invalid stacked expert geometry", b->tensor->name);
+        } else if (s == SLOT_EXPERT_GATE_UP) {
+            check(b->tensor->rank == 3 && b->tensor->shape[0] == o->p.moe.experts
+                  && b->tensor->shape[1] == 2ull * o->p.moe.hidden && b->tensor->shape[2] == W,
+                  "tensor %s: invalid stacked gate and up geometry", b->tensor->name);
         } else if (rows) {
             check(shaped(b->tensor, rows, columns), "tensor %s: shape does not match config.json (expected %llu x %llu)",
                   b->tensor->name, (unsigned long long)rows, (unsigned long long)columns);
         }
     }
+    if (o->tech == TECH_MOE && o->p.moe.shared_gate_required)
+        check(o->p.moe.shared_hidden, "layer %d: missing shared expert width", layer);
     if (o->tech == TECH_MOE) {
         const struct binding *gate = op_binding(c, o, layer, SLOT_EXPERT_GATE), *up = op_binding(c, o, layer, SLOT_EXPERT_UP);
         check(op_binding(c, o, layer, SLOT_EXPERT_GATE_UP)->tensor || (gate->tensor && up->tensor),
@@ -468,6 +502,20 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         }
         c->block_of[l] = (unsigned)r->block_of[kind][0], looped[l] = (unsigned)r->block_of[kind][1];
         check(c->block_of[l] < c->block_count && looped[l] < c->block_count, "compose: layer %u has no block", l);
+    }
+    const struct json *injections = r->ngram_layers_key ? member(root, r->ngram_layers_key) : NULL;
+    if (injections && injections->type != JSON_NULL) {
+        check(injections->type == JSON_ARRAY, "%s: invalid %s", path, r->ngram_layers_key);
+        c->ngram_layer = calloc(c->layers, sizeof(*c->ngram_layer));
+        check(c->ngram_layer, "out of memory");
+        for (size_t j = 0; j < injections->count; ++j) {
+            const struct json *layer = injections->items + j;
+            check(layer->type == JSON_NUMBER && layer->number >= 1 && layer->number <= c->layers
+                  && floor(layer->number) == layer->number, "%s: n-gram layers use indices from 1 to %u", path, c->layers);
+            const unsigned at = (unsigned)layer->number - 1;
+            check(!c->ngram_layer[at], "%s: repeated n-gram layer index %u", path, at + 1);
+            c->ngram_layer[at] = true;
+        }
     }
     const unsigned loops = c->loop.passes ? c->loop.end - c->loop.start : 0;
     c->run_count = c->layers + (c->loop.passes ? (c->loop.passes - 1) * loops : 0);
@@ -663,7 +711,7 @@ void composition_free(struct composition *c)
         for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
         free(c->bindings[l]);
     }
-    free(c->blocks), free(c->block_of), free(c->run), free(c->bindings), free(c->matrices), free(c);
+    free(c->blocks), free(c->block_of), free(c->run), free(c->ngram_layer), free(c->bindings), free(c->matrices), free(c);
 }
 
 static void print_op(FILE *out, const struct composition *c, const struct op *o, int layer)

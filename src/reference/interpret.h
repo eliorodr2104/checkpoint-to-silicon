@@ -24,11 +24,15 @@ struct carry {
 // An application's weights: slot[op->first + s - slot_first[op->tech]] widened (data NULL: absent; vectors rows x 1).
 // expert(context, e, which, into): expert e's gate (which 0), up (1) or down (2), or gate | up rows then down (3), widened
 // into `into` unless it is already (the returned matrix says where).
+struct stacked_expert_source { const struct tensor *gate_up, *down; };
+struct matrix reference_stacked_expert(const void *source, unsigned expert, int which, float *into);
+
 struct layer_weights {
     const struct matrix *slot;
     struct matrix (*expert)(const void *context, unsigned e, int which, float *into);
     const void *context;
     const unsigned *widths;  // MoE: per expert its width; a WIDTH_PRUNED expert is never chosen (NULL: none pruned)
+    const float *ngram_embeddings;  // PLE: prepared rows of shape T x E, required on configured layers only
 };
 
 // Read flattened hyper streams using one plus the stored norm, including the final merge without injection.
