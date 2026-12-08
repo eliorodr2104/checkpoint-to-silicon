@@ -741,8 +741,8 @@ void emit_readout(FILE *out, const struct readout_order *words, bool tied)
 
 bool lower_general_kind(const struct composition *c) { return c->residual.kind != RESIDUAL_SUM || c->loop.passes; }
 
-size_t lower_with_ple_hash(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
-                           const bool *keep, struct file_hash **ple_hash)
+static size_t lower_payload(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
+                           const bool *keep, struct file_hash **ple_hash, const struct ple_bundle *published)
 {
     if (ple_hash) *ple_hash = NULL;
     const struct reference *r = &q->values;
@@ -767,7 +767,7 @@ size_t lower_with_ple_hash(const struct quantized_model *q, const char *schedule
     }
     words.padded = (words.count + tile - 1) / tile * tile;
     if (lower_general_kind(c)) {
-        const size_t bytes = lower_general(q, schedule_path, weights_path, &words, reuse, ple_hash);
+        const size_t bytes = lower_general(q, schedule_path, weights_path, &words, reuse, ple_hash, published);
         free(words.ids);
         return bytes;
     }
@@ -888,6 +888,19 @@ size_t lower_with_ple_hash(const struct quantized_model *q, const char *schedule
     check(fclose(out) == 0, "lower: cannot write %s", schedule_path);
     free(at);
     return p.position;
+}
+
+size_t lower_with_ple_hash(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
+                           const bool *keep, struct file_hash **ple_hash)
+{
+    return lower_payload(q, schedule_path, weights_path, keep, ple_hash, NULL);
+}
+
+size_t lower_staged_payload(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
+                            const struct ple_bundle *published)
+{
+    check(lower_general_kind(q->values.model->composition), "lower-stages: expected the general driver");
+    return lower_payload(q, schedule_path, weights_path, NULL, NULL, published);
 }
 
 size_t lower(const struct quantized_model *q, const char *schedule_path, const char *weights_path, const bool *keep)

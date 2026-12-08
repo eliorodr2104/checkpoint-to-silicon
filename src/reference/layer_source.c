@@ -18,6 +18,8 @@
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
 #include "../frontend/tokenizer.h"
+#include "../lower/lower.h"
+#include "../lower/staged.h"
 #include "../quant/layer_stage.h"
 #include "bound_text.h"
 #include "ple_bundle.h"
@@ -106,6 +108,53 @@ static void layer_dependencies(struct layer_layout *layout, const char *stage)
     if (c->ngram_layer && c->ngram_layer[l]) ple_layer_dependencies(m->ple, l, add_ple_dependency, layout);
 }
 
+static void add_lower_operands(struct layer_layout *layout, const struct op *ops, unsigned count, int layer)
+{
+    const struct composition *c = layout->model.composition;
+    for (unsigned i = 0; i < count; ++i)
+        for (enum slot s = slot_first[ops[i].tech]; s < slot_first[ops[i].tech + 1]; ++s) {
+            const struct binding *b = op_binding(c, ops + i, layer, s);
+            if (general_source_binding(c, b, s)) add_weight(layout, b);
+        }
+}
+
+static void lower_dependencies(struct layer_layout *layout)
+{
+    const struct composition *c = layout->model.composition;
+    layout->needed = calloc(layout->model.tensor_count, sizeof(*layout->needed));
+    check(layout->needed, "out of memory");
+    add_lower_operands(layout, c->prologue, c->prologue_count, -1);
+    add_lower_operands(layout, c->epilogue, c->epilogue_count, -1);
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct application *application = c->run + a;
+        const struct block *block = c->blocks + application->block;
+        add_lower_operands(layout, block->ops, block->count, (int)application->layer);
+        if (c->ngram_layer && c->ngram_layer[application->layer])
+            ple_layer_dependencies(layout->model.ple, application->layer, add_ple_dependency, layout);
+    }
+}
+
+static void lower_metadata(struct layer_layout *layout, const char *directory, const struct json *config)
+{
+    struct model *m = &layout->model;
+    m->roles_absent = true;
+    m->directory = checked_strdup(directory);
+    const struct json *pin = json_get(layout->manifest, "generation_config_sha256");
+    check(pin && (pin->type == JSON_NULL || pin->type == JSON_STRING),
+          "lower-stages: pin generation_config.json or declare its absence in the source manifest");
+    char *path = path_join(directory, "generation_config.json");
+    struct json *generation = NULL;
+    if (pin->type == JSON_NULL) {
+        struct stat status;
+        check(lstat(path, &status) && errno == ENOENT, "lower-stages: unexpected generation_config.json");
+    } else generation = read_pinned_json(path, pin->string, NULL);
+    model_stop_ids(m, config, generation);
+    json_free(generation), free(path);
+    check(m->stop_count, "lower-stages: source has no end-of-sequence token");
+    for (unsigned i = 0; i < m->stop_count; ++i)
+        check(m->stop_ids[i] < m->composition->readout, "lower-stages: stop token outside the source readout");
+}
+
 static void load_layout(struct layer_layout *layout, const char *directory, const char *pin, const char *layer)
 {
     char *manifest_path = path_join(directory, "shards.json");
@@ -125,7 +174,12 @@ static void load_layout(struct layer_layout *layout, const char *directory, cons
     const struct composition *c = m->composition;
     check(c->layers && c->run_count == c->layers && !c->loop.passes && c->residual.kind == RESIDUAL_HYPER,
           "apply-layer: requires one independent application per stored layer");
-    layer_dependencies(layout, layer);
+    if (layer) layer_dependencies(layout, layer);
+    else {
+        if (!m->ple->layer_count) ple_manifest_free(m->ple), free(m->ple), m->ple = NULL;
+        lower_dependencies(layout);
+        lower_metadata(layout, directory, config);
+    }
     json_free(config);
     free(manifest_path), free(config_path), free(index_path);
 }
@@ -280,7 +334,7 @@ static void check_previous_stage(const char *previous, const char *input, struct
     json_free(r);
 }
 
-static struct gate_source_identity gate_origin(const struct layer_layout *layout, const char *directory)
+static struct tokenizer_source *verified_layout_codec(const struct layer_layout *layout, const char *directory)
 {
     struct tokenizer_source *codec = tokenizer_source_load(directory);
     char tokenizer[65];
@@ -293,7 +347,12 @@ static struct gate_source_identity gate_origin(const struct layer_layout *layout
     check(receipt_string(layout->manifest, "tokenizer_json_sha256", tokenizer) &&
           receipt_string(layout->manifest, "tokenizer_fingerprint_sha256", codec ? codec->profile.fingerprint : ""),
           "apply-layer: tokenizer JSON or codec differs from the pinned source manifest");
-    tokenizer_source_free(codec);
+    return codec;
+}
+
+static struct gate_source_identity gate_origin(const struct layer_layout *layout, const char *directory)
+{
+    tokenizer_source_free(verified_layout_codec(layout, directory));
     const size_t files = layout->shards->count;
     check(files && files <= SIZE_MAX / 65, "apply-layer: invalid source shard count");
     char (*hashes)[65] = checked_malloc(files * sizeof(*hashes));
@@ -586,6 +645,41 @@ void run_quantize_layer(const char *directory, const char *pin, const char *laye
     for (size_t i = 0; i < count; ++i) file_hash_free(proofs[i]);
     free(proofs), free(layout.needed), free((void *)ids.ids);
     ple_bundle_reader_close(ple);
+    model_close(&fragments), model_close(m);
+    json_free(layout.index), json_free(layout.manifest);
+}
+
+void run_lower_stages(const char *directory, const char *pin, const char *widths, const char *output,
+                      char *const *arguments, size_t count, struct pinned_layer_options options)
+{
+    struct layer_layout layout = {0};
+    load_layout(&layout, directory, pin, NULL);
+    struct model *m = &layout.model;
+    check(!options.published_ple || m->ple, "lower-stages: source has no PLE bundle");
+    struct model fragments = {0};
+    struct file_hash **proofs = count ? checked_malloc(count * sizeof(*proofs)) : NULL;
+    if (output) m->tokenizer_source = verified_layout_codec(&layout, directory);
+    for (size_t i = 0; i < count; ++i) proofs[i] = bind_fragment(&layout, &fragments, arguments + 3 * i, options.published_ple);
+    for (size_t i = 0; i < m->tensor_count; ++i) {
+        const unsigned needed = layout.needed[i];
+        if (!needed || (options.published_ple && needed == PLE_TABLE)) continue;
+        const struct tensor *t = m->tensors + i;
+        if (output) check(t->data, "lower-stages: missing original operand %s", t->name);
+        else {
+            const char *owner = json_string(layout.owners, t->name, "");
+            check(*owner && fwrite(owner, 1, strlen(owner) + 1, stdout) == strlen(owner) + 1 &&
+                  fwrite(t->name, 1, strlen(t->name) + 1, stdout) == strlen(t->name) + 1,
+                  "lower-stages: cannot report dependency");
+        }
+    }
+    if (output) {
+        m->files = fragments.files, m->file_count = fragments.file_count;
+        fragments.files = NULL, fragments.file_count = 0;
+        write_staged_lower(&(struct staged_lower_request){m, pin, widths, output, &options, proofs, arguments, count});
+    }
+    check(!ferror(stdout) && !fflush(stdout), "lower-stages: cannot write result");
+    for (size_t i = 0; i < count; ++i) file_hash_free(proofs[i]);
+    free(proofs), free(layout.needed);
     model_close(&fragments), model_close(m);
     json_free(layout.index), json_free(layout.manifest);
 }

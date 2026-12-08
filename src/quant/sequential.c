@@ -59,6 +59,12 @@ void quantize_rows(const float *data, const struct tensor *source, size_t rows, 
 
 void quantized_release(const struct quantized_model *q, size_t i)
 {
+    if (q->packed_source) {
+        if (!q->packed_bytes[i]) return;
+        const struct mapped file = q->packed_source[i];
+        drop_range(file, (size_t)(q->packed[i] - file.data), q->packed_bytes[i]);
+        return;
+    }
     if (!q->codes || !q->packed_bytes[i]) return;
     const size_t page = (size_t)getpagesize(), bytes = (q->packed_bytes[i] + page - 1) / page * page;
     uint8_t *at = q->codes + q->codes_offset[i];  // the file keeps the written pages: this only maps them anew
@@ -76,7 +82,7 @@ void word_cache_free(struct word_cache *c)
 void quantized_model_free(struct quantized_model *q)
 {
     if (q->codes) munmap(q->codes, q->codes_bytes), close(q->codes_fd), free(q->codes_offset);
-    else for (size_t i = 0; i < q->count; ++i) free(q->packed[i]);
+    else if (!q->packed_source) for (size_t i = 0; i < q->count; ++i) free(q->packed[i]);
     free(q->packed), free(q->packed_bytes), free(q->bits), free(q->expert_uses), free(q->expert_bits);
     for (unsigned l = 0; q->routers && l < q->values.model->layers; ++l) free(q->routers[l]);
     free(q->routers);

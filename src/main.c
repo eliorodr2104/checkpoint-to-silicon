@@ -43,6 +43,9 @@ static int usage(bool help)
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE [--resume STATE_DIR CHECKPOINT_SHA256|-] < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
+          "       c2si lower-stages LAYOUT MANIFEST_SHA256 --deps [--ple-bundle]\n"
+          "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
+          "                         [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
@@ -700,6 +703,30 @@ int main(int argc, char **argv)
         if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
         run_quantize_layer(argv[2], argv[3], argv[4], argv[6], argv[7], argv[8],
                            argv + fragments, (size_t)(argc - fragments) / 3, options);
+        return 0;
+    }
+    if (!strcmp(argv[1], "lower-stages")) {
+        if (argc < 5) return usage(false);
+        struct pinned_layer_options options = {0};
+        if (!strcmp(argv[4], "--deps")) {
+            if (argc != 5 && (argc != 6 || strcmp(argv[5], "--ple-bundle"))) return usage(false);
+            options.published_ple = argc == 6;
+            run_lower_stages(argv[2], argv[3], NULL, NULL, NULL, 0, options);
+            return 0;
+        }
+        if (argc < 10 || strcmp(argv[4], "--bits")) return usage(false);
+        int fragments = 7;
+        if (!strcmp(argv[fragments], "--ple-bundle")) {
+            if (argc - fragments < 4) return usage(false);
+            options.published_ple = true;
+            options.ple_receipt_pin = argv[fragments + 1];
+            options.ple_receipt = argv[fragments + 2];
+            options.ple_bundle = argv[fragments + 3];
+            fragments += 4;
+        }
+        if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
+        run_lower_stages(argv[2], argv[3], argv[5], argv[6], argv + fragments,
+                         (size_t)(argc - fragments) / 3, options);
         return 0;
     }
     if (!strcmp(argv[1], "export-ple")) {

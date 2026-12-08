@@ -74,28 +74,46 @@ static float element(const struct tensor *t, uint64_t i)
     return f;
 }
 
+static bool expert_slot(enum slot slot)
+{
+    return slot == SLOT_EXPERT_GATE || slot == SLOT_EXPERT_UP || slot == SLOT_EXPERT_DOWN || slot == SLOT_EXPERT_GATE_UP;
+}
+
+static size_t packed_matrix(const struct composition *c, const struct binding *b)
+{
+    for (size_t i = 0; i < c->matrix_count; ++i)
+        if (c->matrices[i].binding == b) return i;
+    return SIZE_MAX;
+}
+
+bool general_source_binding(const struct composition *c, const struct binding *b, enum slot slot)
+{
+    return b && b->tensor && !expert_slot(slot) && (!c->tied || slot != SLOT_EMBED_WEIGHT) && packed_matrix(c, b) == SIZE_MAX;
+}
+
 // One binding into the payload, once.
 static void put(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct binding *b,
                 enum slot slot, int layer, const struct readout_order *words, bool norm_offset)
 {
-    if (!b || !b->tensor || placed_of(b) || slot == SLOT_EXPERT_GATE || slot == SLOT_EXPERT_UP || slot == SLOT_EXPERT_DOWN
-        || slot == SLOT_EXPERT_GATE_UP)
-        return;
+    if (!b || !b->tensor || placed_of(b) || expert_slot(slot)) return;
     struct placed x = {b, 0, 0};
     if (slot == SLOT_UNEMBED_WEIGHT && c->tied) {
         const struct placed *embed = placed_of(op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT));
         check(embed && embed->bits, "lower: missing tied embedding");
         x.offset = embed->offset, x.bits = embed->bits;
     }
-    for (size_t i = 0; !x.bits && i < c->matrix_count; ++i)
-        if (c->matrices[i].binding == b || (!i && c->tied && slot == SLOT_EMBED_WEIGHT)) {
+    if (!x.bits) {
+        const size_t i = c->tied && slot == SLOT_EMBED_WEIGHT ? 0 : packed_matrix(c, b);
+        if (i < c->matrix_count) {
+            check(q->packed[i] && q->bits[i], "lower: missing packed matrix %s", c->matrices[i].label);
             x.offset = i ? append(p, q->packed[i], q->packed_bytes[i]) + pack_prefix(q->bits[i]) : append_readout(p, q, words);
             x.bits = q->bits[i];
             quantized_release(q, i);
-            break;
         }
+    }
     if (!x.bits) {
         const struct tensor *t = b->tensor;
+        check(t->data, "lower: missing original operand %s", t->name);
         check(b->stride <= 1 && b->source == SRC_PLAIN && (b->row0 == 0 || !product_slot(slot)),
               "lower: %s: rows of a tensor outside the matrix list", t->name);
         if (product_slot(slot)) {
@@ -432,13 +450,10 @@ static double fixed_op(const struct composition *c, const struct op *o, int laye
     double bytes = 0;
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
         const struct binding *b = op_binding(c, o, layer, s);
-        if (!b || !b->tensor || s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN || s == SLOT_EXPERT_GATE_UP
-            || (c->tied && s == SLOT_EMBED_WEIGHT))
-            continue;
+        if (!b || !b->tensor) continue;
         bool known = false;
         for (size_t i = 0; i < *count && !known; ++i) known = (*seen)[i] == b;
-        for (size_t i = 0; i < c->matrix_count && !known; ++i) known = c->matrices[i].binding == b;
-        if (known) continue;
+        if (known || !general_source_binding(c, b, s)) continue;
         *seen = realloc(*seen, (*count + 1) * sizeof(**seen));
         check(*seen != NULL, "out of memory");
         (*seen)[(*count)++] = b;
@@ -716,12 +731,17 @@ static void check_ple(const struct model *m)
     free(seen);
 }
 
-static void emit_ple(FILE *out, const struct model *m, const char *weights_path, struct file_hash **ple_hash)
+static void emit_ple(FILE *out, const struct model *m, const char *weights_path, struct file_hash **ple_hash,
+                     const struct ple_bundle *published)
 {
-    char *path = checked_malloc(strlen(weights_path) + sizeof(".ple"));
-    sprintf(path, "%s.ple", weights_path);
-    const struct ple_bundle bundle = export_ple_bundle(m, path, ple_hash);
-    free(path);
+    struct ple_bundle bundle;
+    if (published) bundle = *published;
+    else {
+        char *path = checked_malloc(strlen(weights_path) + sizeof(".ple"));
+        sprintf(path, "%s.ple", weights_path);
+        bundle = export_ple_bundle(m, path, ple_hash);
+        free(path);
+    }
     fprintf(out, "#define MODEL_PLE_FORMAT 1\n#define MODEL_PLE_LAYERS %u\n#define MODEL_PLE_ROW_BYTES %u\n"
                  "#define MODEL_PLE_PAYLOAD_BYTES %llu\n#define MODEL_PLE_FILE_BYTES %zu\n#define MODEL_PLE_INDEX_SHA256 \"",
             bundle.layer_count, bundle.row_bytes, (unsigned long long)bundle.payload, bundle.bytes);
@@ -742,11 +762,11 @@ static void emit_ple(FILE *out, const struct model *m, const char *weights_path,
         fputs("}}},\n", out);
     }
     fputs("};\n", out);
-    free(bundle.layers);
+    if (!published) free(bundle.layers);
 }
 
 size_t lower_general(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
-                     const struct readout_order *words, bool reuse, struct file_hash **ple_hash)
+                     const struct readout_order *words, bool reuse, struct file_hash **ple_hash, const struct ple_bundle *published)
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
@@ -891,7 +911,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 c->residual.streams, hyper_rank, BUFFERS);
     else emit_dspark(out, m);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
-    if (m->ple) emit_ple(out, m, weights_path, ple_hash);
+    if (m->ple) emit_ple(out, m, weights_path, ple_hash, published);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
     if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
     signs(out, "WIDTH", "width", c->width);

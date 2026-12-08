@@ -31,3 +31,5 @@ void run_pinned_layer(const char *layout, const char *pin, const char *layer, co
 
 void run_quantize_layer(const char *layout, const char *pin, const char *layer, const char *plan, const char *previous,
                         const char *output, char *const *fragments, size_t count, struct pinned_layer_options options);
+void run_lower_stages(const char *layout, const char *pin, const char *widths, const char *output,
+                      char *const *fragments, size_t count, struct pinned_layer_options options);

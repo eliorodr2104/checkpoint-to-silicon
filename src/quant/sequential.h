@@ -32,6 +32,7 @@ struct quantized_model {
     uint8_t *codes;
     size_t codes_bytes, *codes_offset;
     int codes_fd;
+    const struct mapped *packed_source;  // optional borrowed read-only stage mapping per matrix
 };
 
 // The word matrix (or head) between quantizations of the same reference and calibration rows: its prepared Hessian,

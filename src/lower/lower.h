@@ -15,8 +15,12 @@
 // MoE from a codes file: the expert codes are freed as the expert file is written, so score the C model before.
 size_t lower(const struct quantized_model *quantized, const char *schedule, const char *weights, const bool *keep);
 struct file_hash;
+struct ple_bundle;
 size_t lower_with_ple_hash(const struct quantized_model *quantized, const char *schedule, const char *weights,
                            const bool *keep, struct file_hash **ple_hash);
+// The optional canonical PLE describes an already verified weights.ple sidecar in the output directory.
+size_t lower_staged_payload(const struct quantized_model *quantized, const char *schedule, const char *weights,
+                            const struct ple_bundle *ple);
 // The Metal capability rule into schedule: MODEL_GPU 1 when every op of the composition has a Metal kernel (with the
 // matrix widths of bits, the composition's matrix order), else 0 and MODEL_GPU_LACKS naming the first op without one.
 void emit_gpu_rule(FILE *schedule, const struct composition *composition, const unsigned *bits, size_t count);
@@ -32,9 +36,10 @@ bool lower_general_kind(const struct composition *composition);
 // Bytes lower_general stores outside the matrix list and the expert file (product matrices as stored, every other
 // tensor widened to F32, each appended aligned): the budget's fixed part.
 double general_fixed_bytes(const struct model *model);
+bool general_source_binding(const struct composition *composition, const struct binding *binding, enum slot slot);
 struct readout_order { unsigned *ids; unsigned count, vocab, padded; };
 size_t lower_general(const struct quantized_model *quantized, const char *schedule, const char *weights,
-                     const struct readout_order *words, bool reuse, struct file_hash **ple_hash);
+                     const struct readout_order *words, bool reuse, struct file_hash **ple_hash, const struct ple_bundle *published);
 
 // Shared by lower.c and general.c.
 struct payload { FILE *file; size_t position; };

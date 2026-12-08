@@ -4,6 +4,7 @@
 
 struct model;
 struct ple_manifest;
+struct ple_bundle;
 struct ple_bundle_reader;
 
 struct ple_bundle_stats { uint64_t index_bytes, rows, reads, payload_bytes; };
@@ -13,6 +14,7 @@ struct ple_bundle_stats { uint64_t index_bytes, rows, reads, payload_bytes; };
 struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *manifest, const char *bundle,
                                                 const char *receipt, const char *receipt_sha256,
                                                 const char *source_manifest_sha256);
+const struct ple_bundle *ple_bundle_reader_layout(const struct ple_bundle_reader *reader);
 struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *reader);
 void ple_bundle_reader_close(struct ple_bundle_reader *reader);
 

@@ -51,6 +51,11 @@ struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *
                                      table->stats.reads, table->stats.bytes};
 }
 
+const struct ple_bundle *ple_bundle_reader_layout(const struct ple_bundle_reader *reader)
+{
+    return reader ? &reader->layout : NULL;
+}
+
 void ple_bundle_reader_close(struct ple_bundle_reader *reader)
 {
     if (!reader) return;

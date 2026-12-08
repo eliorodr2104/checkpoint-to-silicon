@@ -165,6 +165,9 @@ static void calibration_oracle(struct model *m, const char *plan, const char *ou
         fputc(']', stdout);
     }
     puts("]}");
+    char *schedule = path_join(output, "schedule.h"), *weights = path_join(output, "weights.bin");
+    lower(&q, schedule, weights, NULL);
+    free(schedule), free(weights);
     free(carry), free(embed), free(widths);
     quantized_model_free(&q);
 }

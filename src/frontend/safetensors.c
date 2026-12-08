@@ -395,8 +395,9 @@ struct file_hash *open_pinned_safetensors(const char *path, const char *expected
 struct json *read_pinned_json(const char *path, const char *expected, size_t *bytes)
 {
     struct stat status;
-    const int fd = open_shard(path, &status);
-    check(sha_pin(expected) && status.st_size <= 100000000, "%s: invalid JSON size or SHA-256 pin", path);
+    const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode), "%s: cannot open regular pinned JSON", path);
+    check(sha_pin(expected) && status.st_size > 0 && status.st_size <= 100000000, "%s: invalid JSON size or SHA-256 pin", path);
     const size_t size = (size_t)status.st_size;
     char *text = checked_malloc(size + 1), hex[65];
     check(read_bytes(fd, (uint8_t *)text, size, 0), "%s: cannot read pinned JSON", path);

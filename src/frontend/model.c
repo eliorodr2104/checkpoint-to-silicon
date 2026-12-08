@@ -106,21 +106,27 @@ static void stop_ids_from(struct model *m, const struct json *object)
     }
 }
 
+void model_stop_ids(struct model *m, const struct json *config, const struct json *generation)
+{
+    stop_ids_from(m, generation);
+    if (!m->stop_count) stop_ids_from(m, config);
+    if (!m->stop_count && m->roles_absent) stop_ids_from(m, json_get(config, "text_config"));
+}
+
 static void read_stop_ids(struct model *m, const struct json *config)
 {
     char *path = path_join(m->directory, "generation_config.json");
+    struct json *generation = NULL;
     if (file_exists(path)) {
         char *text = read_text(path, NULL);
         const char *error = NULL;
-        struct json *generation = json_parse(text, &error);
+        generation = json_parse(text, &error);
         check(generation, "%s: %s", path, error);
-        stop_ids_from(m, generation);
-        json_free(generation);
         free(text);
     }
     free(path);
-    if (!m->stop_count) stop_ids_from(m, config);
-    if (!m->stop_count && m->roles_absent) stop_ids_from(m, json_get(config, "text_config"));
+    model_stop_ids(m, config, generation);
+    json_free(generation);
 }
 
 static void read_config(struct model *m, const struct recipe *recipe, const struct json *config, const char *path)

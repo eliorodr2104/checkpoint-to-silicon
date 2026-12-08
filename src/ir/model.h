@@ -79,6 +79,7 @@ struct recipe;
 struct json;
 // Finalize a model's graph from its tensor descriptors. Bound text can use metadata-only descriptors.
 void model_bind_layout(struct model *model, const struct recipe *recipe, const struct json *config, const char *path);
+void model_stop_ids(struct model *model, const struct json *config, const struct json *generation);
 void model_close(struct model *model);
 // After the weights were copied (reference_open): the checkpoint's pages stop counting against this process.
 void model_drop_pages(const struct model *model);

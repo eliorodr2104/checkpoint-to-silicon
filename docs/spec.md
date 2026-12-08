@@ -12,6 +12,7 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | `c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps` | List the unique original PLE table shards as NUL-terminated names. |
 | `c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE [--resume STATE_DIR CHECKPOINT_SHA256\|-] < SHARDS` | Assemble a canonical PLE bundle as original table shards arrive. Resume mode can recover the final receipt of an existing bundle. |
 | `c2si quantize-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER\|embed\|head --bits SHA256:/PLAN PREVIOUS\|- OUTPUT ... < IDS` | Calibrate a bound-text embedding, layer or readout from authenticated fragments and publish its packed codes. Decoder stages also publish the next carry. |
+| `c2si lower-stages MODEL_LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT ... < RECEIPTS` | Assemble verified model-level and layer codes into the ordinary native link inputs. |
 | `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER\|embed\|readout --deps` | List the selected stage's original shard and tensor names as alternating NUL-terminated fields. |
 | `c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER\|embed\|readout [--memory GIB] [--score] CARRY_IN OUTPUT [SHARD SHA256 FRAGMENT]... < IDS` | Build the initial carry, apply a bound-text reference layer or score a final carry using verified `extract-shard` fragments. |
 | `c2si tokenize MODEL_DIR [FILE]` | Tokenize a file or standard input with the checkpoint vocabulary. Emit a token count and IDs. |
@@ -88,7 +89,23 @@ The command accepts `--memory GIB` and the same optional `--ple-bundle SHA256 RE
 
 `quantize-layer head` calibrates the readout using the original BF16 final state, as in ordinary compilation. Run `apply-layer ... --calibrate` from `embed` through the final decoder layer with the same complete calibration rows and original-weight fragments. Each numeric stage requires the previous receipt in `--after` and a pinned incoming carry. This mode forwards every ID. Scoring with `--score` forwards only the prefix, and ordinary `quantize-layer` advances the packed model. Keep `MODELC_ROPE_SCALING` unset for the original BF16 chain.
 
-Save the last BF16 receipt next to its `carry.f32` and pass its pin as `PREVIOUS`. Use the final hyper merge and readout fragments from `apply-layer ... readout --deps`. The head stage verifies the source, complete ordered rows, predecessor, carry contents and reference settings, then publishes one `head` code span without another carry. A future native writer can place that span in the same model-level matrix slot as the ordinary compiler. Combining the packed extents into a native distribution is a separate stage.
+Save the last BF16 receipt next to its `carry.f32` and pass its pin as `PREVIOUS`. Use the final hyper merge and readout fragments from `apply-layer ... readout --deps`. The head stage verifies the source, complete ordered rows, predecessor, carry contents and reference settings, then publishes one `head` code span without another carry.
+
+### Lowering the stage packages
+
+`lower-stages LAYOUT MANIFEST_SHA256 --deps` lists the original operands needed for placement as NUL-separated shard and tensor pairs. The packed matrices come from the stage packages, so the dependency list omits their original weights. Use `--deps --ple-bundle` when supplying a progressive PLE bundle. That keeps the original I64 hash parameters in the list and omits the BF16 PLE tables. The layout must also include the pinned tokenizer assets and `generation_config_sha256` in its manifest. Set the generation field to null when the original has no generation config.
+
+```sh
+c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/plan.json OUT \
+  --ple-bundle RECEIPT_SHA256 RECEIPT BUNDLE SHARD FRAGMENT_SHA256 FRAGMENT < RECEIPTS
+c2si link OUT/schedule.h OUT/weights.bin BINARY
+```
+
+In `RECEIPTS`, provide one `SHA256:/absolute/path/to/receipt.json` per line in order from `embed` through the last decoder layer, then `head`. Each receipt uses the same builder, reference settings, manifest, calibration rows and widths plan. The packed chain links the embedding to all decoder applications. The head receipt records its separate BF16 predecessor. The necessary carry files may already have been released. Each receipt's sibling `codes.bin` is checked against its digest and canonical matrix spans. The writer also checks the calibration routing counts and uses them in the ordinary expert layout.
+
+The command uses the full source readout. It accepts a widths plan and has no vocabulary-pruning option. Keep the candidate's actual readout and domain selection consistent when qualifying a gate. The lowering receipt describes the link inputs and their source. A native compile report and gate are separate.
+
+The output directory is published only after the writer checks the stage data and flushes the artifacts. The stage packages remain read-only, so budget the retained code files plus the new core and expert outputs. A progressive PLE bundle is authenticated and cloned on the same APFS volume. When exporting PLE from original fragments, budget a new full PLE payload as well. A failed check leaves any existing output directory intact. An interrupted writer may leave its unpublished staging directory.
 
 ### Recovering a staged calibration
 
