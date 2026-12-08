@@ -25,6 +25,7 @@
 #include "../quant/stage_reader.h"
 #include "../quant/layer_stage.h"
 #include "bound_text.h"
+#include "interpret.h"
 #include "ple_bundle.h"
 #include "ple_codec.h"
 #include "reference.h"
@@ -529,6 +530,71 @@ static size_t write_scores(FILE *file, CC_SHA256_CTX *sha, const struct score *s
     return bytes + (size_t)n;
 }
 
+struct expert_observation {
+    uint64_t uses;
+    double weight_sum, term_squared_l2_sum;
+};
+
+struct router_observation {
+    struct expert_observation *expert;
+    size_t rows[LANGUAGES], events;
+    unsigned experts, top_k, domain;
+    bool renormalized;
+};
+
+static uint8_t *read_calibration_domains(const char *argument, struct rows ids)
+{
+    check(pinned_path(argument), "apply-layer: expected COHORT_SHA256:/absolute/path to calibration domain labels");
+    const int fd = open(argument + 65, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat status;
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode) && (uint64_t)status.st_size == ids.count,
+          "apply-layer: calibration domains need one label byte per row");
+    uint8_t *labels = checked_malloc(ids.count);
+    FILE *file = fdopen(fd, "rb");
+    check(file && fread(labels, 1, ids.count, file) == ids.count && fgetc(file) == EOF && !ferror(file) && !fclose(file),
+          "apply-layer: cannot read calibration domain labels");
+    for (size_t i = 0; i < ids.count; ++i)
+        check(labels[i] < LANGUAGES, "apply-layer: invalid calibration domain label at row %zu", i + 1);
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(&(struct panels){0}, ids, labels, &cohorts);
+    check(!memcmp(cohorts.calibration, argument, 64), "apply-layer: calibration domain labels or ordered IDs differ from the pinned cohort");
+    return labels;
+}
+
+static void observe_routed_term(void *context, unsigned expert, float weight, const float *output, size_t width)
+{
+    struct router_observation *observation = context;
+    check(expert < observation->experts && isfinite(weight) && weight >= 0, "apply-layer: invalid observed route");
+    double norm = 0;
+    for (size_t i = 0; i < width; ++i) norm += (double)output[i] * output[i];
+    check(isfinite(norm), "apply-layer: non-finite observed expert output");
+    struct expert_observation *e = observation->expert + (size_t)observation->domain * observation->experts + expert;
+    ++observation->events;
+    ++e->uses;
+    e->weight_sum += weight;
+    e->term_squared_l2_sum += (double)weight * weight * norm;
+}
+
+static void print_router_observation(const struct router_observation *r, const char *cohort, unsigned tokens)
+{
+    printf(",\"router_observation\":{\"schema\":1,\"calibration_ids_sha256\":\"%.64s\","
+           "\"experts\":%u,\"top_k\":%u,\"renormalized\":%s,\"domains\":{",
+           cohort, r->experts, r->top_k, r->renormalized ? "true" : "false");
+    for (unsigned d = 0; d < LANGUAGES; ++d) {
+        const struct expert_observation *record = r->expert + (size_t)d * r->experts;
+        printf("%s\"%s\":{\"rows\":%zu,\"tokens\":%zu,\"uses\":[",
+               d ? "," : "", language_names[d], r->rows[d], r->rows[d] * tokens);
+        for (unsigned e = 0; e < r->experts; ++e)
+            printf("%s%llu", e ? "," : "", (unsigned long long)record[e].uses);
+        fputs("],\"weight_sum\":[", stdout);
+        for (unsigned e = 0; e < r->experts; ++e) printf("%s%.17g", e ? "," : "", record[e].weight_sum);
+        fputs("],\"term_squared_l2_sum\":[", stdout);
+        for (unsigned e = 0; e < r->experts; ++e) printf("%s%.17g", e ? "," : "", record[e].term_squared_l2_sum);
+        fputs("]}", stdout);
+    }
+    fputs("}}", stdout);
+}
+
 void run_pinned_layer(const char *directory, const char *pin, const char *layer, const char *input, const char *output,
                       char *const *arguments, size_t count, struct pinned_layer_options options)
 {
@@ -559,6 +625,13 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
           "apply-layer: --after requires a scoring or calibration stage with an incoming carry");
     check(!calibration || (!readout && !scored_prefix && (!layout.application || options.previous_receipt)),
           "apply-layer: --calibrate requires embed or a decoder layer with --after");
+    const struct op *observed_moe = NULL;
+    if (options.calibration_domains) {
+        check(input && calibration && layout.application && !options.packed && !export_teacher &&
+              calibrate_collection(m->composition, layout.application->layer, &observed_moe) != SIZE_MAX &&
+              observed_moe->p.moe.score == SCORE_SOFTMAX,
+              "apply-layer: calibration domains require an original softmax MoE decoder layer");
+    }
     check(!calibration || !getenv("MODELC_ROPE_SCALING"),
           "apply-layer: BF16 calibration requires MODELC_ROPE_SCALING to be unset");
     if (input) {
@@ -614,6 +687,16 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         fragments.file_count = 0;
         const struct rows ids = options.packed ? search.ids : export_teacher ? gate_teacher_rows(&panels) :
                                 read_layer_ids(stdin, m, scored_prefix, verified ? SIZE_MAX : 1);
+        struct router_observation observation = {0};
+        uint8_t *labels = NULL;
+        if (observed_moe) {
+            labels = read_calibration_domains(options.calibration_domains, ids);
+            observation.experts = observed_moe->p.moe.experts;
+            observation.top_k = observed_moe->p.moe.top_k;
+            observation.renormalized = observed_moe->p.moe.renormalize;
+            observation.expert = calloc((size_t)LANGUAGES * observation.experts, sizeof(*observation.expert));
+            check(observation.expert, "apply-layer: cannot allocate calibration routing observations");
+        }
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
@@ -667,11 +750,19 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                 bound_text_layer_set_ple(weights, reader);
             }
             float *row = weights ? NULL : checked_malloc((size_t)tokens * m->width * sizeof(*row));
+            const struct interpret_taps taps = {.routed_term = observe_routed_term, .context = &observation};
             for (size_t i = 0; i < ids.count; ++i) {
                 const uint32_t *sequence = ids.ids + i * ids.length;
                 if (weights) {
                     read_carry_row(&in, i, carry);
-                    bound_text_apply(weights, sequence, tokens, carry, NULL, false);
+                    if (labels) {
+                        observation.domain = labels[i];
+                        ++observation.rows[observation.domain];
+                        observation.events = 0;
+                    }
+                    bound_text_apply(weights, sequence, tokens, carry, labels ? &taps : NULL, false);
+                    check(!labels || observation.events == (size_t)tokens * observation.top_k,
+                          "apply-layer: incomplete observed route set");
                 } else bound_text_embed(source, sequence, tokens, carry, row);
                 check(fwrite(carry, 1, row_bytes, out) == row_bytes, "apply-layer: cannot write carry row %zu", i + 1);
                 hash_bytes(&output_hash, carry, row_bytes);
@@ -757,6 +848,8 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         if (options.ple_bits) printf(",\"ple_preview_bits\":%u", options.ple_bits);
         if (search.preview_plan_sha256[0]) printf(",\"ple_preview_plan_sha256\":\"%s\"", search.preview_plan_sha256);
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
+        if (labels) print_router_observation(&observation, options.calibration_domains, tokens);
+        free(observation.expert), free(labels);
         puts("}");
     }
     check(!ferror(stdout) && !fflush(stdout), "apply-layer: cannot write result");

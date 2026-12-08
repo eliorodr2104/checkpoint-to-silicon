@@ -48,7 +48,8 @@ static int usage(bool help)
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
           "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8]] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
-          "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
+          "                       [--after SHA256:/RECEIPT] [--calibration-domains COHORT_SHA256:/LABELS]\n"
+          "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
           "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
           "       c2si apply-layer LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] --score CARRY_IN OUTPUT\n"
@@ -793,6 +794,11 @@ int main(int argc, char **argv)
         if (fragments < argc && !strcmp(argv[fragments], "--after")) {
             if ((!options.scored_prefix && !options.calibrate) || argc - fragments < 2) return usage(false);
             options.previous_receipt = argv[fragments + 1];
+            fragments += 2;
+        }
+        if (fragments < argc && !strcmp(argv[fragments], "--calibration-domains")) {
+            check(options.calibrate && argc - fragments >= 2, "apply-layer: --calibration-domains requires --calibrate and a pinned labels file");
+            options.calibration_domains = argv[fragments + 1];
             fragments += 2;
         }
         if (fragments < argc && !strcmp(argv[fragments], "--gate-rows")) {

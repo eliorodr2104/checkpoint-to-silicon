@@ -8,6 +8,7 @@ struct pinned_layer_options {
     unsigned ple_bits;
     unsigned gate_languages;
     const char *gate_rows;
+    const char *calibration_domains;
     const char *previous_receipt;
     const char *ple_bundle, *ple_receipt, *ple_receipt_pin;
     const char *ple_preview_plan;

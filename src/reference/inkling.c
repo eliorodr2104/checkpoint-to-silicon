@@ -452,7 +452,8 @@ static void apply_visit(const struct inkling *k, struct inkling_state *s, const 
     check(slot, "out of memory");
     inkling_slots(k, c->blocks + a->block, l, y, slot);
     const struct expert_source source = {k, l, retained};
-    const struct interpret_taps t = {taps ? taps->tap : NULL, taps ? taps->route : NULL, taps ? taps->context : NULL, false};
+    const struct interpret_taps t = {.tap = taps ? taps->tap : NULL, .route = taps ? taps->route : NULL,
+                                     .context = taps ? taps->context : NULL};
     const unsigned *widths = k->packed && k->packed[inkling_matrix(l, INKLING_EXPERTS)] && k->expert_bits
                              ? k->expert_bits + (size_t)l * k->model->experts : NULL;
     interpret_application(c, a, &(struct layer_weights){.slot = slot, .expert = expert, .context = &source, .widths = widths}, &s->carry, &t, k->vendor);

@@ -971,7 +971,7 @@ static void tap_row(void *context, unsigned worker, size_t k)
     const size_t W = j->x->m->width, L = j->x->rows.length, r = k + 1;  // row 0 ran alone
     struct tap_context *t = j->own + worker;
     t->offset = r * L;
-    const struct interpret_taps taps = {tap_moment, NULL, t, j->attention_only};
+    const struct interpret_taps taps = {.tap = tap_moment, .context = t, .attention_only = j->attention_only};
     struct carry row = {.T = L, .L = L, .h = j->rows + r * L * W};
     j->x->store->apply(j->x, j->a, &row, &taps);
 }
@@ -1001,7 +1001,7 @@ static void taps_pass(struct calibration *x, struct segment *g)
     const size_t W = x->m->width, L = x->rows.length;
     const bool attention_only = g->count == 1 && routed(x, g->layers[0]);  // the MoE quantizer takes its inputs itself
     struct tap_context t = {.x = x};
-    const struct interpret_taps taps = {tap_moment, NULL, &t, attention_only};
+    const struct interpret_taps taps = {.tap = tap_moment, .context = &t, .attention_only = attention_only};
     if (!x->store->streamed) {
         struct carry copy;
         carry_copy(&copy, &x->carry, W, x->m->layers);
@@ -1307,7 +1307,7 @@ static void refit_pass(struct calibration *x, struct segment *g)
         }
         if (!stats[l]) stats[l] = scratch_map(bytes);
         struct refit_tap t = {stats[l], x->options->targets + (size_t)v * T * E, T, W, E, 0};
-        const struct interpret_taps taps = {tap_refit, NULL, &t, false};
+        const struct interpret_taps taps = {.tap = tap_refit, .context = &t};
         x->store->apply(x, visit, &copy, &taps);
         check(t.hits == 1, "router refit: application %u has no MoE input", a);
         samples[l] += T;
@@ -1352,7 +1352,7 @@ static void forward_row(void *context, unsigned worker, size_t k)
     const size_t W = x->m->width, L = x->rows.length;
     float *row = j->rows + worker * L * W;
     struct route_context *r = j->route + worker;
-    const struct interpret_taps taps = {NULL, count_route, r, false};
+    const struct interpret_taps taps = {.route = count_route, .context = r};
     stream_read(&x->stream, k, 1, row);
     for (unsigned a = j->g->a0; a < j->g->a1; ++a) {
         struct carry carry = {.T = L, .L = L, .h = row};
@@ -1366,7 +1366,7 @@ static void forward_pass(struct calibration *x, struct segment *g)
 {
     const struct composition *c = x->c;
     struct route_context r = {x, 0, x->q->expert_uses};
-    const struct interpret_taps taps = {NULL, count_route, &r, false};
+    const struct interpret_taps taps = {.route = count_route, .context = &r};
     if (!x->store->streamed) {
         for (unsigned a = g->a0; a < g->a1; ++a) r.layer = c->run[a].layer, x->store->apply(x, c->run + a, &x->carry, &taps);
         return;

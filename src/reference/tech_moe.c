@@ -55,6 +55,7 @@ struct moe_job {
     size_t W, K, F;
     float *out;
     struct moe_work *work;
+    const struct interpret_taps *taps;
 };
 
 static void moe_expert(void *context, unsigned worker, size_t item)
@@ -90,10 +91,20 @@ static void moe_add(void *context, unsigned worker, size_t item)
     }
 }
 
+static void moe_add_observed(void *context, unsigned worker, size_t item)
+{
+    const struct moe_job *j = context;
+    const struct moe_work *w = j->work + worker;
+    moe_add(context, worker, item);
+    const size_t first = j->first[item], end = j->first[item + 1];
+    for (size_t i = first; i < end; ++i)
+        j->taps->routed_term(j->taps->context, (unsigned)item, j->weight[j->routes[i]], w->down + (i - first) * j->W, j->W);
+}
+
 // Softmax router: the top-k weights renormalized to sum 1 if renormalize. Within the memory budget (--memory) several
 // experts run at once, their sums still in id order; one at a time in the block scratch otherwise.
 static void moe_softmax(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, const float *h,
-                        size_t T, float *out, uint32_t *chosen)
+                        size_t T, float *out, uint32_t *chosen, const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
     float *score = tech_scratch(SCRATCH_ROUTER, T * E), *weight = checked_malloc(T * K * sizeof(float));
@@ -126,8 +137,8 @@ static void moe_softmax(const struct moe_p *p, const struct matrix *w, const str
                                         checked_malloc(most * F * sizeof(float)), checked_malloc(most * W * sizeof(float)),
                                         checked_malloc(3 * F * W * sizeof(float))};
     }
-    struct moe_job job = {weights, h, weight, first, routes, W, K, F, out, work};
-    ordered_for(E, workers, &job, moe_expert, moe_add);
+    struct moe_job job = {weights, h, weight, first, routes, W, K, F, out, work, taps};
+    ordered_for(E, workers, &job, moe_expert, taps && taps->routed_term ? moe_add_observed : moe_add);
     if (workers > 1)
         for (unsigned i = 0; i < workers; ++i)
             free(work[i].in), free(work[i].gate), free(work[i].up), free(work[i].down), free(work[i].matrices);
@@ -292,7 +303,7 @@ void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_
         moe_sigmoid(p, w, weights, vendor, nvfp4, x, T, out, chosen);
     } else {
         check(!p->gate_cap && !M(ROUTER_BIAS)->data && p->scale == 1, "reference: softmax routing with caps or bias");
-        moe_softmax(p, w, weights, x, T, out, chosen);
+        moe_softmax(p, w, weights, x, T, out, chosen, taps);
     }
     // The vendor adds the shared output after the ordered sum of routed experts.
     if (F) moe_add_shared(p, w, x, T, out);

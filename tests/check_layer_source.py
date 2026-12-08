@@ -4,6 +4,7 @@
 import argparse
 from hashlib import file_digest, sha256
 import json
+from math import isclose, isfinite
 import os
 from pathlib import Path
 import struct
@@ -231,6 +232,56 @@ def test(cli, checkpoint, scratch, gate_teacher=False):
     assert batch["carry_bytes_read"] == batch["carry_bytes_written"] == 3 * len(initial)
     assert batch["layer_opens"] == 1 and batch["fragment_opens"] == batch["fragment_sha_passes"] == len(fragments_zero) // 3
     assert batch["fragment_file_bytes"] == zero["fragment_file_bytes"]
+
+    def observe_calibration(tag, rows, domains):
+        state = scratch / f"calibration-{tag}.f32"
+        receipt = scratch / f"calibration-{tag}.json"
+        receipt.write_bytes(run(*embed, "--calibrate", "-", state, *embedding, row=rows))
+        after = ("--after", f"{digest(receipt)}:{receipt}")
+        source = f"{digest(state)}:{state}"
+        ordinary, observed = scratch / f"ordinary-{tag}.f32", scratch / f"observed-{tag}.f32"
+        prior = json.loads(run(*layer_zero, "--calibrate", source, ordinary, *after, *fragments_zero, row=rows))
+        labels = scratch / f"labels-{tag}.bin"
+        labels.write_bytes(domains)
+        input_ids = [int(token) for row in rows.splitlines() for token in row.split()[1:]]
+        cohort = sha256(struct.pack("<5Q", 1, 1, len(domains), row_count, 1) +
+                        struct.pack(f"<{len(input_ids)}I", *input_ids) + domains).hexdigest()
+        command = (*layer_zero, "--calibrate", source, observed, *after,
+                   "--calibration-domains", f"{cohort}:{labels}", *fragments_zero)
+        reply = json.loads(run(*command, row=rows))
+        profile = reply.pop("router_observation")
+        assert prior == reply and ordinary.read_bytes() == observed.read_bytes()
+        assert all(isfinite(value) for value, in struct.iter_unpack("<f", observed.read_bytes()))
+        assert profile["schema"] == 1 and profile["calibration_ids_sha256"] == cohort
+        assert profile["experts"] == model["num_experts"] and profile["top_k"] == model["num_experts_per_tok"]
+        assert profile["renormalized"]
+        names = ("en", "it", "code", "math", "reasoning")
+        assert tuple(profile["domains"]) == names
+        for i, name in enumerate(names):
+            measure = profile["domains"][name]
+            assert measure["rows"] == domains.count(i) and measure["tokens"] == domains.count(i) * row_count
+            assert len(measure["uses"]) == len(measure["weight_sum"]) == len(measure["term_squared_l2_sum"]) == profile["experts"]
+            assert sum(measure["uses"]) == profile["top_k"] * measure["tokens"]
+            assert isclose(sum(measure["weight_sum"]), measure["tokens"], rel_tol=2e-6)
+            assert all(isfinite(x) and x >= 0 for x in measure["term_squared_l2_sum"])
+            assert all(not u or w > 0 for u, w in zip(measure["uses"], measure["weight_sum"], strict=True))
+            assert (sum(measure["term_squared_l2_sum"]) > 0) == bool(measure["tokens"])
+        return command, labels, observed, profile["domains"]
+
+    profiled, labels, observed, domains = observe_calibration("batch", batch_rows, b"\x02\x04\x02")
+    _, _, _, single = observe_calibration("single", ids, b"\x02")
+    for metric in ("uses", "weight_sum", "term_squared_l2_sum"):
+        assert all(isclose(a, 2 * b, rel_tol=1e-14)
+                   for a, b in zip(domains["code"][metric], single["code"][metric], strict=True))
+    expected_observation = observed.read_bytes()
+    run(*profiled, row=alt_row + ids + ids, error="labels or ordered IDs differ")
+    labels.write_bytes(b"\x04\x02\x02")
+    run(*profiled, row=batch_rows, error="labels or ordered IDs differ")
+    labels.write_bytes(b"\x04\x02")
+    run(*profiled, row=batch_rows, error="one label byte per row")
+    labels.write_bytes(b"\x02\x05\x02")
+    run(*profiled, row=batch_rows, error="invalid calibration domain label")
+    assert observed.read_bytes() == expected_observation and not list(scratch.glob("*.part.*"))
 
     unchanged = batch_out.read_bytes()
     last_byte = batch_seed.read_bytes()[-1]

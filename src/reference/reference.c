@@ -371,7 +371,8 @@ void reference_block_routed(const struct model *m, const struct reference_layer 
 {
     check(!inputs || !inputs->down || !y->router.data, "reference: no single down input on a MoE layer");
     struct dense d = {m, y, inputs, experts};
-    const struct interpret_taps taps = {dense_tap, dense_route, &d, inputs && inputs->attention_only};
+    const struct interpret_taps taps = {.tap = dense_tap, .route = dense_route, .context = &d,
+                                        .attention_only = inputs && inputs->attention_only};
     reference_apply(m, y, x, T, &taps);
     // attention_only: the FFN's input too (the norm the router and experts read), for quantize_routed_experts.
     if (taps.attention_only && inputs->ffn) tech_rms(x, T, m->width, m->norm_eps, y->ffn_norm, inputs->ffn);
@@ -443,7 +444,7 @@ void reference_blocks(const struct model *m, const struct reference_layer *y, fl
     check(slot, "out of memory");
     dense_slots(b, y, W, slot);
     struct dense d = {m, y, NULL, chosen};
-    const struct interpret_taps taps = {dense_tap, dense_route, &d, false};
+    const struct interpret_taps taps = {.tap = dense_tap, .route = dense_route, .context = &d};
     for (unsigned i = 0; i < b->count; ++i)
         if (b->ops[i].tech == TECH_MOE)
             tech_moe(&b->ops[i].p.moe, slot + b->ops[i].first, &(struct layer_weights){.slot = slot, .expert = dense_expert, .context = &d, .widths = y->expert_bits}, false, false, h, N,

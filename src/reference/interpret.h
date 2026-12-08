@@ -52,6 +52,8 @@ struct interpret_taps {
     void (*route)(void *context, const uint32_t *chosen, size_t T);
     void *context;
     bool attention_only;
+    // Softmax MoE: one weighted term of the routed sum, before the shared expert.
+    void (*routed_term)(void *context, unsigned expert, float weight, const float *output, size_t width);
 };
 
 // One application of the run list on the carry (taps may be NULL). vendor: experts read their inputs quantized as
