@@ -119,10 +119,16 @@ void quantize_routed_experts(struct quantized_model *quantized, unsigned layer, 
 // its tokens with that expert instead (as errors), and the weight residual |W_e - P W_c|^2 / |W_e|^2 after matching
 // c's hidden units to e's (greedy, by the cosine of their gate | up rows and down columns).
 enum { EXPERT_WIDTHS = 5, EXPERT_MIN_BITS = 0, MERGE_ANALYSIS = 1u << 7, MERGE_FIELDS = 4, MERGE_SAMPLE = 2048 };
+struct expert_measure_resume {
+    const bool *restored;           // authenticated results, one per stored layer
+    void (*save)(void *, unsigned);  // called after a new layer's measurements finish
+    void *context;
+};
 struct expert_domains {
     const uint8_t *language;  // domain of each calibration row, repeated across applications
     uint64_t *counts;         // domain x stored layer x expert, or NULL
     double *errors;           // stored layer x expert x width x domain, same denominator as pooled, or NULL
+    const struct expert_measure_resume *resume;  // domain recovery only, no codes, head or targets
 };
 // The same on the in-memory reference (a looped composition): per stored layer, after its last application, over the
 // tokens of all its applications (errors divided by one application's tokens); each expert quantized as the in-memory

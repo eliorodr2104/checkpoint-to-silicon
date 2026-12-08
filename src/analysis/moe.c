@@ -255,6 +255,7 @@ static void domain_save(const char *file, const char key[65], const void *data, 
     const int fd = mkstemp(temp);
     FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
     bool ok = out && fwrite(key, 1, 65, out) == 65 && fwrite(digest, 1, 65, out) == 65 && fwrite(data, 1, bytes, out) == bytes;
+    if (ok) ok = fflush(out) == 0 && fsync(fd) == 0;
     if (out) ok = fclose(out) == 0 && ok;
     else if (fd >= 0) close(fd);
     if (ok) ok = rename(temp, file) == 0;
@@ -994,10 +995,11 @@ static void domain_errors_key(const struct moe_sensitivity *t, struct rows c, co
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
 }
 
-static bool matching_domain_errors(const struct moe_sensitivity *t, const struct expert_domains *domains)
+static bool matching_domain_range(const struct moe_sensitivity *t, const struct expert_domains *domains, size_t first,
+                                  size_t end)
 {
     const size_t units = (size_t)t->layers * t->experts;
-    for (size_t e = 0; e < units; ++e) {
+    for (size_t e = first; e < end; ++e) {
         uint64_t total = 0;
         for (unsigned g = 0; g < LANGUAGES; ++g) {
             const uint64_t n = domains->counts[g * units + e];
@@ -1023,9 +1025,97 @@ static bool matching_domain_errors(const struct moe_sensitivity *t, const struct
     return true;
 }
 
+static bool matching_domain_errors(const struct moe_sensitivity *t, const struct expert_domains *domains)
+{
+    return matching_domain_range(t, domains, 0, (size_t)t->layers * t->experts);
+}
+
+struct domain_recovery {
+    const struct moe_sensitivity *pooled, *observed;
+    const struct expert_domains *domains;
+    const unsigned *wanted;
+    const char *file;
+    char key[65];
+    uint8_t *payload;
+    size_t bytes;
+};
+
+static void checkpoint_field(uint8_t **record, void *data, size_t bytes, bool load)
+{
+    if (load) memcpy(data, *record, bytes);
+    else memcpy(*record, data, bytes);
+    *record += bytes;
+}
+
+static void domain_layer_payload(struct domain_recovery *r, unsigned layer, bool load)
+{
+    const size_t E = r->pooled->experts, units = (size_t)r->pooled->layers * E, first = layer * E;
+    uint8_t *record = r->payload;
+    checkpoint_field(&record, r->observed->uses + first, E * sizeof(uint32_t), load);
+    checkpoint_field(&record, r->observed->errors + first * EXPERT_WIDTHS, E * EXPERT_WIDTHS * sizeof(double), load);
+    for (unsigned g = 0; g < LANGUAGES; ++g)
+        checkpoint_field(&record, r->domains->counts + g * units + first, E * sizeof(uint64_t), load);
+    checkpoint_field(&record, r->domains->errors + first * EXPERT_WIDTHS * LANGUAGES,
+                     E * EXPERT_WIDTHS * LANGUAGES * sizeof(double), load);
+}
+
+static bool matching_domain_layer(const struct domain_recovery *r, unsigned layer)
+{
+    const size_t E = r->pooled->experts, first = layer * E;
+    if (memcmp(r->observed->uses + first, r->pooled->uses + first, E * sizeof(uint32_t)) ||
+        !matching_domain_range(r->pooled, r->domains, first, first + E)) return false;
+    for (size_t e = first; e < first + E; ++e)
+        for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
+            const size_t index = e * EXPERT_WIDTHS + w;
+            const bool measured = !r->wanted || (r->wanted[layer] >> w & 1u) ||
+                                  (r->observed->uses[e] < QUANT_GROUP && w != WIDTH_PRUNED);
+            if (measured) {
+                if (memcmp(r->observed->errors + index, r->pooled->errors + index, sizeof(double)) ||
+                    isnan(r->domains->errors[index * LANGUAGES])) return false;
+            } else if (!isnan(r->observed->errors[index]) || !isnan(r->domains->errors[index * LANGUAGES])) return false;
+        }
+    return true;
+}
+
+static char *domain_layer_file(const struct domain_recovery *r, unsigned layer, char key[65])
+{
+    char identity[96];
+    snprintf(identity, sizeof(identity), "domain-layer-v1:%s:%u", r->key, layer);
+    sha256_bytes((const uint8_t *)identity, strlen(identity), key);
+    char *file = checked_malloc(strlen(r->file) + 96);
+    sprintf(file, "%s.partial-%s-%u", r->file, r->key, layer);
+    return file;
+}
+
+static bool domain_layer_restore(struct domain_recovery *r, unsigned layer)
+{
+    char key[65], *file = domain_layer_file(r, layer, key);
+    const bool found = domain_load(file, key, r->payload, r->bytes);
+    free(file);
+    if (!found) return false;
+    domain_layer_payload(r, layer, true);
+    if (matching_domain_layer(r, layer)) return true;
+    // Width measurements overwrite their errors, but route accounting increments its counts.
+    const size_t E = r->pooled->experts, units = (size_t)r->pooled->layers * E, first = layer * E;
+    memset(r->observed->uses + first, 0, E * sizeof(uint32_t));
+    for (unsigned g = 0; g < LANGUAGES; ++g)
+        memset(r->domains->counts + g * units + first, 0, E * sizeof(uint64_t));
+    return false;
+}
+
+static void domain_layer_save(void *context, unsigned layer)
+{
+    struct domain_recovery *r = context;
+    if (!matching_domain_layer(r, layer)) return;
+    char key[65], *file = domain_layer_file(r, layer, key);
+    domain_layer_payload(r, layer, false);
+    domain_save(file, key, r->payload, r->bytes);
+    free(file);
+}
+
 // Reproduce just the local error measurements. Authenticate against the existing table before publishing a sidecar.
 static bool recover_domain_errors(const struct reference *r, struct rows c, const struct moe_sensitivity *t,
-                                  const struct expert_domains *domains)
+                                  const struct expert_domains *domains, const char *file, const char domain_id[65])
 {
     const size_t units = (size_t)t->layers * t->experts;
     const size_t errors = units * EXPERT_WIDTHS * sizeof(double), uses = units * sizeof(uint32_t);
@@ -1034,22 +1124,40 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     check(observed.uses, "out of memory");
     double *residual = checked_malloc(t->layers * sizeof(*residual));
     bool complete = true;
+    enum source *source = t->anchor4 ? checked_malloc(t->layers * sizeof(*source)) : NULL;
+    unsigned *wanted = t->anchor4 ? checked_malloc(t->layers * sizeof(*wanted)) : NULL;
+    if (wanted) {
+        anchor_widths(r->model->composition, t->layers / 3, source, wanted);
+        moe_probe_widths(t, wanted);  // widths the cold sweep also measures to retain codes for its probes
+    }
+    struct domain_recovery recovery = {.pooled = t, .observed = &observed, .domains = domains, .wanted = wanted, .file = file,
+                                        .bytes = t->experts * (sizeof(uint32_t) + EXPERT_WIDTHS * sizeof(double) +
+                                                LANGUAGES * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double)))};
+    char uses_id[65], identity[160];
+    sha256_bytes((const uint8_t *)t->uses, uses, uses_id);
+    snprintf(identity, sizeof(identity), "domain-recovery-v1:%s:%s", domain_id, uses_id);
+    sha256_bytes((const uint8_t *)identity, strlen(identity), recovery.key);
+    recovery.payload = checked_malloc(recovery.bytes);
+    bool *restored = checked_malloc(t->layers * sizeof(*restored));
+    unsigned layers = 0;
+    for (unsigned layer = 0; layer < t->layers; ++layer) {
+        restored[layer] = domain_layer_restore(&recovery, layer);
+        layers += restored[layer];
+    }
+    fprintf(stderr, "experts: restored %u/%u local domain layer checkpoints\n", layers, t->layers);
+    const struct expert_measure_resume resume = {restored, domain_layer_save, &recovery};
+    struct expert_domains local = *domains;
+    local.resume = &resume;
     if (r->inkling) {
-        enum source *source = t->anchor4 ? checked_malloc(t->layers * sizeof(*source)) : NULL;
-        unsigned *wanted = t->anchor4 ? checked_malloc(t->layers * sizeof(*wanted)) : NULL;
-        if (wanted) {
-            anchor_widths(r->model->composition, t->layers / 3, source, wanted);
-            moe_probe_widths(t, wanted);  // widths the cold sweep also measures to retain codes for its probes
-        }
-        measure_applied_experts(r, c, wanted, observed.errors, observed.uses, NULL, NULL, residual, NULL, NULL, domains);
+        measure_applied_experts(r, c, wanted, observed.errors, observed.uses, NULL, NULL, residual, NULL, NULL, &local);
         if (source) complete = anchor_errors(&observed, source, false);
-        free(wanted), free(source);
     } else {
         const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1};
-        measure_routed_experts(r, c, &options, observed.errors, NULL, observed.uses, NULL, NULL, residual, NULL, domains, NULL);
+        measure_routed_experts(r, c, &options, observed.errors, NULL, observed.uses, NULL, NULL, residual, NULL, &local, NULL);
     }
     const bool match = complete && !memcmp(observed.uses, t->uses, uses) && !memcmp(observed.errors, t->errors, errors)
                        && matching_domain_errors(t, domains);
+    free(restored), free(recovery.payload), free(wanted), free(source);
     free(residual), free(observed.uses), free(observed.errors);
     return match;
 }
@@ -1181,7 +1289,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         } else if (repair) {
             fprintf(stderr, "experts: recovering local domain errors without quality probes\n");
             memset(data, 0, domain_bytes);  // an incompatible or damaged record may have populated the buffer
-            if (recover_domain_errors(r, c, s->moe, &domains)) {
+            if (recover_domain_errors(r, c, s->moe, &domains, domains_file, domain_id)) {
                 domain_save(domains_file, domain_id, data, domain_bytes);
                 moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
                 fprintf(stderr, "experts: recovered and verified measured domain errors\n");

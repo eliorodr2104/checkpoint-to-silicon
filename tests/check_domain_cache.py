@@ -1,5 +1,6 @@
 """Check domain route caches, or domain errors with --measured, on a tiny checkpoint."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,7 +60,8 @@ def check(compiler, model, corpora, tight_budget=None):
     print("domain routing cache: default stays off, valid key reuses counts, mismatched key re-profiles")
 
 
-def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=False):
+def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=False, spill_parity=False):
+    assert not spill_parity or (recovery and not seed), "--spill-parity requires a fresh looped --recovery fixture"
     settings = {k: v for k, v in os.environ.items() if not k.startswith("MODELC_MOE_")}
     settings.update(MODELC_THREADS="2", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
                     MODELC_MOE_REFIT="0", MODELC_MOE_ANCHOR="4" if anchor4 else "0")
@@ -74,16 +76,17 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             table.write_bytes(previous.read_bytes())
             sidecar.write_bytes(Path(f"{previous}.domain-errors").read_bytes())
 
-        def invoke(projections=False, require_pooled=False):
+        def invoke(projections=False, require_pooled=False, memory=True):
             options = ["--projection-candidates", "on"] if projections else []
             if require_pooled:
                 options += ["--require-pooled", "on"]
-            return subprocess.run([compiler, "bits", model, "--corpora", corpora, "--memory", "1",
+            cap = ["--memory", "1"] if memory else []
+            return subprocess.run([compiler, "bits", model, "--corpora", corpora, *cap,
                                    "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates", *options],
                                   env=settings, text=True, capture_output=True)
 
-        def bits(projections=False, require_pooled=False):
-            result = invoke(projections, require_pooled)
+        def bits(projections=False, require_pooled=False, memory=True):
+            result = invoke(projections, require_pooled, memory)
             assert result.returncode == 0, result.stderr
             return result.stdout, result.stderr
 
@@ -96,6 +99,8 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             assert "measured" not in missing.stderr and not table.exists() and not sidecar.exists()
         report, log = bits(recovery)
         assert ("reused measured domain errors" if seed else "accumulated local errors by domain") in log
+        if spill_parity:
+            assert "measured over 3 applications" in log, log
         width_stats = provenance(report)
         assert width_stats and all(c["measured_expert_widths"] > 0 for c in width_stats)
         for c in width_stats:
@@ -124,11 +129,35 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
                    for c in provenance(legacy))
         if recovery:
             no_probes = ("KL ", "accumulated local errors by domain", "extracting router targets")
-            recovered, log = bits(True, True)
+            recovered, log = bits(True, True, memory=not spill_parity)
             assert recovered == report and "recovered and verified measured domain errors" in log
             assert not any(marker in log for marker in no_probes), log
             assert table.read_bytes() == pooled and sidecar.read_bytes() == record
             assert {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")} == targets
+            layer_count = len(json.loads(pooled)["layers"])
+            layers = sorted(cache.parent.glob(sidecar.name + ".partial-*"), key=lambda p: int(p.name.rsplit("-", 1)[1]))
+            assert len(layers) == layer_count and layer_count >= 2
+            original_layers = {path: path.read_bytes() for path in layers}
+            sidecar.unlink()
+            corrupt = bytearray(original_layers[layers[-1]])
+            corrupt[130] ^= 1  # route counts stored in the payload
+            corrupt[65:129] = hashlib.sha256(corrupt[130:]).hexdigest().encode()
+            layers[-1].write_bytes(corrupt)  # valid checksum, invalid against the pooled routes
+            remade = 1
+            if layer_count >= 3:
+                # Another layer's valid payload cannot be transplanted into this file.
+                layers[-2].write_bytes(original_layers[layers[0]])
+                remade += 1
+            resumed, log = bits(True, True)
+            assert f"restored {layer_count - remade}/{layer_count} local domain layer checkpoints" in log, log
+            assert resumed == report and sidecar.read_bytes() == record and table.read_bytes() == pooled
+            assert all(path.read_bytes() == original_layers[path] for path in layers)
+            assert not any(marker in log for marker in no_probes), log
+            sidecar.unlink()
+            restored, log = bits(True, True)
+            assert f"restored {layer_count}/{layer_count} local domain layer checkpoints" in log, log
+            assert not any("experts: layer " in line and " measured " in line for line in log.splitlines())
+            assert restored == report and sidecar.read_bytes() == record
             warm, log = bits(True, True)
             assert warm == report and "reused measured domain errors" in log
             assert "recovering local domain errors" not in log and table.read_bytes() == pooled and sidecar.read_bytes() == record
@@ -149,6 +178,7 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             sidecar.unlink()
             rejected, log = bits(True, True)
             assert "recovered samples disagree with pooled errors or route counts" in log
+            assert f"restored 0/{layer_count} local domain layer checkpoints" in log
             assert not any(marker in log for marker in no_probes), log
             assert table.read_bytes() == different and not sidecar.exists()
             assert {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")} == targets
@@ -165,6 +195,7 @@ if __name__ == "__main__":
         parser.add_argument("--anchor4", action="store_true", help="use a looped tiny fixture with interpolated widths")
         parser.add_argument("--seed", help="reuse a sensitivity basename from the same compiler and calibration settings")
         parser.add_argument("--recovery", action="store_true", help="verify projection candidates' opt-in domain-error recovery")
+        parser.add_argument("--spill-parity", action="store_true", help="compare capped and uncapped recovery on a looped tiny fixture")
         check_measured(**vars(parser.parse_args(sys.argv[2:])))
     else:
         check(*sys.argv[1:])

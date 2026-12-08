@@ -462,7 +462,8 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     const size_t W = m->width, F = m->expert_hidden, K = m->experts_per_token;
     const unsigned e = (unsigned)item;
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    j->samples[e] = 0, w->chunks = 0;
+    if (j->samples) j->samples[e] = 0;
+    w->chunks = 0;
     bool falls = false;
     for (size_t i = 0; j->fall && i < j->N && !falls; ++i) falls = j->fall[i] == e;
     if (!n && !falls) return;
@@ -470,9 +471,11 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     if (n) {
         down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d);
         product(w->d, n, w->wd, W, F, w->ye);
-        j->samples[e] = weighted_moment(w->d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
-        for (size_t i = 0; i < F * F; ++i) j->down_moments[e * F * F + i] = (float)w->hd[i];
-        down_products(w, F);
+        if (j->samples) {
+            j->samples[e] = weighted_moment(w->d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
+            for (size_t i = 0; i < F * F; ++i) j->down_moments[e * F * F + i] = (float)w->hd[i];
+            down_products(w, F);
+        }
     }
     if (!falls) return;
     const size_t most = w->capacity;
@@ -738,6 +741,11 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const struct model *m = r->model;
     const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
     const size_t L = c.length;
+    const struct expert_measure_resume *resume = domains ? domains->resume : NULL;
+    check(!resume || (!targets && !keep && !kept && !head && !merges), "experts: resuming local errors only");
+    unsigned end = m->layers;
+    while (resume && end && resume->restored[end - 1]) --end;
+    if (!end) return;
     struct stream stream = stream_open(L * W * sizeof(float));
     float *row = checked_malloc(L * W * sizeof(float)), *x = checked_malloc(N * W * sizeof(float));
     for (size_t k = 0; k < c.count; ++k) reference_embed(r, NULL, c.ids + k * L, L, row), stream_write(&stream, k, 1, row);
@@ -748,20 +756,21 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     const unsigned wanted = o->widths ? o->widths & all : all;
     check(!domains || domains->language, "experts: errors by domain need the rows' domains");
-    for (unsigned l = 0; l < m->layers; ++l) {
+    for (unsigned l = 0; l < end; ++l) {
         const double start = seconds();
+        const bool restored = resume && resume->restored[l];
         const struct reference_layer *y = reference_layer(r, l);
         check(y->router.data != NULL, "experts: layer %u is dense", l);
         ffn_inputs(m, y, &stream, c, x);
-        double *pool = pooled_moment(x, N, W), *down_pool = moment_new(F);
+        double *pool = restored ? NULL : pooled_moment(x, N, W), *down_pool = restored ? NULL : moment_new(F);
         float *logits = targets ? targets + (size_t)l * N * E : checked_malloc(N * E * sizeof(float));
         product(x, N, y->router.data, E, W, logits);
         float *p = checked_malloc(N * E * sizeof(float));
         memcpy(p, logits, N * E * sizeof(float));  // the targets keep the logits; routing overwrites its copy
         reference_route(m, p, N, NULL, chosen, weight);
         free(p);
-        count_measured_routes(m, c, N, l, chosen, uses, domains);
-        const unsigned measured = wanted | (keep ? keep[l] & all : 0);
+        if (!restored) count_measured_routes(m, c, N, l, chosen, uses, domains);
+        const unsigned measured = restored ? 0 : wanted | (keep ? keep[l] & all : 0);
         // The pruned width's fall-through experts: per token, and their outputs (pass 1).
         uint32_t *fall = NULL;
         _Float16 *fall_out = NULL;  // FP16: it enters only the pruned width's error (half the 30B's 671 MB)
@@ -790,13 +799,18 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, true);
         memset(out, 0, N * W * sizeof(float));
         struct experts_job job = {.m = m, .y = y, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
-                                  .pool = pool, .down_pool = down_pool, .samples = samples, .down_moments = down_moments,
+                                  .pool = pool, .down_pool = down_pool, .samples = restored ? NULL : samples,
+                                  .down_moments = down_moments,
                                   .out = out, .errors = errors, .kept = codes, .layer = l, .measured = measured,
                                   .logits = logits, .fall = fall, .fall_out = fall_out, .by_language = domains ? domains->errors : NULL,
                                   .row_length = L, .language = domains ? domains->language : NULL};
-        ordered_for(E, workers, &job, measure_outputs, commit_outputs);
-        if (job.pairs) moment_scale(down_pool, F, job.pairs);
-        ordered_for(E, workers, &job, measure_widths, NULL);
+        // The FP contribution and its expert-order accumulation still advance the carry.
+        ordered_for(E, workers, &job, measure_outputs, restored ? commit_out : commit_outputs);
+        if (!restored) {
+            if (job.pairs) moment_scale(down_pool, F, job.pairs);
+            ordered_for(E, workers, &job, measure_widths, NULL);
+            if (resume) resume->save(resume->context, l);
+        }
         if (merges && keep && keep[l] & MERGE_ANALYSIS) job.merges = merges, measure_merges(&job, workers);
         // The layer's output into the stream; its mean square per token.
         double square = 0;
@@ -810,7 +824,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         free(work), free(pool), free(down_pool), free(fall), free(fall_out);
         if (!targets) free(logits);
         reference_release(r, l);
-        fprintf(stderr, "experts: layer %u measured (%.0f s", l, seconds() - start);
+        fprintf(stderr, "experts: layer %u %s (%.0f s", l, restored ? "replayed" : "measured", seconds() - start);
         fprintf(stderr, workers > 1 ? ", %u workers)\n" : ")\n", workers);
     }
     if (head) {  // the head's input moment: the final norm of the last layer's output
@@ -1034,6 +1048,11 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
     const struct composition *comp = m->composition;
     const size_t W = m->width, E = m->experts, K = m->experts_per_token, T = c.count * c.length, L = m->layers;
     const size_t tap_bytes = T * W * sizeof(float);
+    const struct expert_measure_resume *resume = domains ? domains->resume : NULL;
+    check(!resume || (!targets && !keep && !kept && !head), "experts: resuming local errors only");
+    unsigned end = comp->run_count;
+    while (resume && end && resume->restored[comp->run[end - 1].layer]) --end;
+    if (!end) return;
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     check(!domains || domains->language, "experts: errors by domain need the rows' domains");
     unsigned *count = calloc(L, sizeof(unsigned)), *seen = calloc(L, sizeof(unsigned));
@@ -1042,9 +1061,17 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
     for (unsigned a = 0; a < comp->run_count; ++a) ++count[comp->run[a].layer];
     struct inkling_state state;
     inkling_begin(k, &state, c.ids, c.count, c.length);
-    for (unsigned a = 0; a < comp->run_count; ++a) {
+    for (unsigned a = 0; a < end; ++a) {
         const double start = seconds();
         const unsigned l = comp->run[a].layer;
+        if (resume && resume->restored[l]) {
+            struct inkling_layer y;
+            inkling_layer_open(k, l, &y);
+            inkling_apply(k, &state, comp->run + a, &y, NULL);
+            inkling_layer_close(&y);
+            model_drop_pages(m);
+            continue;
+        }
         const unsigned visit = seen[l]++;
         struct applied_input *input = inputs + l;
         // A shared mapping keeps dirty tap pages in RSS while the next pass visits the other layers.
@@ -1131,6 +1158,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
                                   &moment, &identity, errors, domains, codes, work};
         if (fall) ordered_for(E, workers, &job, applied_outputs, applied_commit);
         ordered_for(E, workers, &job, applied_widths, NULL);
+        if (resume) resume->save(resume->context, l);
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);
         free(work), free(score), free(weight), free(chosen), free(fall);
         if (out) scratch_unmap(out, N * W * sizeof(float)), scratch_unmap(fall_out, N * W * sizeof(float));
