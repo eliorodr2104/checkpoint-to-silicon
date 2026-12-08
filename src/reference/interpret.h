@@ -31,6 +31,10 @@ struct layer_weights {
     const unsigned *widths;  // MoE: per expert its width; a WIDTH_PRUNED expert is never chosen (NULL: none pruned)
 };
 
+// Read flattened hyper streams using one plus the stored norm, including the final merge without injection.
+void interpret_hyper_read(const struct hyper_connection_p *p, const struct matrix *slot, const float *carry, unsigned width,
+                          unsigned tokens, float *out, float *inject);
+
 // What an application feeds its matrices, for calibration: tap(slot, x, T, columns) with TAP_Q, TAP_K, TAP_V (the
 // attention's inputs; the output gate reads q's), TAP_O (the mixed heads), TAP_MLP (the FFN's or the experts' input),
 // TAP_DOWN (a dense FFN's down input) and TAP_CARRY (the carry after a write that is not the block's last); route(chosen,

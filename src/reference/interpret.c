@@ -1,11 +1,14 @@
 // The reference interpreter: one application of a block's ops on the carry (interpret.h).
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "interpret.h"
+#include "tech_deltanet.h"
+#include "tech_hyper.h"
 
 void tech_linear(const float *x, size_t count, const struct matrix *w, const float *bias, float *y)
 {
@@ -77,12 +80,42 @@ static void control(struct carry *s, uint8_t control, size_t width)
     s->h = copy(s, s->pre_h, width), s->n = s->pre_n;
 }
 
+void interpret_hyper_read(const struct hyper_connection_p *p, const struct matrix *slot, const float *carry, unsigned width,
+                          unsigned tokens, float *out, float *inject)
+{
+    const struct hyper_shape shape = {p->streams, width, p->rank, p->eps};
+    const size_t count = (size_t)p->streams * width;
+    float *norm = tech_scratch(SCRATCH_WEIGHTS, count);
+    for (size_t j = 0; j < count; ++j) norm[j] = 1 + slot[0].data[j];
+    const struct hyper_weights w = {norm, slot[SLOT_HYPER_DOWN - SLOT_HYPER_NORM].data,
+                                   slot[SLOT_HYPER_UP - SLOT_HYPER_NORM].data, slot[SLOT_HYPER_INJECT - SLOT_HYPER_NORM].data};
+    check(!w.inject || inject, "reference: hyper read has no injection output");
+    reference_hyper_read(&shape, &w, carry, tokens, out, inject);
+}
+
+static void interpret_delta(const struct delta_p *p, const struct matrix *slot, const float *input, unsigned width,
+                            size_t tokens, unsigned length, float *out)
+{
+    const struct deltanet_shape shape = {width, p->qk_heads, p->v_heads, p->key_width, p->value_width, p->taps,
+                                        p->eps, p->sigmoid_gate};
+#define D(slot_name) slot[SLOT_DELTA_##slot_name - SLOT_DELTA_QKV].data
+    const struct deltanet_weights w = {D(QKV), D(Z), D(B), D(A), D(CONV), D(A_LOG), D(DT_BIAS), D(NORM), D(OUT)};
+#undef D
+    for (size_t first = 0; first < tokens; first += length)
+        reference_deltanet(&shape, &w, input + first * width, length, NULL, NULL, out + first * width);
+}
+
 void interpret_application(const struct composition *c, const struct application *a, const struct layer_weights *w,
                            struct carry *s, const struct interpret_taps *taps, bool vendor)
 {
     const struct block *b = c->blocks + a->block;
     const size_t W = c->width, T = s->T, L = s->L;
-    control(s, a->control, W);
+    const unsigned streams = c->residual.streams;
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
+    const size_t scratch_width = hyper && streams > W ? streams : W;
+    check(!hyper || (streams && T <= UINT_MAX && !s->mapped_bytes), "reference: unsupported hyper carry storage");
+    check(!hyper || L <= c->context, "reference: hyper mixer row exceeds the validated dense context");
+    control(s, a->control, hyper ? streams * W : W);
     float *buffer[BUFFERS] = {s->h};
     unsigned last[BUFFERS] = {0};
     for (unsigned i = 0; i < b->count; ++i)
@@ -90,7 +123,7 @@ void interpret_application(const struct composition *c, const struct application
             const uint8_t id[2] = {b->ops[i].in[j], b->ops[i].out[j]};
             for (int k = 0; k < 2; ++k) {
                 if (s->mapped_bytes) last[id[k]] = i;
-                else if (id[k] && !buffer[id[k]]) buffer[id[k]] = carry_buffer(s, W);
+                else if (id[k] && !buffer[id[k]]) buffer[id[k]] = carry_buffer(s, scratch_width);
             }
         }
     void (*tap)(void *, int, const float *, size_t, size_t) = taps ? taps->tap : NULL;
@@ -111,6 +144,25 @@ void interpret_application(const struct composition *c, const struct application
             const float *const inputs[3] = {in, buffer[o->in[three]], buffer[o->in[2 * three]]};
             for (int k = 0; tap && k < 3; ++k) tap(taps->context, TAP_Q + k, inputs[k], T, W);
             tech_attention(&o->p.attention, x, inputs, T, L, out, taps, s->mapped_bytes != 0);
+            break;
+        }
+        case TECH_DELTANET:
+            check(L && L <= UINT_MAX && T % L == 0, "reference: DeltaNet needs complete independent rows");
+            interpret_delta(&o->p.delta, x, in, c->width, T, (unsigned)L, out);
+            break;
+        case TECH_HYPER_READ:
+            check(hyper && in == s->h && out != s->h && streams == o->p.hyper.streams,
+                  "reference: invalid hyper read buffers");
+            interpret_hyper_read(&o->p.hyper, x, in, c->width, (unsigned)T, out,
+                                 o->out[1] ? buffer[o->out[1]] : NULL);
+            break;
+        case TECH_HYPER_WRITE: {
+            const struct hyper_connection_p *p = &o->p.hyper;
+            check(hyper && o->in[0] && o->in[1] && !o->out[0] && streams == p->streams,
+                  "reference: invalid hyper write buffers");
+            const struct hyper_shape shape = {streams, c->width, p->rank, p->eps};
+            reference_hyper_write(&shape, s->h, in, buffer[o->in[1]], (unsigned)T);
+            if (taps && taps->attention_only) i = b->count;
             break;
         }
         case TECH_CONV:

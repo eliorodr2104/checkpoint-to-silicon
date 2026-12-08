@@ -1,5 +1,10 @@
 // The recipes: per model_type, the config keys, the operation templates, the
 // tensor names and the widths order. Data only; the one place in modelc that names a model family.
+#include <math.h>
+#include <string.h>
+
+#include "../common/json.h"
+#include "../common/util.h"
 #include "recipes.h"
 
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"  // a table: absent fields are 0
@@ -68,6 +73,71 @@
 enum { SLIDING = OP_LOCAL | OP_NO_ROPE | OP_VALUE_NORM, FULL = OP_THREE | OP_NO_ROPE | OP_LOG_SCALE | OP_VALUE_NORM };
 
 const char rope_banded[] = "llama3";
+
+// Only the sequence mixers and their hyper streams. Full model import needs the remaining decoder technologies.
+#define Q4 "model.language_model."
+#define Q4L Q4 "layers.%d."
+#define Q4_MIX_HYPER(path, label) \
+    {path "hc_norm.weight", label, SLOT_HYPER_NORM}, {path "input_mix_weight_down.weight", label, SLOT_HYPER_DOWN}, \
+    {path "input_mix_weight_up.weight", label, SLOT_HYPER_UP}
+#define Q4_MIX_BLOCK(mixer, label, flags) \
+    {OP(TECH_HYPER_READ, "hyper", 0, 0, 0, 1, 2, 0, 0, 0), OP(mixer, label, 1, 0, 0, 3, 0, 0, flags, 0), \
+     OP(TECH_HYPER_WRITE, "inject", 3, 2, 0, 0, 0, 0, 0, 0)}
+
+static const struct recipe qwen4_text_mixers = {
+    "qwen4_moe", "text_config",
+    {DECODER_KEYS,
+     {F_THETA, "rope_parameters.rope_theta", 10000000}, {F_ROTARY_FRACTION, "rope_parameters.partial_rotary_factor", 1},
+     {F_HYPER_STREAMS, "hc_count", 0}, {F_HYPER_RANK, "hc_lowrank", 0},
+     {F_DELTA_HEADS, "linear_num_key_heads", 0}, {F_DELTA_VALUE_HEADS, "linear_num_value_heads", 0},
+     {F_DELTA_KEY_WIDTH, "linear_key_head_dim", 0}, {F_DELTA_VALUE_WIDTH, "linear_value_head_dim", 0},
+     {F_DELTA_TAPS, "linear_conv_kernel_dim", 0}, {F_DENSE_INDEX_LIMIT, "indexer_budget", 0}},
+    .kind_key = "layer_types", .kind_values = {"linear_attention", "full_attention"},
+    .block_of = {{0, 0}, {1, 1}},
+    .blocks = {{"recurrent_mixer", Q4_MIX_BLOCK(TECH_DELTANET, "delta", OP_SIGMOID)},
+               {"full_mixer", Q4_MIX_BLOCK(TECH_ATTENTION, "attn", OP_FIXED_ROPE | OP_QK_NORM_OFFSET | OP_PACKED_Q_GATE)}},
+    .prologue = {OP(TECH_EMBED, "embed", 0, 0, 0, 0, 0, 0, 0, 0)},
+    .epilogue = {OP(TECH_HYPER_READ, "merge", 0, 0, 0, 1, 0, 0, 0, 0), OP(TECH_UNEMBED, "head", 1, 0, 0, 0, 0, 0, 0, 0)},
+    .tensors = {
+        {Q4 "embed_tokens.weight", "embed", SLOT_EMBED_WEIGHT}, {"lm_head.weight", "head", SLOT_UNEMBED_WEIGHT},
+        Q4_MIX_HYPER(Q4 "hyper_connection_mixer.", "merge"),
+        Q4_MIX_HYPER(Q4L "attn_hyper_connection.", "hyper"),
+        {Q4L "attn_hyper_connection.block_inject_weight.weight", "hyper", SLOT_HYPER_INJECT},
+        {Q4L "linear_attn.in_proj_qkv.weight", "delta", SLOT_DELTA_QKV},
+        {Q4L "linear_attn.in_proj_z.weight", "delta", SLOT_DELTA_Z},
+        {Q4L "linear_attn.in_proj_a.weight", "delta", SLOT_DELTA_A},
+        {Q4L "linear_attn.in_proj_b.weight", "delta", SLOT_DELTA_B},
+        {Q4L "linear_attn.conv1d.weight", "delta", SLOT_DELTA_CONV},
+        {Q4L "linear_attn.A_log", "delta", SLOT_DELTA_A_LOG},
+        {Q4L "linear_attn.dt_bias", "delta", SLOT_DELTA_DT_BIAS},
+        {Q4L "linear_attn.norm.weight", "delta", SLOT_DELTA_NORM},
+        {Q4L "linear_attn.out_proj.weight", "delta", SLOT_DELTA_OUT},
+        {Q4L "self_attn.q_proj.weight", "attn", SLOT_Q}, {Q4L "self_attn.k_proj.weight", "attn", SLOT_K},
+        {Q4L "self_attn.v_proj.weight", "attn", SLOT_V}, {Q4L "self_attn.o_proj.weight", "attn", SLOT_O},
+        {Q4L "self_attn.q_norm.weight", "attn", SLOT_Q_NORM}, {Q4L "self_attn.k_norm.weight", "attn", SLOT_K_NORM},
+    },
+    .residual = RESIDUAL_HYPER,
+};
+
+const struct recipe *mixer_recipe(const struct json *config)
+{
+    const struct json *text = json_get(config, "text_config");
+    if (strcmp(json_string(config, "model_type", ""), qwen4_text_mixers.model_type)
+        || strcmp(json_string(text, "model_type", ""), "qwen4_moe_text") || !json_get(text, "layer_types")) return NULL;
+    const struct json *rope = json_get(text, "rope_parameters");
+    const double budget = json_number(text, "indexer_budget", 0), ratio = json_number(text, "indexer_compress_ratio", 0);
+    check(!strcmp(json_string(text, "hidden_act", ""), "silu")
+          && !strcmp(json_string(text, "output_gate_type", ""), "sigmoid")
+          && !strcmp(json_string(text, "mamba_ssm_dtype", ""), "float32")
+          && !json_bool(text, "attention_bias", false)
+          && !strcmp(json_string(rope, "rope_type", ""), "default")
+          && json_number(rope, "rope_theta", 0) > 0
+          && json_number(rope, "partial_rotary_factor", 0) > 0
+          && budget > 0 && budget <= UINT32_MAX && ratio > 0 && ratio <= budget
+          && floor(budget) == budget && floor(ratio) == ratio && (unsigned)budget % (unsigned)ratio == 0,
+          "config.json: unsupported recurrent mixer, full-attention or index geometry");
+    return &qwen4_text_mixers;
+}
 
 const struct recipe recipes[] = {
     DENSE("llama"), DENSE("mistral"), DENSE("qwen2"), DENSE("qwen3"),

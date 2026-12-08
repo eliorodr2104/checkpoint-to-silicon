@@ -317,32 +317,112 @@ def causal_rotary(row, weights, position):
             for j in range(GR // 2) for angle in [position * THETA ** (-2 * j / GR)]] + x[GR:]
 
 
-query, gate, key, value = [], [], [], []
-for t in range(GT):
-    x_t = ga["x"][t * GW:(t + 1) * GW]
-    proj = matvec(ga["q"], 2 * GQ, GW, x_t)
-    query.append([causal_rotary(proj[h * 2 * GD:h * 2 * GD + GD], ga["qn"], t) for h in range(GH)])
-    gate.append([proj[h * 2 * GD + GD:(h + 1) * 2 * GD] for h in range(GH)])
-    k_t, v_t = [matvec(ga[kind], GKV * GD, GW, x_t) for kind in ("k", "v")]
-    key.append([causal_rotary(k_t[h * GD:(h + 1) * GD], ga["kn"], t) for h in range(GKV)])
-    value.append([v_t[h * GD:(h + 1) * GD] for h in range(GKV)])
-gqa_y = []
-for t in range(GT):
-    complete, tail = divmod(t + 1, GROUP)
-    assert complete <= BUDGET // GROUP
-    accepted = sorted([g * GROUP + j for g in reversed(range(complete)) for j in range(GROUP)]
-                      + [complete * GROUP + j for j in range(tail)])
-    assert accepted == list(range(t + 1))
-    row = []
-    for h in range(GH):
-        kv = h // (GH // GKV)
-        score = [sum(a * b for a, b in zip(query[t][h], key[s][kv])) / math.sqrt(GD) for s in accepted]
-        prob = [math.exp(s - max(score)) for s in score]
-        normalizer = sum(prob)
-        row.extend(sum(prob[s] * value[s][kv][j] for s in accepted) / normalizer * sigmoid(gate[t][h][j])
-                   for j in range(GD))
-    gqa_y.extend(matvec(ga["o"], GW, GQ, row))
-put("gqa.out", gqa_y)
+def gated_gqa(input_rows):
+    query, gate, key, value = [], [], [], []
+    for t in range(GT):
+        x_t = input_rows[t * GW:(t + 1) * GW]
+        proj = matvec(ga["q"], 2 * GQ, GW, x_t)
+        query.append([causal_rotary(proj[h * 2 * GD:h * 2 * GD + GD], ga["qn"], t) for h in range(GH)])
+        gate.append([proj[h * 2 * GD + GD:(h + 1) * 2 * GD] for h in range(GH)])
+        k_t, v_t = [matvec(ga[kind], GKV * GD, GW, x_t) for kind in ("k", "v")]
+        key.append([causal_rotary(k_t[h * GD:(h + 1) * GD], ga["kn"], t) for h in range(GKV)])
+        value.append([v_t[h * GD:(h + 1) * GD] for h in range(GKV)])
+    gqa_y = []
+    for t in range(GT):
+        complete, tail = divmod(t + 1, GROUP)
+        assert complete <= BUDGET // GROUP
+        accepted = sorted([g * GROUP + j for g in reversed(range(complete)) for j in range(GROUP)]
+                          + [complete * GROUP + j for j in range(tail)])
+        assert accepted == list(range(t + 1))
+        row = []
+        for h in range(GH):
+            kv = h // (GH // GKV)
+            score = [sum(a * b for a, b in zip(query[t][h], key[s][kv])) / math.sqrt(GD) for s in accepted]
+            prob = [math.exp(s - max(score)) for s in score]
+            normalizer = sum(prob)
+            row.extend(sum(prob[s] * value[s][kv][j] for s in accepted) / normalizer * sigmoid(gate[t][h][j])
+                       for j in range(GD))
+        gqa_y.extend(matvec(ga["o"], GW, GQ, row))
+    return gqa_y
+
+
+put("gqa.out", gated_gqa(ga["x"]))
+# Integrated vendor-shaped two-layer mixer fixture: one recurrent then one gated full attention.
+# These fixtures isolate the attention sublayer. The feed-forward and PLE have their own fixtures.
+MS, MR, MH, MHK, MK, MV, MC = 3, 5, 4, 2, 4, 3, 3
+MW = MS * GW
+dnet_qkv = 2 * MHK * MK + MH * MV
+dnet = dict(qkv=rnd(dnet_qkv * GW, 0.4), conv=rnd(dnet_qkv * MC, 0.3),
+            z=rnd(MH * MV * GW, 0.4), aa=rnd(MH * GW, 0.5), ab=rnd(MH * GW, 0.5),
+            dt=rnd(MH, 0.3), al=rnd(MH, 0.7), w=rnd(MV, 0.3), o=rnd(GW * MH * MV, 0.5))
+for name, data in dnet.items():
+    put("md." + name, data)
+
+
+def delta_mixer(input_rows):
+    inputs = [input_rows[t * GW:(t + 1) * GW] for t in range(GT)]
+    qkv = [matvec(dnet["qkv"], dnet_qkv, GW, x) for x in inputs]
+    out = []
+    state = [[[0] * MV for _ in range(MK)] for _ in range(MH)]
+    for t, x in enumerate(inputs):
+        z = matvec(dnet["z"], MH * MV, GW, x)
+        a = matvec(dnet["aa"], MH, GW, x)
+        b = matvec(dnet["ab"], MH, GW, x)
+        qkv_conv = [silu(sum(dnet["conv"][c * MC + j] * qkv[t - MC + 1 + j][c]
+                             for j in range(MC) if t - MC + 1 + j >= 0)) for c in range(dnet_qkv)]
+        output_heads = []
+        for h in range(MH):
+            hk = h // (MH // MHK)
+            q = l2norm(qkv_conv[hk * MK:(hk + 1) * MK])
+            key_start = MHK * MK + hk * MK
+            k = l2norm(qkv_conv[key_start:key_start + MK])
+            value_start = 2 * MHK * MK + h * MV
+            v = qkv_conv[value_start:value_start + MV]
+            d = math.exp(-math.exp(dnet["al"][h]) * softplus(a[h] + dnet["dt"][h]))
+            m = state[h]
+            for i in range(MK):
+                for j in range(MV):
+                    m[i][j] *= d
+            corrected = [(v[j] - sum(m[i][j] * k[i] for i in range(MK))) * sigmoid(b[h]) for j in range(MV)]
+            for i in range(MK):
+                for j in range(MV):
+                    m[i][j] += k[i] * corrected[j]
+            y = [sum(m[i][j] * q[i] for i in range(MK)) / math.sqrt(MK) for j in range(MV)]
+            output_heads.extend(v * sigmoid(z[h * MV + j]) for j, v in enumerate(rms(y, dnet["w"], 1e-6)))
+        out.extend(matvec(dnet["o"], GW, MH * MV, output_heads))
+    return out
+
+
+carry = [x for t in range(GT) for _ in range(MS) for x in ga["x"][t * GW:(t + 1) * GW]]
+for number, mixer in enumerate((delta_mixer, gated_gqa, None)):
+    hyper = dict(norm=rnd(MW, 0.3), down=rnd(MR * MW, 0.5), up=rnd(MW * MR, 0.5))
+    if mixer:
+        hyper["inject"] = rnd(MS * MW, 0.5)
+    for name, data in hyper.items():
+        put(f"mh{number}." + name, data)
+    inputs, inject = [], []
+    for t in range(GT):
+        Hn = []
+        for h in range(MS):
+            i = h * GW
+            Hn.extend(rms(carry[t * MW + i:t * MW + i + GW],
+                          [1 + w for w in hyper["norm"][i:i + GW]], 1e-6))
+        low = [silu(v / MS) for v in matvec(hyper["down"], MR, MW, Hn)]
+        mix = [sigmoid(v) for v in matvec(hyper["up"], MW, MR, low)]
+        inputs.extend(sum(mix[h * GW + j] * Hn[h * GW + j] for h in range(MS)) / MS for j in range(GW))
+        if mixer:
+            inject.extend(2 * sigmoid(v / MS) for v in matvec(hyper["inject"], MS, MW, Hn))
+    if mixer:
+        mixed = mixer(inputs)
+        for t in range(GT):
+            for i in range(MW):
+                carry[t * MW + i] += inject[t * MS + i // GW] * mixed[t * GW + i % GW]
+        put(f"mh{number}.carry", carry)
+    else:
+        logits = rnd(GW * 7, 0.5)
+        put("mh.out", logits)
+        put("mh.logits", [v for t in range(GT) for v in matvec(logits, 7, GW, inputs[t * GW:(t + 1) * GW])])
+
 
 with open(sys.argv[1], 'wb') as f:
     for name, kind, data in records:

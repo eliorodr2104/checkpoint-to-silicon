@@ -16,7 +16,7 @@ struct model;
 struct tensor;
 
 enum tech { TECH_EMBED, TECH_NORM, TECH_ATTENTION, TECH_CONV, TECH_FFN, TECH_MOE, TECH_READ, TECH_WRITE, TECH_MESSAGE,
-            TECH_UNEMBED, TECH_COUNT };
+            TECH_UNEMBED, TECH_HYPER_READ, TECH_HYPER_WRITE, TECH_DELTANET, TECH_COUNT };
 
 // Binding slots, grouped by technology (slot_first[tech] .. slot_first[tech + 1]); an op's slot s is binding
 // op->first + s - slot_first[op->tech] of its layer's row. Absent tensors leave the binding empty.
@@ -34,6 +34,10 @@ enum slot {
     SLOT_WRITE_NONE,                                                       // writes bind nothing
     SLOT_MESSAGE_DOWN, SLOT_MESSAGE_FORGET, SLOT_MESSAGE_GAIN, SLOT_MESSAGE_QUERY,
     SLOT_UNEMBED_WEIGHT,
+    SLOT_HYPER_NORM, SLOT_HYPER_DOWN, SLOT_HYPER_UP, SLOT_HYPER_INJECT,
+    SLOT_HYPER_WRITE_NONE,
+    SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_B, SLOT_DELTA_A, SLOT_DELTA_CONV, SLOT_DELTA_A_LOG,
+    SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM, SLOT_DELTA_OUT,
     SLOT_COUNT
 };
 extern const enum slot slot_first[TECH_COUNT + 1];
@@ -54,7 +58,7 @@ struct binding {
 
 enum rope { ROPE_NONE, ROPE_PLAIN, ROPE_SCALED_LINEAR, ROPE_SCALED_BANDS };
 enum router_score { SCORE_SOFTMAX, SCORE_SIGMOID };
-enum residual { RESIDUAL_SUM, RESIDUAL_BLOCK_ATTENTION };
+enum residual { RESIDUAL_SUM, RESIDUAL_BLOCK_ATTENTION, RESIDUAL_HYPER };
 
 struct norm_p { float eps; };
 struct attention_p {
@@ -90,10 +94,18 @@ struct read_p { unsigned queries; };             // block attention residual rea
 struct write_p { bool partial; };                // block attention residual: the attention's write (partial sum)
 struct message_p { unsigned rank, index; float eps; };  // index: which message query (q, k, v, mlp)
 
+struct hyper_connection_p { unsigned streams, rank; float eps; };
+struct delta_p {
+    unsigned qk_heads, v_heads, key_width, value_width, taps;
+    float eps;
+    bool sigmoid_gate;
+};
+
 struct op {
     enum tech tech;
     union { struct norm_p norm; struct attention_p attention; struct conv_p conv; struct ffn_p ffn; struct moe_p moe;
-            struct read_p read; struct write_p write; struct message_p message; } p;
+            struct read_p read; struct write_p write; struct message_p message; struct hyper_connection_p hyper;
+            struct delta_p delta; } p;
     uint8_t in[3], out[3];   // buffer ids within the block, BUFFER_CARRY the residual scheme's carry
     uint16_t first;          // its bindings in the layer's binding row
     const char *label;       // the recipe's name for the instance (its bindings' namespace)
@@ -127,7 +139,7 @@ struct composition {
     unsigned *block_of;                                // per stored layer, its block outside loop passes >= 2
     struct application *run;       unsigned run_count;
     struct binding **bindings;                         // [stored layer][its block's bindings]; looped blocks share
-    struct { enum residual kind; unsigned block; } residual;
+    struct { enum residual kind; unsigned block, streams; } residual;
     struct { unsigned start, end, passes; } loop;      // passes 0: no loop
     struct matrix_entry *matrices; size_t matrix_count;
     size_t tensors_bound, tensors_ignored;

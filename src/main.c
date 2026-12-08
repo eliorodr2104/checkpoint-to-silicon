@@ -15,6 +15,7 @@
 #include "lower/lower.h"
 #include "frontend/corpus.h"
 #include "frontend/ple.h"
+#include "frontend/recipes.h"
 #include "frontend/tokenizer.h"
 #include "quant/block.h"
 #include "quant/sequential.h"
@@ -458,7 +459,12 @@ static void lower_command(const struct compile_options *o)
     model_close(&m);
 }
 
-struct metadata_totals { size_t tensors; uint64_t bytes; };
+struct metadata_totals {
+    size_t tensors;
+    uint64_t bytes;
+    const struct recipe *mixer_recipe;
+    struct model mixer;
+};
 
 static void count_tensor_metadata(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
 {
@@ -466,6 +472,13 @@ static void count_tensor_metadata(void *context, const struct tensor *tensor, co
     check(total->bytes <= UINT64_MAX - tensor->bytes, "%s: tensor byte count overflows at %s", path, tensor->name);
     ++total->tensors;
     total->bytes += tensor->bytes;
+    if (total->mixer_recipe && recipe_binds_tensor(total->mixer_recipe, tensor->name)) {
+        struct model *mixer = &total->mixer;
+        mixer->tensors = checked_realloc(mixer->tensors, (mixer->tensor_count + 1) * sizeof(*mixer->tensors));
+        struct tensor *bound = mixer->tensors + mixer->tensor_count++;
+        *bound = *tensor;
+        bound->name = checked_strdup(tensor->name);
+    }
     (void)offset;
 }
 
@@ -476,7 +489,7 @@ static void inspect_metadata(const char *directory)
     const char *error = NULL;
     struct json *config = json_parse(text, &error);
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
-    struct metadata_totals total = {0};
+    struct metadata_totals total = {.mixer_recipe = mixer_recipe(config)};
     struct ple_manifest ple;
     const size_t files = read_ple_checkpoint_metadata(directory, config, &ple, count_tensor_metadata, &total);
     const char *type = json_string(config, "model_type", "unknown");
@@ -487,6 +500,24 @@ static void inspect_metadata(const char *directory)
     printf("tensors      %zu in %zu file(s), %llu data bytes\n", total.tensors, files, (unsigned long long)total.bytes);
     if (ple.count)
         printf("ple          %zu BF16 parts, %u bytes per row\n", ple.count, ple.row_bytes);
+    if (total.mixer_recipe) {
+        struct model *mixer = &total.mixer;
+        mixer->model_type = (char *)total.mixer_recipe->model_type;
+        struct composition *c = compose(mixer, total.mixer_recipe, config, path);
+        unsigned recurrent = 0, full = 0;
+        for (unsigned visit = 0; visit < c->run_count; ++visit) {
+            const struct block *b = c->blocks + c->run[visit].block;
+            for (unsigned i = 0; i < b->count; ++i) {
+                recurrent += b->ops[i].tech == TECH_DELTANET;
+                full += b->ops[i].tech == TECH_ATTENTION;
+            }
+        }
+        printf("text_mixers  %u recurrent, %u full, %u hyper streams, %u-position dense scope, %zu tensors\n",
+               recurrent, full, c->residual.streams, c->context, c->tensors_bound);
+        composition_free(c);
+        for (size_t j = 0; j < mixer->tensor_count; ++j) free(mixer->tensors[j].name);
+        free(mixer->tensors);
+    }
     printf("verification forward unchecked, lowering unchecked\n");
     ple_manifest_free(&ple);
     json_free(config);
