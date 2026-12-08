@@ -98,6 +98,60 @@ def check_preview(scratch, requests, test_ids, bits, baseline):
                 max_paired_change_error_nat_per_token=paired)
 
 
+def check_preview_plan(scratch, requests, test_ids, ple, baseline):
+    previous, carry = scratch / "search-0/receipt.json", scratch / "search-0/carry.f32"
+    case = scratch / "preview-codebook3"
+    case.mkdir()
+    plan, other, wrong_width = [case / name for name in ("plan.json", "other.json", "wrong-width.json")]
+    width = json.loads(Path(ple[2]).read_bytes())["row_bytes"] // 2
+    spec = dict(format="c2si-ple-codec-v1", codec="codebook3", row_values=width, group_values=width,
+                levels=[-63, -32, -14, -4, 4, 14, 32, 63], training_sha256=sha256(b"synthetic codebook fixture").hexdigest())
+    plan.write_text(json.dumps(spec))
+    other.write_bytes(plan.read_bytes() + b"\n")
+    wrong_width.write_text(json.dumps({**spec, "row_values": width + 1, "group_values": width + 1}))
+    pin = digest(plan)
+    for stage, original in requests:
+        args = original.copy()
+        after, search = args.index("--after"), args.index("--search")
+        output = case / f"{stage}.output"
+        args[args.index("--score") + 1:after] = [pinned(carry), output]
+        args[after + 1] = pinned(previous)
+        preview = search + 2
+        args[preview:preview] = ["--ple-preview-plan", pinned(plan)]
+        if stage == 1:
+            bad = args.copy()
+            bad[preview + 1] = f"{'0' * 64}:{plan}"
+            run(bad, row=test_ids, error="plan SHA-256 mismatch")
+            bad[preview + 1] = pinned(wrong_width)
+            run(bad, row=test_ids, error="does not match the row geometry")
+            run(args[:preview] + ["--ple-preview-bits", "4"] + args[preview:], row=test_ids, error="choose one PLE preview option")
+            run(args[:args.index("--packed")] + args[preview:], row=test_ids, error="PLE preview requires --packed --search")
+        if stage == 2:
+            altered = args.copy()
+            altered[preview + 1] = pinned(other)
+            run(altered, row=test_ids, error="different PLE preview plan")
+            run(args[:preview] + args[preview + 2:], row=test_ids, error="different PLE preview plan")
+            run(args[:preview] + ["--ple-preview-bits", "4"] + args[preview + 2:], row=test_ids, error="different PLE precision")
+        if stage == "readout":
+            run(args[:preview] + args[preview + 2:], row=test_ids, error="different PLE preview plan")
+        assert not output.exists()
+        raw = run(args, row=test_ids)
+        result = json.loads(raw)
+        assert result["ple_preview_plan_sha256"] == pin and "ple_preview_bits" not in result
+        if stage == 1:
+            before = json.loads((scratch / "search-1/receipt.json").read_bytes())
+            assert result["ple_rows"] == before["ple_rows"] > 0
+            assert result["carry_sha256"] != before["carry_sha256"]
+        if carry.parent == case:
+            carry.unlink()
+        carry, previous = output, case / f"{stage}.json"
+        previous.write_bytes(raw)
+    scores = carry.read_bytes()
+    observed = score_summary(scores, SEARCH_ROWS, SEARCH_ROWS * (SEARCH_LENGTH - 1))
+    assert observed["sha256"] == result["scores_sha256"] and scores != baseline
+    return {"codec": "codebook3", "plan_sha256": pin, **observed}
+
+
 def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, rows, compact=False):
     def search_digest(values):
         body = b"".join(struct.pack("<512I", *row) for row in values)
@@ -177,13 +231,14 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
         prior_output, incoming = out, f"{result.get('carry_sha256', '')}:{out}"
     scores = prior_output.read_bytes()
     assert scores == (oracle / "packed-search.txt").read_bytes() and result["scores_sha256"] == sha256(scores).hexdigest()
-    previews = []
+    previews, custom_preview = [], None
     if compact:
         with patch.dict(os.environ, PREVIEW_MODES):
             native = run([scratch / "compact-ple/moved-0/model", "score"], row=test_ids)
         baseline = row_losses(scores), row_losses(native)
         previews = [check_preview(scratch, preview_requests, test_ids, b, baseline) for b in (4, 6, 8)]
-    return dict(reference_mode="eager packed C parity", stages=inputs, compact_previews=previews,
+        custom_preview = check_preview_plan(scratch, preview_requests, test_ids, ple, scores)
+    return dict(reference_mode="eager packed C parity", stages=inputs, compact_previews=previews, custom_preview=custom_preview,
                 **score_summary(scores, len(rows), len(rows) * (SEARCH_LENGTH - 1)))
 
 

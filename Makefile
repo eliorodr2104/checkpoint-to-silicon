@@ -45,6 +45,13 @@ build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADE
 build/test_ple_compact: CFLAGS += -fblocks
 build/test_ple_compact: $(wildcard runtime/tech/ngram*)
 
+.PHONY: test-ple-codec
+build/test_ple_codec: tests/test_ple_codec.c build/obj/reference/ple_codec.o build/obj/common/util.o build/obj/common/json.o | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ $(LDLIBS) -o $@
+
+test-ple-codec: build/test_ple_codec
+	python3 -B tests/check_ple_codec.py $<
+
 # PLE_TINY is the local vendor tiny checkpoint directory including oracle-carries.f32.
 .PHONY: test-ple-native
 build/make_ple_fixture: tests/make_ple_fixture.c $(OBJECTS) $(HEADERS) $(wildcard runtime/tech/ngram*) | build

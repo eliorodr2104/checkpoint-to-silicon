@@ -4,11 +4,13 @@
 #include "../frontend/ple.h"
 #include "../../runtime/tech/ngram.c"
 #include "../../runtime/tech/ngram_compact.h"
+#include "ple_codec.h"
 
 struct ple_bundle_reader {
     struct ple_bundle layout;
     struct ngram_table table;
     unsigned preview_format;
+    struct ple_codec preview_codec;
 };
 
 struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *manifest, const char *bundle,
@@ -40,6 +42,7 @@ struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *mani
     struct ple_bundle_reader *reader = checked_malloc(sizeof(*reader));
     reader->layout = layout;
     reader->preview_format = 0;
+    reader->preview_codec = (struct ple_codec){0};
     check(ngram_open_published(&reader->table, parts, layout.layer_count, layout.row_bytes, NGRAM_PUBLISHED_ROUND,
                                layout.payload, layout.digest), "PLE: missing, truncated or unauthenticated bundle %s", bundle);
     free(parts), json_free(record);
@@ -49,8 +52,17 @@ struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *mani
 void ple_bundle_reader_preview(struct ple_bundle_reader *reader, unsigned bits)
 {
     const unsigned format = ngram_format_from_bits(bits);
-    check(format && ngram_record_bytes(format, reader->layout.row_bytes), "PLE: unsupported preview row geometry");
+    check(!reader->preview_codec.kind && format && ngram_record_bytes(format, reader->layout.row_bytes),
+          "PLE: unsupported uniform preview row geometry or incompatible codec");
     reader->preview_format = format;
+}
+
+void ple_bundle_reader_preview_plan(struct ple_bundle_reader *reader, const struct ple_codec *codec)
+{
+    check(!reader->preview_format && ple_codec_row_bytes(codec) &&
+          (size_t)codec->row_values * sizeof(uint16_t) == reader->layout.row_bytes,
+          "PLE: preview plan does not match the bundle rows");
+    reader->preview_codec = *codec;
 }
 
 struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *reader)
@@ -101,7 +113,13 @@ float *ple_bundle_features(struct ple_bundle_reader *reader, const struct model 
         }
         check(ngram_fetch(&reader->table, rows, n * heads, packed), "PLE: unreadable or unauthenticated table block");
         float *out = features + (size_t)first * stride;
-        if (reader->preview_format) {
+        if (reader->preview_codec.kind) {
+            for (unsigned r = 0; r < n * heads; ++r) {
+                const size_t start = (size_t)r * columns;
+                check(ple_codec_preview(&reader->preview_codec, packed + start, out + start),
+                      "PLE: row cannot be represented in the preview plan");
+            }
+        } else if (reader->preview_format) {
             unsigned char encoded[2 + NGRAM_COMPACT_MAX_WIDTH];
             for (unsigned r = 0; r < n * heads; ++r) {
                 const size_t start = (size_t)r * columns;

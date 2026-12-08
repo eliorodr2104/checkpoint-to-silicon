@@ -52,7 +52,8 @@ static int usage(bool help)
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
           "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
           "       c2si apply-layer LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] --score CARRY_IN OUTPUT\n"
-          "                       [--after SHA256:/RECEIPT] --packed SHA256:/PLAN SHA256:/CODE_RECEIPT --search SHA256:/SEARCH [--ple-preview-bits 4|6|8]\n"
+          "                       [--after SHA256:/RECEIPT] --packed SHA256:/PLAN SHA256:/CODE_RECEIPT --search SHA256:/SEARCH\n"
+          "                       [--ple-preview-bits 4|6|8 | --ple-preview-plan SHA256:/PLE_PLAN]\n"
           "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
@@ -811,11 +812,15 @@ int main(int argc, char **argv)
             options.packed_receipt = argv[fragments + 2];
             options.search_receipt = argv[fragments + 4];
             fragments += 5;
-            if (fragments < argc && !strcmp(argv[fragments], "--ple-preview-bits")) {
-                if (argc - fragments < 2) return usage(false);
-                options.ple_bits = parse_ple_bits(argv[fragments + 1]);
-                fragments += 2;
-            }
+        }
+        while (fragments < argc && (!strcmp(argv[fragments], "--ple-preview-bits") ||
+                                     !strcmp(argv[fragments], "--ple-preview-plan"))) {
+            check(options.packed, "apply-layer: PLE preview requires --packed --search");
+            check(!options.ple_bits && !options.ple_preview_plan, "apply-layer: choose one PLE preview option");
+            if (argc - fragments < 2) return usage(false);
+            if (!strcmp(argv[fragments], "--ple-preview-plan")) options.ple_preview_plan = argv[fragments + 1];
+            else options.ple_bits = parse_ple_bits(argv[fragments + 1]);
+            fragments += 2;
         }
         if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
             if (argc - fragments < 4) return usage(false);

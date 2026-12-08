@@ -6,6 +6,7 @@ struct model;
 struct ple_manifest;
 struct ple_bundle;
 struct ple_bundle_reader;
+struct ple_codec;
 
 struct ple_bundle_stats { uint64_t index_bytes, rows, reads, payload_bytes; };
 
@@ -17,6 +18,7 @@ struct ple_bundle_reader *ple_bundle_reader_open(const struct ple_manifest *mani
 const struct ple_bundle *ple_bundle_reader_layout(const struct ple_bundle_reader *reader);
 struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *reader);
 void ple_bundle_reader_preview(struct ple_bundle_reader *reader, unsigned bits);
+void ple_bundle_reader_preview_plan(struct ple_bundle_reader *reader, const struct ple_codec *codec);
 void ple_bundle_reader_close(struct ple_bundle_reader *reader);
 
 // Read the requested layer's BF16 rows using its original hash parameters, then widen to a new FP32 buffer.

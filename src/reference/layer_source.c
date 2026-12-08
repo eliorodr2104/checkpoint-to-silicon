@@ -26,6 +26,7 @@
 #include "../quant/layer_stage.h"
 #include "bound_text.h"
 #include "ple_bundle.h"
+#include "ple_codec.h"
 #include "reference.h"
 
 enum layer_dependency { LAYER_WEIGHT = 1, PLE_HASH, PLE_TABLE, DEPENDENCY_COUNT };
@@ -336,7 +337,7 @@ struct packed_search {
     struct stage_file file;
     struct search_cohort cohort;
     struct rows ids;
-    char pin[65];
+    char pin[65], preview_plan_sha256[65];
     unsigned domains, preview_bits;
 };
 
@@ -367,6 +368,9 @@ static void check_previous_stage(const char *previous, const char *input, struct
             check((!bits && !search->preview_bits) || (bits && bits->type == JSON_NUMBER &&
                   json_number(r, "ple_preview_bits", -1) == search->preview_bits),
                   "apply-layer: search carry uses a different PLE precision");
+            const char *plan = search->preview_plan_sha256;
+            check(*plan ? receipt_string(r, "ple_preview_plan_sha256", plan) : !json_get(r, "ple_preview_plan_sha256"),
+                  "apply-layer: search carry uses a different PLE preview plan");
             break;
         }
         if (expected.next_layer < expected.model->layers)
@@ -534,14 +538,23 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple, readout = layout.readout;
     const bool calibration = options.calibrate, verified = scored_prefix || calibration;
     const bool export_teacher = options.gate_rows != NULL;
-    check(!options.ple_bits || (options.packed && scored_prefix && !export_teacher && m->ple &&
-          (!layout.application || (m->composition->ngram_layer && !m->composition->ngram_layer[layout.application->layer]) || published_ple)),
+    const bool ngram = layout.application && m->composition->ngram_layer &&
+                       m->composition->ngram_layer[layout.application->layer];
+    check(!options.ple_bits || !options.ple_preview_plan, "apply-layer: choose one PLE preview option");
+    check(!(options.ple_bits || options.ple_preview_plan) || (input && options.packed && scored_prefix &&
+          !export_teacher && m->ple && m->ple->layer_count && (!ngram || published_ple)),
           "apply-layer: PLE preview requires packed search and the original bundle at each n-gram layer");
     struct packed_search search = {.preview_bits = options.ple_bits};
+    struct ple_codec preview = {0};
+    if (options.ple_preview_plan) {
+        check(pinned_path(options.ple_preview_plan), "apply-layer: --ple-preview-plan requires SHA256:/absolute/path");
+        memcpy(search.preview_plan_sha256, options.ple_preview_plan, 64);
+        ple_codec_plan_read(&preview, options.ple_preview_plan + 65, search.preview_plan_sha256,
+                            m->ple->row_bytes / sizeof(uint16_t));
+    }
     struct panels panels = {0};
     struct gate_source_identity origin = {0};
-    check(!published_ple || (layout.application && m->composition->ngram_layer &&
-          m->composition->ngram_layer[layout.application->layer]), "apply-layer: the selected stage has no PLE");
+    check(!published_ple || ngram, "apply-layer: the selected stage has no PLE");
     check(!options.previous_receipt || (verified && (layout.application || readout)),
           "apply-layer: --after requires a scoring or calibration stage with an incoming carry");
     check(!calibration || (!readout && !scored_prefix && (!layout.application || options.previous_receipt)),
@@ -650,6 +663,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                 ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
             if (reader) {
                 if (options.ple_bits) ple_bundle_reader_preview(reader, options.ple_bits);
+                if (preview.kind) ple_bundle_reader_preview_plan(reader, &preview);
                 bound_text_layer_set_ple(weights, reader);
             }
             float *row = weights ? NULL : checked_malloc((size_t)tokens * m->width * sizeof(*row));
@@ -741,6 +755,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             if (options.previous_receipt) printf(",\"previous_receipt_sha256\":\"%.64s\"", options.previous_receipt);
         }
         if (options.ple_bits) printf(",\"ple_preview_bits\":%u", options.ple_bits);
+        if (search.preview_plan_sha256[0]) printf(",\"ple_preview_plan_sha256\":\"%s\"", search.preview_plan_sha256);
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         puts("}");
     }

@@ -130,6 +130,10 @@ Freeze `search.json` before replay. Set `kind` to `c2si-search-workload-v1` and 
 
 `apply-layer ... STAGE --deps --packed` lists the original operands for that stage. Add `--ple-bundle` when using a verified progressive PLE bundle. Dense projections, routed experts, embedding and head read the stage's authenticated packed spans. The remaining operands, including the shared experts, retain their source precision. The PLE table still supplies verified BF16 rows. Each stage opens its code file and fragments once and reuses them over the batch. The decoder forwards the 511-token prefix and keeps the final ID as its target.
 
+To screen a compact table before lowering, append `--ple-preview-bits 4|6|8` immediately after the search pin. Supply the verified BF16 bundle at each PLE layer. The reference encodes and decodes each addressed row with the native compact format and feeds its recovered features into the rest of the model. Prefix receipts from before the first PLE layer can be shared. After the first lookup, keep the same preview for all stages, including readout.
+
+Alternatively, pass `--ple-preview-plan SHA256:/plan.json` in the same position. It selects a learned 3- or 4-bit codebook or ternary groups for search and pins the plan in subsequent receipts. Fit each codebook on separate training rows and retain their identity with the search record. The compact native writer currently accepts the three uniform widths. Selection compares each candidate against the same packed decoder with original BF16 rows and against the original teacher.
+
 The readout publishes negative log-likelihood and prediction counts as `ROW` and `SCORE` records, in the same format as ordinary C scoring. Its receipt pins the search manifest, ordered IDs, effective readout, width plan and calibration stage. It records code file bytes, source fragment bytes and PLE reads separately. Search replay does not compute the truncated KL from the original teacher, and the final native quality gate remains a separate check.
 
 ### Recovering a staged calibration

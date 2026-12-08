@@ -10,6 +10,7 @@ struct pinned_layer_options {
     const char *gate_rows;
     const char *previous_receipt;
     const char *ple_bundle, *ple_receipt, *ple_receipt_pin;
+    const char *ple_preview_plan;
     const char *packed_widths, *packed_receipt, *search_receipt;
 };
 
