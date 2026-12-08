@@ -1178,7 +1178,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);
         free(work), free(score), free(weight), free(chosen), free(fall);
         if (out) {
-            if (memory_budget) scratch_release(out), scratch_release(fall_out);
+            if (memory_budget) scratch_unmap_reclaimable(out), scratch_unmap_reclaimable(fall_out);
             else scratch_unmap(out, output_bytes), scratch_unmap(fall_out, output_bytes);
         }
         quant_prepared_free(&moment), quant_prepared_free(&identity);

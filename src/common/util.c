@@ -377,7 +377,7 @@ void scratch_drop(void *p)
     check(mapped == p, "cannot remap scratch: %s", strerror(errno));
 }
 
-void scratch_release(void *p)
+void scratch_unmap_reclaimable(void *p)
 {
     if (!p) return;
     const size_t page = (size_t)getpagesize();

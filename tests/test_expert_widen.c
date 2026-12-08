@@ -33,7 +33,7 @@ static void reclaimable_scratch(void)
     const size_t after = resident();
     assert(before >= after + bytes / 2);
     for (size_t at = 0; at < bytes; at += page) assert(scratch[at] == (uint8_t)(19 * (at / page) + 1));
-    scratch_release((void *)scratch);
+    scratch_unmap_reclaimable((void *)scratch);
     printf("test_expert_widen: remapped scratch retained contents and dropped %zu resident bytes\n", before - after);
 }
 

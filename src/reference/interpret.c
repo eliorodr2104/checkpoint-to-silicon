@@ -55,7 +55,7 @@ float *carry_buffer(const struct carry *s, size_t width)
 
 static void carry_buffer_free(const struct carry *s, float *p)
 {
-    if (s->mapped_bytes) scratch_release(p);
+    if (s->mapped_bytes) scratch_unmap_reclaimable(p);
     else free(p);
 }
 

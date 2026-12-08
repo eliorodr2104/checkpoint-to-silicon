@@ -68,7 +68,7 @@ void scratch_unmap(void *p, size_t bytes);
 // Drop only after the last reader or writer of that phase returns.
 void *scratch_map_reclaimable(size_t bytes);
 void scratch_drop(void *p);
-void scratch_release(void *p);
+void scratch_unmap_reclaimable(void *p);
 size_t thread_cap(void);  // MODELC_THREADS, SIZE_MAX when unset
 extern _Thread_local bool serial_apply;  // outer workers use the same chunk order without a nested dispatch pool
 void apply(size_t count, void *context, void (*body)(void *context, size_t i));  // dispatch_apply_f under the cap
