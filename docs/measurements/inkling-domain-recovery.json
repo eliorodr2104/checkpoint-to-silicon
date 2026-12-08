@@ -1,0 +1,119 @@
+{
+  "scope": "Restart of exact expert sensitivity recovery on the saved Inkling pooled table",
+  "calibration_tokens": 12800,
+  "four_bit_anchor": false,
+  "restored_layers": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "measured_layers": [
+    {
+      "layer": 6,
+      "visits": 3,
+      "seconds": 159
+    },
+    {
+      "layer": 7,
+      "visits": 3,
+      "seconds": 160
+    },
+    {
+      "layer": 8,
+      "visits": 3,
+      "seconds": 165
+    },
+    {
+      "layer": 9,
+      "visits": 3,
+      "seconds": 158
+    },
+    {
+      "layer": 10,
+      "visits": 3,
+      "seconds": 161
+    },
+    {
+      "layer": 11,
+      "visits": 3,
+      "seconds": 164
+    },
+    {
+      "layer": 12,
+      "visits": 3,
+      "seconds": 163
+    },
+    {
+      "layer": 13,
+      "visits": 3,
+      "seconds": 161
+    },
+    {
+      "layer": 14,
+      "visits": 3,
+      "seconds": 163
+    },
+    {
+      "layer": 15,
+      "visits": 3,
+      "seconds": 170
+    },
+    {
+      "layer": 16,
+      "visits": 3,
+      "seconds": 158
+    },
+    {
+      "layer": 17,
+      "visits": 3,
+      "seconds": 168
+    },
+    {
+      "layer": 18,
+      "visits": 1,
+      "seconds": 144
+    },
+    {
+      "layer": 19,
+      "visits": 1,
+      "seconds": 144
+    },
+    {
+      "layer": 20,
+      "visits": 1,
+      "seconds": 145
+    },
+    {
+      "layer": 21,
+      "visits": 1,
+      "seconds": 145
+    },
+    {
+      "layer": 22,
+      "visits": 1,
+      "seconds": 147
+    },
+    {
+      "layer": 23,
+      "visits": 1,
+      "seconds": 145
+    }
+  ],
+  "elapsed_seconds": 3005.8258042081725,
+  "memory": {
+    "peak_group_rss_bytes": 3628662784,
+    "peak_group_footprint_bytes": 2712343160,
+    "samples": 27895,
+    "limit_mib": 4096,
+    "stop_mib": 4000,
+    "reserve_mib": 96,
+    "elapsed_seconds": 3005.8258042081725,
+    "returncode": 0
+  },
+  "pooled_table_sha256": "04e1c6f699c6711ba640cb4c0adce6f53211f1b32516a4f14b13a76dd8cfb610",
+  "recovered_domain_errors_sha256": "c708e992737a1f0d9d73034a7c9e521b701c330e51c0550109234c7b4add4ebc",
+  "compiler_sha256": "a522cb4a92bd2e6db72cca2f9cc0efa12c11772c2883d2ad60dbeb03bc66157a"
+}
