@@ -798,3 +798,21 @@ void run_lower_stages(const char *directory, const char *pin, const char *widths
     model_close(&fragments), model_close(m);
     json_free(layout.index), json_free(layout.manifest);
 }
+
+void run_staged_width_plan(const char *directory, const char *pin, unsigned width)
+{
+    check(width >= 2 && width <= 4, "lower-stages: uniform affine width must be 2, 3 or 4");
+    struct layer_layout layout = {0};
+    load_layout(&layout, directory, pin, NULL);
+    struct model *m = &layout.model;
+    const size_t count = widths_count(m);
+    unsigned *widths = checked_malloc(count * sizeof(*widths));
+    for (size_t i = 0; i < count; ++i) widths[i] = width;
+    fprintf(stdout, "{\"selection\":\"fixed_uniform\",\"source_manifest_sha256\":\"%s\",", pin);
+    widths_json(stdout, m, widths, NULL);
+    puts("}");
+    check(!ferror(stdout) && !fflush(stdout), "lower-stages: cannot write uniform plan");
+    free(widths), free(layout.needed);
+    model_close(m);
+    json_free(layout.index), json_free(layout.manifest);
+}

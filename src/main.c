@@ -44,6 +44,7 @@ static int usage(bool help)
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE [--resume STATE_DIR CHECKPOINT_SHA256|-] < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--packed] [--ple-bundle]\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --deps [--ple-bundle]\n"
+          "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-uniform 2|3|4\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
           "                         [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
@@ -710,6 +711,11 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "lower-stages")) {
         if (argc < 5) return usage(false);
+        if (!strcmp(argv[4], "--plan-uniform")) {
+            if (argc != 6 || argv[5][0] < '2' || argv[5][0] > '4' || argv[5][1]) return usage(false);
+            run_staged_width_plan(argv[2], argv[3], (unsigned)(argv[5][0] - '0'));
+            return 0;
+        }
         struct pinned_layer_options options = {0};
         if (!strcmp(argv[4], "--deps")) {
             if (argc != 5 && (argc != 6 || strcmp(argv[5], "--ple-bundle"))) return usage(false);

@@ -34,3 +34,4 @@ void run_quantize_layer(const char *layout, const char *pin, const char *layer, 
                         const char *output, char *const *fragments, size_t count, struct pinned_layer_options options);
 void run_lower_stages(const char *layout, const char *pin, const char *widths, const char *output,
                       char *const *fragments, size_t count, struct pinned_layer_options options);
+void run_staged_width_plan(const char *layout, const char *pin, unsigned width);
