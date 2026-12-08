@@ -21,10 +21,24 @@ BINDIR ?= $(HOME)/.local/bin
 chat-ui: | build
 	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build"
 
+# Debug interface with sanitizers and a mock model that needs no compiled checkpoint. install-cli-debug adds
+# `c2si-debug` next to `c2si` in BINDIR.
+.PHONY: chat-ui-debug chat-debug install-cli-debug
+chat-ui-debug: | build
+	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build" debug
+
+chat-debug: | build
+	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build" WORKSPACE="$(WORKSPACE)" run-debug
+
+install-cli-debug: | build
+	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build" BINDIR="$(BINDIR)" install-debug
+
 install-cli: chat-ui
 	"$(PYTHON)" frontend/install_command.py "$(BINDIR)"
 
 test-chat: chat-ui
+	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build" mock
+	"$(PYTHON)" -B tests/test_chat_mock.py
 	"$(PYTHON)" -B tests/test_chat_command.py
 	"$(PYTHON)" -B tests/test_chat_catalog.py
 	"$(PYTHON)" -B tests/test_workspace_tools.py

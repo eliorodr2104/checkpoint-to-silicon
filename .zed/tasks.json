@@ -1,0 +1,7 @@
+// Zed tasks for the terminal chat interface, for when the repository root is the project.
+[
+  { "label": "tui: build release", "command": "make chat-ui", "reveal": "always" },
+  { "label": "tui: build debug", "command": "make chat-ui-debug", "reveal": "always" },
+  { "label": "tui: run debug (mock model)", "command": "make chat-debug", "use_new_terminal": true, "allow_concurrent_runs": true, "reveal": "always" },
+  { "label": "tui: install c2si-debug", "command": "make install-cli-debug", "reveal": "always" }
+]

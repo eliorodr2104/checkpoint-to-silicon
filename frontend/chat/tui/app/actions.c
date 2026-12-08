@@ -49,6 +49,13 @@ bool app_apply_setting(struct app *app, const char *value)
     return true;
 }
 
+void app_answer_confirmation(struct app *app, bool yes)
+{
+    if (!child_enqueue(&app->child, yes ? "YES" : "NO", app->nonce, strlen(app->nonce))) return;
+    app_clear_confirmation(app);
+    app->status = L"Waiting for backend";
+}
+
 void app_submit_prompt(struct app *app)
 {
     const wchar_t *prompt = app->prompt.data;

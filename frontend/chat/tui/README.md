@@ -14,6 +14,21 @@ make -C frontend/chat/tui     # the same, standalone
 python3 -B tests/test_chat_terminal.py
 ```
 
+## Debug build and mock model
+
+The debug build uses `-O0 -g3` and the address and undefined-behavior sanitizers (`SANITIZE=` turns them off). It runs against `debug/mock_session.c`, a backend that speaks the same wire protocol but runs no model. It thinks for a moment, then answers `You said: <your text>`, and it applies the Settings panel values. Use it to work on the interface without a compiled checkpoint.
+
+| From the repository root | In this folder | Does |
+|---|---|---|
+| `make chat-ui-debug` | `make debug` | Build `build/debug/chat-ui` and `build/debug/mock-session`. |
+| `make chat-debug` | `make run-debug` | Rebuild and open the debug interface on the mock model. |
+| `make install-cli-debug` | `make install-debug` | Install `c2si-debug` into `~/.local/bin` (`BINDIR=` to change). |
+| | `make uninstall-debug` | Remove it. |
+
+`c2si-debug [WORKSPACE]` rebuilds before it starts, so it always runs the code you last saved. It will not overwrite a file in `BINDIR` that this Makefile did not install.
+
+Zed: `.zed/tasks.json` here (open this folder) and at the repository root (open the whole project) define the same tasks. `compile_flags.txt` gives clangd the include path. `tests/test_chat_mock.py` checks the mock against the protocol.
+
 ## Layout
 
 | Directory | Contents | Depends on |
@@ -23,6 +38,7 @@ python3 -B tests/test_chat_terminal.py
 | `backend/` | The Python session process: spawn, frame queue, exit handling, wire decoding. | `core/` |
 | `app/` | `struct app`, applying backend frames (`session`), user intents (`actions`), key dispatch (`input`), event loop (`loop`). | all of the above, `views/` |
 | `views/` | Everything that draws or reads keys. One screen element per file pair. | `app/`, `model/`, `core/` |
+| `debug/` | Mock backend and the launcher script for the debug build. Not part of the release binary. | `backend/wire`, `core/` |
 
 `core/`, `model/` and `backend/` never include `curses.h`.
 

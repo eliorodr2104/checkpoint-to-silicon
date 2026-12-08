@@ -2,11 +2,9 @@
 #include "views/chat_view.h"
 
 #include <curses.h>
-#include <string.h>
 
 #include "app/actions.h"
 #include "app/app.h"
-#include "backend/child.h"
 #include "views/command_menu.h"
 #include "views/composer_view.h"
 #include "views/draw.h"
@@ -86,13 +84,8 @@ void chat_view_handle_key(struct app *app, wint_t key, bool special)
         return;
     }
     if (app->confirm) {
-        if (!special && (key == 'y' || key == 'Y' || key == 'n' || key == 'N')) {
-            const bool yes = key == 'y' || key == 'Y';
-            if (child_enqueue(&app->child, yes ? "YES" : "NO", app->nonce, strlen(app->nonce))) {
-                app_clear_confirmation(app);
-                app->status = L"Waiting for backend";
-            }
-        }
+        if (!special && (key == 'y' || key == 'Y' || key == 'n' || key == 'N'))
+            app_answer_confirmation(app, key == 'y' || key == 'Y');
         return;
     }
     if (n && command_menu_handle_key(app, key, special, enter, matches, n)) return;

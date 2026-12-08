@@ -1,0 +1,8 @@
+// Zed tasks for the terminal chat interface, for when this folder is the project root.
+[
+  { "label": "tui: build release", "command": "make release", "reveal": "always" },
+  { "label": "tui: build debug", "command": "make debug", "reveal": "always" },
+  { "label": "tui: run debug (mock model)", "command": "make run-debug", "use_new_terminal": true, "allow_concurrent_runs": true, "reveal": "always" },
+  { "label": "tui: install c2si-debug", "command": "make install-debug", "reveal": "always" },
+  { "label": "tui: clean", "command": "make clean", "reveal": "always" }
+]
