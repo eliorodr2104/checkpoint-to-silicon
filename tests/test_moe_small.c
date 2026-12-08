@@ -617,16 +617,53 @@ static int calibration_storage(const char *directory)
     return 0;
 }
 
+static int measurement_storage(const char *directory)
+{
+    enum { ROWS = 4, TOKENS = 48 };
+    struct model m;
+    model_open(&m, directory);
+    struct reference r;
+    reference_map(&r, &m);
+    assert(r.inkling && m.composition->loop.passes > 1);
+    uint32_t ids[ROWS * TOKENS];
+    for (size_t t = 0; t < ROWS * TOKENS; ++t) ids[t] = (uint32_t)((19 * t + 3) % m.vocab);
+    const struct rows c = {ids, ROWS, TOKENS};
+    const size_t units = (size_t)m.layers * m.experts;
+    unsigned *wanted = checked_malloc(m.layers * sizeof(*wanted));
+    for (unsigned l = 0; l < m.layers; ++l) wanted[l] = 1u << WIDTH_PRUNED | 1u << 3;
+    uint32_t *uses[2];
+    double *errors[2], *residual[2];
+    for (unsigned turn = 0; turn < 2; ++turn) {
+        memory_budget = turn ? 512u << 10 : 0;
+        uses[turn] = calloc(units, sizeof(*uses[turn]));
+        assert(uses[turn]);
+        errors[turn] = checked_malloc(units * EXPERT_WIDTHS * sizeof(*errors[turn]));
+        residual[turn] = checked_malloc(m.layers * sizeof(*residual[turn]));
+        measure_applied_experts(&r, c, wanted, errors[turn], uses[turn], NULL, NULL, residual[turn], NULL, NULL, NULL);
+    }
+    assert(!memcmp(uses[0], uses[1], units * sizeof(*uses[0])));
+    assert(!memcmp(errors[0], errors[1], units * EXPERT_WIDTHS * sizeof(*errors[0])));
+    assert(!memcmp(residual[0], residual[1], m.layers * sizeof(*residual[0])));
+    for (unsigned i = 0; i < 2; ++i) free(uses[i]), free(errors[i]), free(residual[i]);
+    free(wanted);
+    reference_close(&r);
+    model_close(&m);
+    puts("test_moe_small: parked carry and reclaimed sensitivity scratch preserve pooled errors, residuals and routes");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) return tiny(argv[1]);
     if (argc == 3 && !strcmp(argv[1], "calibration")) return calibration(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "calibration-storage")) return calibration_storage(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "measurement-storage")) return measurement_storage(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "measure")) return measure(argv[2], argv[3]);
     if ((argc == 5 || argc == 6) && !strcmp(argv[1], "allocate")) return allocate_mode(argv[2], argv[3], argv[4], argc == 6 ? argv[5] : NULL);
     fputs("usage: test_moe_small TINY_QWEN3MOE_DIR\n"
           "       test_moe_small calibration TINY_TOKENIZER_DIR\n"
           "       test_moe_small calibration-storage TINY_INKLING_DIR\n"
+          "       test_moe_small measurement-storage TINY_INKLING_DIR\n"
           "       test_moe_small measure MODEL_DIR OUT.json\n"
           "       test_moe_small allocate MODEL_DIR BASELINE.json MEASURED.json [WIDTHS.json]\n", stderr);
     return 2;

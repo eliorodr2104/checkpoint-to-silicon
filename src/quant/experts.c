@@ -891,6 +891,12 @@ static void applied_expert(const struct applied_job *j, struct applied_work *w, 
                       w->hidden, w->act, y, false, false);
 }
 
+static void applied_widen(const struct applied_job *j, unsigned e, const struct applied_work *work)
+{
+    if (memory_budget) inkling_expert_weights_reclaim(j->k, j->layer, e, work->gu, work->down);
+    else inkling_expert_weights(j->k, j->layer, e, work->gu, work->down);
+}
+
 // Pass 1 (the pruned width only): each expert's FP outputs, weighted into out in expert order (commit), and on the tokens
 // it would take over (fall_out).
 static void applied_outputs(void *context, unsigned worker, size_t item)
@@ -899,7 +905,7 @@ static void applied_outputs(void *context, unsigned worker, size_t item)
     struct applied_work *w = j->work + worker;
     const size_t W = j->k->model->width, K = j->p->top_k;
     const unsigned e = (unsigned)item;
-    inkling_expert_weights(j->k, j->layer, e, w->gu, w->down);
+    applied_widen(j, e, w);
     w->n = routed(j->chosen, j->weight, j->N, K, e, w->index, w->gate);
     for (size_t t = 0; t < w->n; ++t) memcpy(w->xe + t * W, j->x + w->index[t] * W, W * sizeof(float));
     if (w->n) applied_expert(j, w, w->gu, w->down, w->n, w->yf);
@@ -931,7 +937,7 @@ static void applied_widths(void *context, unsigned worker, size_t item)
     const struct model *m = j->k->model;
     const size_t W = m->width, F = j->p->hidden, Fp = j->Fp, E = j->p->experts, K = j->p->top_k;
     const unsigned e = (unsigned)item;
-    inkling_expert_weights(j->k, j->layer, e, w->gu, w->down);
+    applied_widen(j, e, w);
     const size_t n = routed(j->chosen, j->weight, j->N, K, e, w->index, w->gate);
     for (size_t t = 0; t < n; ++t) memcpy(w->xe + t * W, j->x + w->index[t] * W, W * sizeof(float));
     if (n) applied_expert(j, w, w->gu, w->down, n, w->yf);
@@ -1099,7 +1105,9 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         check(calibrate_collection(comp, l, &op) != SIZE_MAX && tap.columns == W, "experts: layer %u has no experts", l);
         const struct moe_p *p = &op->p.moe;
         check(p->score == SCORE_SIGMOID && p->gate_cap, "experts: the in-memory measurement takes capped sigmoid experts");
+        carry_park(&state.carry);
         const size_t N = count[l] * T, F = p->hidden, Fp = (F + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+        const size_t output_bytes = N * W * sizeof(float);
         const float *x = applied_input_view(input, count[l] * tap_bytes);
         float *score = checked_malloc(N * E * sizeof(float)), *weight = checked_malloc(N * K * sizeof(float));
         uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
@@ -1133,7 +1141,8 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
             }
             for (size_t e = 0; e < E; ++e) most = falls[e] > most ? falls[e] : most;
             free(falls);
-            out = scratch_map(N * W * sizeof(float)), fall_out = scratch_map(N * W * sizeof(float));
+            out = memory_budget ? scratch_map_reclaimable(output_bytes) : scratch_map(output_bytes);
+            fall_out = memory_budget ? scratch_map_reclaimable(output_bytes) : scratch_map(output_bytes);
         }
         double *h = moment_new(W);
         moment_add(h, x, N, W);
@@ -1151,17 +1160,27 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
                 kept_bytes += layer_expert_bytes(m, NULL, b);
                 codes[b - EXPERT_MIN_BITS] = kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] = scratch_map(layer_expert_bytes(m, NULL, b));
             }
-        const unsigned workers = memory_workers(kept_bytes, applied_bytes(most, W, F, Fp), (unsigned)E);
+        // Both pruning outputs may become resident during the ordered pass. Account for the source expert
+        // slabs and leave room for BLAS and allocator overhead beyond the explicit worker buffers.
+        const size_t fixed = kept_bytes + (fall ? 2 * output_bytes : 0) + memory_budget / 32;
+        const size_t each = applied_bytes(most, W, F, Fp) + inkling_expert_widening_bytes(k) / 2;
+        const unsigned workers = resident_memory_workers(fixed, each, (unsigned)E);
         struct applied_work *work = checked_malloc(workers * sizeof(*work));
         for (unsigned i = 0; i < workers; ++i) applied_open(work + i, most, W, F, Fp);
         struct applied_job job = {k, p, l, measured, N, T, Fp, c.length, x, weight, score, chosen, fall, out, fall_out,
                                   &moment, &identity, errors, domains, codes, work};
-        if (fall) ordered_for(E, workers, &job, applied_outputs, applied_commit);
+        if (fall) {
+            ordered_for(E, workers, &job, applied_outputs, applied_commit);
+            if (memory_budget) scratch_drop(out), scratch_drop(fall_out);
+        }
         ordered_for(E, workers, &job, applied_widths, NULL);
         if (resume) resume->save(resume->context, l);
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);
         free(work), free(score), free(weight), free(chosen), free(fall);
-        if (out) scratch_unmap(out, N * W * sizeof(float)), scratch_unmap(fall_out, N * W * sizeof(float));
+        if (out) {
+            if (memory_budget) scratch_release(out), scratch_release(fall_out);
+            else scratch_unmap(out, output_bytes), scratch_unmap(fall_out, output_bytes);
+        }
         quant_prepared_free(&moment), quant_prepared_free(&identity);
         scratch_unmap(input->values, count[l] * tap_bytes), input->values = NULL;
         inkling_layer_close(&y);

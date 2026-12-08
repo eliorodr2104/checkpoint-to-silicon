@@ -57,6 +57,7 @@ void interpret_application(const struct composition *c, const struct application
                            struct carry *carry, const struct interpret_taps *taps, bool vendor);
 void carry_copy(struct carry *to, const struct carry *from, size_t width, unsigned layers);
 float *carry_buffer(const struct carry *carry, size_t width);
+void carry_park(struct carry *carry);  // drop the process mappings of an idle carry
 void carry_clear(struct carry *carry);  // release values, leaving the state pointer array for reuse
 void carry_free(struct carry *carry);
 

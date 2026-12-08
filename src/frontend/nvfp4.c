@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 float fp8_e4m3(uint8_t b)
 {
@@ -122,9 +123,26 @@ static void widen_rows(const void *context, size_t begin, size_t end)
     }
 }
 
+static void reclaim_expert_pages(const struct model *m, const struct tensor *t, unsigned expert)
+{
+    const size_t page = (size_t)getpagesize(), bytes = t->bytes / m->experts;
+    const uintptr_t address = (uintptr_t)t->data + expert * bytes;
+    for (size_t i = 0; i < m->file_count; ++i) {
+        const struct mapped file = m->files[i];
+        const uintptr_t base = (uintptr_t)file.data;
+        if (address < base || address - base >= file.size) continue;
+        const size_t offset = address - base;
+        check(bytes <= file.size - offset, "expert source interval is outside its checkpoint file");
+        const size_t begin = (offset + page - 1) / page * page, end = (offset + bytes) / page * page;
+        // A partial page can also hold a neighboring expert that another worker is widening.
+        if (begin < end) drop_range(file, begin, end - begin);
+        return;
+    }
+}
+
 // Expert e of "model.llm.layers.L.mlp.experts.NAME" (rows x columns) into out.
 static void widen_expert(const struct model *m, unsigned layer, const char *name, unsigned e, size_t rows,
-                         size_t columns, size_t split, float *out)
+                         size_t columns, size_t split, float *out, bool reclaim)
 {
     char key[160];
     snprintf(key, sizeof(key), "model.llm.layers.%u.mlp.experts.%s", layer, name);
@@ -151,11 +169,22 @@ static void widen_expert(const struct model *m, unsigned layer, const char *name
               && scales->shape[2] * 32 == columns, "layer %u: %s is not MXFP8 as expected", layer, name);
     }
     parallel_for(rows, 64, &(struct widen_job){values, scales, factor, columns, e * rows, split, out}, widen_rows);
+    if (reclaim) reclaim_expert_pages(m, values, e), reclaim_expert_pages(m, scales, e);
+}
+
+static void stacked_expert_widen(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down, bool reclaim)
+{
+    const size_t W = m->width, F = m->expert_hidden;
+    widen_expert(m, layer, "w13_weight", e, 2 * F, W, F, gate_up, reclaim);
+    widen_expert(m, layer, "w2_weight", e, W, F, 0, down, reclaim);
 }
 
 void stacked_expert(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down)
 {
-    const size_t W = m->width, F = m->expert_hidden;
-    widen_expert(m, layer, "w13_weight", e, 2 * F, W, F, gate_up);
-    widen_expert(m, layer, "w2_weight", e, W, F, 0, down);
+    stacked_expert_widen(m, layer, e, gate_up, down, false);
+}
+
+void stacked_expert_reclaim(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down)
+{
+    stacked_expert_widen(m, layer, e, gate_up, down, true);
 }

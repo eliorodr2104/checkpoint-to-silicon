@@ -50,12 +50,12 @@ float *tech_scratch(int which, size_t floats)
 
 float *carry_buffer(const struct carry *s, size_t width)
 {
-    return s->mapped_bytes ? scratch_map(s->mapped_bytes) : checked_malloc(s->T * width * sizeof(float));
+    return s->mapped_bytes ? scratch_map_reclaimable(s->mapped_bytes) : checked_malloc(s->T * width * sizeof(float));
 }
 
 static void carry_buffer_free(const struct carry *s, float *p)
 {
-    if (s->mapped_bytes) scratch_unmap(p, s->mapped_bytes);
+    if (s->mapped_bytes) scratch_release(p);
     else free(p);
 }
 
@@ -254,6 +254,15 @@ void carry_copy(struct carry *to, const struct carry *from, size_t width, unsign
     for (unsigned i = 0; i < from->previous_count; ++i) to->previous[i] = copy(to, from->previous[i], width);
     to->h = copy(to, from->h, width);
     to->pre_h = from->pre_h ? copy(to, from->pre_h, width) : NULL;
+}
+
+void carry_park(struct carry *s)
+{
+    if (!s->mapped_bytes) return;
+    scratch_drop(s->h);
+    scratch_drop(s->pre_h);
+    for (unsigned i = 0; i < s->n; ++i) scratch_drop(s->B[i]);
+    for (unsigned i = 0; i < s->previous_count; ++i) scratch_drop(s->previous[i]);
 }
 
 void carry_clear(struct carry *s)

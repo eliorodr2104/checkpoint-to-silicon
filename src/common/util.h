@@ -64,6 +64,11 @@ void sha256_mapped(struct mapped file, char hex[65]);
 // loops whose iterations share no sum: then the result does not depend on the split or the thread.
 void *scratch_map(size_t bytes);  // file-backed (unlinked), outside the footprint; free with scratch_unmap
 void scratch_unmap(void *p, size_t bytes);
+// File-backed scratch whose process mapping can be cleared without losing initialized data.
+// Drop only after the last reader or writer of that phase returns.
+void *scratch_map_reclaimable(size_t bytes);
+void scratch_drop(void *p);
+void scratch_release(void *p);
 size_t thread_cap(void);  // MODELC_THREADS, SIZE_MAX when unset
 extern _Thread_local bool serial_apply;  // outer workers use the same chunk order without a nested dispatch pool
 void apply(size_t count, void *context, void (*body)(void *context, size_t i));  // dispatch_apply_f under the cap
@@ -78,6 +83,8 @@ size_t memory_footprint(void);
 // Workers whose memory fits the budget's room left now: fixed bytes once, each per worker; at most `most` and the cores.
 // 1 without a budget.
 unsigned memory_workers(size_t fixed, size_t each, unsigned most);
+// Use the larger of the current physical footprint and resident bytes for mapped working sets.
+unsigned resident_memory_workers(size_t fixed, size_t each, unsigned most);
 // work(context, worker, item) for items [0, count) on `workers` threads, handed out in increasing order (worker indexes
 // per-worker buffers, [0, workers)); then commit(context, worker, item), or nothing when NULL, in item order, one at a
 // time: sums that must be added in a fixed order go there. One worker: on this thread, work and commit item by item.

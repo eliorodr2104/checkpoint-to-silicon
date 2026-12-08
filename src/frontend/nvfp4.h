@@ -24,3 +24,5 @@ const struct tensor *model_tensor(const struct model *m, const char *name);
 // Expert e of a layer's stacked experts in FP32 from its stacked NVFP4 or MXFP8 tensors: gate_up (2F x W, the F gate rows
 // first, then the F up rows; the checkpoint interleaves them) and down (W x F).
 void stacked_expert(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down);
+// Same widening, with complete pages from the selected source value/scale slabs unmapped afterwards.
+void stacked_expert_reclaim(const struct model *m, unsigned layer, unsigned e, float *gate_up, float *down);

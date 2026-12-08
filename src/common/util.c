@@ -68,22 +68,40 @@ _Thread_local double timers[TIMERS];
 
 size_t memory_budget;
 
-size_t memory_footprint(void)
+static size_t memory_in_use(bool include_resident)
 {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS ? (size_t)info.phys_footprint : 0;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    if (include_resident && info.resident_size > info.phys_footprint) return (size_t)info.resident_size;
+    return (size_t)info.phys_footprint;
+}
+
+size_t memory_footprint(void)
+{
+    return memory_in_use(false);
+}
+
+static unsigned workers_for_memory(size_t fixed, size_t each, unsigned most, bool include_resident)
+{
+    if (!memory_budget) return 1;
+    const size_t current = memory_in_use(include_resident), online = (size_t)sysconf(_SC_NPROCESSORS_ONLN);
+    const size_t cores = online < thread_cap() ? online : thread_cap();
+    size_t n = current < memory_budget && fixed < memory_budget - current && each
+               ? (memory_budget - current - fixed) / each : 1;
+    if (n > most) n = most;
+    if (n > cores) n = cores;
+    return n ? (unsigned)n : 1;
 }
 
 unsigned memory_workers(size_t fixed, size_t each, unsigned most)
 {
-    if (!memory_budget) return 1;
-    const size_t used = memory_footprint() + fixed, online = (size_t)sysconf(_SC_NPROCESSORS_ONLN);
-    const size_t cores = online < thread_cap() ? online : thread_cap();
-    size_t n = used < memory_budget && each ? (memory_budget - used) / each : 1;
-    if (n > most) n = most;
-    if (n > cores) n = cores;
-    return n ? (unsigned)n : 1;
+    return workers_for_memory(fixed, each, most, false);
+}
+
+unsigned resident_memory_workers(size_t fixed, size_t each, unsigned most)
+{
+    return workers_for_memory(fixed, each, most, true);
 }
 
 struct ordered_job {
@@ -310,7 +328,7 @@ const char *compiler_tmpdir(void)
 // Scratch memory backed by an unlinked file in TMPDIR (MAP_SHARED): its pages are the file's, outside the process
 // footprint, and the system writes them out rather than swapping when memory is short. For bulky data that stays cold
 // for a while (codes kept for later probes).
-void *scratch_map(size_t bytes)
+static int scratch_file(size_t bytes)
 {
     const char *directory = compiler_tmpdir();
     char *path = path_join(directory, "modelc-scratch-XXXXXX");
@@ -318,6 +336,12 @@ void *scratch_map(size_t bytes)
     check(fd >= 0 && unlink(path) == 0 && ftruncate(fd, (off_t)bytes) == 0, "cannot create scratch in %s: %s", directory,
           strerror(errno));
     free(path);
+    return fd;
+}
+
+void *scratch_map(size_t bytes)
+{
+    const int fd = scratch_file(bytes);
     void *p = mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     check(p != MAP_FAILED, "cannot map %zu bytes of scratch", bytes);
     close(fd);
@@ -327,6 +351,40 @@ void *scratch_map(size_t bytes)
 void scratch_unmap(void *p, size_t bytes)
 {
     if (p) munmap(p, bytes ? bytes : 1);
+}
+
+// One private header page keeps the descriptor outside the data range being remapped.
+struct scratch_header { int fd; size_t bytes; };
+
+void *scratch_map_reclaimable(size_t bytes)
+{
+    const size_t page = (size_t)getpagesize();
+    check(bytes && bytes <= INT64_MAX - page, "cannot map %zu bytes of reclaimable scratch", bytes);
+    const int fd = scratch_file(page + bytes);
+    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, "cannot retain scratch descriptor: %s", strerror(errno));
+    void *base = mmap(NULL, page + bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(base != MAP_FAILED, "cannot map %zu bytes of reclaimable scratch", bytes);
+    *(struct scratch_header *)base = (struct scratch_header){fd, bytes};
+    return (uint8_t *)base + page;
+}
+
+void scratch_drop(void *p)
+{
+    if (!p) return;
+    const size_t page = (size_t)getpagesize();
+    const struct scratch_header *header = (const struct scratch_header *)((const uint8_t *)p - page);
+    void *mapped = mmap(p, header->bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, header->fd, (off_t)page);
+    check(mapped == p, "cannot remap scratch: %s", strerror(errno));
+}
+
+void scratch_release(void *p)
+{
+    if (!p) return;
+    const size_t page = (size_t)getpagesize();
+    struct scratch_header *header = (struct scratch_header *)((uint8_t *)p - page);
+    const int fd = header->fd;
+    munmap(header, page + header->bytes);
+    close(fd);
 }
 
 struct stream stream_open(size_t row_bytes)

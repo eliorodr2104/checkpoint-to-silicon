@@ -68,6 +68,7 @@ void inkling_layer_open(const struct inkling *inkling, unsigned l, struct inklin
 void inkling_layer_close(struct inkling_layer *y);
 // Expert e of layer l in FP32: gate_up (2F x W, gate rows first) and down (W x F), from the codes where quantized.
 void inkling_expert_weights(const struct inkling *inkling, unsigned l, unsigned e, float *gate_up, float *down);
+void inkling_expert_weights_reclaim(const struct inkling *inkling, unsigned l, unsigned e, float *gate_up, float *down);
 
 // What a layer application feeds its matrices, for calibration: tap(slot, x, T, columns) with slot INKLING_Q (the input
 // of q and of the output gate), INKLING_K, INKLING_V, INKLING_O or INKLING_EXPERTS (the MLP's normed input: the

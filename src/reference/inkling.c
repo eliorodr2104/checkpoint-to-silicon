@@ -206,12 +206,13 @@ void inkling_layer_close(struct inkling_layer *y)
         for (int i = 0; i < 3; ++i) free(y->controller[g][i].data);
 }
 
-void inkling_expert_weights(const struct inkling *k, unsigned l, unsigned e, float *gate_up, float *down)
+static void expert_weights(const struct inkling *k, unsigned l, unsigned e, float *gate_up, float *down, bool reclaim)
 {
     const struct model *m = k->model;
     const size_t i = inkling_matrix(l, INKLING_EXPERTS);
     if (!k->packed || !k->packed[i]) {
-        stacked_expert(m, l, e, gate_up, down);
+        if (reclaim) stacked_expert_reclaim(m, l, e, gate_up, down);
+        else stacked_expert(m, l, e, gate_up, down);
         return;
     }
     // gate (Fp x W) | up (Fp x W) | down (W x Fp): the first F rows of gate and up, the first F columns of down.
@@ -234,6 +235,16 @@ void inkling_expert_weights(const struct inkling *k, unsigned l, unsigned e, flo
     for (size_t r = 0; r < W; ++r) memcpy(down + r * F, values + r * Fp, F * sizeof(float));
     rotation_free(&rotation);
     free(values);
+}
+
+void inkling_expert_weights(const struct inkling *k, unsigned l, unsigned e, float *gate_up, float *down)
+{
+    expert_weights(k, l, e, gate_up, down, false);
+}
+
+void inkling_expert_weights_reclaim(const struct inkling *k, unsigned l, unsigned e, float *gate_up, float *down)
+{
+    expert_weights(k, l, e, gate_up, down, true);
 }
 
 void inkling_open(struct inkling *k, const struct model *m)
