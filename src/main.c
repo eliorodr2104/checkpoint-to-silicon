@@ -42,7 +42,7 @@ static int usage(bool help)
           "                           [--memory GIB] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE [--resume STATE_DIR CHECKPOINT_SHA256|-] < SHARDS\n"
-          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--packed] [--ple-bundle]\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --deps [--ple-bundle]\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
           "                         [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
@@ -50,6 +50,9 @@ static int usage(bool help)
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 readout [--memory GIB] --score PIN_CARRY TEACHER_OUT\n"
           "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
+          "       c2si apply-layer LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] --score CARRY_IN OUTPUT\n"
+          "                       [--after SHA256:/RECEIPT] --packed SHA256:/PLAN SHA256:/CODE_RECEIPT --search SHA256:/SEARCH\n"
+          "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -751,8 +754,10 @@ int main(int argc, char **argv)
         if (argc < 6) return usage(false);
         struct pinned_layer_options options = {0};
         if (!strcmp(argv[5], "--deps")) {
-            if (argc != 6 && (argc != 7 || strcmp(argv[6], "--ple-bundle"))) return usage(false);
-            options.published_ple = argc == 7;
+            int after = 6;
+            if (after < argc && !strcmp(argv[after], "--packed")) options.packed = true, ++after;
+            if (after < argc && !strcmp(argv[after], "--ple-bundle")) options.published_ple = true, ++after;
+            if (argc != after) return usage(false);
             run_pinned_layer(argv[2], argv[3], argv[4], NULL, NULL, NULL, 0, options);
             return 0;
         }
@@ -781,6 +786,14 @@ int main(int argc, char **argv)
                 fragments += 2;
             }
         }
+        if (fragments < argc && !strcmp(argv[fragments], "--packed")) {
+            if (argc - fragments < 5 || strcmp(argv[fragments + 3], "--search")) return usage(false);
+            options.packed = true;
+            options.packed_widths = argv[fragments + 1];
+            options.packed_receipt = argv[fragments + 2];
+            options.search_receipt = argv[fragments + 4];
+            fragments += 5;
+        }
         if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
             if (argc - fragments < 4) return usage(false);
             options.published_ple = true;
@@ -789,7 +802,7 @@ int main(int argc, char **argv)
             options.ple_bundle = argv[fragments + 3];
             fragments += 4;
         }
-        if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
+        if ((!options.packed && argc - fragments < 3) || argc < fragments || (argc - fragments) % 3) return usage(false);
         run_pinned_layer(argv[2], argv[3], argv[4], argv[first], argv[first + 1], argv + fragments,
                          (size_t)(argc - fragments) / 3, options);
         return 0;

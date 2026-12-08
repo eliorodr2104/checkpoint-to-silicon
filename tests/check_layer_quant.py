@@ -2,10 +2,13 @@
 """Verify fragment-backed calibration against eager packed codes and complete-row carries."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import random
 import shutil
+import struct
 import tempfile
 from unittest.mock import patch
 
@@ -23,7 +26,107 @@ def measure(record):
     return {key: record[key] for key in ("codes_file_bytes", "codes_allocated_bytes", "process_peak_rss_bytes")}
 
 
-def test(cli, peer, source, scratch, link):
+def score_summary(data, rows, predictions):
+    lines = data.splitlines()
+    totals = [line.split() for line in lines if line.startswith(b"SCORE ")]
+    assert len(totals) == 1 and sum(line.startswith(b"ROW ") for line in lines) == rows
+    _, nll, tokens, hits = totals[0]
+    assert int(tokens) == predictions and 0 <= int(hits) <= predictions
+    mean = float(nll)
+    assert 0 <= mean < float("inf")
+    return dict(rows=rows, scored_tokens=predictions, hits=int(hits), mean_nll=mean, sha256=sha256(data).hexdigest())
+
+
+SEARCH_MASK = 28
+SEARCH_ROWS, SEARCH_LENGTH, VOCAB = 54, 512, 320
+
+
+def encode_rows(rows):
+    return b"".join((str(len(row)) + " " + " ".join(map(str, row)) + "\n").encode() for row in rows)
+
+
+def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, rows):
+    def search_digest(values):
+        body = b"".join(struct.pack("<512I", *row) for row in values)
+        return sha256(struct.pack("<7I", 1, 3, 5, 6, SEARCH_LENGTH, SEARCH_MASK, len(values)) + body).hexdigest()
+
+    receipt = scratch / "search.json"
+    (scratch / "calibration.ids").write_bytes(IDS)
+    test_ids = encode_rows(rows)
+    record = dict(kind="c2si-search-workload-v1", manifest_sha256=manifest, domain_mask=SEARCH_MASK,
+                  ids_sha256=search_digest(rows),
+                  readout_mask_sha256=sha256(struct.pack("<2I", 1, VOCAB) + b"\1" * VOCAB).hexdigest(),
+                  calibration_ids_sha256=json.loads(entries[0].read_bytes())["ids_sha256"])
+    receipt.write_text(json.dumps(record))
+    incoming, previous, prior_output = "-", None, None
+    inputs = []
+    for stage, quant in zip(("embed", 0, 1, 2, 3, "readout"), entries, strict=True):
+        command = [cli, "apply-layer", layout, manifest, str(stage)]
+        paged = ple if stage == 1 else []
+        deps = run([*command, "--deps", "--packed", *(["--ple-bundle"] if paged else [])])
+        assert b"lm_head.weight\0" not in deps and b".ngram_embedding.shard_" not in deps
+        prefix = scratch / f"search-{stage}"
+        prefix.mkdir()
+        operands = extract(cli, source, shards, deps, prefix)
+        out = prefix / ("scores.txt" if stage == "readout" else "carry.f32")
+        previous_arg = ["--after", pinned(previous)] if previous else []
+        args = [*command, "--memory", "1", "--score", incoming, out, *previous_arg,
+                "--packed", pinned(plan), pinned(quant), "--search", pinned(receipt), *paged, *operands]
+        raw = run(args, row=test_ids)
+        if stage == "embed":
+            assert not operands
+            rejected = scratch / "rejected-search"
+            mask = scratch / "masked-search.json"
+            mask.write_text(json.dumps({**record, "readout_mask_sha256": "0" * 64}))
+            failure = args.copy()
+            failure[failure.index("--score") + 2] = rejected
+            failure[failure.index("--search") + 1] = pinned(mask)
+            run(failure, row=test_ids, error="sealed full-readout mask")
+            training = list(map(int, IDS.splitlines()[0].split()[1:]))
+            overlap = [training + rows[0][len(training):], *rows[1:]]
+            contaminated = scratch / "contaminated-search.json"
+            contaminated.write_text(json.dumps({**record, "ids_sha256": search_digest(overlap)}))
+            failure[failure.index("--search") + 1] = pinned(contaminated)
+            run(failure, row=encode_rows(overlap), error="contains calibration row")
+            stale = scratch / "same-widths-different-pin.json"
+            stale.write_bytes(plan.read_bytes() + b"\n")
+            wrong_plan = args.copy()
+            wrong_plan[wrong_plan.index("--score") + 2] = rejected
+            wrong_plan[wrong_plan.index("--packed") + 1] = pinned(stale)
+            run(wrong_plan, row=test_ids, error="stage source, plan, reference")
+            assert not rejected.exists()
+        if stage == 0:
+            altered = json.loads(quant.read_bytes())
+            original = quant.read_bytes()
+            altered["previous_receipt_sha256"] = "f" * 64
+            quant.write_text(json.dumps(altered))
+            wrong = args.copy()
+            wrong[wrong.index("--packed") + 2] = pinned(quant)
+            run(wrong, row=test_ids, error="different packed calibration predecessor")
+            quant.write_bytes(original)
+        if prior_output:
+            prior_output.unlink()
+        previous = prefix / "receipt.json"
+        previous.write_bytes(raw)
+        result = json.loads(raw)
+        assert result["kind"] == "packed-search" and result["rows"] == len(rows) and result["tokens"] == SEARCH_LENGTH - 1
+        assert result["search_ids_sha256"] == record["ids_sha256"] and result["readout_mask_sha256"] == record["readout_mask_sha256"]
+        assert result["quant_stage_sha256"] == digest(quant)
+        assert result["packed_code_opens"] == result["packed_code_sha_passes"] == 1
+        assert result["packed_code_file_bytes"] == quant.with_name("codes.bin").stat().st_size
+        assert result["fragment_opens"] == result["fragment_sha_passes"] == len(operands) // 3
+        if stage == 1:
+            assert result["ple_table_tensor_bytes"] and result["ple_payload_read_bytes"] and result["ple_block_reads"]
+            assert b".ple.ple_embedding.layer_multipliers\0" in deps and b".mlp.shared_expert." in deps
+        inputs.append({k: result[k] for k in ("packed_code_file_bytes", "fragment_file_bytes", "ple_payload_read_bytes")})
+        prior_output, incoming = out, f"{result.get('carry_sha256', '')}:{out}"
+    scores = prior_output.read_bytes()
+    assert scores == (oracle / "packed-search.txt").read_bytes() and result["scores_sha256"] == sha256(scores).hexdigest()
+    return dict(reference_mode="eager packed C parity", stages=inputs,
+                **score_summary(scores, len(rows), len(rows) * (SEARCH_LENGTH - 1)))
+
+
+def test(cli, peer, source, scratch, link, search, retain_link):
     plan = scratch / "widths.json"
     widths = json.loads(run([peer, "plan", source]))
     assert {2, 3, 4} <= set(widths["bits"].values())
@@ -32,7 +135,13 @@ def test(cli, peer, source, scratch, link):
     plan.write_text(json.dumps(widths))
     oracle = scratch / "eager"
     oracle.mkdir()
-    eager = json.loads(run([peer, "calibration", source, plan, oracle], row=IDS))
+    heldout = scratch / "search.ids"
+    search_rows = None
+    if search:
+        rng = random.Random(51_294)
+        search_rows = [[rng.randrange(VOCAB) for _ in range(SEARCH_LENGTH)] for _ in range(SEARCH_ROWS)]
+        heldout.write_bytes(encode_rows(search_rows))
+    eager = json.loads(run([peer, "calibration", source, plan, oracle, *([heldout] if search else [])], row=IDS))
     baseline_codes = (oracle / "codes.bin").read_bytes()
     spans = {entry["matrix"]: entry for entry in eager["codes"]}
     assert (oracle / "baseline-embed.f32").read_bytes() != (oracle / "embed.f32").read_bytes()
@@ -232,21 +341,40 @@ def test(cli, peer, source, scratch, link):
     run(command, row=ordered, error="output must be a new directory")
     assert "model_token_of" not in (staged / "schedule.h").read_text()
 
+    native_scores = {}
     if link:
         for directory in (oracle, staged):
             run([cli, "link", directory / "schedule.h", directory / "weights.bin", directory / "bin", "--target", "m4"])
         modes = {"MODEL_THREADS": "1", "MODEL_PREFILL": "neon", "MODEL_DECODE": "cpu", "MODEL_KV": "0"}
         with patch.dict(os.environ, modes):
-            assert run([oracle / "bin", "score"], row=IDS) == run([staged / "bin", "score"], row=IDS)
+            prefill = run([staged / "bin", "score"], row=IDS)
+            assert prefill == run([oracle / "bin", "score"], row=IDS)
+            native_scores["prefill"] = score_summary(prefill, 3, 21)
             with patch.dict(os.environ, {"MODEL_SCORE_STEP": "1"}):
-                assert run([oracle / "bin", "score"], row=IDS) == run([staged / "bin", "score"], row=IDS)
+                decode = run([staged / "bin", "score"], row=IDS)
+                assert decode == run([oracle / "bin", "score"], row=IDS)
+                native_scores["stepwise"] = score_summary(decode, 3, 21)
 
     widths["expert_projection_version"] = 1
     widths["experts"][0][0] = {"gate": 2, "down": 3}
-    plan.write_text(json.dumps(widths))
-    run(stage_cmd("embed", "-", rejected), row=IDS, error="projection version 1 needs a supported")
+    projected = scratch / "unsupported-projected-plan.json"
+    projected.write_text(json.dumps(widths))
+    projection_args = stage_cmd("embed", "-", rejected)
+    projection_args[projection_args.index("--bits") + 1] = pinned(projected)
+    run(projection_args, row=IDS, error="projection version 1 needs a supported")
     assert not rejected.exists() and not list(scratch.glob("*.part.*"))
-    print(json.dumps({"eager": measure(eager), "stages": measurements, "lowered": packed["files"], "runtime_parity": link}))
+    output = {"eager": measure(eager), "stages": measurements, "lowered": packed["files"], "runtime_parity": link}
+    if link:
+        output["native_scores"] = native_scores
+    if search:
+        output["packed_search"] = check_packed_search(cli, source, scratch, layout, manifest, shards, plan, entries, ple, oracle, search_rows)
+    if retain_link:
+        retain_link.mkdir()
+        shutil.copytree(layout, retain_link / "layout")
+        (retain_link / "lower").mkdir()
+        for name in (*packed["files"], "receipt.json"):
+            shutil.copyfile(staged / name, retain_link / "lower" / name)
+    print(json.dumps(output))
 
 
 if __name__ == "__main__":
@@ -256,8 +384,11 @@ if __name__ == "__main__":
     parser.add_argument("vendor_tiny", type=Path)
     parser.add_argument("--scratch", type=Path, default=Path("build"))
     parser.add_argument("--link", action="store_true", help="also link both tiny payloads and compare native scores")
+    parser.add_argument("--search", action="store_true", help="exercise the complete packed search protocol on the 512-position fixture")
+    parser.add_argument("--retain-link", type=Path, help="retain the verified tiny layout and lowered link inputs after success")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-quant.") as directory:
         os.environ.update(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_WEIGHTING="2",
                           MODELC_MOE_PRIOR="64", MODELC_TMPDIR=directory)
-        test(args.c2si.resolve(), args.peer.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve(), args.link)
+        test(args.c2si.resolve(), args.peer.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve(),
+             args.link, args.search, args.retain_link)

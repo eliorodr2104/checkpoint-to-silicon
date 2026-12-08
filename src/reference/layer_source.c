@@ -13,6 +13,7 @@
 
 #include "../common/json.h"
 #include "../common/util.h"
+#include "../compile.h"
 #include "../eval/eval.h"
 #include "../frontend/nvfp4.h"
 #include "../frontend/ple.h"
@@ -20,6 +21,7 @@
 #include "../frontend/tokenizer.h"
 #include "../lower/lower.h"
 #include "../lower/staged.h"
+#include "../quant/stage_reader.h"
 #include "../quant/layer_stage.h"
 #include "bound_text.h"
 #include "ple_bundle.h"
@@ -33,7 +35,7 @@ struct layer_layout {
     const struct json *shards, *owners;
     const struct application *application;
     uint8_t *needed;
-    bool readout;
+    bool readout, packed_operands;
 };
 
 static void add_descriptor(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
@@ -72,6 +74,11 @@ static void add_weight(struct layer_layout *layout, const struct binding *b)
     layout->needed[b->tensor - layout->model.tensors] = LAYER_WEIGHT;
 }
 
+static void add_reference_weight(struct layer_layout *layout, const struct binding *b, enum slot slot)
+{
+    if (!layout->packed_operands || general_source_binding(layout->model.composition, b, slot)) add_weight(layout, b);
+}
+
 static void layer_dependencies(struct layer_layout *layout, const char *stage)
 {
     const struct model *m = &layout->model;
@@ -82,7 +89,7 @@ static void layer_dependencies(struct layer_layout *layout, const char *stage)
         check(c->prologue->tech == TECH_EMBED, "apply-layer: requires an embedding prologue");
         const struct binding *b = op_binding(c, c->prologue, -1, SLOT_EMBED_WEIGHT);
         check(b->tensor, "apply-layer: missing embedding weight");
-        add_weight(layout, b);
+        add_reference_weight(layout, b, SLOT_EMBED_WEIGHT);
         return;
     }
     if (!strcmp(stage, "readout")) {
@@ -92,7 +99,7 @@ static void layer_dependencies(struct layer_layout *layout, const char *stage)
         for (unsigned i = 0; i < c->epilogue_count; ++i) {
             const struct op *o = c->epilogue + i;
             for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s)
-                add_weight(layout, op_binding(c, o, -1, s));
+                add_reference_weight(layout, op_binding(c, o, -1, s), s);
         }
         return;
     }
@@ -103,7 +110,7 @@ static void layer_dependencies(struct layer_layout *layout, const char *stage)
     for (unsigned i = 0; i < block->count; ++i) {
         const struct op *o = block->ops + i;
         for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s)
-            add_weight(layout, op_binding(c, o, (int)l, s));
+            add_reference_weight(layout, op_binding(c, o, (int)l, s), s);
     }
     if (c->ngram_layer && c->ngram_layer[l]) ple_layer_dependencies(m->ple, l, add_ple_dependency, layout);
 }
@@ -210,14 +217,14 @@ static struct file_hash *bind_fragment(struct layer_layout *layout, struct model
     return proof;
 }
 
-static struct rows read_layer_ids(const struct model *m, bool scored_prefix, bool batch)
+static struct rows read_layer_ids(FILE *input, const struct model *m, bool scored_prefix, size_t limit)
 {
     char word[32];
     struct rows rows = {0};
     uint32_t *ids = NULL;
     size_t capacity = 0;
-    while (scanf("%31s", word) == 1) {
-        check(batch || !rows.count, "apply-layer: expected exactly one token row");
+    while (fscanf(input, "%31s", word) == 1) {
+        check(rows.count < limit, limit == 1 ? "apply-layer: expected exactly one token row" : "apply-layer: extra token row");
         const unsigned tokens = number(word, m->context, "token count");
         check(tokens && m->vocab, "apply-layer: empty row or vocabulary");
         check(!scored_prefix || tokens > 1, "apply-layer: --score requires at least one input position and one target");
@@ -231,13 +238,13 @@ static struct rows read_layer_ids(const struct model *m, bool scored_prefix, boo
             ids = checked_realloc(ids, capacity * tokens * sizeof(*ids));
         }
         for (unsigned i = 0; i < tokens; ++i) {
-            check(scanf("%31s", word) == 1, "apply-layer: expected %u token IDs", tokens);
+            check(fscanf(input, "%31s", word) == 1, "apply-layer: expected %u token IDs", tokens);
             ids[rows.count * tokens + i] = number(word, m->vocab - 1, "token ID");
         }
         ++rows.count;
         rows.length = tokens;
     }
-    check(feof(stdin) && !ferror(stdin) && rows.count, "apply-layer: expected COUNT ID ...");
+    check(feof(input) && !ferror(input) && rows.count, "apply-layer: expected COUNT ID ...");
     rows.ids = ids;
     return rows;
 }
@@ -312,7 +319,8 @@ void require_reference_carry(const struct json *r, const struct reference_carry_
     check(receipt_string(r, "reference_settings_sha256", e->settings), "apply-layer: previous reference settings differ");
     const struct rows *rows = e->rows;
     const struct model *m = e->model;
-    const bool correct_kind = e->scored_prefix ? json_bool(r, "scored_prefix", false) && !json_get(r, "kind") :
+    const bool score_kind = e->packed_search ? receipt_string(r, "kind", "packed-search") : !json_get(r, "kind");
+    const bool correct_kind = e->scored_prefix ? json_bool(r, "scored_prefix", false) && score_kind :
         receipt_string(r, "kind", "bf16-calibration") && !json_bool(r, "scored_prefix", true);
     check(correct_kind && json_number(r, "rows", 0) == (double)rows->count &&
           json_number(r, "input_tokens", 0) == (double)rows->length &&
@@ -322,7 +330,17 @@ void require_reference_carry(const struct json *r, const struct reference_carry_
           "apply-layer: previous %s geometry differs", e->scored_prefix ? "scoring" : "BF16 calibration");
 }
 
-static void check_previous_stage(const char *previous, const char *input, struct reference_carry_identity expected)
+struct packed_search {
+    struct stage_reader weights;
+    struct stage_file file;
+    struct search_cohort cohort;
+    struct rows ids;
+    char pin[65];
+    unsigned domains;
+};
+
+static void check_previous_stage(const char *previous, const char *input, struct reference_carry_identity expected,
+                                 const struct packed_search *search)
 {
     check(pinned_path(previous), "apply-layer: --after requires a SHA256:/absolute/path receipt");
     char pin[65] = {0}, carry[65] = {0};
@@ -331,6 +349,20 @@ static void check_previous_stage(const char *previous, const char *input, struct
     struct json *r = read_pinned_json(previous + 65, pin, NULL);
     expected.carry = carry;
     require_reference_carry(r, &expected);
+    if (search) {
+        check(receipt_string(r, "search_manifest_sha256", search->pin) &&
+              receipt_string(r, "search_ids_sha256", search->cohort.ids) &&
+              receipt_string(r, "readout_mask_sha256", search->cohort.readout_mask) &&
+              receipt_string(r, "widths_sha256", search->weights.cohort.widths) &&
+              receipt_string(r, "calibration_ids_sha256", search->weights.cohort.ids) &&
+              json_number(r, "weighting", -1) == search->weights.cohort.weighting &&
+              json_number(r, "prior", -1) == search->weights.cohort.prior &&
+              json_number(r, "domain_mask", -1) == search->domains,
+              "apply-layer: previous packed search cohort, mask or width plan differs");
+        if (expected.next_layer < expected.model->layers)
+            check(receipt_string(r, "quant_stage_sha256", search->file.previous),
+                  "apply-layer: incoming search carry came from a different packed calibration predecessor");
+    }
     json_free(r);
 }
 
@@ -364,6 +396,66 @@ static struct gate_source_identity gate_origin(const struct layer_layout *layout
         .tokenizer = json_string(layout->manifest, "tokenizer_json_sha256", ""),
         .codec = json_string(layout->manifest, "tokenizer_fingerprint_sha256", "")
     };
+}
+
+static void check_search_calibration(const struct model *m, const char *search_path, const struct packed_search *s)
+{
+    const struct stage_cohort *fit = &s->weights.cohort;
+    char *path = path_sibling(search_path, "calibration.ids");
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat status;
+    check(fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode), "apply-layer: expected frozen calibration.ids beside the search manifest");
+    FILE *input = fdopen(fd, "r");
+    check(input, "apply-layer: cannot open frozen calibration rows");
+    const struct rows training = read_layer_ids(input, m, false, fit->rows);
+    check(!fclose(input) && training.count == fit->rows && training.length == fit->tokens && training.length <= PANEL_LENGTH,
+          "apply-layer: frozen calibration geometry differs from the packed stage");
+    char digest[65];
+    sha256_bytes((const uint8_t *)training.ids, training.count * training.length * sizeof(*training.ids), digest);
+    check(!strcmp(digest, fit->ids), "apply-layer: frozen calibration IDs differ from the packed stage");
+    const struct rows search = s->ids;
+    for (size_t i = 0; i < search.count; ++i)
+        for (size_t k = 0; k < training.count; ++k)
+            for (size_t at = 0; at <= search.length - training.length; ++at) {
+                const uint32_t *ids = search.ids + i * search.length + at;
+                const uint32_t *trained = training.ids + k * training.length;
+                check(*ids != *trained || memcmp(ids, trained, training.length * sizeof(*ids)),
+                      "apply-layer: search row %zu contains calibration row %zu", i + 1, k + 1);
+            }
+    free((void *)training.ids), free(path);
+}
+
+static void open_packed_search(struct packed_search *s, const struct layer_layout *layout, const char *directory,
+                               const char *manifest, const struct pinned_layer_options *options)
+{
+    const struct model *m = &layout->model;
+    check(m->context >= PANEL_LENGTH && m->experts && !m->composition->tied && m->vocab == m->composition->readout,
+          "apply-layer: packed search requires a bound decoder with full search context and a separate head");
+    check(!getenv("MODELC_ROPE_SCALING"), "apply-layer: packed search requires MODELC_ROPE_SCALING to be unset");
+    compile_options_check(m, &(struct compile_options){0});
+    tokenizer_source_free(verified_layout_codec(layout, directory));
+    const char *path = stage_pin_path(options->search_receipt, s->pin);
+    struct json *record = read_pinned_json(path, s->pin, NULL);
+    check(receipt_string(record, "kind", "c2si-search-workload-v1") &&
+          receipt_string(record, "manifest_sha256", manifest), "apply-layer: search manifest does not identify this source");
+    const size_t domains = stage_size(record, "domain_mask");
+    check(domains && domains < (1u << LANGUAGES) && domains == languages_served(m, (unsigned)domains),
+          "apply-layer: invalid search domain mask");
+    s->domains = (unsigned)domains;
+    const size_t wanted = PANELS * PANEL_ROWS * (size_t)__builtin_popcount(s->domains);
+    s->ids = read_layer_ids(stdin, m, true, wanted);
+    search_cohort_from_rows(s->ids, s->domains, NULL, m->composition->readout, &s->cohort);
+    check(receipt_string(record, "ids_sha256", s->cohort.ids), "apply-layer: ordered search rows differ from the sealed cohort");
+    check(receipt_string(record, "readout_mask_sha256", s->cohort.readout_mask),
+          "apply-layer: packed search requires the sealed full-readout mask");
+    stage_reader_init(&s->weights, m, manifest, options->packed_widths);
+    check(s->weights.q.values.head.rows == m->composition->readout, "apply-layer: packed search head differs from the full readout");
+    const size_t next = layout->readout ? (size_t)m->layers + 1 : layout->application ? (size_t)layout->application->layer + 1 : 0;
+    stage_reader_open(&s->weights, &s->file, next, options->packed_receipt, options->ple_receipt_pin);
+    check(receipt_string(record, "calibration_ids_sha256", s->weights.cohort.ids),
+          "apply-layer: packed stage did not use the sealed calibration cohort");
+    check_search_calibration(m, path, s);
+    json_free(record);
 }
 
 static void hash_bytes(CC_SHA256_CTX *hash, const void *pointer, size_t bytes)
@@ -422,12 +514,13 @@ static size_t write_scores(FILE *file, CC_SHA256_CTX *sha, const struct score *s
 void run_pinned_layer(const char *directory, const char *pin, const char *layer, const char *input, const char *output,
                       char *const *arguments, size_t count, struct pinned_layer_options options)
 {
-    struct layer_layout layout = {0};
+    struct layer_layout layout = {.packed_operands = options.packed};
     load_layout(&layout, directory, pin, layer);
     struct model *m = &layout.model;
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple, readout = layout.readout;
     const bool calibration = options.calibrate, verified = scored_prefix || calibration;
     const bool export_teacher = options.gate_rows != NULL;
+    struct packed_search search = {0};
     struct panels panels = {0};
     struct gate_source_identity origin = {0};
     check(!published_ple || (layout.application && m->composition->ngram_layer &&
@@ -442,6 +535,10 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         check((!strcmp(input, "-")) == (!layout.application && !readout),
               "apply-layer: use '-' as the carry input only for embed");
         check(!readout || scored_prefix, "apply-layer: readout requires --score and a pinned final carry");
+        check(!options.packed || (scored_prefix && !export_teacher && options.packed_widths && options.packed_receipt &&
+                                 options.search_receipt && (!(layout.application || readout) || options.previous_receipt)),
+              "apply-layer: packed search requires --score and --search, plus --after at each stage after embed");
+        if (options.packed) open_packed_search(&search, &layout, directory, pin, &options);
     }
     if (export_teacher) {
         check(input && readout && scored_prefix && options.previous_receipt,
@@ -485,7 +582,8 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         m->file_count = fragments.file_count;
         fragments.files = NULL;
         fragments.file_count = 0;
-        const struct rows ids = export_teacher ? gate_teacher_rows(&panels) : read_layer_ids(m, scored_prefix, verified);
+        const struct rows ids = options.packed ? search.ids : export_teacher ? gate_teacher_rows(&panels) :
+                                read_layer_ids(stdin, m, scored_prefix, verified ? SIZE_MAX : 1);
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
         check(!__builtin_mul_overflow((size_t)tokens * m->width, (size_t)streams * sizeof(float), &row_bytes) &&
@@ -502,30 +600,35 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         if (options.previous_receipt)
             check_previous_stage(options.previous_receipt, input, (struct reference_carry_identity){
                 .model = m, .rows = &ids, .manifest = pin, .producer = producer, .settings = settings, .ids = ids_sha256,
-                .bytes = bytes, .next_layer = readout ? m->layers : layout.application->layer, .scored_prefix = scored_prefix
-            });
+                .bytes = bytes, .next_layer = readout ? m->layers : layout.application->layer, .scored_prefix = scored_prefix,
+                .packed_search = options.packed
+            }, options.packed ? &search : NULL);
         FILE *out = NULL;
         struct score *scores = NULL;
         struct gate *teacher = NULL;
         struct ple_bundle_stats ple = {0};
-        const struct reference source = {.model = m};
+        const struct reference original = {.model = m};
+        const struct reference *source = options.packed ? &search.weights.q.values : &original;
         struct reference reference;
         CC_SHA256_CTX output_hash;
         CC_SHA256_Init(&output_hash);
         if (readout) {
-            reference_map(&reference, m);
+            if (!options.packed) {
+                reference_map(&reference, m);
+                source = &reference;
+            }
             if (export_teacher) {
                 teacher = checked_malloc(sizeof(*teacher));
-                gate_teacher_score_carry(teacher, &panels, &reference, ids, read_carry_row, &in);
+                gate_teacher_score_carry(teacher, &panels, source, ids, read_carry_row, &in);
             } else {
                 check(ids.count <= SIZE_MAX / sizeof(*scores), "apply-layer: too many score rows");
                 scores = checked_malloc(ids.count * sizeof(*scores));
-                reference_score_bound_carry(&reference, ids, read_carry_row, &in, scores, NULL, NULL, NULL);
+                reference_score_bound_carry(source, ids, read_carry_row, &in, scores, NULL, NULL, NULL);
             }
         } else {
             out = open_carry_output(output);
             float *carry = checked_malloc(row_bytes);
-            struct bound_text_layer *weights = layout.application ? bound_text_layer_open(&source, layout.application) : NULL;
+            struct bound_text_layer *weights = layout.application ? bound_text_layer_open(source, layout.application) : NULL;
             struct ple_bundle_reader *reader = published_ple ?
                 ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
             if (reader) bound_text_layer_set_ple(weights, reader);
@@ -535,7 +638,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                 if (weights) {
                     read_carry_row(&in, i, carry);
                     bound_text_apply(weights, sequence, tokens, carry, NULL, false);
-                } else bound_text_embed(&source, sequence, tokens, carry, row);
+                } else bound_text_embed(source, sequence, tokens, carry, row);
                 check(fwrite(carry, 1, row_bytes, out) == row_bytes, "apply-layer: cannot write carry row %zu", i + 1);
                 hash_bytes(&output_hash, carry, row_bytes);
             }
@@ -559,9 +662,13 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             fragment_bytes += m->files[i].size;
             file_hash_free(proof[i]);
         }
+        if (options.packed) {
+            stage_file_close(&search.file);
+            stage_reader_free(&search.weights);
+        }
         size_t score_bytes = 0;
         if (export_teacher) {
-            gate_teacher_export_source(output, teacher, &panels, &reference, &origin, output_sha256);
+            gate_teacher_export_source(output, teacher, &panels, source, &origin, output_sha256);
             free(teacher);
         } else {
             if (readout) {
@@ -572,7 +679,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             carry_digest(&output_hash, output_sha256);
             publish_carry(out, output);
         }
-        if (readout) reference_close(&reference);
+        if (readout && !options.packed) reference_close(&reference);
         if (layout.application) printf("{\"layer\":%u,", layout.application->layer);
         else printf("{\"stage\":\"%s\",", readout ? "readout" : "embed");
         printf("\"tokens\":%u,\"input_tokens\":%zu,\"scored_prefix\":%s,\"rows\":%zu,\"positions\":%zu,"
@@ -599,6 +706,14 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         else if (readout) printf(",\"scores_sha256\":\"%s\",\"score_bytes_written\":%zu", output_sha256, score_bytes);
         else printf(",\"carry_sha256\":\"%s\"", output_sha256);
         if (calibration) fputs(",\"kind\":\"bf16-calibration\"", stdout);
+        if (options.packed)
+            printf(",\"kind\":\"packed-search\",\"search_manifest_sha256\":\"%s\",\"search_ids_sha256\":\"%s\","
+                   "\"readout_mask_sha256\":\"%s\",\"widths_sha256\":\"%s\",\"domain_mask\":%u,"
+                   "\"calibration_ids_sha256\":\"%s\",\"quant_stage_sha256\":\"%s\",\"packed_code_file_bytes\":%zu,"
+                   "\"packed_code_opens\":1,\"packed_code_sha_passes\":1,\"weighting\":%u,\"prior\":%.0f",
+                   search.pin, search.cohort.ids, search.cohort.readout_mask, search.weights.cohort.widths, search.domains,
+                   search.weights.cohort.ids, search.file.receipt, search.file.file.size,
+                   search.weights.cohort.weighting, search.weights.cohort.prior);
         if (verified) {
             const size_t steps = options.previous_receipt ? (readout ? (size_t)m->layers + 1 : (size_t)layout.application->layer + 2)
                                                          : !layout.application && !readout;
@@ -634,7 +749,7 @@ void run_quantize_layer(const char *directory, const char *pin, const char *laye
     for (size_t i = 0; i < m->tensor_count; ++i)
         if (layout.needed[i] && !(published_ple && layout.needed[i] == PLE_TABLE))
             check(m->tensors[i].data, "quantize-layer: missing fragment tensor %s", m->tensors[i].name);
-    const struct rows ids = read_layer_ids(m, false, true);
+    const struct rows ids = read_layer_ids(stdin, m, false, SIZE_MAX);
     struct ple_bundle_reader *ple = published_ple ?
         ple_bundle_reader_open(m->ple, options.ple_bundle, options.ple_receipt, options.ple_receipt_pin, pin) : NULL;
     m->files = fragments.files, m->file_count = fragments.file_count;

@@ -1,6 +1,7 @@
 // The packed C oracle for the vendor-tiny CLI regression. Run it on the same recipe and verify the lowered bytes.
 #include "../src/common/util.h"
 #include "../src/compile.h"
+#include "../src/eval/eval.h"
 #include "../src/lower/lower.h"
 #include "../src/quant/quant.h"
 #include "../src/reference/bound_text.h"
@@ -96,24 +97,52 @@ static void fixture_file(const char *directory, const char *name, const void *da
     free(path);
 }
 
-static void calibration_oracle(struct model *m, const char *plan, const char *output)
+static struct rows fixture_rows(FILE *file, const struct model *m, size_t limit)
 {
-    enum { MAX_ROWS = 4, MAX_INPUT = 512 };
-    uint32_t ids[MAX_ROWS * MAX_INPUT];
+    uint32_t *ids = checked_malloc(limit * PANEL_LENGTH * sizeof(*ids));
     struct rows rows = {.ids = ids};
     unsigned tokens;
-    while (scanf("%u", &tokens) == 1) {
-        check(rows.count < MAX_ROWS && tokens && tokens <= MAX_INPUT && tokens <= m->context &&
+    while (fscanf(file, "%u", &tokens) == 1) {
+        check(rows.count < limit && tokens && tokens <= PANEL_LENGTH && tokens <= m->context &&
               (!rows.count || tokens == rows.length), "invalid fixture calibration geometry");
         rows.length = tokens;
         for (unsigned i = 0; i < tokens; ++i) {
             uint32_t *id = ids + rows.count * tokens + i;
-            check(scanf("%u", id) == 1 && *id < m->vocab, "invalid fixture calibration token");
+            check(fscanf(file, "%u", id) == 1 && *id < m->vocab, "invalid fixture calibration token");
         }
         ++rows.count;
     }
-    check(feof(stdin) && rows.count, "missing or invalid calibration rows");
-    tokens = (unsigned)rows.length;
+    check(feof(file) && !ferror(file) && rows.count, "missing or invalid fixture rows");
+    return rows;
+}
+
+static void fixture_search(const struct reference *reference, const char *input, const char *output)
+{
+    FILE *file = fopen(input, "r");
+    check(file, "cannot open fixture search rows");
+    const struct rows ids = fixture_rows(file, reference->model, PANELS * LANGUAGES * PANEL_ROWS);
+    check(!fclose(file), "cannot close fixture search rows");
+    struct score *scores = checked_malloc(ids.count * sizeof(*scores));
+    reference_score_rows(reference, ids.ids, ids.count, ids.length, scores, NULL, NULL);
+    char *path = path_join(output, "packed-search.txt");
+    file = fopen(path, "w");
+    check(file, "cannot save packed search scores");
+    struct score total = {0};
+    for (size_t i = 0; i < ids.count; ++i) {
+        const struct score row = scores[i];
+        fprintf(file, "ROW %.17g %zu %zu\n", row.nll, row.tokens, row.hits);
+        total.nll += row.nll, total.tokens += row.tokens, total.hits += row.hits;
+    }
+    fprintf(file, "SCORE %.12f %zu %zu\n", total.nll / total.tokens, total.tokens, total.hits);
+    check(!ferror(file) && !fclose(file), "cannot finish packed search scores");
+    free((void *)ids.ids), free(scores), free(path);
+}
+
+static void calibration_oracle(struct model *m, const char *plan, const char *output, const char *search)
+{
+    const struct rows rows = fixture_rows(stdin, m, 4);
+    const uint32_t *ids = rows.ids;
+    const unsigned tokens = (unsigned)rows.length;
     unsigned *widths = read_widths(m, plan);
     struct expert_options options = moe_calibration_policy();
     options.bits = widths + matrix_count(m);
@@ -122,6 +151,7 @@ static void calibration_oracle(struct model *m, const char *plan, const char *ou
     open_reference(&r, m, false);
     struct quantized_model q;
     quantize_model(&r, rows, widths, &q, NULL, &options);
+    if (search) fixture_search(&q.values, search, output);
     struct stat codes;
     check(!msync(q.codes, q.codes_bytes, MS_SYNC) && !fsync(q.codes_fd) && !fstat(q.codes_fd, &codes),
           "cannot measure fixture codes");
@@ -168,23 +198,23 @@ static void calibration_oracle(struct model *m, const char *plan, const char *ou
     char *schedule = path_join(output, "schedule.h"), *weights = path_join(output, "weights.bin");
     lower(&q, schedule, weights, NULL);
     free(schedule), free(weights);
-    free(carry), free(embed), free(widths);
+    free((void *)ids), free(carry), free(embed), free(widths);
     quantized_model_free(&q);
 }
 
 int main(int argc, char **argv)
 {
     check((argc == 3 && !strcmp(argv[1], "plan")) || (argc == 8 && !strcmp(argv[1], "peer"))
-          || (argc == 5 && !strcmp(argv[1], "calibration")),
+          || ((argc == 5 || argc == 6) && !strcmp(argv[1], "calibration")),
           "usage: test_qwen4_native plan MODEL | peer MODEL BITS CORPORA CACHE_OR_- IDS OUTPUT_DIR"
-          " | calibration MODEL BITS OUTPUT_DIR < IDS");
+          " | calibration MODEL BITS OUTPUT_DIR [SEARCH_IDS] < IDS");
     struct model m;
     model_open(&m, argv[2]);
     check_tiny(&m);
     if (argc == 3) {
         plan(&m);
-    } else if (argc == 5) {
-        calibration_oracle(&m, argv[3], argv[4]);
+    } else if (argc == 5 || argc == 6) {
+        calibration_oracle(&m, argv[3], argv[4], argc == 6 ? argv[5] : NULL);
     } else {
         memory_budget = (size_t)1 << 30;
         struct reference r;

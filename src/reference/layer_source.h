@@ -4,11 +4,12 @@
 #include <stddef.h>
 
 struct pinned_layer_options {
-    bool scored_prefix, calibrate, published_ple;
+    bool scored_prefix, calibrate, published_ple, packed;
     unsigned gate_languages;
     const char *gate_rows;
     const char *previous_receipt;
     const char *ple_bundle, *ple_receipt, *ple_receipt_pin;
+    const char *packed_widths, *packed_receipt, *search_receipt;
 };
 
 struct json;
@@ -20,7 +21,7 @@ struct reference_carry_identity {
     const char *manifest, *producer, *settings, *ids, *carry;
     size_t bytes;
     unsigned next_layer;
-    bool scored_prefix;
+    bool scored_prefix, packed_search;
 };
 void require_reference_carry(const struct json *record, const struct reference_carry_identity *expected);
 

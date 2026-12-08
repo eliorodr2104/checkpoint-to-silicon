@@ -107,6 +107,24 @@ The command uses the full source readout. It accepts a widths plan and has no vo
 
 The output directory is published only after the writer checks the stage data and flushes the artifacts. The stage packages remain read-only, so budget the retained code files plus the new core and expert outputs. A progressive PLE bundle is authenticated and cloned on the same APFS volume. When exporting PLE from original fragments, budget a new full PLE payload as well. A failed check leaves any existing output directory intact. An interrupted writer may leave its unpublished staging directory.
 
+### Scoring the sealed search rows in C
+
+Use the packed codes from each completed calibration stage for reference replay:
+
+```sh
+c2si apply-layer LAYOUT MANIFEST_SHA256 STAGE --memory 4 --score CARRY_IN OUTPUT \
+  --after SHA256:/previous-search.json --packed SHA256:/plan.json SHA256:/quant/receipt.json \
+  --search SHA256:/inputs/search.json SHARD FRAGMENT_SHA256 FRAGMENT < search.ids
+```
+
+For `embed`, pass `-` as the input and omit `--after`. For each numeric stage, supply its own calibration receipt and the previous packed search receipt. For `readout`, supply the calibrated head receipt. The head's calibration receipt links back to the original BF16 final carry. Its search replay reads the packed decoder's final search carry. An ordinary BF16 scoring stage rejects the packed search carry.
+
+Freeze `search.json` before replay. Set `kind` to `c2si-search-workload-v1` and record `manifest_sha256`, `domain_mask`, `ids_sha256`, `readout_mask_sha256` and `calibration_ids_sha256`. Use the ordinary search fingerprints for the IDs and full readout mask. The search rows follow panel, domain and row order with six 512-ID rows per panel and domain. The `COUNT ID...` rows in the sibling `calibration.ids` must reproduce the selected packed stage's calibration digest. A search row that contains a complete calibration row is rejected. Preserve the separate source splits used to choose the rows.
+
+`apply-layer ... STAGE --deps --packed` lists the original operands for that stage. Add `--ple-bundle` when using a verified progressive PLE bundle. Dense projections, routed experts, embedding and head read the stage's authenticated packed spans. The remaining operands, including the shared experts, retain their source precision. The PLE table still supplies verified BF16 rows. Each stage opens its code file and fragments once and reuses them over the batch. The decoder forwards the 511-token prefix and keeps the final ID as its target.
+
+The readout publishes negative log-likelihood and prediction counts as `ROW` and `SCORE` records, in the same format as ordinary C scoring. Its receipt pins the search manifest, ordered IDs, effective readout, width plan and calibration stage. It records code file bytes, source fragment bytes and PLE reads separately. Search replay does not compute the truncated KL from the original teacher, and the final native quality gate remains a separate check.
+
 ### Recovering a staged calibration
 
 Keep the pinned source manifest and headers, width plan, exact ordered calibration IDs and immutable receipts. After each layer, verify the carry and code file digests with the receipt before marking the stage complete. Release a raw source shard after verifying the receipts for every fragment still needed from that shard. Keep those fragments until calibration and native weight placement have consumed them. An interrupted calibration can resume at the next layer with the verified boundary carry and the already saved packed extents. For the BF16 head chain, release the preceding carry after verifying the next publication. Retain the small receipts and the latest carry. Budget each active chain's incoming and outgoing carries alongside the fragments, accumulated codes and scratch.

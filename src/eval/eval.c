@@ -187,26 +187,34 @@ static uint32_t *panel_ids(const struct panels *p, size_t *rows)
     return ids;
 }
 
-void search_cohort_hash(const struct panels *p, uint32_t readout, struct search_cohort *cohort)
+void search_cohort_from_rows(struct rows ids, unsigned domains, const bool *keep, uint32_t readout, struct search_cohort *cohort)
 {
-    size_t rows;
-    uint32_t *ids = panel_ids(p, &rows);
+    check(!(domains >> LANGUAGES) && ids.length == PANEL_LENGTH &&
+          ids.count == PANELS * PANEL_ROWS * (size_t)__builtin_popcount(domains), "eval: invalid search cohort geometry");
     // Both headers are little-endian uint32 words. Input IDs follow in panel, domain, row, token order.
-    const uint32_t shape[] = {SEARCH_COHORT_VERSION, PANELS, LANGUAGES, PANEL_ROWS, PANEL_LENGTH, p->mask, (uint32_t)rows};
-    const size_t n = rows * PANEL_LENGTH, words = sizeof(shape) / sizeof(*shape);
+    const uint32_t shape[] = {SEARCH_COHORT_VERSION, PANELS, LANGUAGES, PANEL_ROWS, PANEL_LENGTH, domains, (uint32_t)ids.count};
+    const size_t n = ids.count * PANEL_LENGTH, words = sizeof(shape) / sizeof(*shape);
     uint32_t *encoded = checked_malloc((words + n) * sizeof(*encoded));
     for (size_t i = 0; i < words; ++i) encoded[i] = OSSwapHostToLittleInt32(shape[i]);
-    for (size_t i = 0; i < n; ++i) encoded[words + i] = OSSwapHostToLittleInt32(ids[i]);
+    for (size_t i = 0; i < n; ++i) encoded[words + i] = OSSwapHostToLittleInt32(ids.ids[i]);
     sha256_bytes((const uint8_t *)encoded, (words + n) * sizeof(*encoded), cohort->ids);
-    free(encoded), free(ids);
+    free(encoded);
 
     // Hash one byte per scored token ID. Exclude padding beyond the readout, and normalize NULL to all ones.
     const uint32_t header[] = {OSSwapHostToLittleInt32(SEARCH_COHORT_VERSION), OSSwapHostToLittleInt32(readout)};
     uint8_t *mask = checked_malloc(sizeof(header) + (size_t)readout);
     memcpy(mask, header, sizeof(header));
-    for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !p->keep || p->keep[i];
+    for (size_t i = 0; i < readout; ++i) mask[sizeof(header) + i] = !keep || keep[i];
     sha256_bytes(mask, sizeof(header) + (size_t)readout, cohort->readout_mask);
     free(mask);
+}
+
+void search_cohort_hash(const struct panels *p, uint32_t readout, struct search_cohort *cohort)
+{
+    size_t rows;
+    uint32_t *ids = panel_ids(p, &rows);
+    search_cohort_from_rows((struct rows){ids, rows, PANEL_LENGTH}, p->mask, p->keep, readout, cohort);
+    free(ids);
 }
 
 static void workload_start(CC_SHA256_CTX *sha, unsigned kind, size_t rows, size_t length, unsigned domains)
