@@ -51,6 +51,14 @@ Installa le dipendenze Python elencate in `tools/requirements.txt`. L’esempio 
 python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
 ```
 
+Prima di tokenizzare, compilare o usare la chat con un checkpoint Qwen4-35B-A3B scaricato, prepara il codec locale.
+
+```sh
+python3 tools/stage_qwen4_tokenizer.py "$MODEL_DIR"
+```
+
+Lo script verifica gli asset della revisione `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`. Controlla i 248.044 ranghi ordinari in byte, completa i 276 ID di controllo e crea `c2si-tokenizer/` e `tokenizer-source.json`. La dichiarazione esprime la politica di testo ordinario per i corpora. Le esecuzioni successive verificano e riusano gli stessi file. Lo script lascia intatti gli originali e usa solo dati locali. La chat nativa gestisce messaggi di testo e il livello di ragionamento.
+
 Per la chat testuale Qwen4 il client riconosce `c2si_chat_protocol: qwen4-text-v1` oppure la classe `Qwen4Tokenizer` nel file di configurazione del tokenizer. I testi di sistema, sviluppatore, utente e assistente restano separati dai delimitatori del protocollo. Le modalità sono `--effort off|low|high|xhigh`, con `high` come valore predefinito. `--raw` codifica testo ordinario. La compilazione con un `tokenizer-source.json` esplicito conserva i file di configurazione del modello e della generazione accanto al binario. Passa la cartella a `--model` e conserva il report per la verifica degli hash.
 
 Indica la directory del checkpoint con `--model`. Il client cerca in quella directory i file del tokenizer senza prefisso. I file affiancati dal compilatore all’eseguibile hanno invece il nome del binario come prefisso.

@@ -51,6 +51,14 @@ Install the Python dependencies from `tools/requirements.txt`. This example poin
 python3 frontend/chat/run.py --binary build/qwen --model "$MODEL_DIR" --chat --greedy --metrics
 ```
 
+Prepare the local codec once before tokenization, compilation or chat with a downloaded Qwen4-35B-A3B checkpoint.
+
+```sh
+python3 tools/stage_qwen4_tokenizer.py "$MODEL_DIR"
+```
+
+The script checks the assets from revision `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`. It verifies 248,044 ordinary byte ranks, completes the 276 control IDs and stages `c2si-tokenizer/` and `tokenizer-source.json`. The declaration selects ordinary text for corpus tokenization. A repeat run verifies and reuses the same files. No vendor files are overwritten and no vendor Python is run. Native chat covers text messages and reasoning effort.
+
 For Qwen4 text chat, use a local codec whose `tokenizer_config.json` declares `"c2si_chat_protocol": "qwen4-text-v1"` or the vendor's `Qwen4Tokenizer` class. The client handles text turns for the system, developer, user and assistant and passes each segment to `c2si tokenize`. It supports `--effort off|low|high|xhigh`, with `high` as the default. Use `--raw` for unformatted ordinary text.
 
 With an explicit `tokenizer-source.json`, a successful compile saves the model and generation config with the selected tokenizer files as `OUTPUT.*.json`. Keep the executable, its `OUTPUT.json` or `report.json`, and the associated files together. Point `--model` at that directory to use the saved bundle. The client checks the asset digests and the executable's vocabulary, stop tokens and context limit for the declared Qwen4 profile.
