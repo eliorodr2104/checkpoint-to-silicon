@@ -38,6 +38,18 @@ Con el checkpoint de prueba del proveedor, tres secuencias de ocho IDs pasaron p
 
 Para reanudar el proceso se entrega el registro de la etapa anterior junto con su SHA-256. El registro identifica los fragmentos, el plan de anchos de bits, la secuencia de IDs, los criterios de calibración, los ajustes de la referencia y el estado de entrada. El compilador publica juntos los códigos, el nuevo estado y el registro después de verificarlos. La proyección final al vocabulario requiere una entrada distinta. El calibrador habitual estima el segundo momento a partir de las activaciones del checkpoint original en todas las posiciones de calibración. Para reproducirlo, `apply-layer --calibrate` procesa las secuencias completas con los pesos originales y `quantize-layer head` verifica y usa el último estado. En la prueba con tres secuencias, ese estado de 49.152 bytes produjo exactamente los mismos códigos que el calibrador habitual, en un archivo alineado de 32.768 bytes. El registro indica el intervalo exacto que corresponde copiar al preparar los pesos para el ejecutable. [Calibración por etapas](../../../src/quant/layer_stage.c) · [Prueba byte por byte](../../../tests/check_layer_quant.py)
 
+### Cambiar la precisión de un modelo compilado por etapas
+
+Se pueden comparar dos planes de bits antes de descargar fragmentos de pesos o iniciar la calibración.
+
+```sh
+c2si lower-stages "$layout" "$manifest_sha" --plan-reuse "$old_sha:$old_plan" "$new_sha:$new_plan"
+```
+
+`reuse_decoder_prefix_layers` cuenta las capas consecutivas que se pueden reutilizar desde la capa cero. Si cambia la precisión de un experto de la capa 12, se conservan las primeras 12 capas. Se ejecuta `quantize-layer` en la capa 12 con el registro guardado de la capa 11 y se usa cada registro nuevo para la siguiente capa. La cuantización de una capa modifica el estado residual y puede cambiar los expertos que se seleccionan más adelante. Si solo cambia la precisión de la proyección final, se conserva todo el decodificador y se vuelve a ajustar esa proyección con su estado BF16.
+
+A `lower-stages --bits` se le entregan, en orden, los registros guardados y los nuevos. También se puede reanudar la evaluación con `apply-layer --packed` desde el estado guardado en ese mismo punto si coinciden las secuencias de evaluación, la máscara y los ajustes de PLE. Se vuelven a evaluar las capas afectadas y la proyección final. El plan indica la compatibilidad de las precisiones. Para reutilizar los archivos, el compilador también verifica el origen, el productor, los parámetros de calibración, las secuencias y la integridad de los datos. Los registros antiguos sin un hash del prefijo requieren el mismo hash del plan completo.
+
 ## 2. Ajustar los datos antes de generar código
 
 El compilador tokeniza los corpus locales y mide el checkpoint original en filas reservadas para la validación. Otras filas guían la búsqueda y las de calibración muestran las activaciones que entran a cada proyección. Para Qwen denso, la sensibilidad estima el efecto de elegir entre 3 y 6 bits por matriz. `allocate_widths` usa esas estimaciones para repartir el presupuesto de espacio.

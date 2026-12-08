@@ -356,12 +356,15 @@ static void check_previous_stage(const char *previous, const char *input, struct
         check(receipt_string(r, "search_manifest_sha256", search->pin) &&
               receipt_string(r, "search_ids_sha256", search->cohort.ids) &&
               receipt_string(r, "readout_mask_sha256", search->cohort.readout_mask) &&
-              receipt_string(r, "widths_sha256", search->weights.cohort.widths) &&
               receipt_string(r, "calibration_ids_sha256", search->weights.cohort.ids) &&
               json_number(r, "weighting", -1) == search->weights.cohort.weighting &&
               json_number(r, "prior", -1) == search->weights.cohort.prior &&
               json_number(r, "domain_mask", -1) == search->domains,
               "apply-layer: previous packed search cohort, mask or width plan differs");
+        char prefix[65];
+        stage_prefix_digest(expected.model, search->weights.q.bits, expected.next_layer, prefix);
+        check(stage_plan_matches(r, search->weights.cohort.widths, prefix),
+              "apply-layer: previous packed search used different prefix widths");
         const struct composition *composition = expected.model->composition;
         for (unsigned l = 0; composition->ngram_layer && l < expected.next_layer; ++l) {
             if (!composition->ngram_layer[l]) continue;
@@ -787,7 +790,9 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             fragment_bytes += m->files[i].size;
             file_hash_free(proof[i]);
         }
+        char prefix[65] = {0};
         if (options.packed) {
+            if (!readout) stage_prefix_digest(m, search.weights.q.bits, layout.application ? (size_t)layout.application->layer + 1 : 0, prefix);
             stage_file_close(&search.file);
             stage_reader_free(&search.weights);
         }
@@ -839,6 +844,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                    search.pin, search.cohort.ids, search.cohort.readout_mask, search.weights.cohort.widths, search.domains,
                    search.weights.cohort.ids, search.file.receipt, search.file.file.size,
                    search.weights.cohort.weighting, search.weights.cohort.prior);
+        if (prefix[0]) printf(",\"calibration_prefix_sha256\":\"%s\"", prefix);
         if (verified) {
             const size_t steps = options.previous_receipt ? (readout ? (size_t)m->layers + 1 : (size_t)layout.application->layer + 2)
                                                          : !layout.application && !readout;
@@ -942,6 +948,51 @@ void run_staged_width_plan(const char *directory, const char *pin, unsigned widt
     puts("}");
     check(!ferror(stdout) && !fflush(stdout), "lower-stages: cannot write uniform plan");
     free(widths), free(layout.needed);
+    model_close(m);
+    json_free(layout.index), json_free(layout.manifest);
+}
+
+static bool matching_stage_widths(const struct model *m, unsigned *const widths[2], size_t stage)
+{
+    char old_digest[65], new_digest[65];
+    stage_prefix_digest(m, widths[0], stage, old_digest);
+    stage_prefix_digest(m, widths[1], stage, new_digest);
+    return !strcmp(old_digest, new_digest);
+}
+
+void run_staged_reuse_plan(const char *directory, const char *pin, const char *old_plan, const char *new_plan)
+{
+    struct layer_layout layout = {0};
+    load_layout(&layout, directory, pin, NULL);
+    struct model *m = &layout.model;
+    const char *plans[] = {old_plan, new_plan};
+    char pins[2][65];
+    unsigned *widths[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const char *path = stage_pin_path(plans[i], pins[i]);
+        struct json *record = read_pinned_json(path, pins[i], NULL);
+        widths[i] = parse_widths(m, record, path);
+        json_free(record);
+    }
+
+    const bool embed = matching_stage_widths(m, widths, 0);
+    size_t reusable = 0, end = embed ? (size_t)m->layers : 0;
+    // Once a packed input changes, every decoder carry after it inherits the change.
+    while (reusable < end) {
+        const size_t middle = reusable + (end - reusable + 1) / 2;
+        if (matching_stage_widths(m, widths, middle)) reusable = middle;
+        else end = middle - 1;
+    }
+    const bool head = matching_stage_widths(m, widths, (size_t)m->layers + 1);
+    printf("{\"format\":\"c2si-stage-reuse-plan-v1\",\"manifest_sha256\":\"%s\","
+           "\"old_widths_sha256\":\"%s\",\"new_widths_sha256\":\"%s\",\"layers\":%u,"
+           "\"reuse_embedding\":%s,\"reuse_decoder_prefix_layers\":%zu,\"first_layer_to_refit\":",
+           pin, pins[0], pins[1], (unsigned)m->layers, embed ? "true" : "false", reusable);
+    if (reusable == (size_t)m->layers) fputs("null", stdout);
+    else printf("%zu", reusable);
+    printf(",\"reuse_head\":%s}\n", head ? "true" : "false");
+    check(!ferror(stdout) && !fflush(stdout), "lower-stages: cannot write reuse plan");
+    free(widths[0]), free(widths[1]), free(layout.needed);
     model_close(m);
     json_free(layout.index), json_free(layout.manifest);
 }

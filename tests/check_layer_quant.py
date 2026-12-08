@@ -197,12 +197,14 @@ def check_packed_search(cli, source, scratch, layout, manifest, shards, plan, en
             contaminated.write_text(json.dumps({**record, "ids_sha256": search_digest(overlap)}))
             failure[failure.index("--search") + 1] = pinned(contaminated)
             run(failure, row=encode_rows(overlap), error="contains calibration row")
-            stale = scratch / "same-widths-different-pin.json"
-            stale.write_bytes(plan.read_bytes() + b"\n")
+            stale = scratch / "different-embedding-plan.json"
+            widths = json.loads(plan.read_bytes())
+            widths["bits"]["embedding"] = 3 if widths["bits"]["embedding"] != 3 else 4
+            stale.write_text(json.dumps(widths))
             wrong_plan = args.copy()
             wrong_plan[wrong_plan.index("--score") + 2] = rejected
             wrong_plan[wrong_plan.index("--packed") + 1] = pinned(stale)
-            run(wrong_plan, row=test_ids, error="stage source, plan, reference")
+            run(wrong_plan, row=test_ids, error="stage plan or calibration prefix differs")
             assert not rejected.exists()
         if stage == 0:
             altered = json.loads(quant.read_bytes())
@@ -324,26 +326,7 @@ def check_compact_ple(cli, source, scratch, layout, manifest, plan, ordered, ple
     return dict(teacher_sha256=teacher.split(":", 1)[0], cohort_sha256=cohort, results=results)
 
 
-def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
-    plan = scratch / "widths.json"
-    widths = json.loads(run([peer, "plan", source]))
-    assert {2, 3, 4} <= set(widths["bits"].values())
-    widths["experts"][0][0] = 2
-    widths["experts"][1][1] = 3
-    plan.write_text(json.dumps(widths))
-    oracle = scratch / "eager"
-    oracle.mkdir()
-    heldout = scratch / "search.ids"
-    search_rows = None
-    if search:
-        rng = random.Random(51_294)
-        search_rows = [[rng.randrange(VOCAB) for _ in range(SEARCH_LENGTH)] for _ in range(SEARCH_ROWS)]
-        heldout.write_bytes(encode_rows(search_rows))
-    eager = json.loads(run([peer, "calibration", source, plan, oracle, *([heldout] if search else [])], row=IDS))
-    baseline_codes = (oracle / "codes.bin").read_bytes()
-    spans = {entry["matrix"]: entry for entry in eager["codes"]}
-    assert (oracle / "baseline-embed.f32").read_bytes() != (oracle / "embed.f32").read_bytes()
-
+def stage_fixture(cli, source, scratch):
     layout = scratch / "layout"
     manifest, shards = layout_for(source, layout)
     manifest_path = layout / "shards.json"
@@ -370,9 +353,183 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
         bindings[stage] = extract(cli, source, shards, run(dep), pieces)
     assert not list(layout.glob("*.safetensors"))
 
+    return layout, manifest, shards, ple, bindings
+
+
+def stage_command(cli, layout, manifest, plan, ple, bindings, layer, previous, output):
+    return [cli, "quantize-layer", layout, manifest, str(layer), "--bits", pinned(plan), previous, output,
+            "--memory", "1", *(ple if layer == 1 else []), *bindings[layer]]
+
+
+def check_incremental(cli, source, layout, manifest, shards, scratch, plan, entries, stage_cmd, head_input, ple, operands):
+    scratch.mkdir()
+    lower = [cli, "lower-stages", layout, manifest]
+    original = json.loads(plan.read_bytes())
+    layer_uses = json.loads(entries[2].read_bytes())["expert_uses"]
+    expert = max(range(len(layer_uses)), key=layer_uses.__getitem__)
+    assert layer_uses[expert] > 0
+    candidate = scratch / "candidate.json"
+    changed = json.loads(plan.read_bytes())
+    changed["experts"][1][expert] = 4 if changed["experts"][1][expert] != 4 else 3
+    candidate.write_text(json.dumps(changed))
+    stale = scratch / "stale.json"
+    changed["bits"]["embedding"] = 3 if original["bits"]["embedding"] != 3 else 4
+    stale.write_text(json.dumps(changed))
+    head_only = scratch / "head-only.json"
+    original["bits"]["head"] = 3 if original["bits"]["head"] != 3 else 4
+    head_only.write_text(json.dumps(original))
+
+    def reuse(target, prefix, first, *, embedding=True, head=True):
+        result = json.loads(run([*lower, "--plan-reuse", pinned(plan), pinned(target)]))
+        assert {k: result[k] for k in ("reuse_embedding", "reuse_decoder_prefix_layers", "first_layer_to_refit",
+                                       "reuse_head")} == dict(reuse_embedding=embedding, reuse_decoder_prefix_layers=prefix,
+                                                              first_layer_to_refit=first, reuse_head=head)
+    reuse(candidate, 1, 1)
+    reuse(stale, 0, 0, embedding=False)
+    reuse(head_only, 4, None, head=False)
+
+    def fit(stage, previous, output, widths=candidate, error=None):
+        args = stage_cmd(stage, previous, output)
+        args[args.index("--bits") + 1] = pinned(widths)
+        run(args, row=IDS, error=error)
+        return output / "receipt.json"
+
+    rejected = scratch / "rejected-fit"
+    old_prefix = [pinned(entry) for entry in entries[:2]]
+    fit(1, old_prefix[-1], rejected, stale, "previous stage plan or calibration prefix differs")
+    assert not rejected.exists()
+
+    packages = {}
+    for branch in ("clean", "resumed"):
+        fresh = branch == "clean"
+        branch_dir = scratch / branch
+        branch_dir.mkdir()
+        completed = [] if fresh else entries[:2]
+        for stage in (("embed", 0, 1, 2, 3) if fresh else (1, 2, 3)):
+            previous = pinned(completed[-1]) if completed else "-"
+            completed.append(fit(stage, previous, branch_dir / f"q-{stage}"))
+        completed.append(fit("head", head_input, branch_dir / "q-head") if fresh else entries[-1])
+        out = branch_dir / "lower"
+        run([*lower, "--bits", pinned(candidate), out, *ple, *operands],
+            row=("\n".join(pinned(entry) for entry in completed) + "\n").encode())
+        packages[branch] = (out, completed)
+
+    clean, clean_entries = packages["clean"]
+    resumed, resumed_entries = packages["resumed"]
+    for stage in ("q-1", "q-2", "q-3"):
+        for name in ("carry.f32", "codes.bin"):
+            assert (clean.parent / stage / name).read_bytes() == (resumed.parent / stage / name).read_bytes()
+    lowered = json.loads((clean / "receipt.json").read_bytes())["files"]
+    assert lowered == json.loads((resumed / "receipt.json").read_bytes())["files"]
+    assert all((clean / name).read_bytes() == (resumed / name).read_bytes() for name in lowered)
+    assert (clean.parent / "q-1/codes.bin").read_bytes() != entries[2].with_name("codes.bin").read_bytes()
+    assert [pinned(entry) for entry in entries[:2]] == old_prefix
+
+    # The mixed receipt chain must also resume search at the changed layer, with the original sealed search rows.
+    rng = random.Random(11_718)
+    rows = [[rng.randrange(VOCAB) for _ in range(SEARCH_LENGTH)] for _ in range(SEARCH_ROWS)]
+    test_ids = encode_rows(rows)
+    workload = scratch / "search.json"
+    (scratch / "calibration.ids").write_bytes(IDS)
+    ids = sha256(struct.pack("<7I", 1, 3, 5, 6, SEARCH_LENGTH, SEARCH_MASK, len(rows)))
+    for row in rows:
+        ids.update(struct.pack("<512I", *row))
+    workload.write_text(json.dumps(dict(kind="c2si-search-workload-v1", manifest_sha256=manifest,
+                                        domain_mask=SEARCH_MASK, ids_sha256=ids.hexdigest(),
+                                        readout_mask_sha256=sha256(struct.pack("<2I", 1, VOCAB) + b"\1" * VOCAB).hexdigest(),
+                                        calibration_ids_sha256=json.loads(entries[0].read_bytes())["ids_sha256"])))
+    stages = ("embed", 0, 1, 2, 3, "readout")
+    commands = {}
+    for stage in stages:
+        cmd = [cli, "apply-layer", layout, manifest, str(stage)]
+        paged = ple if stage == 1 else []
+        deps = run([*cmd, "--deps", "--packed", *(["--ple-bundle"] if paged else [])])
+        part = scratch / f"search-parts-{stage}"
+        part.mkdir()
+        commands[stage] = cmd, [*paged, *extract(cli, source, shards, deps, part)]
+
+    def replay(directory, widths, packages, start, stop, incoming="-", previous=None):
+        directory.mkdir()
+        for stage, quant in zip(stages[start:stop], packages[start:stop], strict=True):
+            cmd, fragments = commands[stage]
+            output = directory / f"{stage}.data"
+            args = [*cmd, "--memory", "1", "--score", incoming, output,
+                    *(["--after", pinned(previous)] if previous else []),
+                    "--packed", pinned(widths), pinned(quant), "--search", pinned(workload), *fragments]
+            previous = directory / f"{stage}.json"
+            previous.write_bytes(run(args, row=test_ids))
+            incoming = pinned(output)
+        return output, previous
+
+    prefix, predecessor = replay(scratch / "search-base", plan, entries, 0, 2)
+    clean_scores, _ = replay(scratch / "search-clean", candidate, clean_entries, 0, len(stages))
+    resumed_scores, _ = replay(scratch / "search-resumed", candidate, resumed_entries, 2, len(stages),
+                               pinned(prefix), predecessor)
+    scores = clean_scores.read_bytes()
+    assert scores == resumed_scores.read_bytes()
+    return dict(reused_decoder_prefix_layers=1, **score_summary(scores, SEARCH_ROWS, SEARCH_ROWS * (SEARCH_LENGTH - 1)))
+
+
+def incremental_fixture(cli, source, scratch):
+    layout, manifest, shards, ple, bindings = stage_fixture(cli, source, scratch)
+    lower = [cli, "lower-stages", layout, manifest]
+    plan = scratch / "baseline.json"
+    plan.write_bytes(run([*lower, "--plan-uniform", "4"]))
+
     def stage_cmd(layer, previous, output):
-        return [cli, "quantize-layer", layout, manifest, str(layer), "--bits", pinned(plan), previous, output,
-                "--memory", "1", *(ple if layer == 1 else []), *bindings[layer]]
+        return stage_command(cli, layout, manifest, plan, ple, bindings, layer, previous, output)
+
+    receipts = []
+    for stage in ("embed", 0, 1):
+        output = scratch / f"baseline-{stage}"
+        run(stage_cmd(stage, pinned(receipts[-1]) if receipts else "-", output), row=IDS)
+        receipts.append(output / "receipt.json")
+
+    carry, previous = "-", None
+    for stage in ("embed", 0, 1, 2, 3):
+        directory = scratch / f"bf16-{stage}"
+        directory.mkdir()
+        data, receipt = directory / "carry.f32", directory / "receipt.json"
+        receipt.write_bytes(run([cli, "apply-layer", layout, manifest, str(stage), "--memory", "1",
+                                 "--calibrate", carry, data, *(["--after", pinned(previous)] if previous else []),
+                                 *(ple if stage == 1 else []), *bindings[stage]], row=IDS))
+        carry, previous = pinned(data), receipt
+    output = scratch / "baseline-head"
+    source_pin = pinned(previous)
+    run(stage_cmd("head", source_pin, output), row=IDS)
+    receipts.append(output / "receipt.json")
+    deps = run([*lower, "--deps", "--ple-bundle"])
+    parts = scratch / "lower-fragments"
+    parts.mkdir()
+    operands = extract(cli, source, shards, deps, parts)
+    print(json.dumps(check_incremental(cli, source, layout, manifest, shards, scratch / "incremental", plan,
+                                       receipts, stage_cmd, source_pin, ple, operands)))
+
+
+def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
+    plan = scratch / "widths.json"
+    widths = json.loads(run([peer, "plan", source]))
+    assert {2, 3, 4} <= set(widths["bits"].values())
+    widths["experts"][0][0] = 2
+    widths["experts"][1][1] = 3
+    plan.write_text(json.dumps(widths))
+    oracle = scratch / "eager"
+    oracle.mkdir()
+    heldout = scratch / "search.ids"
+    search_rows = None
+    if search:
+        rng = random.Random(51_294)
+        search_rows = [[rng.randrange(VOCAB) for _ in range(SEARCH_LENGTH)] for _ in range(SEARCH_ROWS)]
+        heldout.write_bytes(encode_rows(search_rows))
+    eager = json.loads(run([peer, "calibration", source, plan, oracle, *([heldout] if search else [])], row=IDS))
+    baseline_codes = (oracle / "codes.bin").read_bytes()
+    spans = {entry["matrix"]: entry for entry in eager["codes"]}
+    assert (oracle / "baseline-embed.f32").read_bytes() != (oracle / "embed.f32").read_bytes()
+
+    layout, manifest, shards, ple, bindings = stage_fixture(cli, source, scratch)
+
+    def stage_cmd(layer, previous, output):
+        return stage_command(cli, layout, manifest, plan, ple, bindings, layer, previous, output)
 
     previous = "-"
     measurements = []
@@ -629,9 +786,13 @@ if __name__ == "__main__":
     parser.add_argument("--search", action="store_true", help="exercise the complete packed search protocol on the 512-position fixture")
     parser.add_argument("--retain-link", type=Path, help="retain the verified tiny layout and lowered link inputs after success")
     parser.add_argument("--compact-ple", action="store_true", help="compare BF16 and INT4/6/8 from one fit against one tiny teacher")
+    parser.add_argument("--incremental", action="store_true", help="compare a suffix refit and resumed search with a clean tiny build")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.scratch, prefix="layer-quant.") as directory:
         os.environ.update(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_WEIGHTING="2",
                           MODELC_MOE_PRIOR="64", MODELC_TMPDIR=directory)
-        test(args.c2si.resolve(), args.peer.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve(),
-             args.link, args.search, args.retain_link, args.compact_ple)
+        if args.incremental:
+            incremental_fixture(args.c2si.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve())
+        else:
+            test(args.c2si.resolve(), args.peer.resolve(), args.vendor_tiny.resolve(), Path(directory).resolve(),
+                 args.link, args.search, args.retain_link, args.compact_ple)

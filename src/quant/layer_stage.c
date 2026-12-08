@@ -1,4 +1,5 @@
 #include "layer_stage.h"
+#include "stage_reader.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -41,26 +42,19 @@ static const char *pinned_path(const char *argument, char pin[65])
     return argument + 65;
 }
 
-static bool same_field(const struct json *record, const char *field, const char *expected)
-{
-    const struct json *value = json_get(record, field);
-    return value && value->type == JSON_STRING && value->count == strlen(expected) &&
-           !memcmp(value->string, expected, value->count);
-}
-
 struct stage_identity {
-    char plan[65], previous[65], ids[65], producer[65], settings[65], input_sha[65];
+    char plan[65], prefix[65], previous[65], ids[65], producer[65], settings[65], input_sha[65];
     struct expert_options policy;
     size_t carry_bytes, row_bytes;
 };
 
 static struct file_hash *open_stage_input(const struct layer_stage_request *request, struct stage_identity *id,
-                                         const char *receipt, struct stream *in, char **path)
+                                         const unsigned *widths, const char *receipt, struct stream *in, char **path)
 {
     struct json *record = read_pinned_json(receipt, id->previous, NULL);
     const char *expected = json_string(record, "carry_sha256", "");
     if (request->head) {
-        check(same_field(record, "kind", "bf16-calibration"),
+        check(stage_json_matches(record, "kind", "bf16-calibration"),
               "quantize-layer: head requires the final BF16 calibration receipt from apply-layer --calibrate");
         const struct reference_carry_identity identity = {
             .model = request->model, .rows = &request->rows, .manifest = request->manifest_pin, .producer = id->producer,
@@ -71,13 +65,17 @@ static struct file_hash *open_stage_input(const struct layer_stage_request *requ
     } else {
         const unsigned layer = request->application->layer;
         const bool follows = layer ? json_number(record, "layer", -1) == layer - 1 && !json_get(record, "stage") :
-                                     same_field(record, "stage", "embed") && !json_get(record, "layer");
-        check(follows && json_number(record, "schema", -1) == 1 && same_field(record, "kind", "packed-calibration"),
+                                     stage_json_matches(record, "stage", "embed") && !json_get(record, "layer");
+        check(follows && json_number(record, "schema", -1) == 1 && stage_json_matches(record, "kind", "packed-calibration"),
               "quantize-layer: requires the preceding packed calibration carry receipt");
-        check(same_field(record, "manifest_sha256", request->manifest_pin) && same_field(record, "widths_sha256", id->plan) &&
-              same_field(record, "reference_id", id->producer) && same_field(record, "ids_sha256", id->ids),
-              "quantize-layer: previous stage differs in source, widths, reference or ordered calibration IDs");
-        check(same_field(record, "reference_settings_sha256", id->settings),
+        char prefix[65];
+        stage_prefix_digest(request->model, widths, layer, prefix);
+        check(stage_plan_matches(record, id->plan, prefix),
+              "quantize-layer: previous stage plan or calibration prefix differs");
+        check(stage_json_matches(record, "manifest_sha256", request->manifest_pin) &&
+              stage_json_matches(record, "reference_id", id->producer) && stage_json_matches(record, "ids_sha256", id->ids),
+              "quantize-layer: previous stage differs in source, reference or ordered calibration IDs");
+        check(stage_json_matches(record, "reference_settings_sha256", id->settings),
               "quantize-layer: previous stage used different reference settings");
         check(json_number(record, "rows", -1) == (double)request->rows.count &&
               json_number(record, "tokens", -1) == (double)request->rows.length &&
@@ -123,13 +121,15 @@ static void emit_stage_record(FILE *out, const struct layer_stage_request *reque
     if (a) fprintf(out, "{\"layer\":%u,", a->layer);
     else fprintf(out, "{\"stage\":\"%s\",", request->head ? "head" : "embed");
     fprintf(out, "\"schema\":1,\"kind\":\"packed-calibration\",\"manifest_sha256\":\"%s\",\"widths_sha256\":\"%s\","
+                 "\"calibration_prefix_sha256\":\"%s\","
                  "\"reference_id\":\"%s\",\"reference_settings_sha256\":\"%s\",\"ids_sha256\":\"%s\",\"previous_receipt_sha256\":\"%s\","
                  "\"rows\":%zu,\"tokens\":%zu,\"weighting\":%u,\"prior\":%.0f,\"memory_budget_bytes\":%zu,"
                  "\"carry_sha256\":\"%s\",\"carry_bytes\":%zu,\"carry_allocated_bytes\":%" PRIu64 ","
                  "\"codes_sha256\":\"%s\",\"codes_file_bytes\":%zu,\"codes_allocated_bytes\":%" PRIu64 ","
                  "\"fragment_file_bytes\":%" PRIu64 ",\"fragment_allocated_bytes\":%" PRIu64 ","
                  "\"process_peak_rss_bytes\":%ld,\"codes\":[",
-            request->manifest_pin, id->plan, id->producer, id->settings, id->ids, id->previous, request->rows.count, request->rows.length,
+            request->manifest_pin, id->plan, id->prefix, id->producer, id->settings, id->ids, id->previous,
+            request->rows.count, request->rows.length,
             id->policy.weighting, id->policy.prior, memory_budget, carry_sha, (size_t)carry->st_size, (uint64_t)carry->st_blocks * 512,
             codes_sha, q->codes_bytes, (uint64_t)codes->st_blocks * 512,
             fragment_bytes, fragment_allocated, usage.ru_maxrss);
@@ -169,13 +169,15 @@ void write_layer_stage(const struct layer_stage_request *request)
     unsigned *widths = parse_widths(m, root, plan);
     json_free(root);
     id.policy.bits = widths + matrix_count(m);
+    const size_t next = request->head ? (size_t)m->layers + 1 : request->application ? (size_t)request->application->layer + 1 : 0;
+    stage_prefix_digest(m, widths, next, id.prefix);
 
     struct stream in = {.fd = -1};
     char *incoming = NULL;
     struct file_hash *proof = NULL;
     if (request->application || request->head) {
         const char *receipt = pinned_path(request->previous, id.previous);
-        proof = open_stage_input(request, &id, receipt, &in, &incoming);
+        proof = open_stage_input(request, &id, widths, receipt, &in, &incoming);
     } else check(!strcmp(request->previous, "-"), "quantize-layer: embed requires '-' for the previous stage");
 
     struct stat codes_status, carry_status = {0};

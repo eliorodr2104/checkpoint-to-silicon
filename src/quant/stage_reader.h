@@ -28,6 +28,11 @@ const char *stage_pin_path(const char *text, char sha[65]);
 bool stage_json_matches(const struct json *record, const char *field, const char *expected);
 const char *stage_digest(const struct json *record, const char *name);
 size_t stage_size(const struct json *record, const char *name);
+// Hash parsed widths for embedding (next == 0) and all preceding decoder layers.
+// The standalone head (next == model->layers + 1) uses only its own width.
+// Callers verify the source, fitted state, and workload receipts separately.
+void stage_prefix_digest(const struct model *model, const unsigned *widths, size_t next, char hex[65]);
+bool stage_plan_matches(const struct json *record, const char *widths_sha, const char *prefix_sha);
 void stage_file_open(struct stage_file *stage, const char *path, const char *digest, size_t bytes);
 // Recheck the file and path before releasing the map and publishing a derivative.
 void stage_file_close(struct stage_file *stage);

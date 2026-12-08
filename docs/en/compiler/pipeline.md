@@ -36,6 +36,18 @@ On the vendor tiny checkpoint, three rows of eight IDs went through the embeddin
 
 To resume, pass the preceding receipt with its SHA-256. It binds the checkpoint fragments, width plan, ordered input IDs, fitting policy, reference settings and incoming residual state. The compiler publishes the codes, new state and receipt together after checking their identities. The final vocabulary projection uses a different input. The ordinary fitter measures its second moment on the original checkpoint activations across every calibration position. To reproduce it, `apply-layer --calibrate` passes full rows through the original weights and `quantize-layer head` consumes the authenticated final state. In the three-row test its 49,152-byte input produced exactly the ordinary head codes in a 32,768-byte aligned file. The receipt records the exact byte range for later native placement. [Staged calibration](../../../src/quant/layer_stage.c) · [Byte-for-byte regression](../../../tests/check_layer_quant.py)
 
+### Change the precision of a staged model
+
+Compare two pinned bit plans before fetching weight fragments or running a fit.
+
+```sh
+c2si lower-stages "$layout" "$manifest_sha" --plan-reuse "$old_sha:$old_plan" "$new_sha:$new_plan"
+```
+
+`reuse_decoder_prefix_layers` counts complete decoder layers starting at zero. If an expert in layer 12 changes width, the first 12 layers can be reused. Fit layer 12 with `quantize-layer`, passing the saved layer 11 receipt. Continue from each new receipt to the end of the decoder. Earlier quantization affects the residuals and can change which experts later layers select. If only the readout width changes, reuse the entire decoder and refit the head from its BF16 calibration state.
+
+Pass the ordered mixture of saved and new receipts to `lower-stages --bits`. A saved `apply-layer --packed` search carry can resume at the same boundary for the same search rows, mask and PLE settings. Score the changed suffix and readout again. The plan reports width compatibility. Actual reuse also requires matching source, producer, fitting settings, calibration rows and checked artifacts. Older receipts without a prefix digest require the same whole-plan hash.
+
 ## 2. Fit the data before generating code
 
 The compiler tokenizes local corpora and measures the original checkpoint on held-out gate rows. Separate search rows guide candidate selection, and calibration rows expose the activations at each projection. For dense Qwen, the sensitivity measurement estimates the effect of 3–6-bit choices. `allocate_widths` uses that estimate under a storage budget.

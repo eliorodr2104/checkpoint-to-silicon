@@ -36,6 +36,18 @@ Sul checkpoint tiny del fornitore abbiamo seguito tre righe di otto ID attravers
 
 Per riprendere si passa la ricevuta dello stadio precedente con il suo SHA-256. La ricevuta identifica frammenti, piano dei bit, sequenza di ID, criteri di calibrazione, impostazioni del riferimento e stato in ingresso. Il compilatore pubblica insieme i nuovi codici, lo stato in uscita e la ricevuta dopo averli verificati. La proiezione finale sul vocabolario richiede un ingresso diverso. Il calibratore ordinario ne stima il secondo momento sulle attivazioni del checkpoint originale, considerando tutte le posizioni di calibrazione. Per riprodurlo, `apply-layer --calibrate` propaga le righe complete con i pesi originali e `quantize-layer head` verifica e usa l’ultimo stato. Nella prova su tre righe, dai 49.152 byte di stato si sono ottenuti gli stessi codici del percorso ordinario in un file allineato di 32.768 byte. La ricevuta indica l’intervallo esatto da copiare quando si dispongono i pesi per l’eseguibile. [Calibrazione per stadio](../../../src/quant/layer_stage.c) · [Verifica byte per byte](../../../tests/check_layer_quant.py)
 
+### Cambiare la precisione di un modello compilato per stadi
+
+Si possono confrontare due piani di bit prima di scaricare frammenti di pesi o avviare la calibrazione.
+
+```sh
+c2si lower-stages "$layout" "$manifest_sha" --plan-reuse "$old_sha:$old_plan" "$new_sha:$new_plan"
+```
+
+`reuse_decoder_prefix_layers` conta i layer consecutivi riutilizzabili a partire da zero. Se cambia la precisione di un esperto del layer 12, si possono conservare i primi 12 layer. Si avvia `quantize-layer` sul layer 12 passando la ricevuta salvata del layer 11, poi si usa ogni nuova ricevuta per il layer seguente. La quantizzazione a monte modifica lo stato residuo e può cambiare gli esperti selezionati a valle. Se cambia soltanto la precisione della proiezione finale, si conserva tutto il decoder e si ricalibra la proiezione sul suo stato BF16.
+
+A `lower-stages --bits` si passano in ordine le ricevute conservate e quelle nuove. Anche la valutazione con `apply-layer --packed` può riprendere dallo stato salvato allo stesso confine, a parità di righe di ricerca, maschera e impostazioni PLE. Si rivalutano il suffisso modificato e la proiezione finale. Il piano indica la compatibilità delle precisioni. Prima del riuso il compilatore verifica anche sorgente, produttore, impostazioni di calibrazione, righe e integrità dei file. Le vecchie ricevute prive di digest del prefisso richiedono lo stesso hash del piano completo.
+
 ## 2. Adattare i dati prima di generare codice
 
 Il compilatore tokenizza i corpora locali e misura il checkpoint originale su righe riservate al gate. Altre righe guidano la ricerca. Quelle di calibrazione espongono le attivazioni che entrano nelle proiezioni. Per Qwen denso, la sensibilità stima l’effetto di larghezze da 3 a 6 bit. `allocate_widths` usa le stime per distribuire un budget di spazio.

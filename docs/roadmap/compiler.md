@@ -219,12 +219,12 @@ On the four-layer fixture, native BF16, INT8, INT6 and INT4 tables passed the sa
 
 ## CMP-INCREMENTAL-SEARCH · Recompile the affected calibration regions and their dependents
 
-**Priority** P1 · **Models** calibrated models · **Area** build cache · **Stage** planned · **Tiny** existing cache and staged receipts · **Real** cross-plan equivalence pending · **Depends on** [CMP-CACHE](#cmp-cache)
+**Priority** P1 · **Models** calibrated models · **Area** build cache · **Stage** validation · **Tiny** byte-identical staged suffix refit and packed search · **Real** cross-plan equivalence and savings pending · **Depends on** [CMP-CACHE](#cmp-cache)
 
 - **EN** Trace a bit change through its packed region, activation outputs, router refits and shared-layer visits. Reuse artifacts only with matching effective inputs. Compare a resumed build byte for byte with a clean build of the changed plan.
 - **IT** Segui una modifica di bit fino ai pesi impacchettati, alle attivazioni, ai refit del router e alle visite condivise. Riusa i risultati con input effettivi identici. Confronta la build incrementale byte per byte con una build pulita del nuovo piano.
 - **ES-VE** Sigue un cambio de bits a través de los pesos empaquetados, las activaciones, el reajuste del enrutador y las visitas compartidas. Reutiliza resultados con entradas efectivas idénticas. Compara byte por byte con una compilación limpia del plan modificado.
-- **Evidence** Segment caching already reuses a matching prefix. Staged predecessor receipts also bind the whole width plan. Cross-plan reuse requires an identity for the effective prefix and its calibration dependencies, including the incoming activations. [Staged predecessor checks](../../src/quant/layer_stage.c) · [Calibration](../../src/quant/calibrate.c)
+- **Evidence** In the four-layer staged MoE fixture, changing one routed expert's precision in layer 1 reused the embedding, layer 0 and the BF16-calibrated head. The three refitted layers produced the same codes and residual states as a clean fit. The five lowered files and packed scores for 27,594 predictions matched byte for byte. Changing embedding precision rejected the stale incoming state. The staged planner covers one visit per stored layer. Repeated visits in the ordinary compiler continue to use its segment cache. [Usage and dependencies](../en/compiler/pipeline.md#change-the-precision-of-a-staged-model) · [Receipt checks](../../src/quant/stage_reader.c) · [Tiny regression](../../tests/check_layer_quant.py) · [Segment cache](../../src/quant/calibrate.c)
 
 <a id="cmp-robust-alloc"></a>
 

@@ -1,6 +1,8 @@
 #include "stage_reader.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
+#include <libkern/OSByteOrder.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +46,49 @@ size_t stage_size(const struct json *record, const char *name)
     return (size_t)n;
 }
 
+static void hash_widths(CC_SHA256_CTX *sha, const unsigned *widths, size_t count)
+{
+    uint32_t words[256];
+    const size_t chunk = sizeof(words) / sizeof(*words);
+    for (size_t at = 0; at < count;) {
+        const size_t n = count - at < chunk ? count - at : chunk;
+        for (size_t i = 0; i < n; ++i) words[i] = OSSwapHostToLittleInt32(widths[at + i]);
+        CC_SHA256_Update(sha, words, (CC_LONG)(n * sizeof(*words)));
+        at += n;
+    }
+}
+
+void stage_prefix_digest(const struct model *m, const unsigned *widths, size_t next, char hex[65])
+{
+    const struct composition *c = m->composition;
+    const size_t count = matrix_count(m);
+    check(!c->tied && count >= 2 && next <= (size_t)m->layers + 1,
+          "stage codes: invalid geometry for a packed calibration prefix");
+    const bool head = next == (size_t)m->layers + 1;
+    const size_t matrices = head ? 0 : composition_matrix_begin(c, (unsigned)next) - 1;
+    const size_t experts = head ? 0 : next * m->experts;
+    const char domain[] = "c2si-stage-width-prefix-v1";
+    const uint64_t shape[] = {OSSwapHostToLittleInt64(next), OSSwapHostToLittleInt64(matrices),
+                              OSSwapHostToLittleInt64(experts)};
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+    CC_SHA256_Update(&sha, domain, sizeof(domain));
+    CC_SHA256_Update(&sha, shape, sizeof(shape));
+    hash_widths(&sha, widths + (head ? 0 : count - 1), 1);
+    hash_widths(&sha, widths + 1, matrices);
+    hash_widths(&sha, widths + count, experts);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &sha);
+    for (size_t i = 0; i < sizeof(digest); ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+}
+
+bool stage_plan_matches(const struct json *record, const char *widths_sha, const char *prefix_sha)
+{
+    const char *record_plan = stage_digest(record, "widths_sha256");
+    return json_get(record, "calibration_prefix_sha256") ?
+        stage_json_matches(record, "calibration_prefix_sha256", prefix_sha) : !strcmp(record_plan, widths_sha);
+}
+
 void stage_file_open(struct stage_file *stage, const char *path, const char *digest, size_t bytes)
 {
     struct stat status;
@@ -71,8 +116,8 @@ void stage_file_close(struct stage_file *stage)
     free(stage->path);
 }
 
-static void stage_identity(const struct model *m, const char *manifest, struct stage_cohort *c, const struct json *record,
-                           size_t next, struct stage_file *file, const char *ple_pin)
+static void stage_identity(const struct model *m, const char *manifest, const unsigned *widths, struct stage_cohort *c,
+                           const struct json *record, size_t next, struct stage_file *file, const char *ple_pin)
 {
     const bool embed = !next, head = next == (size_t)m->layers + 1;
     const bool stage = embed || head ? !json_get(record, "layer") && stage_json_matches(record, "stage", head ? "head" : "embed") :
@@ -94,11 +139,14 @@ static void stage_identity(const struct model *m, const char *manifest, struct s
               c->prior >= 0 && c->prior <= UINT32_MAX && floor(c->prior) == c->prior, "stage codes: invalid expert fitting policy");
         c->weighting = (unsigned)weighting;
     }
-    check(stage_json_matches(record, "manifest_sha256", manifest) && stage_json_matches(record, "widths_sha256", c->widths) &&
+    char prefix[65];
+    stage_prefix_digest(m, widths, next, prefix);
+    check(stage_plan_matches(record, c->widths, prefix), "stage codes: stage plan or calibration prefix differs");
+    check(stage_json_matches(record, "manifest_sha256", manifest) &&
           stage_json_matches(record, "reference_id", c->producer) && stage_json_matches(record, "reference_settings_sha256", c->settings) &&
           stage_json_matches(record, "ids_sha256", c->ids) && stage_size(record, "rows") == c->rows && stage_size(record, "tokens") == c->tokens &&
           json_number(record, "weighting", -1) == c->weighting && json_number(record, "prior", -1) == c->prior,
-          "stage codes: stage source, plan, reference, calibration rows or fitting policy differs");
+          "stage codes: stage source, reference, calibration rows or fitting policy differs");
     if (head) {
         stage_digest(record, "bf16_carry_input_sha256");
         check(stage_size(record, "bf16_carry_input_bytes") == c->carry_bytes &&
@@ -192,7 +240,7 @@ void stage_reader_open(struct stage_reader *reader, struct stage_file *file, siz
     *file = (struct stage_file){0};
     const char *receipt = stage_pin_path(pin, file->receipt);
     struct json *record = read_pinned_json(receipt, file->receipt, NULL);
-    stage_identity(m, reader->manifest, &reader->cohort, record, next, file, ple_pin);
+    stage_identity(m, reader->manifest, reader->q.bits, &reader->cohort, record, next, file, ple_pin);
     file->path = path_sibling(receipt, "codes.bin");
     stage_file_open(file, file->path, stage_digest(record, "codes_sha256"), stage_size(record, "codes_file_bytes"));
     stage_codes(record, file, &reader->q, reader->source, next, &reader->cohort);
