@@ -1,0 +1,282 @@
+{
+  "schema": 1,
+  "model": "Qwen/Qwen4-35B-A3B",
+  "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "units": "Bytes, decimal GB. Floating-point error metrics are ratios or percentages as named.",
+  "full_model_state": {
+    "ple_shards_verified": 9,
+    "ple_complete": false,
+    "partial_data_allocated_bytes": 36523847680,
+    "text_started": false,
+    "package_produced": false,
+    "auto_resume_armed": false
+  },
+  "package_forecast": {
+    "fixed_core_bytes_before_alignment": 2251411712,
+    "fixed_q4_expert_bytes": 17280532480,
+    "formats": {
+      "16": {
+        "rows_per_block": 64,
+        "table_bytes": 41040919296,
+        "estimated_package_bytes_before_link_overhead": 60572863488
+      },
+      "8": {
+        "rows_per_block": 126,
+        "table_bytes": 20846185920,
+        "estimated_package_bytes_before_link_overhead": 40378130112
+      },
+      "6": {
+        "rows_per_block": 167,
+        "table_bytes": 15728268096,
+        "estimated_package_bytes_before_link_overhead": 35260212288
+      },
+      "4": {
+        "rows_per_block": 248,
+        "table_bytes": 10591209216,
+        "estimated_package_bytes_before_link_overhead": 30123153408
+      }
+    },
+    "scope": "Same core and experts across formats. Includes PLE block padding and digest index. Final executable alignment and host code are unmeasured."
+  },
+  "ple_original_weights": {
+    "verified_shards_sampled": 8,
+    "nonzero_rows": 768,
+    "width": 128,
+    "sampled_parts": 96,
+    "relative_rms_percent": {
+      "int8_row": 0.6431508883010193,
+      "int6_row": 2.637842330767548,
+      "int4_row": 11.657141837338303,
+      "int3_row": 27.20382025702852,
+      "int2_row": 76.32790609846015,
+      "int4_group32": 9.68624916454498,
+      "ternary_row": 43.16420043813984,
+      "ternary_group32": 42.02759368246516
+    },
+    "training_rows": 576,
+    "disjoint_holdout_rows": 192,
+    "holdout_relative_rms_percent": {
+      "int3_linear_max": 26.929237715048583,
+      "int3_linear_symmetric_refit": 20.711353843784778,
+      "int3_linear_all_levels_refit": 18.459266782159865,
+      "int3_lloyd_int8_refit": 17.541758120168954,
+      "int4_linear_max": 11.410179727871117,
+      "int4_linear_symmetric_refit": 10.500319039058494,
+      "int4_linear_all_levels_refit": 9.909248759873057,
+      "int4_lloyd_int8_refit": 8.832174863358144,
+      "ternary_row": 42.98719637242083,
+      "ternary_group32": 41.884446544111015
+    }
+  },
+  "weight_codec_probe": {
+    "scope": "Four full BF16 rows per draw. Identity input moment. No routing, logits, activation fit or pruning evidence.",
+    "source_bytes": 290816,
+    "measurements_by_projection": {
+      "routed_gate": {
+        "samples": 6,
+        "relative_rmse": {
+          "ternary": 0.44349027265685415,
+          "int2": 0.34887743941292054,
+          "int3": 0.1800015022051324,
+          "int4": 0.08977771488096607
+        }
+      },
+      "routed_up": {
+        "samples": 6,
+        "relative_rmse": {
+          "ternary": 0.4381920866993148,
+          "int2": 0.3441317549909447,
+          "int3": 0.17656105526750282,
+          "int4": 0.08790173405420805
+        }
+      },
+      "routed_down": {
+        "samples": 6,
+        "relative_rmse": {
+          "ternary": 0.43362136823768616,
+          "int2": 0.34034403438523686,
+          "int3": 0.1758132681277681,
+          "int4": 0.08742595774957812
+        }
+      },
+      "attention_q": {
+        "samples": 1,
+        "relative_rmse": {
+          "ternary": 0.5102390045556724,
+          "int2": 0.40696336814977896,
+          "int3": 0.2166021478859894,
+          "int4": 0.10833968880216233
+        }
+      },
+      "shared_down": {
+        "samples": 1,
+        "relative_rmse": {
+          "ternary": 0.5011147767651368,
+          "int2": 0.39458042300989316,
+          "int3": 0.21704464467695178,
+          "int4": 0.10506803575470208
+        }
+      },
+      "router": {
+        "samples": 1,
+        "relative_rmse": {
+          "ternary": 0.49653388423214717,
+          "int2": 0.4066595447640062,
+          "int3": 0.2179556205567156,
+          "int4": 0.1095538866331269
+        }
+      },
+      "embedding": {
+        "samples": 1,
+        "relative_rmse": {
+          "ternary": 0.4286463782890518,
+          "int2": 0.33918984102318667,
+          "int3": 0.1743398221430686,
+          "int4": 0.08649179865285536
+        }
+      },
+      "head": {
+        "samples": 1,
+        "relative_rmse": {
+          "ternary": 0.44518919944301844,
+          "int2": 0.35115351555423885,
+          "int3": 0.17946583294369164,
+          "int4": 0.09026213357373394
+        }
+      }
+    }
+  },
+  "expert_channel_probe": {
+    "rows_in_each_synthetic_split": 384,
+    "scope": "synthetic RMS-normalized FP32 only",
+    "experts_sampled": [
+      [
+        0,
+        0
+      ],
+      [
+        19,
+        127
+      ],
+      [
+        39,
+        255
+      ]
+    ],
+    "aligned_bytes_if_all_experts_repacked": {
+      "format": "uniform affine Q4, 16 KiB extents; assumes a new layout with every expert at the listed width",
+      "experts": 10240,
+      "per_expert": {
+        "512": 1687552,
+        "448": 1474560,
+        "384": 1261568,
+        "256": 851968
+      },
+      "sidecar": {
+        "512": 17280532480,
+        "448": 15099494400,
+        "384": 12918456320,
+        "256": 8724152320
+      },
+      "savings": {
+        "512": 0,
+        "448": 2181038080,
+        "384": 4362076160,
+        "256": 8556380160
+      }
+    },
+    "relative_l2_by_configuration": {
+      "iid_64_removed": [
+        0.297671,
+        0.247889,
+        0.267164
+      ],
+      "iid_128_removed": [
+        0.437537,
+        0.372762,
+        0.405164
+      ],
+      "iid_256_removed": [
+        0.641979,
+        0.589494,
+        0.601166
+      ],
+      "anisotropic_64_removed": [
+        0.299935,
+        0.251445,
+        0.272737
+      ],
+      "anisotropic_128_removed": [
+        0.432269,
+        0.374718,
+        0.400734
+      ],
+      "anisotropic_256_removed": [
+        0.63887,
+        0.591244,
+        0.601721
+      ]
+    }
+  },
+  "vendor_tiny": {
+    "scope": "Four layers; code, math and reasoning use synthetic ID cohorts. Weights and routing are different from the 35B release.",
+    "native_gate": {
+      "16": {
+        "ple_bytes": 32832,
+        "exit": 0
+      },
+      "4": {
+        "ple_bytes": 16416,
+        "exit": 0
+      },
+      "6": {
+        "ple_bytes": 16416,
+        "exit": 0
+      },
+      "8": {
+        "ple_bytes": 16416,
+        "exit": 0
+      }
+    },
+    "uniform_preview_vs_native": [
+      {
+        "bits": 4,
+        "rows": 54,
+        "max_absolute_native_delta_nat_per_token": 5.989695747565804e-05,
+        "max_paired_change_error_nat_per_token": 0.00011123824373537872
+      },
+      {
+        "bits": 6,
+        "rows": 54,
+        "max_absolute_native_delta_nat_per_token": 6.463936855372054e-05,
+        "max_paired_change_error_nat_per_token": 9.279698297781636e-05
+      },
+      {
+        "bits": 8,
+        "rows": 54,
+        "max_absolute_native_delta_nat_per_token": 9.752720730205056e-05,
+        "max_paired_change_error_nat_per_token": 7.325060810003947e-05
+      }
+    ],
+    "custom_codebook_search": {
+      "codec": "codebook3",
+      "plan_sha256": "e6d814be2e4232704a4745842877eb3a2e5f9a6c28088e6256f36b889b65ccc9",
+      "rows": 54,
+      "scored_tokens": 27594,
+      "hits": 89,
+      "mean_nll": 5.772832589705,
+      "sha256": "6360ff480cf47ed1a9acfd4fd5537e17b85d7f884bb92899fecaaf02c40053b5"
+    }
+  },
+  "quality_on_full_model": "Pending. Weight reconstruction, expert response on synthetic activations and tiny NLL cannot decide the 35B promotion.",
+  "receipt_sha256": {
+    "stopped_campaign": "d67a4354e30c14310025d2c6bdccf9d59b0f366f16241d4262594d0457d79022",
+    "ple_rows": "0ffbbffecbac267dcc2c5180d7a0764fe9f56a4877ffe55030fc94062b5aea09",
+    "codebook_split": "cc5a861a7d68d81c40d43db0a7be61d89789fd690a23a0952bb73e8bc2903fb1",
+    "dense_and_routed_rows": "8c83f94fbf6559ab73c0e53112675bbc1e7e29dfb681fe87a1d4feebca5ff153",
+    "structured_expert_probe": "17e09997220cef964776933c7c6b862a3f6a4da77bdf1177aaa082bb328eaaf9",
+    "tiny_native_gate": "5c4372ee4e773d316dfa60c0a3a7f86d15a3893821e206914ac3cc8686fe2437",
+    "uniform_preview": "4f3530962c4677e5400e59bd4f04ed9a29b647a01b955acdb518adcd5268f985",
+    "combined_compact_and_mixed_precision_test": "1961c4c39573c00ba6356873ffe68c83bb601e1157d7544d6d01b90fa46f808f"
+  }
+}
