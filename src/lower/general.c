@@ -18,6 +18,7 @@
 #include "../../runtime/tech/ngram_hash.h"
 #include "../quant/quant.h"
 #include "lower.h"
+#include "expert_schedule.h"
 #include "norm_emit.h"
 #include "quant_emit.h"
 #include "row_plan.h"
@@ -1091,6 +1092,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");
     unsigned tags = write_experts(q, out, experts_path);
+    emit_expert_schedule(out, c, plan_entries);
     for (size_t i = 0; i < places; ++i)
         if (place[i].bits) tags |= neon_dispatch_tag(place[i].bits);
     emit_neon_dispatch(out, tags);

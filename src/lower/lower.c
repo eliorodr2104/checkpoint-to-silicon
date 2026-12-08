@@ -1,5 +1,6 @@
 #include "lower.h"
 #include "expert_order.h"
+#include "expert_schedule.h"
 #include "norm_emit.h"
 #include "quant_emit.h"
 
@@ -880,6 +881,7 @@ static size_t lower_payload(const struct quantized_model *q, const char *schedul
     strcat(strcpy(experts_path, weights_path), ".experts");
     if (m->experts) {
         tags |= write_experts(q, out, experts_path);  // per expert its offset in the expert file and width
+        emit_expert_schedule(out, c, plan_phases);
     } else {
         remove(experts_path);
     }

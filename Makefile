@@ -75,6 +75,9 @@ build/c2si: build/modelc
 build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OBJECTS) $(LDLIBS) -o $@
 
+build/test_expert_schedule: tests/test_expert_schedule.c src/lower/expert_schedule.c src/common/util.c $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) -o $@
+
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
@@ -161,9 +164,10 @@ build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_moe_cache build/test_expert_order build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
+test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
 	build/test_moe_cache build
 	build/test_expert_order build
+	build/test_expert_schedule
 	build/test_row_plan
 	build/test_domain_alloc
 	build/test_lower_plan
