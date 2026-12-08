@@ -79,12 +79,14 @@
 
 ## INK-MTP · DSpark native validation
 
-**Priority** P1 · **Models** Inkling 2 Mini · **Area** decode · **Stage** validation · **Tiny** two-turn parity and timing counters verified · **Real** parity and speed pending · **Depends on** [INK-BUILD](#ink-build), [INK-MTP-DATA](#ink-mtp-data)
+**Priority** P1 · **Models** Inkling 2 Mini · **Area** decode · **Stage** validation · **Tiny** two-turn parity and timing counters verified · **Real** real BF16 depth-three sidecar matched greedy outputs at 6/8 GiB and was slower · **Depends on** [INK-BUILD](#ink-build), [INK-MTP-DATA](#ink-mtp-data)
 
 - **EN** Compare official DSpark with `MODEL_DRAFT=0` on non-repeating text and multiple serve turns. Require greedy parity and record acceptance, context and verification cost, end-to-end decode and total memory at 6 and 8 GiB.
 - **IT** Confronta DSpark ufficiale con `MODEL_DRAFT=0` su testo non ripetitivo e più turni di `serve`. Richiedi parità greedy e registra accettazione, costi di contesto e verifica, decode complessivo e memoria totale a 6 e 8 GiB.
 - **ES-VE** Compara DSpark oficial con `MODEL_DRAFT=0` sobre texto no repetitivo y varios turnos de `serve`. Verifica que la salida greedy coincida y registra la aceptación, el costo de contexto y verificación, el tiempo total de decode y la memoria a 6 y 8 GiB.
 - **Evidence** Tiny synthetic BF16 sidecar verified accepted and rejected proposals, rollback, two serve turns and fallback. Two independent serve prompts are replayed in ABBA order. Each request records committed output IDs, proposal counts, context time and target verification time. [Two-turn comparison](../../tools/qualify_draft.py) · [Runtime entry](../en/runtime/decode-and-prefill.md) · [Native sidecar fixture](../../tests/test_dspark_schema.py#L93) · [Proposal state](../../runtime/tech/mtp.c)
+- **Held-out M4 pilot** Two Wiki/code turns per server matched every greedy output. At each cap 68 of 168 draft proposals were accepted across the four timed draft turns. Pooled decode fell from 9.40 to 0.92 tok/s at 6 GiB and from 14.21 to 1.03 at 8 GiB. The depth-three trial leaves longer requests and other draft policies open. [Matched DSpark measurements](../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification)
+
 
 <a id="ink-loop"></a>
 
@@ -112,11 +114,12 @@
 
 ## INK-PREFILL · Fresh prefill, prefix reuse and hybrid Metal
 
-**Priority** P0 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** fresh 16, 29 and 128-token inputs, long hybrid qualification pending · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
+**Priority** P0 · **Models** Inkling 2 Mini · **Area** prefill · **Stage** implemented · **Tiny** verified for five partial offloads · **Real** matched 1,024-token CPU/Metal hybrid pilot at 8 GiB with parity and dispatch · **Depends on** [INK-BUILD](#ink-build), [RUN-METAL](runtime.md#run-metal), [RUN-RING](runtime.md#run-ring)
 
 - **EN** Compare fresh 1,024-token CPU/SME and hybrid Metal prefill on the real model at matched memory and quality. Measure prefix reuse separately and account for transfers, synchronization and fallback. Qualify the full GPU driver before choosing automatic offload.
 - **IT** Confronta sul modello reale il prefill a freddo di 1.024 token su CPU/SME e Metal ibrido, a memoria e qualità uguali. Misura il riuso del prefisso a parte e conteggia trasferimenti, sincronizzazione e fallback. Qualifica il driver GPU completo prima dell’uso automatico.
 - **ES-VE** Compara en el modelo real el prefill en frío de 1.024 tokens en CPU/SME y Metal híbrido, a igual memoria y calidad. Mide aparte la reutilización del prefijo y cuenta transferencias, sincronización y fallback. Valida el driver completo para GPU antes de activarlo automáticamente.
 - **Evidence** On the retained 4 GiB binary, 16 fresh prompt tokens with NEON took approximately 1.45 s at the median in the Q4 comparison. [Short prompt measurements](../measurements/evidence.md#retained-inkling-runtime-comparisons) Five offloads dispatched with matching tiny scores in KV 0/4/5. At 1,037 tokens the combined hybrid took 297.41 ms versus 70.45 ms on CPU, and GPU device time was 15.00 ms. Automatic Inkling prefill remains on CPU. [Hybrid measurements](../measurements/evidence.md#small-fixtures-and-targeted-comparisons) · [Hybrid dispatch and parity test](../../tests/check_hybrid.py)
-- **Implementation and next check** The short CPU prompts identify exposure to expert I/O. The longer matched hybrid experiment must record GPU command count, data movement and complete request time. [M4 prefill](../measurements/inkling-runtime.md)
+- **Implementation and next check** The short CPU prompts identify exposure to expert I/O. Follow up with transfer counters, repeated blocks and a separate prefix-reuse comparison. [M4 prefill](../measurements/inkling-runtime.md)
 - **Retained M4 result** The 128-token case separates fresh CPU prefill from the short continuations used for decode. [Per-request counters](../measurements/inkling-runtime-samples.json)
+- **Held-out M4 pilot** CPU prefill with SME allowed reached 89.47 tok/s and the message-gate hybrid reached 77.63 on the same fresh Wiki prompt. The hybrid submitted 96 commands per timed request. The checksum matched. One ABBA block covers this pair. Qualification still needs transfer costs, prefix reuse and the full driver. [Matched long prefill](../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification)

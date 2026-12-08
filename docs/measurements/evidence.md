@@ -126,6 +126,10 @@ Each comparison used the same executable, core, sidecar and 32 token IDs. Each f
 
 The Q4 difference was under half a percent on this input. With controller chaining on, two decode requests took 3.14 s and the other two took 4.26 and 4.39 s. The median time the main thread spent waiting for expert reads rose from 2.29 s to 2.87 s. Both settings requested about 10.05 GB from the expert file over the 16 decode steps. These counters include reads served by the operating system cache. The association warrants measuring expert residency and wait time together before promoting the chain. The earlier 14.5 tok/s result used an 8 GiB setting and free generation. [Expert I/O counters](../../runtime/native.c) · [Decode scheduling](../roadmap/runtime.md#run-persistent-sched)
 
+### Held-out runtime qualification with the retained payload
+
+A separate M4 relink at `8c5d1ac` reused the original 10.91 GB build’s core and expert hashes. Its archived score check reproduced five original prefill rows and five original decode rows exactly as reported. The full held-out quality gate remains scoped to the original executable. The qualification matrix kept one timed ABBA block per case and reached 30 qualified cases of 32 with no output divergences. Peak sampled runner-plus-child RSS was 7,742 MiB. On 64+16-token Wiki, code and reasoning, prefetch depth eight → two cut logical decode reads by 24–33% across 4/6/8 GiB. The matched 1,024-token prefill at 8 GiB gave 89.47 tok/s on CPU with SME allowed and 77.63 using the Metal message-gate hybrid. The official DSpark sidecar preserved greedy output on Wiki and code and reduced speed at both 6 and 8 GiB. These pilots leave default selection and sustained latency open. [Protocol, tables and interpretation](inkling-runtime.md#held-out-fixed-weight-runtime-qualification) · [Raw per-block export](inkling-native-qualification.json)
+
 ## Small fixtures and targeted comparisons
 
 | Comparison | Observation | Scope |

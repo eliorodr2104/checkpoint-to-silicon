@@ -75,3 +75,41 @@ Con la entrada de 29 tokens, al pasar de ocho a dos expertos anticipados, la med
 La suma de comprobación de la secuencia fija se calculó en solicitudes de paridad separadas para excluir su costo de los tiempos. En la generación greedy también se guardó la huella de los tokens de cada solicitud cronometrada. El contador de energía PMGR no produjo muestras válidas en las 60 solicitudes cronometradas.
 
 [Contadores por solicitud, energía, huellas de las salidas y controles de memoria](../../measurements/inkling-runtime-samples.json)
+
+## Validación del runtime con los mismos pesos y entradas reservadas
+
+La campaña en M4 usó un ejecutable recién enlazado con el runtime `8c5d1ac` y los mismos pesos del núcleo y de los expertos de la compilación original de 10,91 GB. Los ejecutables tienen huellas SHA-256 distintas. La prueba completa de calidad corresponde al original. El nuevo reprodujo una fila archivada de cada dominio en cada modalidad, con variación reportada de cero en NLL, KL y concordancia top-1. Son 2.555 predicciones en prefill y 2.555 en decode paso a paso. El JSON conserva ambas huellas, los encabezados retenidos y los puntajes archivados. [Prueba completa de calidad](../../measurements/evidence.md#full-held-out-inkling-gate) · [Mediciones por bloque y evidencia](../../measurements/inkling-native-qualification.json)
+
+### ¿Qué cambia al anticipar la lectura de dos expertos en vez de ocho?
+
+Las pruebas cortas procesan 64 tokens de prompt y una continuación fija de 16 tokens. Las entradas de Wiki, código y razonamiento salen de la primera mitad de los corpus de validación, lejos de las filas que se usaron al final para medir sensibilidad. Cada celda tiene un bloque ABBA con dos procesos nuevos cronometrados por variante y pruebas separadas de paridad de logits antes y después. Se desactivaron la reutilización del prefijo y el enrutamiento aproximado. Cada cifra es la mediana de la variante. Se cuentan los bytes lógicos solicitados al archivo de expertos y el tiempo que el hilo principal esperó por esas lecturas. El tráfico físico del SSD se mide con contadores aparte.
+
+| Límite de RAM | Entrada de validación | Decode tok/s | Lecturas de expertos solicitadas, GB | Espera de expertos, s |
+|---:|---|---:|---:|---:|
+| 4 GiB | Wiki | 5,59 → 6,12 | 9,15 → 6,85 | 2,09 → 1,86 |
+| 4 GiB | Código | 5,64 → 6,15 | 9,01 → 6,82 | 2,06 → 1,85 |
+| 4 GiB | Razonamiento | 5,26 → 5,89 | 9,47 → 7,15 | 2,27 → 1,96 |
+| 6 GiB | Wiki | 9,64 → 10,06 | 4,39 → 3,22 | 0,91 → 0,85 |
+| 6 GiB | Código | 9,57 → 10,11 | 4,43 → 3,17 | 0,92 → 0,82 |
+| 6 GiB | Razonamiento | 9,55 → 10,07 | 4,73 → 3,37 | 0,92 → 0,85 |
+| 8 GiB | Wiki | 15,69 → 15,93 | 1,55 → 1,09 | 0,28 → 0,27 |
+| 8 GiB | Código | 14,46 → 14,96 | 2,00 → 1,34 | 0,35 → 0,32 |
+| 8 GiB | Razonamiento | 15,06 → 15,97 | 1,68 → 1,15 | 0,25 → 0,26 |
+
+Bajar la profundidad redujo entre 24 y 33 % las lecturas lógicas de decode en las nueve celdas. Los presupuestos efectivos para expertos se mantuvieron en 2,60, 4,60 y 6,60 GiB con límites totales de 4, 6 y 8 GiB. Reducir las lecturas y aumentar el presupuesto de expertos son intervenciones distintas. En Wiki, con profundidad ocho, subir el límite de 4 a 8 GiB redujo de 9,15 a 1,55 GB las lecturas y de 131 a 17 ms por token la espera del hilo principal durante los mismos 16 pasos. En razonamiento a 8 GiB, la profundidad dos redujo las lecturas, mientras la espera subió de 0,25 a 0,26 s por solicitud.
+
+Otra prueba mantuvo 128 ranuras configuradas. En código a 8 GiB, la profundidad dos bajó las lecturas de 5,60 a 4,36 GB, mientras la espera aumentó de 1,08 a 1,21 s y el decode bajó de 8,41 a 8,13 tok/s. En Wiki, con el mismo límite y profundidad dos, pasar de 128 a 256 ranuras configuradas cedió 0,51 GiB del prefijo residente y ganó 128 ranuras activas (120 → 248). El presupuesto de expertos siguió en 6,60 GiB. Las lecturas de decode pasaron de 1,60 a 1,50 GB.
+
+La política adaptativa alternó entre profundidad normal y reducida en Wiki y código a 4 y 6 GiB. A 8 GiB, ambas solicitudes cronometradas de Wiki mantuvieron la profundidad reducida durante las 752 decisiones de cada solicitud. En los seis pares, la política recortó entre 12 y 28 % las lecturas lógicas de decode. No se activaron el estado deshabilitado ni la recuperación bajo presión. El predictor que usa el historial de enrutamiento acertó 201 de 286 predicciones por solicitud de código a 6 y 8 GiB. El decode pasó de 10,12 a 10,07 y de 14,58 a 14,76 tok/s, respectivamente. Las lecturas fueron de 3,17 a 3,20 GB y de 1,342 a 1,339 GB. [Localidad de expertos y política adaptativa](../../roadmap/runtime.md#run-expert-locality)
+
+### ¿Por qué difieren las tasas de prefill de unos 20 y 89 tok/s?
+
+Los 21,5–27,4 tok/s históricos a 1.024 tokens se midieron con pesos uniformes a 4 bits de 13,99 GB, un presupuesto de 6 GiB para expertos, otras compilaciones en paralelo y cerca de 4–4,6 GB de swap en uso. En la prueba actual cambian los pesos de varias precisiones, el prompt, el límite total, el backend y las condiciones del equipo. Con el nuevo ejecutable, 64 tokens de Wiki en NEON llegaron a 18,28 y 31,58 tok/s con límites totales de 4 y 8 GiB. A 8 GiB, la ejecución CPU con SME habilitable solicitó cerca de 8 MB de expertos por token de un prompt de 1.024 tokens. La de 64 tokens en NEON solicitó unos 76 MB. Un bloque más largo puede reutilizar la lectura de un experto para más filas. La comparación entre cargas no aísla el efecto del nuevo enlace. En la prueba larga actual el uso de swap se mantuvo cerca de 684 MiB durante las mediciones. [Mediciones históricas de modelos con expertos](../../measurements/evidence.md#routed-weights-and-trained-loops)
+
+Con la misma entrada de 1.024 tokens a 8 GiB, la CPU con SME habilitable completó el prefill en 11,45 s (89,47 tok/s), y el híbrido con las compuertas de mensajes en Metal, en 13,19 s (77,63 tok/s). El híbrido envió 96 comandos por solicitud cronometrada y registró cerca de 1,04 s en el dispositivo. La mediana del tiempo de la solicitud completa, con un paso de decode, pasó de 11,71 a 13,50 s. Las huellas de control coincidieron. Se omitió la comparación de respaldo NEON/SME porque la híbrida se ejecutó correctamente. Reutilización del prefijo, costos de transferencia y el driver completo para GPU se validan aparte. [Hoja de ruta del prefill](../../roadmap/inkling.md#ink-prefill)
+
+### ¿Qué mostraron los demás cambios con los pesos fijos?
+
+El bloque ABBA de DSpark usó dos servidores nuevos por variante. Cada servidor procesó los mismos dos prompts independientes de Wiki y código. Cada turno generó 32 tokens sin reutilizar el prefijo. El archivo oficial BF16 a profundidad tres preservó todas las salidas greedy y logró 68 propuestas aceptadas de 168 en cada límite. El decode agregado bajó de 9,40 a 0,92 tok/s a 6 GiB y de 14,21 a 1,03 a 8 GiB. En los cuatro turnos con DSpark de cada límite, el contador de propuestas sumó unos 106 s y el del contexto, unos 4,5 s. La verificación del modelo principal registró por separado 26,20 s a 6 GiB y 13,32 s a 8 GiB. La prueba confirma paridad para estos turnos, con un costo considerable en velocidad. [Procedimiento nativo de DSpark](../../../tools/qualify_draft.py)
+
+En el decode corto de Wiki, pasar de cuatro a diez trabajadores dio 9,68 → 10,13 tok/s a 6 GiB y 15,82 → 17,66 a 8 GiB. A 6 GiB, tanto el Q4 generado como la caché de las fuentes de mensajes cambiaron la tasa menos de 0,2 tok/s. El programa de bloques interpretado no estaba disponible en los encabezados retenidos. Se validaron 30 de 32 casos, sin divergencias de salida. El pico RSS muestreado del controlador y su proceso nativo fue de 7.742 MiB. Con un solo bloque cronometrado por comparación y sin medición de energía, quedan pendientes los percentiles de latencia, el consumo y la selección de los valores predeterminados. [Protocolo de comparación pareada](../../../tools/bench_ablation.py) · [Casos, contadores y motivos de las exclusiones](../../measurements/inkling-native-qualification.json)

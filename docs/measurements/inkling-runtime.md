@@ -87,3 +87,41 @@ On the 29-token prompt, reducing the horizon from eight to two raised median dec
 The fixed-continuation logit checksum was collected in separate parity requests to keep its cost out of the timings. Each timed greedy request also records its own token digest. The PMGR energy counter supplied no live sample in the 60 timed requests.
 
 [Per-request counters, energy, output digests and memory guards](inkling-runtime-samples.json)
+
+## Held-out fixed-weight runtime qualification
+
+This M4 campaign used a fresh relink of runtime revision `8c5d1ac` with the original 10.91 GB build’s packed core and expert sidecar. The relink and the original executable have different SHA-256 digests. The original is the executable covered by the full quality gate. The relink reproduced one archived row per domain in each mode with zero reported change in NLL, KL and top-1 agreement, covering 2,555 predictions in prefill and 2,555 in stepwise decode. The export records both executable identities, the retained headers and the original score rows. [Full quality gate](evidence.md#full-held-out-inkling-gate) · [Per-block measurements and evidence](inkling-native-qualification.json)
+
+### What changed when prefetch went from eight experts to two?
+
+The short comparisons share 64 fresh prompt tokens and 16 supplied decode tokens per input. Wiki, code and reasoning come from the first half of their validation corpora, away from the sensitivity rows at the end. Each cell has one ABBA block with two fresh timed processes per arm and separate logit checks before and after timing. Prefix reuse and approximate routing were disabled. Values are per-arm medians. Expert reads are the logical bytes requested from the expert file, while expert wait measures time the main thread spent waiting for reads. Measuring physical SSD traffic would require separate counters.
+
+| RAM cap | Validation input | Decode tok/s | Requested expert bytes, GB | Expert wait, s |
+|---:|---|---:|---:|---:|
+| 4 GiB | Wiki | 5.59 → 6.12 | 9.15 → 6.85 | 2.09 → 1.86 |
+| 4 GiB | Code | 5.64 → 6.15 | 9.01 → 6.82 | 2.06 → 1.85 |
+| 4 GiB | Reasoning | 5.26 → 5.89 | 9.47 → 7.15 | 2.27 → 1.96 |
+| 6 GiB | Wiki | 9.64 → 10.06 | 4.39 → 3.22 | 0.91 → 0.85 |
+| 6 GiB | Code | 9.57 → 10.11 | 4.43 → 3.17 | 0.92 → 0.82 |
+| 6 GiB | Reasoning | 9.55 → 10.07 | 4.73 → 3.37 | 0.92 → 0.85 |
+| 8 GiB | Wiki | 15.69 → 15.93 | 1.55 → 1.09 | 0.28 → 0.27 |
+| 8 GiB | Code | 14.46 → 14.96 | 2.00 → 1.34 | 0.35 → 0.32 |
+| 8 GiB | Reasoning | 15.06 → 15.97 | 1.68 → 1.15 | 0.25 → 0.26 |
+
+The depth change cut logical decode reads by 24–33% across the nine cells. The effective expert budgets remained 2.60, 4.60 and 6.60 GiB at process caps of 4, 6 and 8 GiB. Reading fewer bytes and increasing the expert budget are distinct mechanisms. On Wiki at depth eight, raising the cap from 4 to 8 GiB took decode from 9.15 to 1.55 GB of requested reads and from 131 to 17 ms of exposed wait per token over the same 16 steps. At 8 GiB on reasoning, lowering depth cut bytes while exposed wait rose from 0.25 to 0.26 s per request.
+
+A separate test held 128 configured slots fixed. At 8 GiB on code, depth two reduced logical reads from 5.60 to 4.36 GB, while wait increased from 1.08 to 1.21 s and decode fell from 8.41 to 8.13 tok/s. On Wiki at the same cap and depth two, going from 128 to 256 configured slots traded 0.51 GiB of resident-prefix budget for 128 more active slots (120 → 248). The expert budget stayed 6.60 GiB and logical decode reads went from 1.60 to 1.50 GB.
+
+The adaptive policy moved between normal and reduced depth on Wiki and code at 4 and 6 GiB. At 8 GiB the two timed Wiki requests each stayed reduced for all 752 decisions. Across the six pairs it cut logical decode reads by 12–28%. The disabled mode and pressure recovery did not occur. The online routing-history experiment matched 201 of its 286 predictions per timed code request at both 6 and 8 GiB. Decode was 10.12 → 10.07 and 14.58 → 14.76 tok/s respectively, with logical reads changing from 3.17 to 3.20 GB and from 1.342 to 1.339 GB. [Expert locality and adaptive policy](../roadmap/runtime.md#run-expert-locality)
+
+### Why do the historical and current prefill rates differ?
+
+The historical 21.5–27.4 tok/s used the uniform 4-bit 13.99 GB payload at 1,024 tokens and a 6 GiB expert allowance, alongside other builds, with roughly 4–4.6 GB of host swap in use. The current mixed-width payload, prompt, runtime cap, backend and host conditions differ. With the current relink, 64 Wiki tokens on NEON reached 18.28 and 31.58 tok/s at total caps of 4 and 8 GiB. At 8 GiB the 1,024-token Wiki input used about 8 MB of logical expert reads per prompt token on the CPU path with SME allowed, versus about 76 MB for the 64-token NEON input. The longer prefill can reuse an expert read across more rows in a block. This cross-workload comparison gives no isolated relink speedup. Host swap stayed at about 684 MiB across the current long comparison. [Historical routed-model runs](evidence.md#routed-weights-and-trained-loops)
+
+On the matched 1,024-token input at 8 GiB, CPU with SME allowed finished prefill in 11.45 s (89.47 tok/s), and the message-gate Metal hybrid in 13.19 s (77.63 tok/s). The hybrid submitted 96 commands on each timed request and measured about 1.04 s of device time. Median wall time for the request, including the single decode step, went from 11.71 to 13.50 s. The separate checksum matched. The scheduled NEON/SME fallback was skipped because the hybrid comparison ran successfully. Prefix reuse, transfer costs and a full GPU driver still have separate acceptance criteria. [Prefill roadmap](../roadmap/inkling.md#ink-prefill)
+
+### What did the other fixed-weight switches show?
+
+The DSpark ABBA block used two fresh servers per arm. Each server ran the same two independent Wiki and code prompts, generating 32 tokens per turn and reusing no prefix. The official BF16 sidecar at depth three preserved every greedy output and accepted 68 of 168 proposals at each cap. Pooled decode fell from 9.40 to 0.92 tok/s at 6 GiB and from 14.21 to 1.03 at 8 GiB. Across the four draft turns at each cap, the proposal counter totaled about 106 s and the context counter about 4.5 s. The separate target verification counter recorded 26.20 s at 6 GiB and 13.32 s at 8 GiB. The serve experiment establishes parity on these turns and a sizable speed cost. [Native DSpark procedure](../../tools/qualify_draft.py)
+
+On the short Wiki decode, four → ten workers gave 9.68 → 10.13 tok/s at 6 GiB and 15.82 → 17.66 at 8 GiB. At 6 GiB the generated Q4 and cached message sources each changed decode by under 0.2 tok/s. The retained schedule did not contain the interpreted block program, so its switch was unavailable. The matrix reached 30 qualified cases out of 32 with no output divergences. Peak sampled RSS for runner plus child was 7,742 MiB. One timed block per comparison and the lack of energy measurements leave tails, power and default selection open. [Pairing protocol](../../tools/bench_ablation.py) · [All cases, counters and skip reasons](inkling-native-qualification.json)

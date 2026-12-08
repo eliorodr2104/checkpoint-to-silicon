@@ -75,3 +75,41 @@ Sul prompt di 29 token, passando da otto a due esperti anticipati il decode medi
 Il checksum della sequenza fissa è stato raccolto in richieste di parità separate, per tenere il suo costo fuori dai tempi. Per la generazione greedy il JSON contiene anche l’impronta dei token di ogni richiesta cronometrata. Il contatore energetico PMGR non ha prodotto campioni validi nelle 60 richieste cronometrate.
 
 [Contatori per richiesta, energia, impronte degli output e guard di memoria](../../measurements/inkling-runtime-samples.json)
+
+## Qualifica del runtime a pesi invariati su input riservati
+
+La campagna su M4 ha usato un nuovo eseguibile collegato con il runtime `8c5d1ac` e con gli stessi pesi del core e degli esperti della build originale da 10,91 GB. I digest SHA-256 dei due eseguibili sono diversi. Il gate di qualità completo riguarda l’originale. Il nuovo eseguibile ha riprodotto una riga archiviata per dominio e modalità, senza scarti riportati su NLL, KL e accordo top-1. Sono 2.555 predizioni in prefill e 2.555 in decode un passo alla volta. L’export registra entrambi i digest, gli header conservati e le righe originali. [Gate di qualità completo](../../measurements/evidence.md#full-held-out-inkling-gate) · [Misure per blocco e prove](../../measurements/inkling-native-qualification.json)
+
+### Che cosa cambia riducendo il prefetch da otto a due esperti?
+
+Le prove brevi usano 64 token di prompt da elaborare e 16 token di continuazione forniti. Wiki, codice e ragionamento provengono dalla prima metà dei corpus di validazione, distante dalle righe finali usate per la sensibilità. Ogni cella contiene un blocco ABBA con due processi nuovi e cronometrati per variante e checksum dei logit separati prima e dopo le misure. Il riuso del prefisso e il routing approssimato erano disattivati. I valori sono le mediane per variante. Le letture sono byte logici richiesti dal file degli esperti. L’attesa misura il tempo in cui il thread principale è rimasto fermo in attesa delle letture. Per misurare il traffico fisico dell’SSD servono contatori dedicati.
+
+| Limite RAM | Input di validazione | Decode tok/s | Letture esperti richieste, GB | Attesa esperti, s |
+|---:|---|---:|---:|---:|
+| 4 GiB | Wiki | 5,59 → 6,12 | 9,15 → 6,85 | 2,09 → 1,86 |
+| 4 GiB | Codice | 5,64 → 6,15 | 9,01 → 6,82 | 2,06 → 1,85 |
+| 4 GiB | Ragionamento | 5,26 → 5,89 | 9,47 → 7,15 | 2,27 → 1,96 |
+| 6 GiB | Wiki | 9,64 → 10,06 | 4,39 → 3,22 | 0,91 → 0,85 |
+| 6 GiB | Codice | 9,57 → 10,11 | 4,43 → 3,17 | 0,92 → 0,82 |
+| 6 GiB | Ragionamento | 9,55 → 10,07 | 4,73 → 3,37 | 0,92 → 0,85 |
+| 8 GiB | Wiki | 15,69 → 15,93 | 1,55 → 1,09 | 0,28 → 0,27 |
+| 8 GiB | Codice | 14,46 → 14,96 | 2,00 → 1,34 | 0,35 → 0,32 |
+| 8 GiB | Ragionamento | 15,06 → 15,97 | 1,68 → 1,15 | 0,25 → 0,26 |
+
+Per le nove celle, ridurre la profondità ha tagliato le letture logiche del 24–33%. I budget effettivi per gli esperti sono rimasti a 2,60, 4,60 e 6,60 GiB con i limiti totali di 4, 6 e 8 GiB. Ridurre le letture e aumentare il budget degli esperti sono due interventi distinti. Su Wiki a profondità otto, portare il limite da 4 a 8 GiB ha ridotto le letture da 9,15 a 1,55 GB e l’attesa da 131 a 17 ms per token negli stessi 16 passi di decode. Sul ragionamento a 8 GiB, la profondità due ha ridotto i byte mentre l’attesa è salita da 0,25 a 0,26 s per richiesta.
+
+Una prova separata ha fissato la configurazione a 128 slot. Sul codice a 8 GiB, la profondità due ha ridotto le letture da 5,60 a 4,36 GB, mentre l’attesa è aumentata da 1,08 a 1,21 s e il decode è sceso da 8,41 a 8,13 tok/s. Su Wiki allo stesso limite e a profondità due, passare da 128 a 256 slot configurati ha ceduto 0,51 GiB di prefisso residente in cambio di 128 slot attivi in più (120 → 248). Il budget esperti è rimasto a 6,60 GiB e le letture del decode sono passate da 1,60 a 1,50 GB.
+
+Su Wiki e codice a 4 e 6 GiB la politica adattiva ha alternato le modalità normale e ridotta. A 8 GiB le due richieste cronometrate di Wiki sono rimaste in modalità ridotta per tutte le 752 decisioni ciascuna. Nei sei confronti le letture del decode sono scese del 12–28%. Non si sono presentati né lo stato disattivato né il recupero sotto pressione. Il predittore online basato sullo storico di routing ha indovinato 201 previsioni su 286 per richiesta di codice a entrambi i limiti di 6 e 8 GiB. Il decode è passato rispettivamente da 10,12 a 10,07 e da 14,58 a 14,76 tok/s. Le letture sono passate da 3,17 a 3,20 GB e da 1,342 a 1,339 GB. [Località degli esperti e politica adattiva](../../roadmap/runtime.md#run-expert-locality)
+
+### Perché la velocità di prefill differisce tra la prova storica e quella attuale?
+
+La misura storica di 21,5–27,4 tok/s a 1.024 token usava pesi uniformi a 4 bit da 13,99 GB e un budget di 6 GiB per gli esperti mentre il Mac eseguiva altre compilazioni e usava circa 4–4,6 GB di swap. Ora cambiano i pesi a larghezze miste, il prompt, il limite totale, il backend e le condizioni del Mac. Con il nuovo eseguibile, 64 token di Wiki su NEON hanno raggiunto 18,28 e 31,58 tok/s ai limiti totali di 4 e 8 GiB. A 8 GiB il percorso CPU con SME ammessa a 1.024 token ha richiesto circa 8 MB di letture logiche per token di prompt, contro circa 76 MB su 64 token in NEON. Un blocco di prefill più lungo può riutilizzare la lettura di un esperto su più righe. Questo confronto tra carichi non isola l’effetto del relink. Nella prova lunga attuale lo swap è rimasto intorno a 684 MiB durante le misure. [Misure storiche dei modelli a esperti](../../measurements/evidence.md#routed-weights-and-trained-loops)
+
+Sul medesimo input da 1.024 token a 8 GiB, il prefill ha richiesto 11,45 s su CPU con SME ammessa (89,47 tok/s) e 13,19 s nell’ibrido con message gate su Metal (77,63 tok/s). L’ibrido ha inviato 96 comandi a richiesta e ha misurato circa 1,04 s sul dispositivo. Il tempo mediano dell’intera richiesta, compreso l’unico passo di decode, è passato da 11,71 a 13,50 s. I checksum separati sono risultati uguali. Il confronto di riserva NEON/SME è stato saltato perché l’ibrido ha funzionato. Riuso del prefisso, trasferimenti e driver GPU completo hanno criteri di verifica separati. [Roadmap del prefill](../../roadmap/inkling.md#ink-prefill)
+
+### Che cosa mostrano le altre prove a pesi invariati?
+
+Il blocco ABBA di DSpark ha avviato due server nuovi per variante. Ogni server ha elaborato gli stessi due prompt indipendenti di Wiki e codice. Ogni turno ha generato 32 token senza riuso del prefisso. Il sidecar ufficiale BF16 a profondità tre ha preservato tutti gli output greedy e ha accettato 68 proposte su 168 a ciascun limite. Il decode aggregato è sceso da 9,40 a 0,92 tok/s a 6 GiB e da 14,21 a 1,03 a 8 GiB. Nei quattro turni con draft per ciascun limite, il contatore delle proposte ha totalizzato circa 106 s e quello del contesto circa 4,5 s. I contatori di verifica del modello principale riportano separatamente 26,20 s a 6 GiB e 13,32 s a 8 GiB. La prova dimostra parità su questi turni, con un costo elevato in velocità. [Procedura DSpark nativa](../../../tools/qualify_draft.py)
+
+Nel decode breve su Wiki, passare da quattro a dieci worker ha dato 9,68 → 10,13 tok/s a 6 GiB e 15,82 → 17,66 a 8 GiB. A 6 GiB le prove Q4 generato e cache delle sorgenti dei messaggi hanno mosso il decode di meno di 0,2 tok/s ciascuna. Lo schedule conservato non conteneva il programma a blocchi interpretato, quindi la relativa variante non era disponibile. Sono stati qualificati 30 casi su 32 senza divergenze di output. Il picco RSS campionato con runner e processo nativo è stato di 7.742 MiB. Un solo blocco cronometrato per confronto e l’assenza di misure energetiche lasciano aperti i percentili di latenza, i consumi e la scelta dei valori predefiniti. [Protocollo appaiato](../../../tools/bench_ablation.py) · [Casi, contatori e motivi delle esclusioni](../../measurements/inkling-native-qualification.json)
