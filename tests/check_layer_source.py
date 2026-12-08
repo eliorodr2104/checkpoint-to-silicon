@@ -110,7 +110,8 @@ def test(cli, checkpoint, scratch):
         row = struct.unpack_from(f"<{width}H", data, token * width * 2)
         initial += struct.pack(f"<{width}I", *(value << 16 for value in row)) * streams
     before_embed = scratch / "embed.f32"
-    seed = json.loads(run(*embed, "--score", "-", before_embed, *embedding, row=ids))
+    seed_bytes = run(*embed, "--score", "-", before_embed, *embedding, row=ids)
+    seed = json.loads(seed_bytes)
     assert before_embed.read_bytes() == initial
     assert seed["stage"] == "embed" and seed["scored_prefix"] and seed["input_tokens"] == row_count
     assert seed["tokens"] == row_count - 1 and seed["manifest_sha256"] == pin and seed["carry_sha256"] == digest(before_embed)
@@ -136,6 +137,46 @@ def test(cli, checkpoint, scratch):
     run(*layer_zero, "--score", before_embed, result, *fragments_zero, row=ids, error="requires a SHA256:/absolute/path")
     run(*layer_zero, "--score", f"{'0' * 64}:{before_embed}", result, *fragments_zero, row=ids, error="SHA-256 mismatch for carry")
     assert not result.exists()
+
+    previous = scratch / "previous.json"
+    previous.write_bytes(seed_bytes)
+    assert seed["chain_steps"] == 1 and zero["chain_steps"] == 0
+    seed_pin = f"{digest(previous)}:{previous}"
+    first_input = f"{digest(before_embed)}:{before_embed}"
+    run(*layer_zero, "--score", first_input, result, "--after", seed_pin, *fragments_zero, row=new_target,
+        error="ordered IDs or carry")
+    run(*command, "--score", first_input, result, "--after", seed_pin, *fragments, row=ids,
+        error="does not continue the embedding and layer sequence")
+    for field, value, reason in (("reference_id", "0" * 64, "source, reference"),
+                                 ("manifest_sha256", "0" * 64, "source, reference"),
+                                 ("carry_sha256", "0" * 64, "ordered IDs or carry"),
+                                 ("rows", 2, "scoring geometry")):
+        previous.write_text(json.dumps({**seed, field: value}))
+        run(*layer_zero, "--score", first_input, result, "--after", f"{digest(previous)}:{previous}",
+            *fragments_zero, row=ids, error=reason)
+    run(*layer_zero, "--score", first_input, result, "--after", seed_pin, *fragments_zero, row=ids,
+        error="does not match the pinned JSON")
+    assert not result.exists()
+    previous.write_bytes(seed_bytes)
+    current = before_embed
+    trace = scored_trace.read_bytes()
+    for i in range(model["num_hidden_layers"]):
+        if i == 0:
+            layer_command, parts = layer_zero, fragments_zero
+        elif i == layer:
+            layer_command, parts = command, fragments
+        else:
+            layer_command, _, parts = dependencies(i)
+        output = scratch / f"chained-{i}.f32"
+        previous_sha = digest(previous)
+        receipt = run(*layer_command, "--score", f"{digest(current)}:{current}", output,
+                      "--after", f"{previous_sha}:{previous}", *parts, row=ids)
+        chained = json.loads(receipt)
+        assert chained["previous_receipt_sha256"] == previous_sha and chained["chain_steps"] == i + 2
+        assert chained["reference_id"] == seed["reference_id"]
+        assert output.read_bytes() == trace[i * len(initial):(i + 1) * len(initial)]
+        previous.write_bytes(receipt)
+        current = output
 
     alt_row = (f"{row_count} " + " ".join(map(str, reversed(tokens))) + "\n").encode()
     ordered = (ids, alt_row, ids)

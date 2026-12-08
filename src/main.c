@@ -39,7 +39,7 @@ static int usage(bool help)
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed --deps [--ple-bundle]\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed [--score] CARRY_IN CARRY_OUT\n"
-          "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
+          "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -645,6 +645,11 @@ int main(int argc, char **argv)
         options.scored_prefix = !strcmp(argv[5], "--score");
         const int first = 5 + options.scored_prefix;
         int fragments = first + 2;
+        if (fragments < argc && !strcmp(argv[fragments], "--after")) {
+            if (!options.scored_prefix || argc - fragments < 2) return usage(false);
+            options.previous_receipt = argv[fragments + 1];
+            fragments += 2;
+        }
         if (fragments < argc && !strcmp(argv[fragments], "--ple-bundle")) {
             if (argc - fragments < 4) return usage(false);
             options.published_ple = true;

@@ -12,6 +12,7 @@
 
 #include "../common/json.h"
 #include "../common/util.h"
+#include "../eval/eval.h"
 #include "../frontend/nvfp4.h"
 #include "../frontend/ple.h"
 #include "../frontend/recipes.h"
@@ -215,6 +216,38 @@ static FILE *open_carry_input(const char *input, size_t bytes, bool require_pin,
     return file;
 }
 
+static bool receipt_string(const struct json *record, const char *field, const char *expected)
+{
+    const struct json *value = json_get(record, field);
+    return value && value->type == JSON_STRING && value->count == strlen(expected) &&
+           !memcmp(value->string, expected, value->count);
+}
+
+static void check_previous_stage(const char *previous, unsigned layer, const char *manifest, const char *producer,
+                                 const char *ids_sha256, const struct rows *rows, const struct model *model,
+                                 const char *input, size_t bytes)
+{
+    check(strspn(previous, "0123456789abcdef") == 64 && previous[64] == ':' && previous[65] == '/',
+          "apply-layer: --after requires a SHA256:/absolute/path receipt");
+    char pin[65] = {0}, carry[65] = {0};
+    memcpy(pin, previous, 64);
+    memcpy(carry, input, 64);  // open_carry_input has checked the pin format.
+    struct json *r = read_pinned_json(previous + 65, pin, NULL);
+    const bool consecutive = layer ? !json_get(r, "stage") && json_number(r, "layer", -1) == layer - 1 :
+                                     receipt_string(r, "stage", "embed") && !json_get(r, "layer");
+    check(consecutive && json_number(r, "chain_steps", 0) == (double)layer + 1,
+          "apply-layer: previous receipt does not continue the embedding and layer sequence");
+    check(receipt_string(r, "manifest_sha256", manifest) && receipt_string(r, "reference_id", producer) &&
+          receipt_string(r, "ids_sha256", ids_sha256) && receipt_string(r, "carry_sha256", carry),
+          "apply-layer: previous receipt differs in source, reference, ordered IDs or carry");
+    check(json_bool(r, "scored_prefix", false) && json_number(r, "rows", 0) == (double)rows->count &&
+          json_number(r, "input_tokens", 0) == (double)rows->length &&
+          json_number(r, "tokens", 0) == (double)(rows->length - 1) &&
+          json_number(r, "width", 0) == model->width && json_number(r, "streams", 0) == model->composition->residual.streams &&
+          json_number(r, "carry_bytes", 0) == (double)bytes, "apply-layer: previous scoring geometry differs");
+    json_free(r);
+}
+
 static void hash_carry_row(CC_SHA256_CTX *hash, const float *row, size_t bytes)
 {
     const uint8_t *data = (const uint8_t *)row;
@@ -242,6 +275,8 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     const bool scored_prefix = options.scored_prefix, published_ple = options.published_ple;
     check(!published_ple || (layout.application && m->composition->ngram_layer &&
           m->composition->ngram_layer[layout.application->layer]), "apply-layer: the selected stage has no PLE");
+    check(!options.previous_receipt || (scored_prefix && layout.application),
+          "apply-layer: --after requires a scoring layer with an incoming carry");
     if (input)
         check((!strcmp(input, "-")) == !layout.application,
               "apply-layer: use '-' as the carry input for embed, or an input carry for a numeric layer");
@@ -274,6 +309,12 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
               "apply-layer: carry size overflows");
         bool pinned = false;
         FILE *in = layout.application ? open_carry_input(input, bytes, scored_prefix, &pinned) : NULL;
+        char ids_sha256[65], producer[65];
+        sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), ids_sha256);
+        check(!scored_prefix || local_reference_id(producer), "apply-layer: cannot identify the reference producer");
+        if (options.previous_receipt)
+            check_previous_stage(options.previous_receipt, layout.application->layer, pin, producer, ids_sha256,
+                                 &ids, m, input, bytes);
         FILE *out = open_carry_output(output);
         float *carry = checked_malloc(row_bytes);
         const struct reference source = {.model = m};
@@ -295,14 +336,13 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             check(fwrite(carry, 1, row_bytes, out) == row_bytes, "apply-layer: cannot write carry row %zu", i + 1);
             hash_carry_row(&output_hash, carry, row_bytes);
         }
-        char input_sha256[65] = {0}, output_sha256[65], ids_sha256[65];
+        char input_sha256[65] = {0}, output_sha256[65];
         if (in) {
             check(fgetc(in) == EOF && !ferror(in) && !fclose(in), "apply-layer: extra or unreadable carry data");
             carry_digest(&input_hash, input_sha256);
             check(!pinned || !memcmp(input, input_sha256, 64), "apply-layer: SHA-256 mismatch for carry %s", pinned ? input + 65 : input);
         }
         carry_digest(&output_hash, output_sha256);
-        sha256_bytes((const uint8_t *)ids.ids, ids.count * ids.length * sizeof(*ids.ids), ids_sha256);
         if (weights) bound_text_layer_close(weights);
         const struct ple_bundle_stats ple = ple_bundle_reader_stats(reader);
         ple_bundle_reader_close(reader);
@@ -335,6 +375,11 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                count, count, layout.application ? 1u : 0u,
                (unsigned long long)ple.rows, (unsigned long long)ple.reads, (unsigned long long)ple.payload_bytes,
                (unsigned long long)ple.index_bytes);
+        if (scored_prefix) {
+            const size_t steps = options.previous_receipt ? (size_t)layout.application->layer + 2 : !layout.application;
+            printf(",\"reference_id\":\"%s\",\"chain_steps\":%zu", producer, steps);
+            if (options.previous_receipt) printf(",\"previous_receipt_sha256\":\"%.64s\"", options.previous_receipt);
+        }
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         puts("}");
     }

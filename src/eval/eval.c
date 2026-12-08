@@ -381,7 +381,7 @@ void producer_reference_id(const char *pinned, char id[65])
     free(image);
 }
 
-static bool local_reference_id(char id[65])
+bool local_reference_id(char id[65])
 {
     char executable[PATH_MAX];
     uint32_t size = sizeof(executable);

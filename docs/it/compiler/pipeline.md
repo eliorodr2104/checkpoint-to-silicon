@@ -20,6 +20,8 @@ A `apply-layer` servono sia gli ID dei token sia lo stato residuo FP32 in ingres
 
 Nella verifica della qualità, da una riga di otto ID l’embedding elabora i primi sette. L’ottavo è l’ultimo token da predire. Se cambia solo quel token, cambia l’impronta della riga e lo stato in ingresso rimane identico. Per le sette posizioni, il primo layer ha prodotto gli stessi 14.336 byte del reference sul checkpoint completo. Per valutare l’intero modello servono poi gli altri layer e il calcolo delle probabilità sul vocabolario. [Formati e comandi](../../spec.md) · [Test di confronto](../../../tests/check_layer_source.py)
 
+Una seconda prova ha seguito le stesse sette posizioni dall’embedding attraverso tutti e quattro i layer del tiny. Ogni layer ha verificato la ricevuta del predecessore con `--after`. Tutti e quattro gli stati coincidevano byte per byte con quelli del checkpoint completo. Il controllo ha rilevato anche la sostituzione del target finale, benché i valori dell’embedding fossero rimasti identici.
+
 Un layer PLE può leggere le righe BF16 dallo stesso file di tabelle usato dall’eseguibile nativo. Il reference controlla l’indice rispetto a una ricevuta associata al checkpoint sorgente. Verifica poi ogni blocco prima di convertirne i valori in FP32. In una prova con due layer, per 37 token ciascun layer ha letto 98.304 byte dalla propria tabella di 148.480 byte. In entrambi i casi tutti i 75.776 byte dello stato in uscita coincidevano con il reference. Il conteggio misura i byte logici richiesti e include le letture ripetute quando gruppi successivi di token usano lo stesso blocco. [Prove di lettura e di corruzione dei dati](../../../tests/check_layer_ple.py)
 
 ## 2. Adattare i dati prima di generare codice

@@ -5,6 +5,7 @@
 
 struct pinned_layer_options {
     bool scored_prefix, published_ple;
+    const char *previous_receipt;
     const char *ple_bundle, *ple_receipt, *ple_receipt_pin;
 };
 
