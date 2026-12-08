@@ -107,7 +107,7 @@ The estimates allow for routed teacher targets, working activations, packed scra
 
 ## MODEL-QWEN4 · Generic Qwen4-35B-A3B composition
 
-**Priority** P3 · **Models** Qwen4-35B-A3B · **Area** composition and model bring-up · **Stage** active · **Tiny** byte-identical staged lowering and packed C replay, ordinary and detached native gates agree after relocation, opt-in direct DeltaNet scan meets the fixture tolerance · **Real** nine PLE source shards verified, partial table retained, no full executable or 35B quality result · **Depends on** disk availability for weights and scratch, and qualification on the full checkpoint
+**Priority** P3 · **Models** Qwen4-35B-A3B · **Area** composition and model bring-up · **Stage** active · **Tiny** byte-identical staged lowering and packed C replay, ordinary and detached native gates agree after relocation, opt-in direct DeltaNet scan meets the fixture tolerance · **Real** BF16 routing and Q4 fit measured for embedding and first layer, partial PLE table retained, whole-model quality and native executable pending · **Depends on** disk availability for weights and scratch, and qualification on the full checkpoint
 
 - **EN** Use the verified staged pipeline to qualify the official BF16 35B text checkpoint when disk space allows. Measure reference/native agreement, held-out quality, RAM and throughput. Keep context at 2,048 positions pending the indexer.
 - **IT** Usa la pipeline per stadi già verificata per qualificare il checkpoint testuale ufficiale 35B BF16 quando lo spazio lo consente. Misura l’accordo fra riferimento e nativo, la qualità su dati indipendenti, la RAM e la velocità. Mantieni il limite di 2.048 posizioni fino alla disponibilità dell’indexer.

@@ -9,7 +9,8 @@
     "partial_data_allocated_bytes": 36523847680,
     "text_started": false,
     "package_produced": false,
-    "auto_resume_armed": false
+    "auto_resume_armed": false,
+    "scope": "The original 60.57 GB profile. The separate layer-0 calibration below runs without a link."
   },
   "package_forecast": {
     "fixed_core_bytes_before_alignment": 2251411712,
@@ -266,6 +267,35 @@
       "hits": 89,
       "mean_nll": 5.772832589705,
       "sha256": "6360ff480cf47ed1a9acfd4fd5537e17b85d7f884bb92899fecaaf02c40053b5"
+    },
+    "additional_searches_against_same_packed_decoder_with_bf16_table": {
+      "ternary-row": {
+        "width": 32,
+        "group": 32,
+        "rows": 54,
+        "predictions": 27594,
+        "sha256": "88e976f916dea40d7979fa22a17654468a5d23d7f682de5ef2251e546b048092",
+        "change_mean_nll_vs_fitted_bf16_table": -8.882405293156828e-05,
+        "max_absolute_row_change_nll": 0.0016601993505123147
+      },
+      "ternary-groups": {
+        "width": 32,
+        "group": 8,
+        "rows": 54,
+        "predictions": 27594,
+        "sha256": "f4b59638b05db1aa96edbcd37bfef915602377be13b2c0c93ba58a40ad5cae13",
+        "change_mean_nll_vs_fitted_bf16_table": -2.9090650434540725e-05,
+        "max_absolute_row_change_nll": 0.001655992862389155
+      },
+      "codebook4": {
+        "width": 32,
+        "group": 32,
+        "rows": 54,
+        "predictions": 27594,
+        "sha256": "cdf0315183b935a78818660c369e80eb14a95d42e077de9dcecfa4fccaa7ff4d",
+        "change_mean_nll_vs_fitted_bf16_table": -2.9044598986124777e-05,
+        "max_absolute_row_change_nll": 0.00038764260983548127
+      }
     }
   },
   "quality_on_full_model": "Pending. Weight reconstruction, expert response on synthetic activations and tiny NLL cannot decide the 35B promotion.",
@@ -277,6 +307,181 @@
     "structured_expert_probe": "17e09997220cef964776933c7c6b862a3f6a4da77bdf1177aaa082bb328eaaf9",
     "tiny_native_gate": "5c4372ee4e773d316dfa60c0a3a7f86d15a3893821e206914ac3cc8686fe2437",
     "uniform_preview": "4f3530962c4677e5400e59bd4f04ed9a29b647a01b955acdb518adcd5268f985",
-    "combined_compact_and_mixed_precision_test": "1961c4c39573c00ba6356873ffe68c83bb601e1157d7544d6d01b90fa46f808f"
+    "combined_compact_and_mixed_precision_test": "1961c4c39573c00ba6356873ffe68c83bb601e1157d7544d6d01b90fa46f808f",
+    "additional_tiny_searches": "9ae483d90a4307310e9d2381f8bdf976400cc20c8052826ee27a0a810548b782",
+    "table_codec_cpu_microbenchmark": "505b33627302704078894e034a95d48de3221223764b6db43b4d9140c6cdf9d2",
+    "scout": "e49f3e5e1ffd18288b9b011dc82efd6ba1e598b3139a29a550d09f6d4ddf8762",
+    "local_activation_error": "507643020907aa6530c4351237fe5669a7f27c0597b9c7014704ad2c1d6699e1"
+  },
+  "trained_model_layer0_router": {
+    "layer": 0,
+    "domains": {
+      "code": {
+        "tokens": 16384,
+        "never_picked": 3,
+        "min_count": 0,
+        "max_count": 2222
+      },
+      "en": {
+        "tokens": 16384,
+        "never_picked": 5,
+        "min_count": 0,
+        "max_count": 3547
+      },
+      "it": {
+        "tokens": 16384,
+        "never_picked": 15,
+        "min_count": 0,
+        "max_count": 14763
+      },
+      "math": {
+        "tokens": 16384,
+        "never_picked": 10,
+        "min_count": 0,
+        "max_count": 3224
+      },
+      "reasoning": {
+        "tokens": 16384,
+        "never_picked": 19,
+        "min_count": 0,
+        "max_count": 3935
+      }
+    },
+    "experts": 256,
+    "top_k": 8,
+    "zero_across_all_domains": 0,
+    "min_max_total": [
+      2,
+      15617
+    ],
+    "least_by_worst_domain_fraction_of_term_energy": [
+      {
+        "expert": 10,
+        "routed_events": 2,
+        "max_domain_fraction": 4.674578828429388e-07
+      },
+      {
+        "expert": 152,
+        "routed_events": 11,
+        "max_domain_fraction": 9.16915793108354e-07
+      },
+      {
+        "expert": 213,
+        "routed_events": 2,
+        "max_domain_fraction": 1.3737585587674064e-06
+      },
+      {
+        "expert": 160,
+        "routed_events": 70,
+        "max_domain_fraction": 1.6767086199926722e-06
+      },
+      {
+        "expert": 126,
+        "routed_events": 18,
+        "max_domain_fraction": 2.0290915441264273e-06
+      },
+      {
+        "expert": 141,
+        "routed_events": 339,
+        "max_domain_fraction": 3.6620447475843516e-06
+      },
+      {
+        "expert": 201,
+        "routed_events": 22,
+        "max_domain_fraction": 3.7218202855135225e-06
+      },
+      {
+        "expert": 150,
+        "routed_events": 27,
+        "max_domain_fraction": 3.8720483819001356e-06
+      }
+    ],
+    "lowest_eight_combined_by_domain": {
+      "code": {
+        "fraction_of_weighted_term_energy": 1.2051100424381996e-05,
+        "routed_events": 89
+      },
+      "en": {
+        "fraction_of_weighted_term_energy": 8.057323012803424e-06,
+        "routed_events": 147
+      },
+      "it": {
+        "fraction_of_weighted_term_energy": 4.727038260327065e-06,
+        "routed_events": 33
+      },
+      "math": {
+        "fraction_of_weighted_term_energy": 2.035751165453656e-06,
+        "routed_events": 88
+      },
+      "reasoning": {
+        "fraction_of_weighted_term_energy": 5.839873719379267e-06,
+        "routed_events": 134
+      }
+    },
+    "receipt_sha256": "864b395b939edc41ebb18179792925930d38c15d702edf0b46e5bb16aa08772d",
+    "calibration_cohort_sha256": "9370e5623f28ca14d239d8eb5990edd9df5893ae4a4b634983bdc2275c942f29",
+    "rows": 160,
+    "tokens_per_row": 512,
+    "stage_seconds": 105.98974641691893,
+    "peak_rss_bytes": 390184960,
+    "peak_footprint_bytes": 274957032,
+    "selection_metric": "For each expert, take the maximum across domains of its share of total squared weighted-term norms; select the eight smallest shares. This omits cross terms and the replacement experts selected by the router. A full-model independent comparison is pending.",
+    "estimated_bytes_saved_by_removing_these_eight_at_q4_in_this_layer_only": 13500416
+  },
+  "table_codec_cpu_microbenchmark": {
+    "measurement": "One thread, 192 trained PLE rows, nine rotating trials per codec. Excludes I/O and GPU work.",
+    "encoding_and_preview_microseconds_per_row": {
+      "int4_lloyd_int8_refit": {
+        "encode": 10.944,
+        "preview": 11.433
+      },
+      "ternary_row": {
+        "encode": 3.359,
+        "preview": 3.601
+      },
+      "ternary_group32": {
+        "encode": 2.235,
+        "preview": 2.534
+      },
+      "int3_lloyd_int8_refit": {
+        "encode": 9.279,
+        "preview": 9.297
+      }
+    }
+  },
+  "trained_model_layer0_fit": {
+    "scope": "Q4 embedding and Q4 decoder fit, 160 calibration rows of 512 tokens, five domains. The measured residual includes four hyperconnection streams. Full-model logits and native throughput are pending.",
+    "fit_seconds": 414.6464060000144,
+    "physical_cap_bytes": 3221225472,
+    "peak_rss_bytes": 2162360320,
+    "peak_footprint_bytes": 1100777632,
+    "temporary_layer_code_bytes": 447365120,
+    "error_by_domain": {
+      "en": {
+        "rows": 32,
+        "max_row_relative_l2": 0.04042799969364824,
+        "aggregate_relative_l2": 0.0369399842590108
+      },
+      "it": {
+        "rows": 32,
+        "max_row_relative_l2": 0.04542637274066031,
+        "aggregate_relative_l2": 0.04409380647184972
+      },
+      "code": {
+        "rows": 32,
+        "max_row_relative_l2": 0.04093030783630925,
+        "aggregate_relative_l2": 0.03546549695689107
+      },
+      "math": {
+        "rows": 32,
+        "max_row_relative_l2": 0.03318567905121682,
+        "aggregate_relative_l2": 0.03131295784912553
+      },
+      "reasoning": {
+        "rows": 32,
+        "max_row_relative_l2": 0.03968872999152118,
+        "aggregate_relative_l2": 0.03317154811015374
+      }
+    }
   }
 }
