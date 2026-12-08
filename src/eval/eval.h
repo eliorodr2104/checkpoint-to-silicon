@@ -38,6 +38,7 @@ struct panels {
 };
 void panels_open(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
 void panels_open_search(struct panels *panels, const char *model_directory, const char *corpora, unsigned mask);
+void panels_open_gate_ids(struct panels *panels, const char *directory, unsigned mask, uint32_t vocabulary);
 void panels_close(struct panels *panels);
 
 enum { SEARCH_COHORT_VERSION = 1 };

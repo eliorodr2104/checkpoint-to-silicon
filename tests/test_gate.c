@@ -567,9 +567,56 @@ static void test_native_quality(const char *binary, const char *work, const char
     unsetenv("MODEL_SKIP");
 }
 
+static void test_gate_ids(void)
+{
+    char work[] = "build/gate-ids.XXXXXX";
+    assert(mkdtemp(work));
+    char *path = path_join(work, "en.ids");
+    FILE *f = fopen(path, "w");
+    assert(f);
+    for (unsigned row = 0; row < GATE_ROWS; ++row) {
+        fprintf(f, "%d", PANEL_LENGTH);
+        for (unsigned column = 0; column < PANEL_LENGTH; ++column)
+            fprintf(f, " %u", (row + column) % 17);
+        fputc('\n', f);
+    }
+    assert(!fclose(f));
+    struct panels panels;
+    panels_open_gate_ids(&panels, work, 1, 17);
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(&panels, (struct rows){0}, NULL, &cohorts);
+    assert(panels.mask == 1 && strlen(cohorts.gate) == 64 && !panels.ids[0] && !panels.gate[1]);
+    for (unsigned row = 0; row < GATE_ROWS; ++row)
+        for (unsigned column = 0; column < PANEL_LENGTH; ++column)
+            assert(panels.gate[0][row * PANEL_LENGTH + column] == (row + column) % 17);
+    panels_close(&panels);
+
+    // Check both an out-of-vocabulary ID and surplus lines using the otherwise valid file.
+    for (unsigned extra = 0; extra < 2; ++extra) {
+        if (extra) {
+            f = fopen(path, "a");
+            assert(f && fputs("512\n", f) >= 0 && !fclose(f));
+        }
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            panels_open_gate_ids(&panels, work, 1, extra ? 17 : 16);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    }
+    assert(!unlink(path) && !rmdir(work));
+    free(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "score")) return fake_score();
+    if (argc == 2 && !strcmp(argv[1], "gate-ids")) {
+        test_gate_ids();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "search-cohort")) {
         test_search_cohort();
         test_workload_cohorts();
@@ -601,6 +648,7 @@ int main(int argc, char **argv)
     test_search_cohort();
     test_workload_cohorts();
     test_search_only_panels();
+    test_gate_ids();
     puts("test_gate: identical panel scores and ordered sidecars, with grouped processes for full, sample and fallback");
     return 0;
 }

@@ -19,6 +19,7 @@ struct compile_options {
     double budget;
     double quality;      // perplexity gate per language, percent
     const char *target;  // "host" (measured now), a named profile or a profile JSON (target.h)
+    const char *gate_rows;  // optional fixed ID rows for the standalone gate
     const char *report;  // the report's path, or NULL for OUTPUT.json
     const char *sensitivity;  // a file to keep the sensitivity table in between compiles (sensitivity_cached), or NULL
     const char *prefer;       // "speed" or "eco" (NULL: eco): the prefill unit auto picks by prompt length (tune.h)

@@ -2,6 +2,7 @@
 #include "bench.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
@@ -115,6 +116,46 @@ void panels_open(struct panels *p, const char *directory, const char *corpora, u
 void panels_open_search(struct panels *p, const char *directory, const char *corpora, unsigned mask)
 {
     panels_open_mode(p, directory, corpora, mask, false);
+}
+
+static bool gate_id_row(char *line, uint32_t *ids, uint32_t vocabulary)
+{
+    char *end = strchr(line, '\n');
+    if (!end) return false;
+    *end = '\0';
+    char *at = line;
+    for (unsigned column = 0; column <= PANEL_LENGTH; ++column) {
+        while (isspace((unsigned char)*at)) ++at;
+        if (!isdigit((unsigned char)*at)) return false;
+        const unsigned long token = strtoul(at, &end, 10);
+        if (*end && !isspace((unsigned char)*end)) return false;
+        if (column ? token >= vocabulary : token != PANEL_LENGTH) return false;
+        if (column) ids[column - 1] = (uint32_t)token;
+        at = end;
+    }
+    while (isspace((unsigned char)*at)) ++at;
+    return !*at;
+}
+
+void panels_open_gate_ids(struct panels *p, const char *directory, unsigned mask, uint32_t vocabulary)
+{
+    memset(p, 0, sizeof(*p));
+    p->mask = mask;
+    for (unsigned lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(mask >> lang & 1)) continue;
+        char name[32], line[(PANEL_LENGTH + 1) * 12 + 2];
+        snprintf(name, sizeof(name), "%s.ids", language_names[lang]);
+        char *path = path_join(directory, name);
+        FILE *file = fopen(path, "r");
+        check(file, "gate: cannot open %s", path);
+        p->gate[lang] = checked_malloc(GATE_ROWS * PANEL_LENGTH * sizeof(uint32_t));
+        for (size_t row = 0; row < GATE_ROWS; ++row)
+            check(fgets(line, sizeof(line), file) && gate_id_row(line, p->gate[lang] + row * PANEL_LENGTH, vocabulary),
+                  "gate: %s row %zu must contain %d and exactly %d in-vocabulary IDs", path, row + 1, PANEL_LENGTH, PANEL_LENGTH);
+        check(fgetc(file) == EOF && !ferror(file), "gate: %s must have exactly %d rows", path, GATE_ROWS);
+        check(!fclose(file), "gate: cannot close %s", path);
+        free(path);
+    }
 }
 
 void panels_close(struct panels *p)

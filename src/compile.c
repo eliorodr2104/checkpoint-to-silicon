@@ -595,14 +595,18 @@ int gate_binary(const struct compile_options *o, const char *binary)
 {
     struct model m;
     model_open(&m, o->model);
+    const unsigned served = languages_served(&m, o->languages);
+    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
+    struct panels panels;
+    if (o->gate_rows) {
+        const unsigned readout = m.composition->readout;
+        panels_open_gate_ids(&panels, o->gate_rows, served, readout < m.vocab ? readout : m.vocab);
+    }
     struct reference r;
     reference_map(&r, &m);
     char (*hash)[65] = checked_malloc(m.file_count * sizeof(*hash));
     for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], hash[i]);
-    const unsigned served = languages_served(&m, o->languages);
-    check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
-    struct panels panels;
-    panels_open(&panels, o->model, o->corpora, served);
+    if (!o->gate_rows) panels_open(&panels, o->model, o->corpora, served);
     struct gate *gate = checked_malloc(sizeof(*gate));
     char *scratch = path_join(compiler_tmpdir(), "modelc-gate-XXXXXX");
     // The gate teacher uses the source's full vocabulary. The binary applies its own compiled readout mask.
@@ -634,6 +638,11 @@ int gate_binary(const struct compile_options *o, const char *binary)
     gate_json(stdout, gate, QUALITY_Z);
     fputs(", ", stdout);
     gate_teacher_json(stdout, teacher);
+    if (o->gate_rows) {
+        struct workload_cohorts cohorts;
+        workload_cohort_hash(&panels, (struct rows){0}, NULL, &cohorts);
+        fprintf(stdout, ", \"gate_input_ids_sha256\":\"%s\"", cohorts.gate);
+    }
     fputs("}\n", stdout);
     fprintf(stderr, "gate: %s\n", passed ? "inside the gate" : "OVER the gate");
     remove(scratch), free(scratch), free(gate), free(hash);

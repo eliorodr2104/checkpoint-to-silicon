@@ -41,7 +41,7 @@ static int usage(bool help)
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
-          "       c2si gate MODEL_DIR BINARY [--corpora DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
+          "       c2si gate MODEL_DIR BINARY [--corpora DIR | --gate-rows DIR] [--languages ...] [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
@@ -548,7 +548,7 @@ int main(int argc, char **argv)
         return 0;
     }
     const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");
-    bool candidates = false, projections = false, require_pooled = false;
+    bool candidates = false, projections = false, require_pooled = false, corpora_selected = false;
     const bool gate_command = !strcmp(argv[1], "gate");
     const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
     if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
@@ -562,7 +562,11 @@ int main(int argc, char **argv)
         }
         for (; i < argc; i += 2) {
             check(i + 1 < argc, "%s: %s needs a value", argv[1], argv[i]);
-            if (!strcmp(argv[i], "--corpora")) o.corpora = argv[i + 1];
+            if (!strcmp(argv[i], "--corpora")) {
+                check(!o.gate_rows, "--gate-rows cannot be combined with --corpora");
+                o.corpora = argv[i + 1];
+                corpora_selected = true;
+            }
             else if (!strcmp(argv[i], "--reduction")) o.reduction = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--budget")) o.budget = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--quality")) o.quality = atof(argv[i + 1]);
@@ -587,6 +591,10 @@ int main(int argc, char **argv)
                 else if (!strcmp(mode, "sample")) o.verification = COMPILE_VERIFY_SAMPLE;
                 else if (!strcmp(mode, "search")) o.verification = COMPILE_VERIFY_SEARCH;
                 else check(false, "--verification: full, sample or search");
+            }
+            else if (!strcmp(argv[i], "--gate-rows") && gate_command) {
+                check(!corpora_selected, "--gate-rows cannot be combined with --corpora");
+                o.gate_rows = argv[i + 1];
             }
             else if (!strcmp(argv[i], "--loop-passes") && !gate_command) o.loop_passes = parse_loop_passes(argv[i + 1]);
             else if (!strcmp(argv[i], "--domain-alloc")) {
