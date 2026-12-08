@@ -69,11 +69,14 @@ struct model {
     size_t file_count;
     struct composition *composition;  // the model as technologies (composition.h), built by model_open
     struct tokenizer_source *tokenizer_source;  // immutable local codec selection, or NULL for legacy root assets
+    struct ple_manifest *ple;                 // checked n-gram table and I64 extents, when enabled
 };
 
 // Reads config.json and the safetensors checkpoint (single file or sharded index) of a Hugging Face directory,
 // tags every tensor and checks shapes against the config. Fails with a message on anything unsupported.
 void model_open(struct model *model, const char *directory);
+// Reject reference-only imports before reading checkpoint tensors or running any build stage.
+void model_open_for_lowering(struct model *model, const char *directory);
 void model_close(struct model *model);
 // After the weights were copied (reference_open): the checkpoint's pages stop counting against this process.
 void model_drop_pages(const struct model *model);

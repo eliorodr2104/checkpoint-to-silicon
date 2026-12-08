@@ -54,6 +54,7 @@ struct recipe {
     struct recipe_op prologue[2], epilogue[3];
     struct recipe_tensor tensors[RECIPE_TENSORS];
     const char *ignored[4];                 // name prefixes no op binds (a vision tower)
+    const char *external[8];                // named metadata, table parts or weights outside the bounded forward
     const char *companions[4];              // suffixes of tensors stored with a bound one (block scales)
     struct recipe_matrix matrices[8];
     enum residual residual;

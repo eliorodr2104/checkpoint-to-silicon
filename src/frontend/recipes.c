@@ -74,7 +74,7 @@ enum { SLIDING = OP_LOCAL | OP_NO_ROPE | OP_VALUE_NORM, FULL = OP_THREE | OP_NO_
 
 const char rope_banded[] = "llama3";
 
-// Text decoder bindings. Runnable model import still needs the PLE row source and native lowering.
+// Text decoder bindings. The bounded reference consumes these directly.
 #define Q4 "model.language_model."
 #define Q4L Q4 "layers.%d."
 #define Q4_MIX_HYPER(path, label) \
@@ -133,7 +133,14 @@ static const struct recipe qwen4_text_mixers = {
         {Q4L "self_attn.v_proj.weight", "attn", SLOT_V}, {Q4L "self_attn.o_proj.weight", "attn", SLOT_O},
         {Q4L "self_attn.q_norm.weight", "attn", SLOT_Q_NORM}, {Q4L "self_attn.k_norm.weight", "attn", SLOT_K_NORM},
     },
-    .residual = RESIDUAL_HYPER,
+    .ignored = {"model.visual.", "mtp."},
+    .external = {
+        Q4L "ple.ple_embedding.layer_multipliers", Q4L "ple.ple_embedding.ngram_heads_offsets",
+        Q4L "ple.ple_embedding.ngram_heads_vocab_sizes", Q4L "ple.ple_embedding.ngram_embedding.shard_%d.weight",
+        Q4L "self_attn.indexer.index_qk_proj.weight", Q4L "self_attn.indexer.q_layernorm.weight",
+        Q4L "self_attn.indexer.k_layernorm.weight",
+    },
+    .residual = RESIDUAL_HYPER, .checkpoint_layout = CHECKPOINT_BOUND_TEXT_V1,
 };
 
 const struct recipe *mixer_recipe(const struct json *config)

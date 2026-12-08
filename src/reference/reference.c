@@ -13,6 +13,7 @@
 #include "../quant/sequential.h"
 #include "inkling.h"
 #include "interpret.h"
+#include "bound_text.h"
 
 struct widen_job { const struct tensor *t; float *out; size_t first; };
 
@@ -75,6 +76,12 @@ static void reference_init(struct reference *r, const struct model *m, bool mapp
     check(c, "reference: missing composition");
     memset(r, 0, sizeof(*r));
     r->model = m;
+    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        const struct tensor *head = bound_text_head(m);
+        r->mapped = mapped;
+        r->head = mapped ? (struct matrix){NULL, head->shape[0], head->shape[1]} : widen_matrix(head);
+        return;
+    }
     if (c->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1) {
         r->mapped = true, r->inkling = checked_malloc(sizeof(*r->inkling));
         inkling_open(r->inkling, m);
@@ -251,7 +258,7 @@ void reference_close(struct reference *r)
         memset(r, 0, sizeof(*r));
         return;
     }
-    for (unsigned l = 0; l < r->model->layers; ++l) reference_layer_close(r->layers + l, r->model);
+    for (unsigned l = 0; r->layers && l < r->model->layers; ++l) reference_layer_close(r->layers + l, r->model);
     if (r->head.data != r->embedding) free(r->head.data);
     free(r->embedding);
     free(r->final_norm);
@@ -640,6 +647,22 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
                       uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep)
 {
     check(count >= 2, "reference: nothing to score in rows of %zu tokens", count);
+    if (r->model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        const unsigned width = r->model->width;
+        check(count <= r->model->context, "reference: row exceeds the %u-position dense scope", r->model->context);
+        const size_t T = count - 1;
+        float *hidden = checked_malloc(T * width * sizeof(float));
+        struct matrix head = r->head.data ? r->head : widen_matrix(bound_text_head(r->model));
+        for (size_t j = 0; j < rows; ++j) {
+            const size_t at = j * T * REFERENCE_TOP;
+            bound_text_forward(r->model, ids + j * count, (unsigned)T, hidden, NULL);
+            scores[j] = score_hidden(&head, -1, hidden, ids + j * count, count, top ? top + at : NULL, logp ? logp + at : NULL,
+                                     ref_top ? ref_top + at : NULL, ref_logp ? ref_logp + at : NULL, 0, keep);
+        }
+        if (!r->head.data) free(head.data);
+        free(hidden);
+        return;
+    }
     if (r->inkling) {  // layer-major over chunks of rows, then the head as the dense path reads it, softcapped
         struct inkling *k = r->inkling;
         if (r->packed) k->packed = r->packed, k->bits = r->bits, k->expert_bits = r->expert_bits;

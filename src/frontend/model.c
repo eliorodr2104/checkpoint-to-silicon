@@ -7,6 +7,7 @@
 #include "../common/json.h"
 #include "nvfp4.h"
 #include "recipes.h"
+#include "ple.h"
 #include "safetensors.h"
 #include "tokenizer.h"
 
@@ -127,8 +128,16 @@ static void read_config(struct model *m, const struct recipe *recipe, const stru
     const char *type = recipe->model_type;
     m->model_type = checked_strdup(type);
     const bool nested = json_get(config, "text_config") && !json_get(config, "hidden_size");
-    check(nested == (recipe->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1),
+    check(nested == (recipe->checkpoint_layout != CHECKPOINT_ROLE_TAGGED),
           "%s: configuration dimensions disagree with the declared checkpoint layout", path);
+    if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        const struct json *architectures = json_get(config, "architectures");
+        m->architecture = checked_strdup(architectures && architectures->type == JSON_ARRAY && architectures->count
+                                         && architectures->items[0].type == JSON_STRING ? architectures->items[0].string : type);
+        m->roles_absent = true;
+        read_stop_ids(m, config);
+        return;
+    }
     if (nested) {
         text_config(m, config);
         read_stop_ids(m, config);
@@ -237,7 +246,27 @@ static void validate(const struct model *m)
     }
 }
 
-void model_open(struct model *model, const char *directory)
+static void bound_model_fields(struct model *m)
+{
+    const struct composition *c = m->composition;
+    m->layers = c->layers, m->width = c->width, m->vocab = c->vocab, m->context = c->context, m->tied_embeddings = c->tied;
+    for (unsigned b = 0; b < c->block_count; ++b)
+        for (unsigned j = 0; j < c->blocks[b].count; ++j) {
+            const struct op *o = c->blocks[b].ops + j;
+            if (o->tech == TECH_ATTENTION) {
+                const struct attention_p *a = &o->p.attention;
+                m->heads = a->heads, m->kv_heads = a->kv_heads, m->head_dim = a->head_dim;
+                m->norm_eps = a->eps, m->rope_theta = (float)a->theta;
+            }
+            if (o->tech == TECH_MOE) {
+                const struct moe_p *a = &o->p.moe;
+                m->experts = a->experts, m->experts_per_token = a->top_k, m->hidden = m->expert_hidden = a->hidden;
+                m->shared_expert_hidden = a->shared_hidden;
+            }
+        }
+}
+
+static void model_open_mode(struct model *model, const char *directory, bool lowering)
 {
     memset(model, 0, sizeof(*model));
     model->directory = checked_strdup(directory);
@@ -246,7 +275,10 @@ void model_open(struct model *model, const char *directory)
     const char *error = NULL;
     struct json *config = json_parse(text, &error);
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
-    const struct recipe *recipe = recipe_for_type(json_string(config, "model_type", ""));
+    const struct recipe *recipe = mixer_recipe(config);
+    if (!recipe) recipe = recipe_for_type(json_string(config, "model_type", ""));
+    check(!lowering || recipe->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1,
+          "lower: %s supports reference execution. Native lowering is unavailable", recipe->model_type);
     read_config(model, recipe, config, path);
     model->tokenizer_source = tokenizer_source_load(directory);
     read_checkpoint(model);
@@ -254,9 +286,29 @@ void model_open(struct model *model, const char *directory)
     for (size_t i = 0; i < model->tensor_count; ++i) model->tagged[i] = tag(model->tensors + i);
     if (!model->roles_absent) validate(model);  // a nested config has no role tags: its composition is the check
     model->composition = compose(model, recipe, config, path);
+    if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        bound_model_fields(model);
+        const struct composition *c = model->composition;
+        for (unsigned l = 0; c->ngram_layer && l < c->layers; ++l)
+            if (c->ngram_layer[l]) {
+                model->ple = checked_malloc(sizeof(*model->ple));
+                read_ple_checkpoint_metadata(directory, config, model->ple, NULL, NULL);
+                break;
+            }
+    }
     json_free(config);
     free(text);
     free(path);
+}
+
+void model_open(struct model *model, const char *directory)
+{
+    model_open_mode(model, directory, false);
+}
+
+void model_open_for_lowering(struct model *model, const char *directory)
+{
+    model_open_mode(model, directory, true);
 }
 
 void model_drop_pages(const struct model *model)
@@ -276,5 +328,9 @@ void model_close(struct model *model)
     free(model->model_type);
     free(model->architecture);
     tokenizer_source_free(model->tokenizer_source);
+    if (model->ple) {
+        ple_manifest_free(model->ple);
+        free(model->ple);
+    }
     memset(model, 0, sizeof(*model));
 }

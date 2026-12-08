@@ -673,7 +673,7 @@ int compile_model(const struct compile_options *o)
     double stage = started;
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
     struct model m;
-    model_open(&m, o->model);
+    model_open_for_lowering(&m, o->model);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = o->bits ? read_widths(&m, o->bits) : NULL;

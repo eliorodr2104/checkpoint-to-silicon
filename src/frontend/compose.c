@@ -540,6 +540,10 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         const struct tensor *t = m->tensors + i;
         bool ignored = false, bound = false;
         for (int k = 0; k < 4 && r->ignored[k]; ++k) ignored |= !strncmp(t->name, r->ignored[k], strlen(r->ignored[k]));
+        for (size_t j = 0; j < sizeof(r->external) / sizeof(*r->external) && r->external[j]; ++j) {
+            int numbers[2], found;
+            ignored |= match(r->external[j], t->name, numbers, &found);
+        }
         if (ignored) { ++c->tensors_ignored; continue; }
         char stripped[256];
         for (int pass = 0; pass < 2 && !bound; ++pass) {
@@ -764,8 +768,9 @@ void composition_print(FILE *out, const struct composition *c)
 {
     fprintf(out, "composition  %s: width %u, vocab %u (readout %u), %u stored layers, %u applications, residual %s",
             c->model_type, c->width, c->vocab, c->readout, c->layers, c->run_count,
-            c->residual.kind == RESIDUAL_SUM ? "sum" : "block attention");
-    if (c->residual.kind != RESIDUAL_SUM) fprintf(out, " (block %u)", c->residual.block);
+            c->residual.kind == RESIDUAL_SUM ? "sum" : c->residual.kind == RESIDUAL_HYPER ? "hyper streams" : "block attention");
+    if (c->residual.kind == RESIDUAL_BLOCK_ATTENTION) fprintf(out, " (block %u)", c->residual.block);
+    if (c->residual.kind == RESIDUAL_HYPER) fprintf(out, " (%u)", c->residual.streams);
     if (c->loop.passes) fprintf(out, ", loop %u-%u x %u", c->loop.start, c->loop.end - 1, c->loop.passes);
     if (c->logit_cap) fprintf(out, ", logit cap %g", c->logit_cap);
     fprintf(out, "\nprologue\n");
@@ -813,6 +818,10 @@ struct tech_caps tech_caps(const struct op *o)
 
 void composition_features(FILE *out, const struct composition *c)
 {
+    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering unavailable\n", c->context);
+        return;
+    }
     unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;
     bool experts = false, attention = false;
     const char *no_metal = metal ? NULL : "loop or block residual";

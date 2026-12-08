@@ -21,6 +21,7 @@
 #include "quant/sequential.h"
 #include "ir/model.h"
 #include "reference/reference.h"
+#include "reference/bound_text.h"
 #include "target/target.h"
 
 static int usage(bool help)
@@ -100,6 +101,7 @@ static int usage(bool help)
           "the same line compiled binaries print for `score`.\n"
           "hidden: FP32 reference of one sequence into FILE as raw float32: the residual stream after each layer\n"
           "(layers x COUNT x width), after the final norm (COUNT x width), then the logits (COUNT x vocab).\n"
+          "  For hyper streams, layer rows have streams x width values and the final rows are the merged streams.\n"
           "route: MoE routing profile, JSON on stdout: per language and layer, how often each expert is chosen over the\n"
           "first N tokens (default 4096) of a corpus split (default train), and the share of routing events of the best\n"
           "1, 2, 4, ... experts. --trace: every token's choices as bytes (rows x layers x 512 x experts per token).\n"
@@ -210,18 +212,24 @@ static void hidden(const char *directory, const char *file)
     reference_open(&r, &m);
     unsigned T;
     check(scanf("%u", &T) == 1 && T, "hidden: expected COUNT ID ...");
+    if (m.composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
+        check(T <= m.context, "hidden: row exceeds the %u-position dense scope", m.context);
     uint32_t *ids = checked_malloc(T * sizeof(*ids));
     for (unsigned i = 0; i < T; ++i) check(scanf("%u", ids + i) == 1, "hidden: expected %u ids", T);
     const size_t W = m.width, V = r.head.rows;
     float *x = checked_malloc(T * W * sizeof(float)), *logits = checked_malloc(T * V * sizeof(float));
     FILE *out = fopen(file, "wb");
     check(out, "cannot write %s", file);
-    reference_embed(&r, NULL, ids, T, x);
-    for (unsigned l = 0; l < m.layers; ++l) {
-        reference_block(&m, r.layers + l, x, T, NULL);
-        check(fwrite(x, sizeof(float), T * W, out) == T * W, "cannot write %s", file);
+    if (m.composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
+        bound_text_forward(&m, ids, T, x, out);
+    } else {
+        reference_embed(&r, NULL, ids, T, x);
+        for (unsigned l = 0; l < m.layers; ++l) {
+            reference_block(&m, r.layers + l, x, T, NULL);
+            check(fwrite(x, sizeof(float), T * W, out) == T * W, "cannot write %s", file);
+        }
+        reference_final_norm(&r, x, T);
     }
-    reference_final_norm(&r, x, T);
     reference_linear(x, T, &r.head, logits);
     check(fwrite(x, sizeof(float), T * W, out) == T * W && fwrite(logits, sizeof(float), T * V, out) == T * V
           && fclose(out) == 0, "cannot write %s", file);
@@ -237,6 +245,8 @@ static void route(const char *directory, const char *corpora, const char *split,
     model_open(&m, directory);
     struct reference r;
     reference_map(&r, &m);
+    check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1,
+          "route: reporting for this reference decoder is unavailable");
     reference_routing(stdout, &r, corpora, split, tokens, trace, trace_ids);
     reference_close(&r);
     model_close(&m);
@@ -338,7 +348,7 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
 static void bits(const struct compile_options *o, bool candidates, bool projections, bool require_pooled)
 {
     struct model m;
-    model_open(&m, o->model);
+    model_open_for_lowering(&m, o->model);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
@@ -382,7 +392,7 @@ static void cut_layers(struct model *m)
 static void quantize(const struct compile_options *o)
 {
     struct model m;
-    model_open(&m, o->model);
+    model_open_for_lowering(&m, o->model);
     cut_layers(&m);
     composition_check_loop_passes(m.composition, o->loop_passes);
     const unsigned checkpoint_passes = m.composition->loop.passes;
@@ -397,7 +407,7 @@ static void quantize(const struct compile_options *o)
     if (experts && moe.refit) moe_setup_measure(&moe, o->sensitivity, NULL, &r, &s);
     struct panels panels;
     const unsigned served = languages_served(&m, o->languages);
-    panels_open_model(&panels, &m, o->corpora, served, true);
+    panels_open(&panels, o->model, o->corpora, served);
     size_t seen;
     bool *keep = o->languages ? vocabulary_keep(&m, o->corpora, served, &seen) : NULL;
     panels.keep = keep;
@@ -431,7 +441,7 @@ static void quantize(const struct compile_options *o)
 static void lower_command(const struct compile_options *o)
 {
     struct model m;
-    model_open(&m, o->model);
+    model_open_for_lowering(&m, o->model);
     cut_layers(&m);
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = read_widths(&m, o->bits);
@@ -535,7 +545,8 @@ static void inspect(const char *directory, unsigned loop_passes)
     uint64_t parameters = 0, bytes = 0;
     for (size_t i = 0; i < m.tensor_count; ++i) parameters += tensor_elements(m.tensors + i), bytes += m.tensors[i].bytes;
     unsigned roles[ROLE_COUNT] = {0};
-    for (size_t i = 0; i < m.tensor_count; ++i) ++roles[m.tagged[i].role];
+    for (size_t i = 0; i < m.tensor_count; ++i)
+        if (m.tagged[i].role < ROLE_COUNT) ++roles[m.tagged[i].role];
     printf("model        %s (%s)\n", m.architecture, m.model_type);
     printf("layers       %u, width %u, ffn %u, vocab %u, context %u\n", m.layers, m.width, m.hidden, m.vocab, m.context);
     printf("attention    %u heads, %u kv heads, head dim %u, rope theta %g, norm eps %g\n", m.heads, m.kv_heads,
@@ -544,8 +555,11 @@ static void inspect(const char *directory, unsigned loop_passes)
         printf("experts      %u, %u per token%s, expert ffn %u, shared ffn %u\n", m.experts, m.experts_per_token,
                m.norm_topk_prob ? " (renormalized)" : "", m.expert_hidden, m.shared_expert_hidden);
     printf("embeddings   %s\n", m.tied_embeddings ? "tied with the head" : "separate head");
+    const struct tensor *typed = m.composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1
+                                 ? op_binding(m.composition, m.composition->prologue, -1, SLOT_EMBED_WEIGHT)->tensor
+                                 : m.tensors;
     printf("tensors      %zu in %zu file(s), %.1f M parameters, %.1f MB (%s)\n", m.tensor_count, m.file_count,
-           parameters / 1e6, bytes / 1e6, dtype_name(m.tensors[0].dtype));
+           parameters / 1e6, bytes / 1e6, dtype_name(typed->dtype));
     printf("roles       ");
     for (int r = 0; r < ROLE_COUNT; ++r)
         if (roles[r]) printf(" %s %u", role_name((enum role)r), roles[r]);

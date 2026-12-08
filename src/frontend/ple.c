@@ -1,5 +1,6 @@
 // Bind a checkpoint's N-gram table and load only the small integer hash parameters it needs.
 #include "ple.h"
+#include "nvfp4.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,7 +15,7 @@
 
 enum { PLE_MULTIPLIERS, PLE_SIZES, PLE_OFFSETS, PLE_HASH_ARRAYS };
 static const char *const hash_names[] = {"layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"};
-struct ple_hash_source { char *path; uint64_t offset; };
+struct ple_hash_source { char *path, *name; uint64_t offset; };
 struct ple_layer {
     unsigned id;
     uint64_t rows;
@@ -71,7 +72,7 @@ static void bind_ple_extent(void *context, const struct tensor *tensor, const ch
             const unsigned entries = field == PLE_MULTIPLIERS ? manifest->order : (manifest->order - 1) * manifest->heads_per;
             check(!source->path && tensor->dtype == DTYPE_I64 && tensor->rank == 1 && tensor->shape[0] == entries,
                   "PLE: invalid or duplicate I64 parameter %s", tensor->name);
-            *source = (struct ple_hash_source){checked_strdup(path), offset};
+            *source = (struct ple_hash_source){checked_strdup(path), checked_strdup(tensor->name), offset};
             break;
         }
         return;
@@ -82,7 +83,7 @@ static void bind_ple_extent(void *context, const struct tensor *tensor, const ch
     check(tensor->dtype == DTYPE_BF16 && tensor->rank == 2 && tensor->shape[0] && tensor->shape[1] == manifest->row_bytes / 2,
           "PLE: BF16 row geometry disagrees with config for %s", tensor->name);
     manifest->parts = checked_realloc(manifest->parts, (manifest->count + 1) * sizeof(*manifest->parts));
-    manifest->parts[manifest->count++] = (struct ple_extent){checked_strdup(path), offset, tensor->shape[0], layer, piece};
+    manifest->parts[manifest->count++] = (struct ple_extent){checked_strdup(path), checked_strdup(tensor->name), offset, tensor->shape[0], layer, piece};
 }
 
 static int compare_unsigned(unsigned a, unsigned b)
@@ -164,8 +165,24 @@ size_t read_ple_checkpoint_metadata(const char *directory, const struct json *co
     return files;
 }
 
-static void read_ple_i64(const struct ple_hash_source *source, unsigned count, uint64_t *out)
+static void decode_ple_i64(const uint8_t *bytes, unsigned count, uint64_t *out, const char *name)
 {
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t value = 0;
+        for (unsigned b = 0; b < 8; ++b) value |= (uint64_t)bytes[8 * i + b] << (8 * b);
+        check(value <= INT64_MAX, "PLE: negative I64 parameter in %s", name);
+        out[i] = value;
+    }
+}
+
+static void read_ple_i64(const struct ple_hash_source *source, unsigned count, uint64_t *out, const struct model *model)
+{
+    if (model) {
+        const struct tensor *t = model_tensor(model, source->name);
+        check(t && t->rank == 1 && t->dtype == DTYPE_I64 && t->shape[0] == count, "PLE: invalid mapped %s", source->name);
+        decode_ple_i64(t->data, count, out, t->name);
+        return;
+    }
     uint8_t bytes[8 * NGRAM_MAX_HEADS];
     const size_t length = 8 * count;
     struct stat status;
@@ -178,22 +195,18 @@ static void read_ple_i64(const struct ple_hash_source *source, unsigned count, u
     while (got < 0 && errno == EINTR);
     close(fd);
     check(got == (ssize_t)length, "PLE: truncated I64 parameter in %s", source->path);
-    for (unsigned i = 0; i < count; ++i) {
-        uint64_t value = 0;
-        for (unsigned b = 0; b < 8; ++b) value |= (uint64_t)bytes[8 * i + b] << (8 * b);
-        check(value <= INT64_MAX, "PLE: negative I64 parameter in %s", source->path);
-        out[i] = value;
-    }
+    decode_ple_i64(bytes, count, out, source->path);
 }
 
-void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct ngram_hash_p *hash)
+static void load_ple_hash_from(const struct ple_manifest *manifest, const struct model *model, unsigned layer,
+                               struct ngram_hash_p *hash)
 {
     const struct ple_layer *table = find_ple_layer(manifest, layer);
     *hash = (struct ngram_hash_p){.order = manifest->order, .heads_per = manifest->heads_per, .eos = manifest->eos};
     const unsigned heads = (hash->order - 1) * hash->heads_per;
-    read_ple_i64(&table->hash[PLE_MULTIPLIERS], hash->order, hash->multiplier);
-    read_ple_i64(&table->hash[PLE_SIZES], heads, hash->size);
-    read_ple_i64(&table->hash[PLE_OFFSETS], heads, hash->offset);
+    read_ple_i64(&table->hash[PLE_MULTIPLIERS], hash->order, hash->multiplier, model);
+    read_ple_i64(&table->hash[PLE_SIZES], heads, hash->size, model);
+    read_ple_i64(&table->hash[PLE_OFFSETS], heads, hash->offset, model);
     // Vendor multipliers keep signed products nonnegative. XOR then keeps that sign bit clear.
     const uint64_t highest_token = manifest->vocab - 1;
     for (unsigned i = 0; i < hash->order; ++i)
@@ -204,11 +217,35 @@ void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct n
               "PLE: head %u exceeds table at layer %u", i, layer);
 }
 
+void load_ple_hash(const struct ple_manifest *manifest, unsigned layer, struct ngram_hash_p *hash)
+{
+    load_ple_hash_from(manifest, NULL, layer, hash);
+}
+
+void load_mapped_ple_hash(const struct model *model, unsigned layer, struct ngram_hash_p *hash)
+{
+    load_ple_hash_from(model->ple, model, layer, hash);
+}
+
+const struct tensor *ple_mapped_part(const struct model *model, const struct ple_extent *extent)
+{
+    const struct tensor *t = model_tensor(model, extent->name);
+    check(t && t->dtype == DTYPE_BF16 && t->rank == 2 && t->shape[0] == extent->rows && t->shape[1] == model->ple->row_bytes / 2,
+          "PLE: invalid mapped table part %s", extent->name);
+    return t;
+}
+
 void ple_manifest_free(struct ple_manifest *manifest)
 {
-    for (size_t i = 0; i < manifest->count; ++i) free(manifest->parts[i].path);
+    for (size_t i = 0; i < manifest->count; ++i) {
+        free(manifest->parts[i].path);
+        free(manifest->parts[i].name);
+    }
     for (size_t i = 0; i < manifest->layer_count; ++i)
-        for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p) free(manifest->layers[i].hash[p].path);
+        for (unsigned p = 0; p < PLE_HASH_ARRAYS; ++p) {
+            free(manifest->layers[i].hash[p].path);
+            free(manifest->layers[i].hash[p].name);
+        }
     free(manifest->parts);
     free(manifest->layers);
     *manifest = (struct ple_manifest){0};

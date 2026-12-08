@@ -128,7 +128,7 @@ struct application { uint16_t block, layer, pass; uint8_t control; };
 struct matrix_entry { char label[16]; int layer; const struct binding *binding; };
 
 // How the frontend validated the source tensors for readers that still widen a checkpoint directly.
-enum checkpoint_layout { CHECKPOINT_ROLE_TAGGED, CHECKPOINT_LOOPED_TEXT_V1 };
+enum checkpoint_layout { CHECKPOINT_ROLE_TAGGED, CHECKPOINT_LOOPED_TEXT_V1, CHECKPOINT_BOUND_TEXT_V1 };
 
 struct composition {
     const char *model_type;
