@@ -52,6 +52,27 @@ def check_shard_extract(cli, directory):
     assert a.read_bytes() == original and not b.exists()
     output.unlink()
 
+    groups = directory / "groups.json"
+    second = directory / "second.fragment"
+    request = [{"output": str(output), "tensors": [gate, first]}, {"output": str(second), "tensors": [first]}]
+
+    def batch(entries, pin=pinned, error=None):
+        groups.write_text(json.dumps(entries))
+        return cli("extract-shard", "--batch", index, a.name, pin, groups, error=error)
+
+    receipts = [json.loads(line) for line in batch(request).splitlines()]
+    assert receipts[0] == receipt and output.read_bytes() == subset
+    second_bytes = second.read_bytes()
+    second.unlink()
+    output.unlink()
+    assert json.loads(extract(first)) == receipts[1] and output.read_bytes() == second_bytes
+    output.unlink()
+    batch([request[0], request[0]], error="duplicate output")
+    batch([request[0], dict(request[1], tensors=["net.layers.0.value"])], error="is not indexed in")
+    batch(request, pin="0" * 64, error="SHA-256 does not match")
+    batch([dict(request[0], tensors=[first + "\0extra"])], error="invalid tensor name")
+    assert not output.exists() and not second.exists() and not list(directory.glob("*.part.*"))
+
     extract(first, first, error="duplicate tensor")
     extract("net.layers.0.value", error="is not indexed in")
     replacement = directory / "replacement.safetensors"

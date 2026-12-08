@@ -29,8 +29,13 @@ size_t read_pinned_shard_hashes(const struct json *index, const struct json *sha
 struct file_hash *read_pinned_fragment(struct model *model, const char *path, const char *expected,
                                       const char *shard, const char *source);
 
-// Verify one indexed shard and publish a safetensors file of the selected tensors in request order.
-// The index and expected whole-file digest come from the caller's pinned checkpoint manifest.
-// Returns the new file's size and digest computed as the file was written.
-uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
-                                  char *const *names, size_t count, char fragment_sha[65]);
+struct shard_output {
+    const char *path;
+    char **names;
+    size_t count;
+    uint64_t bytes;
+    char sha256[65];
+};
+// Authenticate one indexed source and write each ordered group as an independent safetensors fragment.
+void extract_checkpoint_shard(const char *index, const char *shard, const char *expected,
+                              struct shard_output *outputs, size_t groups);

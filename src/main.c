@@ -37,6 +37,7 @@ static int usage(bool help)
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
+          "       c2si extract-shard --batch MODEL_INDEX SHARD SHA256 GROUPS.json\n"
           "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed|head --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
           "                           [--memory GIB] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
@@ -139,6 +140,45 @@ static void print_token_ids(const uint32_t *ids, size_t count)
     printf("%zu", count);
     for (size_t i = 0; i < count; ++i) printf(" %u", ids[i]);
     putchar('\n');
+}
+
+static void extract_shard_groups(const char *index, const char *shard, const char *pin,
+                                 struct shard_output *groups, size_t count)
+{
+    extract_checkpoint_shard(index, shard, pin, groups, count);
+    for (size_t i = 0; i < count; ++i)
+        printf("{\"source_sha256\":\"%s\",\"fragment_sha256\":\"%s\",\"fragment_bytes\":%llu}\n",
+               pin, groups[i].sha256, (unsigned long long)groups[i].bytes);
+    check(!ferror(stdout) && !fflush(stdout), "extract-shard: cannot write receipt");
+}
+
+static void extract_shard_batch(const char *index, const char *shard, const char *pin, const char *file)
+{
+    size_t bytes;
+    char *text = read_text(file, &bytes);
+    const char *error = NULL;
+    check(!memchr(text, '\0', bytes), "extract-shard: NUL inside group manifest");
+    struct json *root = json_parse(text, &error);
+    check(root && root->type == JSON_ARRAY && root->count, "extract-shard: expected a nonempty array of groups");
+    struct shard_output *groups = calloc(root->count, sizeof(*groups));
+    check(groups, "out of memory");
+    for (size_t g = 0; g < root->count; ++g) {
+        const struct json *entry = root->items + g, *output = json_get(entry, "output"), *names = json_get(entry, "tensors");
+        check(entry->count == 2 && output && output->type == JSON_STRING && output->count == strlen(output->string)
+              && names && names->type == JSON_ARRAY && names->count, "extract-shard: invalid output group %zu", g);
+        char **tensors = calloc(names->count, sizeof(*tensors));
+        check(tensors, "out of memory");
+        for (size_t i = 0; i < names->count; ++i) {
+            const struct json *name = names->items + i;
+            check(name->type == JSON_STRING && name->count && strlen(name->string) == name->count,
+                  "extract-shard: invalid tensor name in group %zu", g);
+            tensors[i] = name->string;
+        }
+        groups[g] = (struct shard_output){.path = output->string, .names = tensors, .count = names->count};
+    }
+    extract_shard_groups(index, shard, pin, groups, root->count);
+    for (size_t g = 0; g < root->count; ++g) free(groups[g].names);
+    free(groups), json_free(root), free(text);
 }
 
 static char *tokenizer_input(const char *file, size_t *length)
@@ -670,11 +710,13 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "extract-shard")) {
         if (argc < 7) return usage(false);
-        char sha[65];
-        const uint64_t bytes = extract_checkpoint_shard(argv[2], argv[3], argv[4], argv[5], argv + 6, (size_t)(argc - 6), sha);
-        printf("{\"source_sha256\":\"%s\",\"fragment_sha256\":\"%s\",\"fragment_bytes\":%llu}\n",
-               argv[4], sha, (unsigned long long)bytes);
-        check(!fflush(stdout), "extract-shard: cannot write receipt");
+        if (!strcmp(argv[2], "--batch")) {
+            if (argc != 7) return usage(false);
+            extract_shard_batch(argv[3], argv[4], argv[5], argv[6]);
+        } else {
+            struct shard_output one = {.path = argv[5], .names = argv + 6, .count = (size_t)(argc - 6)};
+            extract_shard_groups(argv[2], argv[3], argv[4], &one, 1);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "apply-layer")) {

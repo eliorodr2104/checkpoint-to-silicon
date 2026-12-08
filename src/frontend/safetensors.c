@@ -321,16 +321,24 @@ struct shard_selection {
     struct tensor_extent *extents;
 };
 
-static void select_extent(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
+struct shard_batch {
+    struct shard_selection *selections;
+    size_t count;
+};
+
+static void select_extents(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
 {
     (void)path;
-    const struct shard_selection *selection = context;
-    for (size_t i = 0; i < selection->count; ++i)
-        if (!strcmp(selection->names[i], tensor->name)) {
-            selection->extents[i] = (struct tensor_extent){*tensor, offset};
-            selection->extents[i].tensor.name = selection->names[i];
-            break;
-        }
+    const struct shard_batch *batch = context;
+    for (size_t g = 0; g < batch->count; ++g) {
+        const struct shard_selection *selection = batch->selections + g;
+        for (size_t i = 0; i < selection->count; ++i)
+            if (!strcmp(selection->names[i], tensor->name)) {
+                selection->extents[i] = (struct tensor_extent){*tensor, offset};
+                selection->extents[i].tensor.name = selection->names[i];
+                break;
+            }
+    }
 }
 
 static void finish_digest(CC_SHA256_CTX *hash, char hex[65])
@@ -555,34 +563,16 @@ static bool copy_extents(FILE *out, CC_SHA256_CTX *hash, int fd, const struct sh
     return true;
 }
 
-uint64_t extract_checkpoint_shard(const char *index, const char *shard, const char *expected, const char *output,
-                                  char *const *names, size_t count, char fragment_sha[65])
+enum { EXTRACT_CHUNK = 1 << 20 };
+
+static void publish_fragment(int fd, const char *path, const struct file_hash *version,
+                             const char *shard, const char *expected, const struct shard_selection *selection,
+                             uint8_t *buffer, struct shard_output *group)
 {
-    check(count && sha_pin(expected),
-          "extract-shard: expected at least one tensor and a lowercase SHA-256");
-    struct stat status;
-    check(lstat(output, &status) && errno == ENOENT, "extract-shard: output %s must be a new file", output);
-    struct json *root;
-    const struct json *map = load_weight_map(index, &root, true);
-    for (size_t i = 0; i < count; ++i) {
-        const struct json *entry = json_get(map, names[i]);
-        check(entry && !strcmp(entry->string, shard), "%s: tensor %s is not indexed in %s", index, names[i], shard);
-        for (size_t j = 0; j < i; ++j) check(strcmp(names[i], names[j]), "extract-shard: duplicate tensor %s", names[i]);
-    }
-    char *path = path_sibling(index, shard);
-    int fd;
-    struct file_hash *version = open_pinned_safetensors(path, expected, NULL, "shard", &fd, &status);
-    enum { CHUNK = 1 << 20 };
-    uint8_t *buffer = checked_malloc(CHUNK);
+    const char *output = group->path;
     char hex[65];
-    struct shard_selection selection = {names, count, calloc(count, sizeof(*selection.extents))};
-    check(selection.extents, "out of memory");
-    scan_shard(&(struct metadata_scan){select_extent, &selection}, fd, path, (uint64_t)status.st_size, map, shard);
-    for (size_t i = 0; i < count; ++i)
-        check(selection.extents[i].offset, "%s: missing requested tensor %s", path, names[i]);
-    json_free(root);
     size_t bytes;
-    char *header = subset_header(&selection, shard, expected, &bytes);
+    char *header = subset_header(selection, shard, expected, &bytes);
     const size_t pad = (8 - bytes % 8) % 8;
     uint8_t prefix[8];
     for (unsigned i = 0; i < sizeof(prefix); ++i) prefix[i] = (uint8_t)((uint64_t)(bytes + pad) >> (8 * i));
@@ -595,7 +585,7 @@ uint64_t extract_checkpoint_shard(const char *index, const char *shard, const ch
     CC_SHA256_Init(&hash);
     bool ok = out && write_hashed(out, &hash, prefix, sizeof(prefix)) &&
               write_hashed(out, &hash, header, bytes) && write_hashed(out, &hash, "        ", pad) &&
-              copy_extents(out, &hash, fd, &selection, buffer, CHUNK) && !fflush(out) && !fsync(staged);
+              copy_extents(out, &hash, fd, selection, buffer, EXTRACT_CHUNK) && !fflush(out) && !fsync(staged);
     const off_t written = ok ? ftello(out) : -1;
     ok = ok && written >= 0;
     if (out) ok = !fclose(out) && ok;
@@ -605,9 +595,50 @@ uint64_t extract_checkpoint_shard(const char *index, const char *shard, const ch
     if ((!ok || !unchanged) && staged >= 0) unlink(temporary);
     check(unchanged, "%s: source shard changed during extraction", path);
     check(ok, "extract-shard: cannot publish %s", output);
-    finish_digest(&hash, fragment_sha);
-    file_hash_free(version);
+    finish_digest(&hash, group->sha256);
+    group->bytes = (uint64_t)written;
+    free(temporary), free(header);
+}
+
+void extract_checkpoint_shard(const char *index, const char *shard, const char *expected,
+                              struct shard_output *outputs, size_t groups)
+{
+    check(groups && sha_pin(expected), "extract-shard: expected a group and a lowercase SHA-256");
+    struct stat status;
+    struct json *root;
+    const struct json *map = load_weight_map(index, &root, true);
+    struct shard_batch batch = {calloc(groups, sizeof(*batch.selections)), groups};
+    check(batch.selections, "out of memory");
+    for (size_t g = 0; g < groups; ++g) {
+        const struct shard_output *group = outputs + g;
+        check(group->count && *group->path, "extract-shard: empty tensor group or output");
+        check(lstat(group->path, &status) && errno == ENOENT, "extract-shard: output %s must be a new file", group->path);
+        for (size_t j = 0; j < g; ++j)
+            check(strcmp(group->path, outputs[j].path), "extract-shard: duplicate output %s", group->path);
+        for (size_t i = 0; i < group->count; ++i) {
+            const char *name = group->names[i];
+            const struct json *entry = json_get(map, name);
+            check(entry && !strcmp(entry->string, shard), "%s: tensor %s is not indexed in %s", index, name, shard);
+            for (size_t j = 0; j < i; ++j) check(strcmp(name, group->names[j]), "extract-shard: duplicate tensor %s", name);
+        }
+        struct shard_selection *selection = batch.selections + g;
+        *selection = (struct shard_selection){group->names, group->count, calloc(group->count, sizeof(*selection->extents))};
+        check(selection->extents, "out of memory");
+    }
+    char *path = path_sibling(index, shard);
+    int fd;
+    struct file_hash *proof = open_pinned_safetensors(path, expected, NULL, "shard", &fd, &status);
+    scan_shard(&(struct metadata_scan){select_extents, &batch}, fd, path, (uint64_t)status.st_size, map, shard);
+    json_free(root);
+    uint8_t *buffer = checked_malloc(EXTRACT_CHUNK);
+    for (size_t g = 0; g < groups; ++g) {
+        struct shard_selection *selection = batch.selections + g;
+        for (size_t i = 0; i < selection->count; ++i)
+            check(selection->extents[i].offset, "%s: missing requested tensor %s", path, selection->names[i]);
+        publish_fragment(fd, path, proof, shard, expected, selection, buffer, outputs + g);
+        free(selection->extents);
+    }
+    file_hash_free(proof);
     close(fd);
-    free(temporary), free(header), free(selection.extents), free(buffer), free(path);
-    return (uint64_t)written;
+    free(batch.selections), free(buffer), free(path);
 }
