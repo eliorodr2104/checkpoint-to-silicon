@@ -28,7 +28,7 @@
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
-## Implemented · Implementato · Implementado (15)
+## Implemented · Implementato · Implementado (14)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
@@ -38,7 +38,6 @@
 - [CTX-BASE](models.md#ctx-base) · P3 · KV formats, dynamic allocation, YaRN and attention compute
 - [CTX-TRACE](models.md#ctx-trace) · P3 · Locality before SSD
 - [INK-DECODE](inkling.md#ink-decode) · P0 · Decode kernels and synchronization
-- [INK-LOOP](inkling.md#ink-loop) · P1 · Loop visits versus expert widths
 - [INK-PREFETCH](inkling.md#ink-prefetch) · P0 · Expert prefetch, slots and pressure
 - [INK-PREFILL](inkling.md#ink-prefill) · P0 · Fresh prefill, prefix reuse and hybrid Metal
 - [INK-VOCAB](inkling.md#ink-vocab) · P1 · Compact English/Italian readout
@@ -76,9 +75,10 @@
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 
-## Complete · Concluso · Terminado (5)
+## Complete · Concluso · Terminado (6)
 
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
+- [INK-LOOP](inkling.md#ink-loop) · P1 · Loop visits versus expert widths
 - [INK-MTP-DATA](inkling.md#ink-mtp-data) · P1 · Official DSpark weights
 - [RUN-LOG](runtime.md#run-log) · P2 · Quiet serve startup
 - [RUN-METAL](runtime.md#run-metal) · P1 · Offline builds past MTLCompilerService XPC 141

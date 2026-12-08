@@ -20,6 +20,14 @@ Un esperto vede solo i token che gli vengono instradati. Un loop addestrato può
 
 I tentativi misurati di condivisione e fattorizzazione sul denso hanno perso a parità di byte. Una nuova trasformazione strutturale avrebbe evidenza favorevole se il binario ottenuto superasse il piano a precisione mista di pari dimensione su righe indipendenti. [Calibrazione per applicazione](../../../src/quant/calibrate.c) · [Risultati strutturali](../../measurements/evidence.md#what-did-not-transfer-to-the-runtime)
 
+## Dove si perde tempo quando Inkling ripete un layer?
+
+oMLX conserva gli esperti in slot di memoria riutilizzabili tra le visite allo stesso layer. Nella prova su M4 Pro, tenere in RAM metà degli esperti ha permesso di elaborare un prompt da 14.800 token. Sul prompt corto, però, la generazione è scesa da 48,4 a 20,4 tok/s. È una misura del ramo sperimentale dell’autore. Su M4 Air con tutti gli esperti di Mini già in RAM, streamlx ha ridotto del 44% il numero di lanci dei kernel e ha misurato un passaggio da 17,81 a 18,61 tok/s in decode. [Cache di oMLX](https://github.com/jundot/omlx/pull/5657) · [Fusioni misurate da streamlx](https://github.com/srcterm/streamlx/pull/20)
+
+Per C2Si questo suggerisce due prove diverse. Con gli stessi pesi e lo stesso routing, contiamo per ogni visita quanti byte l’eseguibile richiede e quanto aspetta il token. Poi, a memoria fissata, confrontiamo il piano di precisione più piccolo con il riferimento originale su tutti e cinque i domini. Il costo di un kernel si può isolare mantenendo uguali pesi, cache e token. [Confronto fra implementazioni e condizioni di prova, in inglese](../../en/research/loop-serving.md) · [Misure locali](../../measurements/inkling-loop.json)
+
+Sul nostro M4, con tre passate, un prompt di 1.024 token e un limite di 4 GiB, il decode ha passato circa il 79% del tempo ad aspettare i pesi degli esperti. Abbiamo anche fuso la convoluzione dopo il blocco MLP con la somma residua. Su 154 passi sintetici ogni byte di output e di storia è risultato identico. Su otto misure alternate la mediana è stata 1,396 µs per le due operazioni attuali e 1,446 µs per quella fusa. Il confronto indica dove concentrare il prossimo esperimento. Vogliamo tenere in RAM gli esperti selezionati più volte. [Contatori nativi e misure sulla fusione](../../measurements/inkling-loop.json)
+
 ## Quale hardware conviene per ogni fase?
 
 Nel carico Qwen denso provato, decode CPU e prefill GPU hanno prevalso in parti diverse del confronto. Su tiny Inkling, il test ibrido confronta i punteggi per riga a formati KV fissati e controlla invii e tempi effettivi su Metal. Gli offload selezionati hanno dato gli stessi punteggi del percorso CPU equivalente sulle righe provate. La combinazione era più lenta contando invii e attese.

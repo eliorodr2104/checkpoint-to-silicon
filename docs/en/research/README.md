@@ -20,6 +20,12 @@ A routed expert can see only a fraction of the token observations, and a trained
 
 The measured dense layer-sharing and factorization attempts lost at equal bytes. Evidence for a new structural rewrite would be a lowered candidate that beats the equally sized mixed-precision baseline on independent rows. [Calibration by application](../../../src/quant/calibrate.c) · [Structural results](../../measurements/evidence.md#what-did-not-transfer-to-the-runtime)
 
+## Where does Inkling spend time on each visit?
+
+oMLX keeps routed experts in slots across visits to the same stored layer. In its M4 Pro trial, limiting residency made a 14.8K prompt fit, but the 41-token prompt decoded more slowly at 50% residency. On an M4 Air with all Inkling Mini experts resident, streamlx cut kernel launches by 44% and measured 17.81 → 18.61 decode tok/s. Expert residency and kernel fusion can be tested independently. The C2Si comparison holds the experts selected by the router fixed when measuring residency, and evaluates precision changes against the original teacher. [Implementations, benchmarks and model variants](loop-serving.md) · [Local depth and width measurements](../../measurements/inkling-loop.json)
+
+On the C2Si M4 with a 4 GiB cap, the three-pass model spent about 79% of measured decode time waiting for experts at a 1,024-token prompt. Fusing the convolution after the MLP with the residual addition preserved every output and history byte in 154 synthetic steps. Across eight alternating samples, median operator time was 1.396 µs for the current calls and 1.446 µs for the fused loop. These results direct the next experiment toward keeping the repeatedly selected expert weights resident. [Native counters and fusion measurements](../../measurements/inkling-loop.json)
+
 ## Which hardware benefits each phase?
 
 On the tested dense Qwen workload CPU decode and GPU prefill each led on part of the range. On tiny Inkling, the hybrid check compares per-row scores at fixed KV formats and inspects actual Metal command counts and device time. Selected offloads agreed with the equivalent CPU path in the tested rows, while the combined path took longer once dispatch and waits were included.
