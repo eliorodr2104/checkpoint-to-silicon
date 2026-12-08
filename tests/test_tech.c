@@ -628,6 +628,29 @@ static void row_extents(void)
     puts("test_tech: n-gram extents reuse and close descriptors, preserve ordered rows, and reject truncation");
 }
 
+static void row_index(void)
+{
+    const uint64_t payload = (32768ULL + 1) * NGRAM_FILE_BLOCK;
+    const size_t index = ngram_index_bytes(payload);  // One full read window and one digest.
+    FILE *file = tmpfile();
+    assert(file);
+    const int fd = fileno(file);
+    unsigned char *data = calloc(index, 1), digest[NGRAM_DIGEST_BYTES];
+    assert(data);
+    data[index - 1] = 7;
+    const off_t last = (off_t)(payload + index - 1);
+    assert(pwrite(fd, data + index - 1, 1, last) == 1);  // Sparse payload.
+    CC_SHA256(data, (CC_LONG)index, digest);
+    assert(ngram_read_index(fd, payload, index, digest, NULL));
+    memset(data, 0xff, index);
+    assert(ngram_read_index(fd, payload, index, digest, data) && !data[0] && data[index - 1] == 7);
+    assert(pwrite(fd, data, 1, last) == 1);
+    assert(!ngram_read_index(fd, payload, index, digest, NULL));
+    assert(!ngram_read_index(fd, payload, index, digest, data));
+    free(data);
+    fclose(file);
+}
+
 static void ple_checkpoint_cut(const char *directory)
 {
     char *path = path_join(directory, "config.json");
@@ -1014,6 +1037,7 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "--ngram-rows")) {
         row_extents();
+        row_index();
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "--ple-cut")) {
@@ -1068,6 +1092,7 @@ int main(int argc, char **argv)
     kernels_against_reference();
     row_service();
     row_extents();
+    row_index();
     expf_against_libm(7);
     printf("test_tech: %s\n", failed ? "FAILED" : "ok");
     return failed;

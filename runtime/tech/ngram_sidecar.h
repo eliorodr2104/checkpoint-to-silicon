@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,16 +45,24 @@ static inline bool ngram_read_index(int fd, uint64_t payload, size_t index,
                                     const unsigned char expected[NGRAM_DIGEST_BYTES], unsigned char *digests)
 {
     if (!ngram_file_size(fd, payload, index)) return false;
-    unsigned char buffer[NGRAM_FILE_BLOCK], digest[NGRAM_DIGEST_BYTES];
+    // The digest index is sequential. The smaller payload block size serves random row lookups.
+    const size_t window = index < (1u << 20) ? index : (1u << 20);
+    unsigned char digest[NGRAM_DIGEST_BYTES];
+    unsigned char *scratch = digests ? NULL : malloc(window);
+    if (!digests && !scratch) return false;
     CC_SHA256_CTX hash;
     CC_SHA256_Init(&hash);
     for (size_t at = 0; at < index;) {
-        const size_t chunk = index - at < sizeof(buffer) ? index - at : sizeof(buffer);
-        unsigned char *next = digests ? digests + at : buffer;
-        if (!ngram_read_all(fd, next, chunk, (off_t)(payload + at))) return false;
+        const size_t chunk = index - at < window ? index - at : window;
+        unsigned char *next = digests ? digests + at : scratch;
+        if (!ngram_read_all(fd, next, chunk, (off_t)(payload + at))) {
+            free(scratch);
+            return false;
+        }
         CC_SHA256_Update(&hash, next, (CC_LONG)chunk);
         at += chunk;
     }
+    free(scratch);
     CC_SHA256_Final(digest, &hash);
     return !memcmp(expected, digest, sizeof(digest));
 }
