@@ -17,6 +17,8 @@ La fixture conserva i pesi BF16 in due shard. PyTorch 2.15.0 e Transformers 5.26
 
 Dopo il lowering e il link del core, degli esperti e della tabella PLE, l’eseguibile ha eseguito sia prefill sia decode incrementale. Sulla sequenza di otto token ha scelto lo stesso token del riferimento C con i pesi quantizzati in tutte e otto le posizioni. Con i pesi BF16 del fornitore l’accordo è stato di sei su otto. Sulle sette predizioni la NLL è aumentata di 0,00698 nat per token rispetto al fornitore. Ripetendo una richiesta con un suffisso diverso si ottengono gli stessi token greedy di un processo appena avviato. Velocità e RAM sul 35B restano da misurare. [Risultati del test nativo](../../measurements/qwen4-tiny-native.json)
 
+Per scaricare il checkpoint pubblicato servono 113,68 GB. Per il decoder testuale con proiezioni ed esperti a quattro bit stimiamo 2,25 GB per il nucleo, 17,28 GB per gli esperti instradati e 41,04 GB per la tabella PLE in BF16 con il suo indice. Durante il lowering coesistono i pesi appena quantizzati e i file in uscita. Su un unico volume APFS la stima di spazio libero prima del download è di 208,65 GB, inclusi 15 GB di margine per il sistema. Il calcolo usa le intestazioni dei 33 file. [Calcolo dello spazio](../../measurements/qwen4-storage-plan.json)
+
 [Prove di funzionalità](../../../tests/features.sh) · [MoE tiny](../../../tests/test_moe_native.c) · [Inkling tiny](../../../tests/test_inkling_native.c) · [Test delle tecnologie](../../../tests/test_tech.c) · [Checkpoint misurati](../measurements/results.md) · [Roadmap Qwen4](../../roadmap/models.md#model-qwen4)
 
 ## Cosa può fare il binario

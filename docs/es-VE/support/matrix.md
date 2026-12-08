@@ -17,6 +17,8 @@ La prueba guarda los pesos BF16 en dos archivos. PyTorch 2.15.0 y Transformers 5
 
 Después de compilar y enlazar el núcleo, los expertos y la tabla PLE, el ejecutable procesó el prompt e hizo decode incremental. En la secuencia de ocho tokens eligió el mismo token que la referencia en C con los pesos cuantizados en las ocho posiciones. Con los pesos BF16 del proveedor coincidió en seis. En las siete predicciones, la NLL aumentó 0,00698 nat por token frente al proveedor. Al repetir una solicitud con otro sufijo se obtuvieron los mismos tokens greedy que al iniciar un proceso nuevo. Queda pendiente medir la velocidad y la RAM del modelo de 35B. [Resultados de la prueba nativa](../../measurements/qwen4-tiny-native.json)
 
+La descarga del checkpoint publicado ocupa 113,68 GB. Para el decoder de texto con las proyecciones y los expertos a cuatro bits, se estiman 2,25 GB para el núcleo, 17,28 GB para los expertos enrutados y 41,04 GB para la tabla PLE en BF16 con su índice. Durante el lowering, los pesos recién cuantizados y los archivos de salida ocupan espacio al mismo tiempo. Si se usa un solo volumen APFS, se estiman 208,65 GB libres antes de la descarga, con 15 GB de margen para el sistema. El cálculo usa los encabezados de los 33 archivos. [Cálculo del espacio](../../measurements/qwen4-storage-plan.json)
+
 [Pruebas de funcionalidad](../../../tests/features.sh) · [MoE tiny](../../../tests/test_moe_native.c) · [Inkling tiny](../../../tests/test_inkling_native.c) · [Pruebas de tecnologías](../../../tests/test_tech.c) · [Checkpoints medidos](../measurements/results.md) · [Plan para Qwen4](../../roadmap/models.md#model-qwen4)
 
 ## Qué puede hacer el binario

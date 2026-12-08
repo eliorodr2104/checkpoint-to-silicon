@@ -17,6 +17,8 @@ The fixture stores BF16 weights in two shards. PyTorch 2.15.0 and Transformers 5
 
 The native executable ran prefill and incremental decode after lowering and linking the core, experts and PLE table. On the eight-token sequence, it selected the same top token as the packed-weight C reference at all eight positions and agreed with the BF16 vendor reference at six. The increase in NLL against the vendor was 0.00698 nat per predicted token over seven predictions. Restarting a request with a changed suffix gave the same greedy tokens as a fresh process. Throughput and RAM on the 35B checkpoint still require measurement. [Native fixture results](../../measurements/qwen4-tiny-native.json)
 
+The released checkpoint needs 113.68 GB to stage. Its text decoder at uniform four-bit precision would use about 2.25 GB for the core, 17.28 GB for routed experts and 41.04 GB for the BF16 PLE table and its index. During lowering the packed codes and output coexist. On one APFS volume the estimated peak for staging and building is 208.65 GB, including 15 GB left free for the host. These estimates come from the 33 file headers. [Storage calculation](../../measurements/qwen4-storage-plan.json)
+
 [Feature checks](../../../tests/features.sh) · [Tiny MoE](../../../tests/test_moe_native.c) · [Tiny Inkling](../../../tests/test_inkling_native.c) · [Technology checks](../../../tests/test_tech.c) · [Measured checkpoints](../measurements/results.md) · [Qwen4 roadmap](../../roadmap/models.md#model-qwen4)
 
 ## What a linked binary can do
