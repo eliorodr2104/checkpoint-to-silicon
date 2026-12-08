@@ -208,6 +208,10 @@ def test(cli, checkpoint, scratch):
     ordered_ids = [token for item in ordered for token in map(int, item.split()[1:])]
     digest_ids = sha256(struct.pack(f"<{len(ordered_ids)}I", *ordered_ids)).hexdigest()
     assert seed_batch["ids_sha256"] == batch["ids_sha256"] == digest_ids
+    capped_layer = scratch / "capped-layer.f32"
+    capped_result = json.loads(run(*layer_zero, "--memory", "0.5", "--score", expected_pin, capped_layer,
+                                   *fragments_zero, row=batch_rows))
+    assert capped_result["memory_budget_bytes"] == 1 << 29 and capped_layer.read_bytes() == batch_out.read_bytes()
     assert batch["positions"] == 3 * (row_count - 1) and batch["rows"] == 3 and batch["tokens"] == row_count - 1
     assert batch["carry_bytes_read"] == batch["carry_bytes_written"] == 3 * len(initial)
     assert batch["layer_opens"] == 1 and batch["fragment_opens"] == batch["fragment_sha_passes"] == len(fragments_zero) // 3
@@ -256,6 +260,16 @@ def test(cli, checkpoint, scratch):
     assert readout["carry_input_sha256"] == digest(final_carry) and readout["ids_sha256"] == digest_ids
     assert readout["chain_steps"] == model["num_hidden_layers"] + 1
     assert readout["previous_receipt_sha256"] == digest(batch_previous)
+
+    capped = scratch / "scores-capped.txt"
+    budgeted = json.loads(run(*epilogue, "--memory", "0.5GiB", "--score", final_pin, capped,
+                              "--after", final_receipt, *head, row=batch_rows))
+    assert capped.read_bytes() == scores.read_bytes()
+    assert readout["memory_budget_bytes"] == 0 and budgeted["memory_budget_bytes"] == 1 << 29
+    for invalid in ("0", "nan", "inf", "4xyz", "1e100"):
+        run(*epilogue, "--memory", invalid, "--score", final_pin, capped, *head, row=batch_rows,
+            error="expected a positive number of GiB")
+
 
     wrong_stage = scratch / "wrong-stage.json"
     wrong_stage.write_bytes(seed_batch_output)

@@ -665,6 +665,10 @@ static struct stream bound_head(const struct reference *r, struct matrix *head)
         if (packed) unpack_rows(r->packed[0], first, n, W, r->bits[0], &rotation, tile);
         else reference_widen(source, first * W, n * W, tile);
         if (file.fd >= 0) stream_write(&file, first, n, tile);
+        if (source && memory_budget) {
+            const size_t row_bytes = W * dtype_bytes(source->dtype);
+            model_drop_range(r->model, source->data + first * row_bytes, n * row_bytes);
+        }
     }
     if (!head->data) free(tile);
     if (packed) rotation_free(&rotation);

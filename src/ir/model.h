@@ -82,6 +82,7 @@ void model_bind_layout(struct model *model, const struct recipe *recipe, const s
 void model_close(struct model *model);
 // After the weights were copied (reference_open): the checkpoint's pages stop counting against this process.
 void model_drop_pages(const struct model *model);
+void model_drop_range(const struct model *model, const uint8_t *start, size_t bytes);
 
 // The tensor with this role, layer and expert (-1 where it does not apply), or NULL.
 const struct tensor *model_find(const struct model *model, enum role role, int layer, int expert);

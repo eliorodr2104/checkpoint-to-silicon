@@ -40,7 +40,7 @@ static int usage(bool help)
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 --deps\n"
           "       c2si export-ple MODEL_LAYOUT MANIFEST_SHA256 SHARD_DIR BUNDLE < SHARDS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout --deps [--ple-bundle]\n"
-          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--score] CARRY_IN OUTPUT\n"
+          "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
@@ -606,6 +606,16 @@ static void inspect(const char *directory, unsigned loop_passes)
     model_close(&m);
 }
 
+static size_t parse_memory_gib(const char *text)
+{
+    char *end;
+    const double gib = strtod(text, &end);
+    const double bytes = gib * (1u << 30);
+    check(end != text && (!*end || !strcmp(end, "GiB")) && isfinite(bytes) && bytes >= 1 && bytes < (double)SIZE_MAX,
+          "--memory: expected a positive number of GiB that fits in memory size");
+    return (size_t)bytes;
+}
+
 static unsigned parse_loop_passes(const char *text)
 {
     check(text[0] >= '2' && text[0] <= '4' && !text[1], "--loop-passes: expected 2, 3 or 4");
@@ -650,8 +660,14 @@ int main(int argc, char **argv)
             run_pinned_layer(argv[2], argv[3], argv[4], NULL, NULL, NULL, 0, options);
             return 0;
         }
-        options.scored_prefix = !strcmp(argv[5], "--score");
-        const int first = 5 + options.scored_prefix;
+        int first = 5;
+        if (!strcmp(argv[first], "--memory")) {
+            if (argc < first + 3) return usage(false);
+            memory_budget = parse_memory_gib(argv[first + 1]);
+            first += 2;
+        }
+        options.scored_prefix = !strcmp(argv[first], "--score");
+        first += options.scored_prefix;
         int fragments = first + 2;
         if (fragments < argc && !strcmp(argv[fragments], "--after")) {
             if (!options.scored_prefix || argc - fragments < 2) return usage(false);
@@ -802,11 +818,7 @@ int main(int argc, char **argv)
                       "--require-pooled: bits accepts on or off");
                 require_pooled = !strcmp(argv[i + 1], "on");
             }
-            else if (!strcmp(argv[i], "--memory")) {
-                const double gib = atof(argv[i + 1]);
-                check(gib > 0, "--memory: a positive number of GiB");
-                memory_budget = (size_t)(gib * (1 << 30));
-            }
+            else if (!strcmp(argv[i], "--memory")) memory_budget = parse_memory_gib(argv[i + 1]);
             else if (!strcmp(argv[i], "--focus")) {
                 const unsigned focus = languages_parse(argv[i + 1]);
                 check(!(focus & (focus - 1)), "--focus: one language");

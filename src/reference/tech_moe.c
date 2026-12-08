@@ -21,17 +21,8 @@ struct matrix reference_stacked_expert(const void *context, unsigned expert, int
     const size_t rows = which == 2 ? t->shape[1] : t->shape[1] / 2, columns = t->shape[2];
     const size_t first = (which == 2 ? expert : 2 * (size_t)expert + (unsigned)which) * rows * columns;
     reference_widen(t, first, rows * columns, into);
-    if (source->model && memory_budget && t->dtype == DTYPE_BF16) {
-        const uintptr_t start = (uintptr_t)t->data + first * sizeof(uint16_t);
-        const size_t bytes = rows * columns * sizeof(uint16_t);
-        for (size_t i = 0; i < source->model->file_count; ++i) {
-            const struct mapped file = source->model->files[i];
-            const uintptr_t offset = start - (uintptr_t)file.data;
-            if (offset >= file.size || bytes > file.size - offset) continue;
-            drop_range(file, offset, bytes);
-            break;
-        }
-    }
+    if (source->model && memory_budget && t->dtype == DTYPE_BF16)
+        model_drop_range(source->model, t->data + first * sizeof(uint16_t), rows * columns * sizeof(uint16_t));
     return (struct matrix){into, rows, columns};
 }
 

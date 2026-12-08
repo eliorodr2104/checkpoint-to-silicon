@@ -304,6 +304,17 @@ void model_open(struct model *model, const char *directory)
     free(path);
 }
 
+void model_drop_range(const struct model *model, const uint8_t *start, size_t bytes)
+{
+    for (size_t i = 0; i < model->file_count; ++i) {
+        const struct mapped file = model->files[i];
+        const size_t offset = (uintptr_t)start - (uintptr_t)file.data;
+        if (offset >= file.size || bytes > file.size - offset) continue;
+        drop_range(file, offset, bytes);
+        return;
+    }
+}
+
 void model_drop_pages(const struct model *model)
 {
     for (size_t i = 0; i < model->file_count; ++i) drop_pages(model->files[i]);

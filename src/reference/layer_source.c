@@ -351,6 +351,11 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         check(t->data, "apply-layer: missing fragment tensor %s from %s", t->name, json_string(layout.owners, t->name, ""));
     }
     if (input) {
+        // The bound tensors point into these files. Give the reference ownership so it can release consumed pages.
+        m->files = fragments.files;
+        m->file_count = fragments.file_count;
+        fragments.files = NULL;
+        fragments.file_count = 0;
         const struct rows ids = read_layer_ids(m, scored_prefix);
         const unsigned tokens = (unsigned)ids.length - scored_prefix, streams = m->composition->residual.streams;
         size_t row_bytes, bytes;
@@ -414,7 +419,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             char hex[65];
             const char *path = arguments[3 * i + 2];
             check(sha256_file_cached(path, hex, proof[i]), "apply-layer: fragment %s changed during forward", path);
-            fragment_bytes += fragments.files[i].size;
+            fragment_bytes += m->files[i].size;
             file_hash_free(proof[i]);
         }
         size_t score_bytes = 0;
@@ -444,6 +449,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
                count, count, layout.application ? 1u : 0u,
                (unsigned long long)ple.rows, (unsigned long long)ple.reads, (unsigned long long)ple.payload_bytes,
                (unsigned long long)ple.index_bytes);
+        printf(",\"memory_budget_bytes\":%zu", memory_budget);
         if (readout) printf(",\"scores_sha256\":\"%s\",\"score_bytes_written\":%zu", output_sha256, score_bytes);
         else printf(",\"carry_sha256\":\"%s\"", output_sha256);
         if (scored_prefix) {
