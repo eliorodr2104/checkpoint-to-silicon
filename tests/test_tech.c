@@ -287,6 +287,14 @@ static void shared_moe_against_python(void)
         assert(chosen[j] == expected);
     }
     expect("shared MoE prefill vs vendor math", gap(out, F("sh.out"), SHARED_TOKENS * SHARED_WIDTH), 5e-6);
+    float sequential[SHARED_TOKENS * SHARED_WIDTH];
+    memcpy(sequential, out, sizeof(sequential));
+    const size_t saved_budget = memory_budget;
+    memory_budget = 256 << 20;
+    tech_moe(&p, m, &weights, false, false, F("sh.x"), SHARED_TOKENS, out, NULL);
+    memory_budget = saved_budget;
+    assert(!memcmp(sequential, out, sizeof(sequential)));
+
     for (unsigned t = 0; t < SHARED_TOKENS; ++t)
         tech_moe(&p, m, &weights, false, false, F("sh.x") + t * SHARED_WIDTH, 1, out + t * SHARED_WIDTH, NULL);
     expect("shared MoE tokenwise vs vendor math", gap(out, F("sh.out"), SHARED_TOKENS * SHARED_WIDTH), 5e-6);

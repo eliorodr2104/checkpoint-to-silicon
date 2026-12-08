@@ -47,12 +47,12 @@ void moe_route_softmax(float *score, size_t T, size_t E, size_t K, bool renormal
 }
 
 // One expert per worker (ordered_for): its tokens gathered, its SwiGLU on them; the outputs added in id order.
-struct moe_work { size_t n, *rows; float *row_weight, *in, *gate, *up, *down, *matrices; };
+struct moe_work { float *in, *gate, *up, *down, *matrices; };
 struct moe_job {
     const struct layer_weights *weights;
     const float *h, *weight;
-    const uint32_t *chosen;
-    size_t T, W, K, F;
+    const size_t *first, *routes;
+    size_t W, K, F;
     float *out;
     struct moe_work *work;
 };
@@ -63,27 +63,31 @@ static void moe_expert(void *context, unsigned worker, size_t item)
     struct moe_work *w = j->work + worker;
     const size_t W = j->W, K = j->K, F = j->F;
     const uint32_t e = (uint32_t)item;
-    w->n = 0;
-    for (size_t i = 0; i < j->T * K; ++i)
-        if (j->chosen[i] == e)
-            w->rows[w->n] = i / K, w->row_weight[w->n] = j->weight[i], memcpy(w->in + w->n * W, j->h + i / K * W, W * sizeof(float)), ++w->n;
-    if (!w->n) return;
+    const size_t first = j->first[e], n = j->first[e + 1] - first;
+    if (!n) return;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t token = j->routes[first + i] / K;
+        memcpy(w->in + i * W, j->h + token * W, W * sizeof(float));
+    }
     const struct matrix gate_w = j->weights->expert(j->weights->context, e, 0, w->matrices);
     const struct matrix up_w = j->weights->expert(j->weights->context, e, 1, w->matrices + F * W);
     const struct matrix down_w = j->weights->expert(j->weights->context, e, 2, w->matrices + 2 * F * W);
-    tech_linear(w->in, w->n, &gate_w, NULL, w->gate);
-    tech_linear(w->in, w->n, &up_w, NULL, w->up);
-    tech_silu(w->gate, w->up, w->n * F);
-    tech_linear(w->gate, w->n, &down_w, NULL, w->down);
+    tech_linear(w->in, n, &gate_w, NULL, w->gate);
+    tech_linear(w->in, n, &up_w, NULL, w->up);
+    tech_silu(w->gate, w->up, n * F);
+    tech_linear(w->gate, n, &down_w, NULL, w->down);
 }
 
 static void moe_add(void *context, unsigned worker, size_t item)
 {
-    (void)item;
     const struct moe_job *j = context;
     const struct moe_work *w = j->work + worker;
-    for (size_t i = 0; i < w->n; ++i)
-        for (size_t c = 0; c < j->W; ++c) j->out[w->rows[i] * j->W + c] += w->down[i * j->W + c] * w->row_weight[i];
+    const size_t first = j->first[item], end = j->first[item + 1];
+    for (size_t i = first; i < end; ++i) {
+        const size_t route = j->routes[i], token = route / j->K;
+        const float weight = j->weight[route];
+        for (size_t c = 0; c < j->W; ++c) j->out[token * j->W + c] += w->down[(i - first) * j->W + c] * weight;
+    }
 }
 
 // Softmax router: the top-k weights renormalized to sum 1 if renormalize. Within the memory budget (--memory) several
@@ -96,37 +100,38 @@ static void moe_softmax(const struct moe_p *p, const struct matrix *w, const str
     tech_linear(h, T, M(ROUTER), NULL, score);
     moe_route_softmax(score, T, E, K, p->renormalize, weights->widths, chosen, weight);
     memset(out, 0, T * W * sizeof(float));
-    unsigned workers = 1;
-    size_t most = T;
-    if (memory_budget) {
-        size_t *count = calloc(E, sizeof(size_t));
-        check(count != NULL, "out of memory");
-        for (size_t i = 0; i < T * K; ++i) ++count[chosen[i]];
-        for (size_t e = most = 0; e < E; ++e) most = count[e] > most ? count[e] : most;
-        free(count);
-        workers = memory_workers(0, most * ((2 * W + 2 * F) * sizeof(float) + sizeof(size_t) + sizeof(float)) + 3 * F * W * sizeof(float),
-                                 (unsigned)E);
+    size_t *first = calloc(E + 1, sizeof(*first)), *routes = checked_malloc(T * K * sizeof(*routes));
+    check(first, "out of memory");
+    for (size_t i = 0; i < T * K; ++i) ++first[chosen[i]];
+    size_t end = 0, most = 0;
+    for (size_t e = 0; e < E; ++e) {
+        if (first[e] > most) most = first[e];
+        end += first[e];
+        first[e] = end;
     }
+    first[E] = end;
+    // Fill each expert's range backwards so its tokens keep their original order.
+    for (size_t i = end; i > 0; --i) routes[--first[chosen[i - 1]]] = i - 1;
+    unsigned workers = 1;
+    if (memory_budget)
+        workers = memory_workers(0, (most * (2 * W + 2 * F) + 3 * F * W) * sizeof(float), (unsigned)E);
     struct moe_work *work = checked_malloc(workers * sizeof(*work));
     if (workers == 1) {
-        work[0] = (struct moe_work){0, checked_malloc(T * sizeof(size_t)), checked_malloc(T * sizeof(float)),
-                                    tech_scratch(SCRATCH_GATHER, T * W), tech_scratch(SCRATCH_GATE, T * F),
-                                    tech_scratch(SCRATCH_UP, T * F), tech_scratch(SCRATCH_EXPERT, T * W),
+        work[0] = (struct moe_work){tech_scratch(SCRATCH_GATHER, most * W), tech_scratch(SCRATCH_GATE, most * F),
+                                    tech_scratch(SCRATCH_UP, most * F), tech_scratch(SCRATCH_EXPERT, most * W),
                                     tech_scratch(SCRATCH_WEIGHTS, 3 * F * W)};
     } else {
         for (unsigned i = 0; i < workers; ++i)
-            work[i] = (struct moe_work){0, checked_malloc(most * sizeof(size_t)), checked_malloc(most * sizeof(float)),
-                                        checked_malloc(most * W * sizeof(float)), checked_malloc(most * F * sizeof(float)),
+            work[i] = (struct moe_work){checked_malloc(most * W * sizeof(float)), checked_malloc(most * F * sizeof(float)),
                                         checked_malloc(most * F * sizeof(float)), checked_malloc(most * W * sizeof(float)),
                                         checked_malloc(3 * F * W * sizeof(float))};
     }
-    struct moe_job job = {weights, h, weight, chosen, T, W, K, F, out, work};
+    struct moe_job job = {weights, h, weight, first, routes, W, K, F, out, work};
     ordered_for(E, workers, &job, moe_expert, moe_add);
-    for (unsigned i = 0; i < workers; ++i) {
-        free(work[i].rows), free(work[i].row_weight);
-        if (workers > 1) free(work[i].in), free(work[i].gate), free(work[i].up), free(work[i].down), free(work[i].matrices);
-    }
-    free(work), free(weight);
+    if (workers > 1)
+        for (unsigned i = 0; i < workers; ++i)
+            free(work[i].in), free(work[i].gate), free(work[i].up), free(work[i].down), free(work[i].matrices);
+    free(work), free(routes), free(first), free(weight);
 }
 
 static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
