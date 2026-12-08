@@ -716,11 +716,11 @@ static void check_ple(const struct model *m)
     free(seen);
 }
 
-static void emit_ple(FILE *out, const struct model *m, const char *weights_path)
+static void emit_ple(FILE *out, const struct model *m, const char *weights_path, struct file_hash **ple_hash)
 {
     char *path = checked_malloc(strlen(weights_path) + sizeof(".ple"));
     sprintf(path, "%s.ple", weights_path);
-    const struct ple_bundle bundle = export_ple_bundle(m, path);
+    const struct ple_bundle bundle = export_ple_bundle(m, path, ple_hash);
     free(path);
     fprintf(out, "#define MODEL_PLE_FORMAT 1\n#define MODEL_PLE_LAYERS %u\n#define MODEL_PLE_ROW_BYTES %u\n"
                  "#define MODEL_PLE_PAYLOAD_BYTES %llu\n#define MODEL_PLE_FILE_BYTES %zu\n#define MODEL_PLE_INDEX_SHA256 \"",
@@ -746,7 +746,7 @@ static void emit_ple(FILE *out, const struct model *m, const char *weights_path)
 }
 
 size_t lower_general(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
-                     const struct readout_order *words, bool reuse)
+                     const struct readout_order *words, bool reuse, struct file_hash **ple_hash)
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
@@ -891,7 +891,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 c->residual.streams, hyper_rank, BUFFERS);
     else emit_dspark(out, m);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
-    if (m->ple) emit_ple(out, m, weights_path);
+    if (m->ple) emit_ple(out, m, weights_path, ple_hash);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
     if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
     signs(out, "WIDTH", "width", c->width);

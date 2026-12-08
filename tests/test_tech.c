@@ -706,12 +706,24 @@ static void ple_checkpoint_rows(const char *directory)
     struct model mapped = {.directory = checked_strdup(directory), .ple = &manifest};
     read_checkpoint(&mapped);
     char *staging = path_join(directory, "weights.bin.ple"), *published = path_join(directory, "moved-bin.ple");
-    struct ple_bundle bundle = export_ple_bundle(&mapped, staging);
+    struct file_hash *attested;
+    struct ple_bundle bundle = export_ple_bundle(&mapped, staging, &attested);
     mapped.ple = NULL;
     model_close(&mapped);
     assert(bundle.layer_count == 1 && bundle.layers[0].layer == 1 && bundle.layers[0].offset == 0 &&
            bundle.layers[0].rows == 32 && bundle.payload == NGRAM_FILE_BLOCK &&
            bundle.bytes == NGRAM_FILE_BLOCK + NGRAM_DIGEST_BYTES);
+    char actual[65], reported[65];
+    sha256_file(staging, actual);
+    assert(sha256_file_cached(staging, reported, attested) && !strcmp(actual, reported));
+    // The full digest covers the sparse padding as well as the runtime's authenticated blocks.
+    const int padding = open(staging, O_RDWR);
+    const unsigned char marker = 0xff, zero = 0;
+    const off_t first_padding = (off_t)(bundle.layers[0].rows * bundle.row_bytes);
+    assert(padding >= 0 && pwrite(padding, &marker, 1, first_padding) == 1);
+    assert(!sha256_fd_cached(padding, reported, attested) && !sha256_file_cached(staging, reported, attested));
+    assert(pwrite(padding, &zero, 1, first_padding) == 1 && !close(padding));
+    file_hash_free(attested);
     assert(!rename(staging, published));
     const struct ngram_part part = {published, 0, bundle.layers[0].rows};
     unsigned char bad_hash[NGRAM_DIGEST_BYTES] = {0};

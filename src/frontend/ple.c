@@ -284,7 +284,7 @@ static int ple_extent_fd(const struct model *model, const struct ple_extent *par
     return -1;
 }
 
-static bool export_ple_pages(const struct model *model, int output, struct ple_bundle *bundle)
+static bool export_ple_pages(const struct model *model, int output, struct ple_bundle *bundle, char *file_hex)
 {
     enum { CHUNK = 1 << 20 };
     unsigned char *buffer = checked_malloc(CHUNK);
@@ -292,8 +292,9 @@ static bool export_ple_pages(const struct model *model, int output, struct ple_b
     size_t piece = 0, used = 0, available = 0;
     int input = -1;
     struct stat source = {0};
-    CC_SHA256_CTX hash;
+    CC_SHA256_CTX hash, file_hash;
     CC_SHA256_Init(&hash);
+    if (file_hex) CC_SHA256_Init(&file_hash);
     bool ok = true;
     for (unsigned l = 0; l < bundle->layer_count && ok; ++l) {
         const struct ple_bundle_layer *layer = bundle->layers + l;
@@ -333,10 +334,28 @@ static bool export_ple_pages(const struct model *model, int output, struct ple_b
             ok = write_at(output, buffer, n, (off_t)pos) &&
                  write_at(output, hashes, index, (off_t)(bundle->payload + pos / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES));
             CC_SHA256_Update(&hash, hashes, (CC_LONG)index);
+            if (file_hex) CC_SHA256_Update(&file_hash, buffer, (CC_LONG)n);
             at += n;
+        }
+        if (file_hex && bytes % NGRAM_FILE_BLOCK) {
+            static const unsigned char zeros[NGRAM_FILE_BLOCK];
+            CC_SHA256_Update(&file_hash, zeros, (CC_LONG)(NGRAM_FILE_BLOCK - bytes % NGRAM_FILE_BLOCK));
         }
     }
     CC_SHA256_Final(bundle->digest, &hash);
+    if (ok && file_hex) {
+        // The payload (including sparse padding) comes first. Revisit only the appended index.
+        const size_t index = ngram_index_bytes(bundle->payload);
+        for (size_t at = 0; ok && at < index;) {
+            const size_t n = index - at < CHUNK ? index - at : CHUNK;
+            ok = ngram_read_all(output, buffer, n, (off_t)(bundle->payload + at));
+            if (ok) CC_SHA256_Update(&file_hash, buffer, (CC_LONG)n);
+            at += n;
+        }
+        unsigned char digest[NGRAM_DIGEST_BYTES];
+        CC_SHA256_Final(digest, &file_hash);
+        for (unsigned i = 0; i < sizeof(digest); ++i) snprintf(file_hex + 2 * i, 3, "%02x", digest[i]);
+    }
     free(buffer);
     return ok && piece == model->ple->count && !used;
 }
@@ -370,9 +389,10 @@ size_t ple_bundle_bytes(const struct ple_manifest *manifest)
     return manifest && manifest->layer_count ? ple_file_bytes(ple_layout(manifest, NULL)) : 0;
 }
 
-struct ple_bundle export_ple_bundle(const struct model *model, const char *path)
+struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash)
 {
     const struct ple_manifest *manifest = model->ple;
+    if (file_hash) *file_hash = NULL;
     if (!manifest || !manifest->layer_count) return (struct ple_bundle){0};
     struct ple_bundle bundle = {.row_bytes = manifest->row_bytes, .layer_count = (unsigned)manifest->layer_count,
                                 .layers = checked_malloc(manifest->layer_count * sizeof(*bundle.layers))};
@@ -383,9 +403,16 @@ struct ple_bundle export_ple_bundle(const struct model *model, const char *path)
     const int fd = mkstemp(temporary);
     check(fd >= 0, "PLE: cannot stage %s: %s", path, strerror(errno));
     (void)fcntl(fd, F_NOCACHE, 1);
-    bool ok = !ftruncate(fd, (off_t)bundle.bytes) && export_ple_pages(model, fd, &bundle) && !fsync(fd);
+    char file_hex[65];
+    bool ok = !ftruncate(fd, (off_t)bundle.bytes) &&
+              export_ple_pages(model, fd, &bundle, file_hash ? file_hex : NULL) && !fsync(fd);
+    // Keep an open descriptor across rename to attest the published inode and its post-rename timestamp.
+    const int pin = ok && file_hash ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (file_hash && pin < 0) ok = false;
     if (close(fd)) ok = false;
     if (ok) ok = !rename(temporary, path);
+    if (ok && file_hash) *file_hash = file_hash_record(pin, file_hex);
+    if (pin >= 0) close(pin);
     if (!ok) unlink(temporary);
     free(temporary);
     check(ok, "PLE: cannot publish %s (source, write or sync failed)", path);

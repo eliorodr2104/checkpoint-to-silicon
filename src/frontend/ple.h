@@ -3,6 +3,7 @@
 #include "safetensors.h"
 
 struct json;
+struct file_hash;
 struct ngram_hash_p;
 struct ple_layer;
 
@@ -38,4 +39,5 @@ struct ple_bundle {
 // Publish ordered BF16 layer extents and their authenticated block index, without materializing the embeddings.
 // A caller owns the returned layers array and emits the layout and digest in the schedule.
 size_t ple_bundle_bytes(const struct ple_manifest *manifest);
-struct ple_bundle export_ple_bundle(const struct model *model, const char *path);
+// With file_hash, also return the digest of the complete published file. The caller frees it.
+struct ple_bundle export_ple_bundle(const struct model *model, const char *path, struct file_hash **file_hash);

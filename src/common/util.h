@@ -54,6 +54,9 @@ uint16_t bfloat16_bits(float value);  // IEEE round-to-nearest, ties to even
 void sha256_file(const char *path, char hex[65]);
 // Reuse a digest within one operation. Initialize *previous to NULL; each call opens the current pathname.
 struct file_hash;
+// Record a digest produced while writing or cloning an exact file version. Retains its own descriptor.
+struct file_hash *file_hash_record(int fd, const char hex[65]);
+bool sha256_fd_cached(int fd, char hex[65], const struct file_hash *previous);
 bool sha256_file_reuse(const char *path, char hex[65], struct file_hash **previous);
 bool sha256_file_cached(const char *path, char hex[65], const struct file_hash *previous);
 void file_hash_free(struct file_hash *previous);

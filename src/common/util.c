@@ -539,6 +539,24 @@ void file_hash_free(struct file_hash *previous)
     if (previous) close(previous->fd), free(previous);
 }
 
+struct file_hash *file_hash_record(int fd, const char hex[65])
+{
+    struct file_hash *record = checked_malloc(sizeof(*record));
+    record->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    check(record->fd >= 0 && !fstat(record->fd, &record->version) && S_ISREG(record->version.st_mode),
+          "cannot retain hashed file: %s", strerror(errno));
+    memcpy(record->hex, hex, sizeof(record->hex));
+    return record;
+}
+
+bool sha256_fd_cached(int fd, char hex[65], const struct file_hash *previous)
+{
+    struct stat version;
+    if (!previous || fstat(fd, &version) || !same_file_version(&previous->version, &version)) return false;
+    memcpy(hex, previous->hex, sizeof(previous->hex));
+    return true;
+}
+
 bool sha256_file_cached(const char *path, char hex[65], const struct file_hash *previous)
 {
     struct stat version;

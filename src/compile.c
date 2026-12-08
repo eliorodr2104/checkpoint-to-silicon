@@ -833,9 +833,10 @@ int compile_model(const struct compile_options *o)
         double bytes, predicted, gap[LANGUAGES];
         unsigned *widths;
         struct quality quality;
+        struct file_hash *ple_hash;
         unsigned fitted_routers;
         bool lowered, gated;
-    } attempts[QUALITY_ATTEMPTS + 1 + GATE_RETRIES];
+    } attempts[QUALITY_ATTEMPTS + 1 + GATE_RETRIES] = {0};
     int count = 0;
     double skipped = 0;  // the matrix bytes of an attempt the stop rule skipped (0: none)
     unsigned *passing = NULL;  // the smallest widths that passed, and the attempt that measured them
@@ -872,7 +873,7 @@ int compile_model(const struct compile_options *o)
             free(passing), passing = widths, widths = NULL, pass = a;
             attempt_files(work, count - 1, attempt_schedule, weights, length + 24);
             stage = seconds();
-            lower(&q, attempt_schedule, weights, keep), a->lowered = true;
+            lower_with_ple_hash(&q, attempt_schedule, weights, keep, &a->ple_hash), a->lowered = true;
             stage_time("lower", &stage);
         }
         if (!inside && (!over || a->predicted < over->predicted)) over = a;
@@ -931,7 +932,7 @@ int compile_model(const struct compile_options *o)
     struct tuning tuning;
     struct quality native;
     size_t payload;
-    struct file_hash *payload_hash = NULL, *experts_hash = NULL;
+    struct file_hash *payload_hash = NULL, *experts_hash = NULL, *published_ple = NULL;
     double disagreement;
     bool passed, agrees, fallback = false, sample_within_limits = true;
     double sample_limits[LANGUAGES] = {0};
@@ -961,7 +962,7 @@ int compile_model(const struct compile_options *o)
                         c->bytes / 1e6, c->predicted, gaps_text(c->gap, served));
             }
             stage = seconds();
-            lower(&q, attempt_schedule, weights, keep), c->lowered = true;
+            lower_with_ple_hash(&q, attempt_schedule, weights, keep, &c->ple_hash), c->lowered = true;
             stage_time("lower", &stage);
         }
         if (!from_quality) {
@@ -993,7 +994,7 @@ int compile_model(const struct compile_options *o)
             struct stat side;
             const size_t end = strlen(weights);
             strcat(weights, ".ple");
-            check(!stat(weights, &side) && S_ISREG(side.st_mode) && side.st_size == (off_t)ple_bytes &&
+            check(c->ple_hash && !stat(weights, &side) && S_ISREG(side.st_mode) && side.st_size == (off_t)ple_bytes &&
                   payload <= SIZE_MAX - ple_bytes, "compile: invalid PLE sidecar %s", weights);
             weights[end] = '\0';
             payload += ple_bytes;
@@ -1011,7 +1012,7 @@ int compile_model(const struct compile_options *o)
         runtime_build(&runtime, schedule, target.cpu);
         if (first) {
             if (host) {
-                runtime_link(&runtime, schedule, weights, o->output);
+                file_hash_free(runtime_link_attested(&runtime, schedule, weights, o->output, c->ple_hash));
                 const struct tune_inputs inputs = {
                     .schedule = schedule, .weights = weights, .runtime_id = cache_tune ? runtime_id : NULL, .metallib = runtime.metallib,
                     .payload_hash = &payload_hash, .experts_hash = &experts_hash
@@ -1030,7 +1031,8 @@ int compile_model(const struct compile_options *o)
         check(defines, "cannot append to %s", schedule);
         tuning_defines(defines, &tuning);
         check(fclose(defines) == 0, "cannot write %s", schedule);
-        runtime_link(&runtime, schedule, weights, o->output);
+        file_hash_free(published_ple);
+        published_ple = runtime_link_attested(&runtime, schedule, weights, o->output, c->ple_hash);
         runtime_free(&runtime);
 
         // What ships is the binary: the gate reads its perplexity, and it must agree with the model it was lowered from
@@ -1254,6 +1256,14 @@ int compile_model(const struct compile_options *o)
         file_hash_free(experts_hash);
     }
     if (agrees) sha256_file(o->output, hash), fprintf(out, ", \"binary\": \"%s\"", hash);
+    if (agrees && ple_bytes) {
+        char *side = checked_malloc(strlen(o->output) + sizeof(".ple"));
+        sprintf(side, "%s.ple", o->output);
+        check(sha256_file_cached(side, hash, published_ple), "compile: published PLE sidecar %s changed after link", side);
+        fprintf(out, ", \"ple\": \"%s\"", hash);
+        free(side);
+    }
+    file_hash_free(published_ple);
     fputs("}}\n", out);
     check(fclose(out) == 0, "cannot write %s", o->report ? o->report : report_path);
     if (!agrees) {
@@ -1293,6 +1303,7 @@ int compile_model(const struct compile_options *o)
     for (int i = 0; i < count; ++i) {
         attempt_files(work, i, attempt_schedule, weights, length + 24);
         remove(attempt_schedule), remove(weights), free(attempts[i].widths);
+        file_hash_free(attempts[i].ple_hash);
         const size_t end = strlen(weights);
         if (m.experts) strcat(weights, ".experts"), remove(weights), weights[end] = '\0';
         if (ple_bytes) strcat(weights, ".ple"), remove(weights);

@@ -164,7 +164,7 @@ def checked_compile_report(path, artifacts, source):
     hashes = report["sha256"]
     require(sorted(hashes["checkpoint"]) == sorted(value["sha256"] for key, value in source.items() if key.endswith(".safetensors")),
             "compile report names different checkpoint weights")
-    for field, name in (("payload", "weights.bin"), ("experts", "bin.experts"), ("binary", "bin")):
+    for field, name in (("payload", "weights.bin"), ("experts", "bin.experts"), ("binary", "bin"), ("ple", "bin.ple")):
         require(hashes[field] == artifacts[name]["sha256"], f"compile published a different digest for {field}")
     for name in METADATA:
         require(hashes[name] == source[name]["sha256"], f"compile recorded different input metadata for {name}")

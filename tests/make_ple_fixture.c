@@ -33,7 +33,8 @@ int main(int argc, char **argv)
     put_op(&payload, &q, c, op, (int)layer, NULL);
     assert(!fclose(payload.file));
     fputs("#include \"base_schedule.h\"\n", f);
-    emit_ple(f, &m, weight);
+    struct file_hash *exported;
+    emit_ple(f, &m, weight, &exported);
     fputs("static const struct ple_w fixture_weights = {", f);
     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {
         fputs(s == SLOT_NGRAM_KEY ? "" : ", ", f);
@@ -47,7 +48,14 @@ int main(int argc, char **argv)
     size_t bytes;
     unsigned char digest[NGRAM_DIGEST_BYTES];
     assert(ple_link_digest(generated, &bytes, digest));
-    link_ple(weight, exe, bytes, digest);
+    struct file_hash *published = link_ple(weight, exe, bytes, digest, exported);
+    char *source_ple = path_join(argv[2], "weights.bin.ple"), *published_ple = path_join(argv[2], "probe.ple");
+    char source_hex[65], actual_hex[65], published_hex[65];
+    sha256_file(published_ple, actual_hex);
+    assert(sha256_file_cached(source_ple, source_hex, exported) && !strcmp(source_hex, actual_hex));
+    assert(sha256_file_cached(published_ple, published_hex, published) && !strcmp(published_hex, actual_hex));
+    file_hash_free(exported), file_hash_free(published);
+    free(source_ple), free(published_ple);
     free(generated);
     enum { T = 37, W = 128, STREAMS = 4, N = W * STREAMS };
     const unsigned vendor_ids[] = {19, 51, 37, 1, 19, 51, 68, 23};
@@ -61,7 +69,7 @@ int main(int argc, char **argv)
         memcpy(initial[t], carry.data + (t % 8) * N * sizeof(float), sizeof(initial[t]));
     }
     memcpy(expected, initial, sizeof(expected));
-    float *embedding = ple_embeddings(&m, layer, ids, T);
+    float *embedding = bound_text_ple_inputs(&m, layer, ids, T);
     float *owned[6] = {0};
     struct matrix matrices[6];
     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {

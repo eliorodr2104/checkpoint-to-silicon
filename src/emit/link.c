@@ -186,35 +186,49 @@ static bool ple_link_digest(const char *schedule, size_t *payload, unsigned char
     return true;
 }
 
-static void link_ple(const char *weights, const char *output, size_t payload, const unsigned char digest[NGRAM_DIGEST_BYTES])
+static struct file_hash *link_ple(const char *weights, const char *output, size_t payload,
+                                 const unsigned char digest[NGRAM_DIGEST_BYTES], const struct file_hash *exported)
 {
     char *source = checked_malloc(strlen(weights) + sizeof(".ple")), *dest = checked_malloc(strlen(output) + sizeof(".ple"));
     sprintf(source, "%s.ple", weights), sprintf(dest, "%s.ple", output);
     const int fd = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     struct stat input, existing;
     check(fd >= 0 && !fstat(fd, &input) && S_ISREG(input.st_mode), "link: missing regular PLE sidecar %s", source);
+    char file_hex[65];
+    check(!exported || sha256_fd_cached(fd, file_hex, exported), "link: PLE sidecar %s changed after export", source);
     const size_t index = ngram_index_bytes(payload);
     const bool same = !stat(dest, &existing) && input.st_dev == existing.st_dev && input.st_ino == existing.st_ino;
-    if (same) check(ngram_read_index(fd, payload, index, digest, NULL), "link: PLE index does not match the schedule");
-    else {
+    struct file_hash *published_hash = NULL;
+    if (same) {
+        check(ngram_read_index(fd, payload, index, digest, NULL), "link: PLE index does not match the schedule");
+        if (exported) {
+            check(sha256_fd_cached(fd, file_hex, exported), "link: PLE sidecar %s changed during link", source);
+            published_hash = file_hash_record(fd, file_hex);
+        }
+    } else {
         char *directory = path_sibling(dest, ".ple-link.XXXXXX");
         check(mkdtemp(directory), "link: cannot stage PLE sidecar for %s: %s", output, strerror(errno));
         char *staging = path_join(directory, "sidecar");
         const int cloned = fclonefileat(fd, AT_FDCWD, staging, 0), clone_error = errno;
         const int copy = cloned ? -1 : open(staging, O_RDONLY | O_CLOEXEC);
         const bool valid = copy >= 0 && ngram_read_index(copy, payload, index, digest, NULL);
+        const bool unchanged = !exported || sha256_fd_cached(fd, file_hex, exported);
+        const bool published = valid && unchanged && !rename(staging, dest);
+        if (published && exported) published_hash = file_hash_record(copy, file_hex);
         if (copy >= 0) close(copy);
-        const bool published = valid && !rename(staging, dest);
         unlink(staging), rmdir(directory);
         free(staging), free(directory);
         check(!cloned, "link: cannot clone %s to %s: %s", source, dest, strerror(clone_error));
+        check(unchanged, "link: PLE sidecar %s changed during link", source);
         check(published, "link: cannot publish %s (index mismatch or rename failed)", dest);
     }
     close(fd);
     free(source), free(dest);
+    return published_hash;
 }
 
-void runtime_link(const struct runtime *r, const char *schedule, const char *weights, const char *output)
+struct file_hash *runtime_link_attested(const struct runtime *r, const char *schedule, const char *weights,
+                                       const char *output, const struct file_hash *ple_source)
 {
     // native.c includes "schedule.h" and lower's driver "forward.h" (next to the schedule, when lower generated one):
     // copies in a directory of their own.
@@ -228,6 +242,7 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     size_t ple_payload = 0;
     unsigned char ple_digest[NGRAM_DIGEST_BYTES];
     const bool ple = ple_link_digest(text, &ple_payload, ple_digest);
+    check(!ple_source || ple, "link: missing descriptor for exported PLE sidecar");
     char *driver = file_exists(forward) ? read_text(forward, &forward_size) : NULL;
     write_file(schedule_copy, text, size);
     copy_forward(schedule_copy, text, forward_copy, driver, forward_size);
@@ -267,7 +282,7 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     remove(copy);
     check(access(experts, F_OK) || clonefile(experts, copy, 0) == 0, "cannot clone %s to %s: %s", experts, copy, strerror(errno));
     free(experts), free(copy);
-    if (ple) link_ple(weights, output, ple_payload, ple_digest);
+    struct file_hash *ple_hash = ple ? link_ple(weights, output, ple_payload, ple_digest, ple_source) : NULL;
 
     // The binary must report exactly the payload it embeds.
     struct mapped payload = map_file(weights);
@@ -283,6 +298,12 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
     json_free(info_json);
     free(info_text);
     unmap_file(payload);
+    return ple_hash;
+}
+
+void runtime_link(const struct runtime *r, const char *schedule, const char *weights, const char *output)
+{
+    runtime_link_attested(r, schedule, weights, output, NULL);
 }
 
 void runtime_free(struct runtime *r)

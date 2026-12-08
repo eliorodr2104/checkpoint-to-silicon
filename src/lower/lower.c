@@ -741,8 +741,10 @@ void emit_readout(FILE *out, const struct readout_order *words, bool tied)
 
 bool lower_general_kind(const struct composition *c) { return c->residual.kind != RESIDUAL_SUM || c->loop.passes; }
 
-size_t lower(const struct quantized_model *q, const char *schedule_path, const char *weights_path, const bool *keep)
+size_t lower_with_ple_hash(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
+                           const bool *keep, struct file_hash **ple_hash)
 {
+    if (ple_hash) *ple_hash = NULL;
     const struct reference *r = &q->values;
     const struct model *m = r->model;
     const struct composition *c = m->composition;
@@ -765,7 +767,7 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     }
     words.padded = (words.count + tile - 1) / tile * tile;
     if (lower_general_kind(c)) {
-        const size_t bytes = lower_general(q, schedule_path, weights_path, &words, reuse);
+        const size_t bytes = lower_general(q, schedule_path, weights_path, &words, reuse, ple_hash);
         free(words.ids);
         return bytes;
     }
@@ -886,4 +888,9 @@ size_t lower(const struct quantized_model *q, const char *schedule_path, const c
     check(fclose(out) == 0, "lower: cannot write %s", schedule_path);
     free(at);
     return p.position;
+}
+
+size_t lower(const struct quantized_model *q, const char *schedule_path, const char *weights_path, const bool *keep)
+{
+    return lower_with_ple_hash(q, schedule_path, weights_path, keep, NULL);
 }

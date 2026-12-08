@@ -11,4 +11,8 @@ void emit_binary(const char *schedule, const char *weights, const char *output, 
 struct runtime { char *scratch, *metallib, *metal_object, mcpu[48]; };
 void runtime_build(struct runtime *runtime, const char *schedule, const char *cpu);
 void runtime_link(const struct runtime *runtime, const char *schedule, const char *weights, const char *output);
+struct file_hash;
+// If supplied, verify the exported PLE source and return a digest bound to the published clone.
+struct file_hash *runtime_link_attested(const struct runtime *runtime, const char *schedule, const char *weights,
+                                       const char *output, const struct file_hash *ple_source);
 void runtime_free(struct runtime *runtime);
