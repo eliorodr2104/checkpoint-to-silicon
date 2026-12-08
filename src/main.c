@@ -35,7 +35,7 @@ static int usage(bool help)
           "       c2si hidden MODEL_DIR FILE < IDS\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE [--trace-ids ROWS]]\n"
           "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
-          "                  [--domain-alloc on|off|candidates] [--projection-candidates on|off] [--memory GIB]\n"
+          "                  [--domain-alloc on|off|candidates] [--projection-candidates on|off] [--require-pooled on|off] [--memory GIB]\n"
           "       c2si quantize MODEL_DIR BITS.json [--corpora DIR] [--reconstruct on|off] [--memory GIB] [--cache DIR] [--loop-passes N]\n"
           "       c2si lower MODEL_DIR BITS.json -o DIRECTORY [--corpora DIR] [--languages en,it] [--reconstruct on|off]\n"
           "                    [--memory GIB] [--cache DIR] [--cache-only on|off] [--loop-passes N]\n"
@@ -65,6 +65,7 @@ static int usage(bool help)
           "bits --domain-alloc candidates: emit distinct pooled and domain width plans under one budget, sharing sensitivity.\n"
           "--projection-candidates on also proposes equal-extent plans from measured domain sensitivity for search testing.\n"
           "With a matching pooled table, it can recover missing domain samples without repeating the held-out probes.\n"
+          "--require-pooled on: with projection candidates and --sensitivity, stop before a cold sensitivity pass.\n"
           "The report shows the proxy by domain. The gate continues to measure held-out perplexity. Default off.\n"
           "--reconstruct: after GPTQ, refit each block's headers and norm gains to the FP32 block's output (default off).\n"
           "--memory: the RAM the compile may hold (GiB of footprint; compile, quantize, lower). More RAM buys time: experts,\n"
@@ -265,7 +266,7 @@ static void write_moe_candidates(const struct compile_options *o, const struct m
 
 // MoE: the table of compile (keyed by the checkpoint's hashes, so compile's --sensitivity file is read back) and the
 // widths under --budget (payload + expert file) or --reduction; the "experts" and "moe_sensitivity" members.
-static void moe_bits(const struct compile_options *o, struct model *m, bool candidates, bool projections)
+static void moe_bits(const struct compile_options *o, struct model *m, bool candidates, bool projections, bool require_pooled)
 {
     check(o->budget || o->reduction, "bits: a MoE model takes --budget or --reduction");
     char (*hash)[65] = checked_malloc(m->file_count * sizeof(*hash));
@@ -276,6 +277,8 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
     moe_setup_open(&moe, m, o->corpora, o->focus);
     moe.domain_errors = o->domain_alloc;
     moe.recover_domains = projections && moe_projection_supported(m);
+    moe.require_pooled = require_pooled;
+    check(!require_pooled || moe.recover_domains, "--require-pooled on: needs supported MoE projection candidates");
     struct reference r;
     reference_map(&r, m);
     struct sensitivity s = {0};
@@ -293,14 +296,14 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
     reference_close(&r);
 }
 
-static void bits(const struct compile_options *o, bool candidates, bool projections)
+static void bits(const struct compile_options *o, bool candidates, bool projections, bool require_pooled)
 {
     struct model m;
     model_open(&m, o->model);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
-        moe_bits(o, &m, candidates, projections);
+        moe_bits(o, &m, candidates, projections, require_pooled);
         model_close(&m);
         return;
     }
@@ -501,7 +504,7 @@ int main(int argc, char **argv)
         return 0;
     }
     const bool bits_command = !strcmp(argv[1], "bits"), lower_stage = !strcmp(argv[1], "lower");
-    bool candidates = false, projections = false;
+    bool candidates = false, projections = false, require_pooled = false;
     const bool gate_command = !strcmp(argv[1], "gate");
     const bool quantize_command = !strcmp(argv[1], "quantize") || lower_stage;
     if (argc >= 3 && (bits_command || quantize_command || gate_command || !strcmp(argv[1], "compile"))) {
@@ -553,6 +556,10 @@ int main(int argc, char **argv)
                 check(bits_command && (!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off")),
                       "--projection-candidates: bits accepts on or off");
                 projections = !strcmp(argv[i + 1], "on");
+            } else if (!strcmp(argv[i], "--require-pooled")) {
+                check(bits_command && (!strcmp(argv[i + 1], "on") || !strcmp(argv[i + 1], "off")),
+                      "--require-pooled: bits accepts on or off");
+                require_pooled = !strcmp(argv[i + 1], "on");
             }
             else if (!strcmp(argv[i], "--memory")) {
                 const double gib = atof(argv[i + 1]);
@@ -573,10 +580,11 @@ int main(int argc, char **argv)
         check(!o.prefer || !strcmp(o.prefer, "speed") || !strcmp(o.prefer, "eco"), "--prefer: speed or eco");
         check(!o.domain_alloc || !o.bits, "--domain-alloc on: cannot be combined with --bits");
         check(!projections || candidates, "--projection-candidates on requires --domain-alloc candidates");
+        check(!require_pooled || (projections && o.sensitivity), "--require-pooled on needs --projection-candidates on and --sensitivity");
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
         if (gate_command) return gate_binary(&o, o.bits);
-        if (bits_command) bits(&o, candidates, projections);
+        if (bits_command) bits(&o, candidates, projections, require_pooled);
         else if (lower_stage) {
             check(o.output, "lower: -o DIRECTORY is required");
             check(!calibrate_cache_only || (calibrate_cache && !o.reconstruct),

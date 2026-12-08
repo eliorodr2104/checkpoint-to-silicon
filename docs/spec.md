@@ -36,6 +36,7 @@ When invoking a local executable, give an absolute path or a relative path conta
 | `--bits FILE`, `--sensitivity FILE` | Supply explicit widths or cache sensitivity measurements. Sensitivity reuse checks input identity and the table version. |
 | `--verification full\|sample` | Full runs the independent native gate. Sample scores one held-out row per served domain in prefill and decode. Its JSON keeps the full gate deferred and reports native/C agreement separately. |
 | `--domain-alloc on\|off` | Use domain-aware expert allocation during compile or bits. On the bits command, `candidates` emits distinct plans proposed at the same byte cap. |
+| `bits --domain-alloc candidates --projection-candidates on --sensitivity FILE` | On a supported MoE, propose gate/up and down widths at the same aligned byte count using measured domain errors. A matching pooled table can replay the local measurements alone. Add `--require-pooled on` to stop before cold sensitivity or router-target creation when the table is missing or incompatible. |
 | `--stop PCT` | Bound size-search attempts when the projected saving is small. Zero requests the complete search supported by the policy. |
 | `--reconstruct on\|off` | Enable or disable dense block-level reconstruction. This fits quantized headers and norm gains where supported. |
 | `--loop-passes 2\|3\|4` | Change the candidate's visits to an eligible shared block. The checkpoint's original schedule remains the quality reference. |

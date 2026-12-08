@@ -1056,7 +1056,7 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
 
 size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *r, struct rows c,
                               struct rows held, unsigned weighting, double prior, bool anchor4, const uint8_t *language,
-                              bool recover_domains, struct sensitivity *s, float **targets)
+                              bool recover_domains, bool require_pooled, struct sensitivity *s, float **targets)
 {
     const struct model *m = r->model;
     check(!anchor4 || r->inkling, "MODELC_MOE_ANCHOR: 4-bit estimates require the in-memory expert measurement path");
@@ -1090,6 +1090,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         table_file = experimental, table_key = factor_key;
     }
     const bool table = table_file && moe_load(table_file, table_key, s->moe);
+    check(table || !require_pooled, "bits: pooled sensitivity table missing or incompatible: %s", table_file ? table_file : "(none)");
     check(table || !calibrate_cache_only, "cache-only: missing or incompatible sensitivity table %s",
           table_file ? table_file : "(no --sensitivity file)");
     char *domains_file = NULL;
@@ -1100,7 +1101,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     }
     const bool repair = recover_domains && table && domains_file && !calibrate_cache_only;
     // Projection-only bits does not quantize or refit. A valid pooled table can serve it without opening targets.
-    if (repair) targets = NULL;
+    if (repair || require_pooled) targets = NULL;
     // The legacy looped sidecar contains no logits. Keep its sensitivity table and generate the targets separately.
     if (file && targets) {
         path = checked_malloc(strlen(file) + 96);

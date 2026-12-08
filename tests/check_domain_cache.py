@@ -74,17 +74,26 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             table.write_bytes(previous.read_bytes())
             sidecar.write_bytes(Path(f"{previous}.domain-errors").read_bytes())
 
-        def bits(projections=False):
+        def invoke(projections=False, require_pooled=False):
             options = ["--projection-candidates", "on"] if projections else []
-            result = subprocess.run([compiler, "bits", model, "--corpora", corpora, "--memory", "1",
-                                     "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates", *options],
-                                    env=settings, text=True, capture_output=True)
+            if require_pooled:
+                options += ["--require-pooled", "on"]
+            return subprocess.run([compiler, "bits", model, "--corpora", corpora, "--memory", "1",
+                                   "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates", *options],
+                                  env=settings, text=True, capture_output=True)
+
+        def bits(projections=False, require_pooled=False):
+            result = invoke(projections, require_pooled)
             assert result.returncode == 0, result.stderr
             return result.stdout, result.stderr
 
         def provenance(report):
             return [c["plan"]["moe_sensitivity"]["domain_allocation"] for c in json.loads(report)["candidates"]]
 
+        if recovery and not seed:
+            missing = invoke(True, True)
+            assert missing.returncode and "pooled sensitivity table missing or incompatible" in missing.stderr
+            assert "measured" not in missing.stderr and not table.exists() and not sidecar.exists()
         report, log = bits(recovery)
         assert ("reused measured domain errors" if seed else "accumulated local errors by domain") in log
         width_stats = provenance(report)
@@ -115,21 +124,30 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
                    for c in provenance(legacy))
         if recovery:
             no_probes = ("KL ", "accumulated local errors by domain", "extracting router targets")
-            recovered, log = bits(True)
+            recovered, log = bits(True, True)
             assert recovered == report and "recovered and verified measured domain errors" in log
             assert not any(marker in log for marker in no_probes), log
             assert table.read_bytes() == pooled and sidecar.read_bytes() == record
             assert {p.name: p.read_bytes() for p in cache.parent.glob(cache.name + ".targets*")} == targets
-            warm, log = bits(True)
+            warm, log = bits(True, True)
             assert warm == report and "reused measured domain errors" in log
             assert "recovering local domain errors" not in log and table.read_bytes() == pooled and sidecar.read_bytes() == record
 
+            changed = json.loads(pooled)
+            changed["key"] = ("1" if changed["key"].startswith("0") else "0") + changed["key"][1:]
+            table.write_text(json.dumps(changed))
+            different = table.read_bytes()
+            denied = invoke(True, True)
+            assert denied.returncode and "pooled sensitivity table missing or incompatible" in denied.stderr
+            assert not any(marker in denied.stderr for marker in no_probes)
+            assert "recovering local domain errors" not in denied.stderr
+            assert table.read_bytes() == different and sidecar.read_bytes() == record
             changed = json.loads(pooled)
             changed["layers"][0]["errors"][0] += 1
             table.write_text(json.dumps(changed))
             different = table.read_bytes()
             sidecar.unlink()
-            rejected, log = bits(True)
+            rejected, log = bits(True, True)
             assert "recovered samples disagree with pooled errors or route counts" in log
             assert not any(marker in log for marker in no_probes), log
             assert table.read_bytes() == different and not sidecar.exists()

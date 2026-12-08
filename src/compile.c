@@ -124,7 +124,8 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
     check(!anchor || !strcmp(anchor, "0") || !strcmp(anchor, "4"), "MODELC_MOE_ANCHOR: expected 0 or 4");
     const bool anchor4 = anchor && anchor[0] == '4';
     x->targets_bytes = moe_sensitivity_cached(file, checkpoint, r, x->calibration, x->heldout, x->options.weighting,
-                                               x->options.prior, anchor4, x->domain_errors ? x->language : NULL, x->recover_domains, s,
+                                               x->options.prior, anchor4, x->domain_errors ? x->language : NULL,
+                                               x->recover_domains, x->require_pooled, s,
                                                x->refit || !r->inkling ? &x->targets : NULL);
     free(boosted), free(hash);
     // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
