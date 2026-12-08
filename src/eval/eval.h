@@ -65,6 +65,8 @@ struct quality { unsigned mask; double nll[PANELS][LANGUAGES][2], tokens[PANELS]
 // quantize_model takes it over.
 void quality_score(struct quality *quality, struct panels *panels, const struct reference *reference,
                    const struct reference *model);
+// Validate the producer executable against its SHA-256 and read its embedded reference identity.
+void producer_reference_id(const char *pinned, char id[65]);
 // Reuse the search reference NLLs and exact top-token distributions for the same checkpoint and panel rows.
 void quality_reference_cached(struct quality *quality, struct panels *panels, const struct reference *reference,
                               const char (*checkpoint)[65], const char *directory);

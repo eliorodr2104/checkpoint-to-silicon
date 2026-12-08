@@ -197,7 +197,8 @@ static void domain_routes(const struct reference *r, struct rows c, const uint8_
     }
 }
 
-static void domain_key(const struct model *m, struct rows c, const uint8_t *language, const char (*checkpoint)[65], char key[65])
+static void domain_key(const struct model *m, struct rows c, const uint8_t *language, const char (*checkpoint)[65],
+                       const char reference_id[65], char key[65])
 {
     char config[65], ids[65], groups[65], rope[65], shape[128];
     char *config_path = path_join(m->directory, "config.json");
@@ -221,7 +222,7 @@ static void domain_key(const struct model *m, struct rows c, const uint8_t *lang
     memcpy(identity + sizeof(shape) + 65, ids, 65);
     memcpy(identity + sizeof(shape) + 2 * 65, groups, 65);
     memcpy(identity + sizeof(shape) + 3 * 65, rope, 65);
-    memcpy(identity + sizeof(shape) + 4 * 65, modelc_reference_id, 65);
+    memcpy(identity + sizeof(shape) + 4 * 65, reference_id, 65);
     for (size_t i = 0; i < m->file_count; ++i) memcpy(identity + fixed + i * 64, checkpoint[i], 64);
     for (size_t a = 0; a < composition->run_count; ++a) {
         const struct application *app = composition->run + a;
@@ -275,7 +276,7 @@ void moe_domain_profile(struct moe_sensitivity *s, const struct reference *r, st
     char key[65], *file = NULL;
     if (cache && modelc_reference_id) {
         check(checkpoint, "experts: domain routing cache needs checkpoint hashes");
-        domain_key(r->model, c, language, checkpoint, key);
+        domain_key(r->model, c, language, checkpoint, modelc_reference_id, key);
         file = checked_malloc(strlen(cache) + sizeof(".domain-routes"));
         sprintf(file, "%s.domain-routes", cache);
     }
@@ -986,10 +987,10 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
 }
 
 static void domain_errors_key(const struct moe_sensitivity *t, struct rows c, const uint8_t *language,
-                              const char (*checkpoint)[65], const char table_key[65], char key[65])
+                              const char (*checkpoint)[65], const char table_key[65], const char reference_id[65], char key[65])
 {
     char rows_key[65], pooled_key[65], identity[3 * 65 + 24];
-    domain_key(t->model, c, language, checkpoint, rows_key);
+    domain_key(t->model, c, language, checkpoint, reference_id, rows_key);
     sha256_bytes((const uint8_t *)t->errors, (size_t)t->layers * t->experts * EXPERT_WIDTHS * sizeof(double), pooled_key);
     snprintf(identity, sizeof(identity), "domain-errors-v1:%s:%s:%s", table_key, rows_key, pooled_key);
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
@@ -1115,7 +1116,8 @@ static void domain_layer_save(void *context, unsigned layer)
 
 // Reproduce just the local error measurements. Authenticate against the existing table before publishing a sidecar.
 static bool recover_domain_errors(const struct reference *r, struct rows c, const struct moe_sensitivity *t,
-                                  const struct expert_domains *domains, const char *file, const char domain_id[65])
+                                  const struct expert_domains *domains, const char *file, const char domain_id[65],
+                                  const char prior_domain_id[65])
 {
     const size_t units = (size_t)t->layers * t->experts;
     const size_t errors = units * EXPERT_WIDTHS * sizeof(double), uses = units * sizeof(uint32_t);
@@ -1138,13 +1140,24 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     snprintf(identity, sizeof(identity), "domain-recovery-v1:%s:%s", domain_id, uses_id);
     sha256_bytes((const uint8_t *)identity, strlen(identity), recovery.key);
     recovery.payload = checked_malloc(recovery.bytes);
+    struct domain_recovery prior = recovery;
+    if (prior_domain_id) {
+        snprintf(identity, sizeof(identity), "domain-recovery-v1:%s:%s", prior_domain_id, uses_id);
+        sha256_bytes((const uint8_t *)identity, strlen(identity), prior.key);
+    }
     bool *restored = checked_malloc(t->layers * sizeof(*restored));
-    unsigned layers = 0;
+    unsigned layers = 0, imported = 0;
     for (unsigned layer = 0; layer < t->layers; ++layer) {
         restored[layer] = domain_layer_restore(&recovery, layer);
+        if (!restored[layer] && prior_domain_id && strcmp(prior.key, recovery.key) && domain_layer_restore(&prior, layer)) {
+            domain_layer_save(&recovery, layer);
+            restored[layer] = true;
+            ++imported;
+        }
         layers += restored[layer];
     }
     fprintf(stderr, "experts: restored %u/%u local domain layer checkpoints\n", layers, t->layers);
+    fprintf(stderr, "experts: domain layer checkpoint key %s (%u from a pinned producer)\n", recovery.key, imported);
     const struct expert_measure_resume resume = {restored, domain_layer_save, &recovery};
     struct expert_domains local = *domains;
     local.resume = &resume;
@@ -1275,7 +1288,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     if (table_file && measure) moe_save(table_file, table_key, s->moe);
     if (data) {
         char domain_id[65];
-        if (domains_file) domain_errors_key(s->moe, c, language, checkpoint, table_key, domain_id);
+        if (domains_file) domain_errors_key(s->moe, c, language, checkpoint, table_key, modelc_reference_id, domain_id);
         const bool restored = !measure && domains_file && domain_load(domains_file, domain_id, data, domain_bytes)
                               && matching_domain_errors(s->moe, &domains);
         if (measure) {
@@ -1289,7 +1302,14 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         } else if (repair) {
             fprintf(stderr, "experts: recovering local domain errors without quality probes\n");
             memset(data, 0, domain_bytes);  // an incompatible or damaged record may have populated the buffer
-            if (recover_domain_errors(r, c, s->moe, &domains, domains_file, domain_id)) {
+            const char *producer = getenv("MODELC_DOMAIN_CACHE_FROM");
+            char old_domain_id[65];
+            if (producer) {
+                char old_reference[65];
+                producer_reference_id(producer, old_reference);
+                domain_errors_key(s->moe, c, language, checkpoint, table_key, old_reference, old_domain_id);
+            }
+            if (recover_domain_errors(r, c, s->moe, &domains, domains_file, domain_id, producer ? old_domain_id : NULL)) {
                 domain_save(domains_file, domain_id, data, domain_bytes);
                 moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
                 fprintf(stderr, "experts: recovered and verified measured domain errors\n");

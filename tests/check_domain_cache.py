@@ -60,7 +60,8 @@ def check(compiler, model, corpora, tight_budget=None):
     print("domain routing cache: default stays off, valid key reuses counts, mismatched key re-profiles")
 
 
-def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=False, spill_parity=False):
+def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=False, spill_parity=False, prior_compiler=None):
+    assert not prior_compiler or recovery, "--prior-compiler requires a recovery test"
     assert not spill_parity or (recovery and not seed), "--spill-parity requires a fresh looped --recovery fixture"
     settings = {k: v for k, v in os.environ.items() if not k.startswith("MODELC_MOE_")}
     settings.update(MODELC_THREADS="2", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
@@ -76,12 +77,12 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             table.write_bytes(previous.read_bytes())
             sidecar.write_bytes(Path(f"{previous}.domain-errors").read_bytes())
 
-        def invoke(projections=False, require_pooled=False, memory=True):
+        def invoke(projections=False, require_pooled=False, memory=True, tool=compiler):
             options = ["--projection-candidates", "on"] if projections else []
             if require_pooled:
                 options += ["--require-pooled", "on"]
             cap = ["--memory", "1"] if memory else []
-            return subprocess.run([compiler, "bits", model, "--corpora", corpora, *cap,
+            return subprocess.run([tool, "bits", model, "--corpora", corpora, *cap,
                                    "--sensitivity", cache, "--budget", str(budget), "--domain-alloc", "candidates", *options],
                                   env=settings, text=True, capture_output=True)
 
@@ -138,6 +139,24 @@ def check_measured(compiler, model, corpora, anchor4, seed, budget, recovery=Fal
             layers = sorted(cache.parent.glob(sidecar.name + ".partial-*"), key=lambda p: int(p.name.rsplit("-", 1)[1]))
             assert len(layers) == layer_count and layer_count >= 2
             original_layers = {path: path.read_bytes() for path in layers}
+            if prior_compiler:
+                sidecar.unlink()
+                for path in layers:
+                    path.unlink()
+                prior = Path(prior_compiler).resolve()
+                old = invoke(True, True, tool=prior)
+                assert old.returncode == 0 and old.stdout == report, old.stderr
+                assert not any(path.exists() for path in layers), "fixture needs a different compiled reference ID"
+                sidecar.unlink()
+                settings["MODELC_DOMAIN_CACHE_FROM"] = f"{'0' * 64}:{prior}"
+                bad = invoke(True, True)
+                assert bad.returncode and not sidecar.exists() and not any(path.exists() for path in layers)
+                digest = hashlib.sha256(prior.read_bytes()).hexdigest()
+                settings["MODELC_DOMAIN_CACHE_FROM"] = f"{digest}:{prior}"
+                imported, log = bits(True, True)
+                assert imported == report and f"({layer_count} from a pinned producer)" in log, log
+                assert sidecar.read_bytes() == record and all(p.read_bytes() == b for p, b in original_layers.items())
+                del settings["MODELC_DOMAIN_CACHE_FROM"]
             sidecar.unlink()
             corrupt = bytearray(original_layers[layers[-1]])
             corrupt[130] ^= 1  # route counts stored in the payload
@@ -195,6 +214,7 @@ if __name__ == "__main__":
         parser.add_argument("--anchor4", action="store_true", help="use a looped tiny fixture with interpolated widths")
         parser.add_argument("--seed", help="reuse a sensitivity basename from the same compiler and calibration settings")
         parser.add_argument("--recovery", action="store_true", help="verify projection candidates' opt-in domain-error recovery")
+        parser.add_argument("--prior-compiler", help="check importing partial records from a different reference build")
         parser.add_argument("--spill-parity", action="store_true", help="compare capped and uncapped recovery on a looped tiny fixture")
         check_measured(**vars(parser.parse_args(sys.argv[2:])))
     else:

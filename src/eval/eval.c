@@ -305,11 +305,11 @@ static bool fits(size_t size, uint64_t offset, uint64_t length)
 }
 
 // Read the producer's exact compiled reference ID from the authenticated file image, without loading its code.
-static void producer_reference_id(const char *pinned, char id[65])
+void producer_reference_id(const char *pinned, char id[65])
 {
     static const char hex[] = "0123456789abcdef", name[] = "_modelc_reference_id";
     check(strspn(pinned, hex) == 64 && pinned[64] == ':' && pinned[65] == '/',
-          "MODELC_REFERENCE_CACHE_FROM: expected SHA256:/absolute/path/to/producer");
+          "reference cache: expected SHA256:/absolute/path/to/producer");
     const char *path = pinned + 65;
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     struct stat status;
