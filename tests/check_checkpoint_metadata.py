@@ -2,6 +2,7 @@
 """Exercise metadata-only checkpoint inspection without loading a model."""
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import struct
@@ -12,6 +13,69 @@ import tempfile
 def safetensors(path, descriptors, payload):
     header = json.dumps(descriptors).encode()
     path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+
+
+def check_shard_extract(cli, directory):
+    directory.mkdir()
+    a = directory / "first.safetensors"
+    b = directory / "second.safetensors"
+    index = directory / "model.safetensors.index.json"
+    output = directory / "selected.safetensors"
+    first, gate, extra = "net.layers.0.key", 'net.layers.0."gate"', "net.layers.1.key"
+    layout = {first: {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
+              gate: {"dtype": "I64", "shape": [], "data_offsets": [8, 16]},
+              extra: {"dtype": "F32", "shape": [1], "data_offsets": [16, 20]}}
+    payload = bytes(range(20))
+    safetensors(a, layout, payload)
+    original = a.read_bytes()
+    pinned = sha256(original).hexdigest()
+    weight_map = {name: a.name for name in layout} | {"net.layers.0.value": b.name}
+    index.write_text(json.dumps({"weight_map": weight_map}))
+
+    def extract(*names, digest=pinned, error=None):
+        return cli("extract-shard", index, a.name, digest, output, *names, error=error)
+
+    assert not b.exists()
+    extract(gate, first)
+    subset = output.read_bytes()
+    offset = 8 + struct.unpack("<Q", subset[:8])[0]
+    descriptors = json.loads(subset[8:offset])
+    assert list(descriptors) == [gate, first]
+    assert descriptors[gate] == dict(layout[gate], data_offsets=[0, 8])
+    assert descriptors[first] == dict(layout[first], data_offsets=[8, 16])
+    assert subset[offset:] == payload[8:16] + payload[:8]
+    assert cli("extract-shard", index, a.name, pinned, output, first, error="must be a new file") == ""
+    assert output.read_bytes() == subset
+    assert a.read_bytes() == original and not b.exists()
+    output.unlink()
+
+    extract(first, first, error="duplicate tensor")
+    extract("net.layers.0.value", error="is not indexed in")
+    replacement = directory / "replacement.safetensors"
+    safetensors(replacement, layout, b"\0" * len(payload))
+    replacement.replace(a)
+    extract(first, error="SHA-256 does not match")
+    safetensors(a, {**layout, extra: dict(layout[extra], data_offsets=[17, 21])}, payload + b"\0")
+    extract(first, digest=sha256(a.read_bytes()).hexdigest(), error="gap or overlap in tensor extents")
+    duplicate = json.dumps(layout)[:-1] + ", " + json.dumps({first: layout[first]})[1:]
+    a.write_bytes(struct.pack("<Q", len(duplicate)) + duplicate.encode() + payload)
+    extract(first, digest=sha256(a.read_bytes()).hexdigest(), error="duplicate header key")
+    a.write_bytes(original)
+    index.write_text('{"weight_map": ' + json.dumps(weight_map)[:-1] + ", " + json.dumps({first: a.name})[1:] + "}")
+    extract(first, error="duplicate weight_map tensor")
+    index.write_text(json.dumps({"weight_map": weight_map | {"absent": a.name}}))
+    extract(first, error="missing tensors from the shard index")
+    assert not output.exists() and not list(directory.glob("*.part.*"))
+
+    # A later shard of the same layer can be processed after the first has left staging.
+    index.write_text(json.dumps({"weight_map": weight_map}))
+    a.unlink()
+    value = {"net.layers.0.value": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}
+    safetensors(b, value, payload[:8])
+    cli("extract-shard", index, b.name, sha256(b.read_bytes()).hexdigest(), output, *value)
+    selected = output.read_bytes()
+    offset = 8 + struct.unpack("<Q", selected[:8])[0]
+    assert json.loads(selected[8:offset]) == value and selected[offset:] == payload[:8]
 
 
 def vendor_row_indices(tokens, eos, multipliers, sizes, offsets):
@@ -45,6 +109,7 @@ def run():
 
     with tempfile.TemporaryDirectory(dir=binary.parent, prefix="checkpoint-metadata-") as temporary:
         folder = Path(temporary)
+        check_shard_extract(cli, folder / "subset")
         config = {"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}
         (folder / "config.json").write_text(json.dumps(config))
         part = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"

@@ -7,6 +7,7 @@ C2Si compiles a supported local text-model checkpoint for macOS arm64. The host 
 | Command | Input and output |
 |---|---|
 | `c2si inspect MODEL_DIR` | Read configuration and tensor metadata, validate bindings and report the model composition. |
+| `c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...` | Extract named tensors from one verified source shard into a new safetensors file. The index supplies the shard assignments. Bytes, types and shapes are preserved. |
 | `c2si tokenize MODEL_DIR [FILE]` | Tokenize a file or standard input with the checkpoint vocabulary. Emit a token count and IDs. |
 | `c2si score MODEL_DIR` | Read counted token sequences from standard input and score them against the floating-point checkpoint reference. |
 | `c2si hidden MODEL_DIR FILE` | Write the layer residuals, final normalized state and logits of an input sequence as float32 for independent comparison. |

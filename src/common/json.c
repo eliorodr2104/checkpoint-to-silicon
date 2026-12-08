@@ -127,6 +127,7 @@ static bool parse_items(struct parser *p, struct json *out, char close, bool mem
             size_t length;
             if (*p->at != '"') return failed(p, "expected member name");
             if (!parse_string(p, &item->key, &length)) return false;
+            if (strlen(item->key) != length) { ++out->count; return failed(p, "NUL in member name"); }
             skip_space(p);
             if (*p->at++ != ':') { ++out->count; return failed(p, "expected ':'"); }
         }

@@ -16,6 +16,7 @@
 #include "frontend/corpus.h"
 #include "frontend/ple.h"
 #include "frontend/recipes.h"
+#include "frontend/safetensors.h"
 #include "frontend/tokenizer.h"
 #include "quant/block.h"
 #include "quant/sequential.h"
@@ -34,6 +35,7 @@ static int usage(bool help)
           "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
           "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
+          "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
@@ -618,6 +620,11 @@ int main(int argc, char **argv)
     unsetenv("MallocLargeCache");
     if (argc < 2) return usage(false);
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) return usage(true);
+    if (!strcmp(argv[1], "extract-shard")) {
+        if (argc < 7) return usage(false);
+        extract_checkpoint_shard(argv[2], argv[3], argv[4], argv[5], argv + 6, (size_t)(argc - 6));
+        return 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {
         if (argc == 4 && !strcmp(argv[3], "--metadata-only")) {
             inspect_metadata(argv[2]);

@@ -20,13 +20,42 @@
   "method": [
     "Q4 rows use two bytes per row plus 34 per group of 64 columns. Each routed expert is rounded up to 16384 bytes.",
     "PLE pads each table to a 16384-byte boundary and appends 32 digest bytes per block.",
-    "The calibration estimate includes the packed codes and two four-stream carries, each for 5 x 32 x 512 tokens. Lowering overlaps the codes with all three output payloads. Link retains two core copies and shared sidecar blocks."
+    "The admission reserve below still charges full scratch codes during lowering. The phase breakdown accounts for the expert pages released by the current writer.",
+    "The calibration estimate includes the packed codes and two four-stream carries, each for 5 x 32 x 512 tokens. Link retains the lowered core and embeds a copy. Successful APFS clones share the expert and PLE blocks with the lowered files."
   ],
   "allowance_bytes": 1000000000,
   "build_reserve_bytes": 79972662528,
   "host_reserve_bytes": 15000000000,
   "free_bytes_to_stage_and_build_from_empty": 208648330513,
   "scope": "Planning only. Actual disk peak, executable size, process memory, throughput and quality require a full run. Different widths and caches change these estimates.",
+  "phase_accounting": {
+    "scope": "One fixed-width build, with no persistent calibration cache or previous artifacts in the output directory. Estimates count the listed file extents only.",
+    "allocation_block_bytes": 16384,
+    "core_codes_scratch_bytes": 1226047488,
+    "expert_codes_scratch_bytes": 17175674880,
+    "expert_boundary_bytes_after_punching": 146800640,
+    "details": [
+      "Round each core code matrix to one scratch page. Unquantized core tensors are present only in the final payload.",
+      "Expert codes occupy 1677312 bytes per expert, consecutively per layer. Of each eight expert boundaries, seven are inside a page. The expert writer punches only complete pages within each expert's source range. Count each shared boundary page once.",
+      "During lowering PLE is written before the expert sidecar. Expert copies and holes coexist transiently one expert at a time. This estimate excludes filesystem metadata, delayed reclamation, retained snapshots and extra matrix/reference spills.",
+      "The checkpoint source remains fully allocated in every phase. Add the source to the listed maxima when checkpoint, compiler scratch (MODELC_TMPDIR) and output share the APFS volume. When scratch and outputs use different volumes, budget each volume for the relevant files it holds. The lowered sidecars and linked output must share a volume for cloning."
+    ],
+    "compiler_scratch_peak_before_lowering_bytes": 23770431488,
+    "lowering_after_all_experts_bytes": 61945711616,
+    "lowering_with_one_expert_in_flight_bytes": 61947399168,
+    "single_link_two_core_copies_bytes": 62824275200,
+    "host_relink_if_outgoing_mach_o_concurrently_allocated_bytes": 65075686912,
+    "lowering_if_codes_closed_before_ple_export_bytes": 60572863488,
+    "sequencing_result": "Moving PLE export after the final use of the codes would lower listed peak during lowering. The link still dominates the combined peak. The current schedule and admission threshold stay in effect.",
+    "tiny_apfs_check": {
+      "expert_count": 8,
+      "source_bytes_per_expert": 55296,
+      "allocated_source_bytes_before": 442368,
+      "allocated_source_bytes_after": 114688,
+      "output_extent_bytes_per_expert": 65536,
+      "output_bytes_equal": true
+    }
+  },
   "layer_streaming_experiment": {
     "status": "metadata forecast with implementation and measurement pending",
     "recorded_source_headers_sha256": "7a8ba4477def33199c25222fd58522b18e32256730fa79b3d869a8e02ec42e1d",
@@ -44,6 +73,11 @@
       11
     ],
     "layout": "Preload the split layer tails, embedding and head before layer zero. Export the canonical authenticated PLE bundle as source shards arrive. Process and release complete text layers in order.",
+    "source_slice_command": {
+      "usage": "c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...",
+      "input": "The pinned index, the shard's relative name and its pinned whole-file SHA-256, with the shard placed next to the index. Other indexed shard files can be absent.",
+      "output": "A new safetensors file with the requested tensor descriptors and exact data bytes. The command authenticates the source once per invocation, so group all needed tensors of a shard in one request. The caller manages the source's lifetime and the layer-major binding."
+    },
     "rows_at_512_tokens": {
       "calibration": 160,
       "teacher_search_and_gate": 410,
