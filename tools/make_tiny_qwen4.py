@@ -14,7 +14,7 @@ from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
 from make_tiny_inkling import write_tokenizer
 
 
-def fixture_config():
+def fixture_config(indexer_budget):
     return dict(model_type="qwen4_moe_text", vocab_size=320, hidden_size=128, num_hidden_layers=4,
                 layer_types=["linear_attention"] * 3 + ["full_attention"], num_attention_heads=4,
                 num_key_value_heads=2, head_dim=32, hidden_act="silu", rms_norm_eps=1e-6,
@@ -24,8 +24,8 @@ def fixture_config():
                 moe_intermediate_size=64, shared_expert_intermediate_size=128, norm_topk_prob=True,
                 partial_rotary_factor=0.25, rope_parameters=dict(rope_type="default", rope_theta=10000000,
                 partial_rotary_factor=0.25, mrope_section=[2, 1, 1], mrope_interleaved=True),
-                indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=64,
-                indexer_compress_ratio=4, max_position_embeddings=256, ple_layer_ids=[2], ple_embed_dim=128,
+                indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=indexer_budget,
+                indexer_compress_ratio=4, max_position_embeddings=max(256, indexer_budget), ple_layer_ids=[2], ple_embed_dim=128,
                 ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=61,
                 make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4,
                 bos_token_id=1, eos_token_id=1, tie_word_embeddings=False)
@@ -52,11 +52,11 @@ def export_weights(model, text, directory):
 
 
 @torch.inference_mode()
-def generate(directory):
+def generate(directory, indexer_budget):
     torch.manual_seed(20261208)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    text = fixture_config()
+    text = fixture_config(indexer_budget)
     config = vendor.Qwen4MoeTextConfig.from_dict(text)
     config._attn_implementation = "eager"
     config._experts_implementation = "eager"
@@ -100,11 +100,14 @@ def generate(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    dest = parser.parse_args().output.resolve()
+    parser.add_argument("--indexer-budget", type=int, choices=(64, 512), default=64,
+                        help="512 admits the standard compile search panels; 64 preserves the original fixture")
+    args = parser.parse_args()
+    dest = args.output.resolve()
     if dest.exists():
         parser.error(f"output already exists: {dest}")
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp) / "checkpoint"
         stage.mkdir()
-        generate(stage)
+        generate(stage, args.indexer_budget)
         stage.rename(dest)
