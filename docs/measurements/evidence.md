@@ -113,6 +113,39 @@ The 2,835 surviving entries have distinct starting offsets in the expert file. I
 
 These observations identify the representation and sharing in the linked artifact. They cannot assign a fraction of the code-panel perplexity change to any individual choice. [Follow layer 8](../en/thesis/inkling.md) · [How to inspect the width table](../en/compiler/weights/experts.md) · [Table writer](../../src/lower/lower.c#L108)
 
+### Second lowering from the Inkling calibration cache
+
+The Apple M4 comparison uses two relinks with the same runtime source, packed weights, tuning defaults and native link target. A reuses the retained headers from the original 10.91 GB build. B regenerates `schedule.h` and `forward.h` from its width plan and calibration cache, with Q4 and RMSNorm generation, NEON width dispatch, read/normalization coalescing, a block interpreter and a workspace plan enabled. Both binaries have a different digest from the original executable covered by the full quality gate. The new core (947,775,744 bytes) and experts (9,951,903,744 bytes) matched the original by SHA-256 both after lowering and after linking. The generated plan retains all 48 model visits and shares read-only bindings across repeated visits, reducing the stored binding rows from 48 to 36. Each visit keeps its own runtime state. [Full quality gate](#full-held-out-inkling-gate) · [Compiler options](../../src/lower/general.c) · [Header and payload fingerprints](inkling-lowering-qualification.json)
+
+| Phase | Wall time | Peak sampled process-tree RSS | Peak sampled footprint |
+|---|---:|---:|---:|
+| Cache-only lowering | 195.63 s | 1,466.59 MiB | 197.84 MiB |
+| New link | 18.85 s | 1,949.58 MiB | 1,015.82 MiB |
+
+The lowering restored the head, embeddings and all 13 calibration segments. It reported 118.2 s reading from the cache and skipped **7,903,641,600 bytes** of saved activation carry after validating the records. The linker subphase accounted for 6.8 s of the 18.85 s link command. The RSS and footprint guard was 4,000 MiB under a 4 GiB cap. The wall times cover each complete command. Artifact verification and inference are separate. The earlier resumed build clocked its cache restore and lowering separately and covered different work. This run measures the current cache-only path as executed. [Constrained-memory compilation](#compilation-with-constrained-memory) · [Cache-only regression](../../tests/check_lower_cache.py)
+
+| Package and generated files | A, retained headers (bytes) | B, new lowering (bytes) | B − A (bytes) |
+|---|---:|---:|---:|
+| `schedule.h`, with tuning | 117,997 | 111,751 | −6,246 |
+| `forward.h` | 16,031 | 47,777 | +31,746 |
+| `__TEXT,__text` | 557,932 | 470,480 | −87,452 |
+| `__bss` | 242,031,960 | 250,420,584 | +8,388,624 |
+| `__common` | 0 | 0 | 0 |
+| Executable file | 956,203,376 | 956,121,360 | −82,016 |
+
+The Mach-O text and zero-fill section sizes describe the linked package. The row-pool measurement below counts allocated runtime buffers. The two describe different parts of memory usage. After qualification, the runner removed 10,899,949,699 logical bytes across five temporary lowering files. The package, expert sidecar, archived headers and receipts were retained. Logical file lengths do not measure free blocks reclaimed by the filesystem. [Section sizes, symbols and cleanup receipts](inkling-lowering-qualification.json)
+
+A and B reproduced the first archived row per domain in prefill and in stepwise decode, with zero reported NLL, KL or top-1 change. That is 2,555 predictions per mode for each executable. The separate short quality check on 64 fresh Wiki tokens and 16 supplied decode tokens used 6 GiB total, four workers, KV format 0 and the generated Q4 kernel. A and B agreed on the logit checksum, as did all four dispatch/workspace cells within B. The checks include both planned and unplanned pool allocation, using direct calls and the interpreter. [Gate provenance](inkling-gate.json) · [Checksums by cell and artifact](inkling-lowering-qualification.json)
+
+| B’s workspace and dispatch | Allocated row pool | Median prefill (ms) | Median decode (ms) |
+|---|---:|---:|---:|
+| Direct, unplanned | 15 buffers / 135 MiB | 2,671.74 | 1,649.65 |
+| Direct, planned | 14 buffers / 126 MiB | 2,666.16 | 1,648.74 |
+| Interpreted, unplanned | 15 buffers / 135 MiB | 2,667.94 | 1,654.33 |
+| Interpreted, planned | 14 buffers / 126 MiB | 2,665.65 | 1,648.67 |
+
+The matrix alternated all four cells in four blocks, with one timed fresh process per cell in each block. Planning saved one 9 MiB row buffer in both modes. Decode changes crossed zero across blocks for every switch. For example, interpreter minus direct with the planned workspace ranged from −10.11 to +103.01 ms. Across the two package ABBA blocks, A → B changed pool allocation from 16 to 14 buffers (144 → 126 MiB). Prefill was slower in both package blocks (+76.11 and +20.45 ms). Decode changed by +8.69 and −6.04 ms. Peak sampled group RSS was 5,415.23 MiB for the matrix and 5,417.45 MiB for the package comparison, with a 6 GiB cap and 96 MiB reserve. These short decode timings vary by block. Long-context, Metal and draft comparisons and energy measurements remain open for the new lowering. [Matching and block order](../../tools/bench_ablation.py) · [Per-block observations](inkling-lowering-qualification.json)
+
 ## Retained Inkling runtime comparisons
 
 The M4 relink reused the final tuned schedule and packed weights from the 4 GiB build. It generated single-token Q4 kernels for widths 1,152, 2,304 and 3,072. Linking took 8.7 s inside a 13.73 s invocation. Peak sampled process-group RSS was 1,947 MiB. The two retained headers and the embedded core were unchanged by SHA-256. The new executable is 955,933,728 bytes, 128 bytes larger than the original. Its expert sidecar is an APFS clone of the same 9,951,903,744-byte payload.
