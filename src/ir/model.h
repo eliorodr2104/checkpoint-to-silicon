@@ -14,7 +14,7 @@ enum dtype { DTYPE_F32, DTYPE_F16, DTYPE_BF16, DTYPE_F64, DTYPE_I8, DTYPE_U8, DT
 size_t dtype_bytes(enum dtype type);
 const char *dtype_name(enum dtype type);
 
-enum { MAX_RANK = 4 };
+enum { MAX_RANK = 5 };
 
 struct tensor {
     char *name;

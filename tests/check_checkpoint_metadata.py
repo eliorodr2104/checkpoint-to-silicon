@@ -101,6 +101,17 @@ def run():
         safetensors(direct, desc_b, bytes(16))
         assert "1 in 1 file(s), 16 data bytes" in inspect()
 
+        vision = {"model.visual.patch_embed.proj.weight": {"dtype": "BF16", "shape": [3, 2, 2, 2, 2], "data_offsets": [0, 96]}}
+        safetensors(direct, vision, bytes(96))
+        assert "1 in 1 file(s), 96 data bytes" in inspect()
+        tensor = vision["model.visual.patch_embed.proj.weight"]
+        tensor["shape"] = [1, 3, 2, 2, 2, 2]
+        safetensors(direct, vision, bytes(96))
+        inspect("bad shape")
+        tensor["shape"] = [1 << 52, 1 << 12, 1, 1, 1]
+        safetensors(direct, vision, bytes(96))
+        inspect("shape size overflow")
+
         known = {"model_type": "llama", "hidden_size": 8, "intermediate_size": 16, "vocab_size": 16,
                  "num_hidden_layers": 1, "num_attention_heads": 1, "max_position_embeddings": 32,
                  "tie_word_embeddings": True}
