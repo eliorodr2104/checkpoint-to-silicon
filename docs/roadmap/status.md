@@ -9,7 +9,7 @@
 - [CMP-DOMAIN-ALLOC](compiler.md#cmp-domain-alloc) · P1 · Allocate expert widths against the worst calibration domain
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
-- [MODEL-QWEN4](models.md#model-qwen4) · P3 · Generic Qwen4-35B-A3B composition
+- [MODEL-QWEN4](models.md#model-qwen4) · P0 · Generic Qwen4-35B-A3B composition
 
 ## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (14)
 

@@ -591,5 +591,58 @@
     "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
     "scope": "Official Qwen4 35B-A3B BF16 source, held-out activation comparison through layer 0. No logits, token loss, compiled package or quality gate.",
     "search_rows": 90
+  },
+  "retained_bf16_table": {
+    "shards_verified": 11,
+    "tensor_parts": 128,
+    "rows": 160003584,
+    "file_bytes": 41040919296,
+    "payload_bytes": 40960917504,
+    "source_manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+    "file_sha256": "e7b5d7dbdc1555578259d1819c974924f5b0717daf1a9ea5fbb7469c1c5a8b8e",
+    "receipt_sha256": "331e48f41f165b94680647b37f0eb6defdd788bfc9949dfb3b18415b0f9ceec8",
+    "scope": "Completed by the subsequent PLE research run. Used as input for the original reference and the compact table. The stopped 9-shard run above has a separate identity."
+  },
+  "compact_build_preparation": {
+    "source_revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+    "inputs_sha256": "6af99e2589939732d04a3b86c5a48887fa496ba9d41d01762a989c48ccc6a0e6",
+    "plan_sha256": "d3866c9abc390dfa418ccc1f715e8633b3463f20f140bea2119e74e0d535c5a7",
+    "dependencies_sha256": "882e623ebdbd6da3701fc8481e89193f40cf3290b62ce1e46b31fb6c089f2ec0",
+    "source_manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+    "reference_ple_bytes": 41040919296,
+    "candidate_ple_bytes": 10591209216,
+    "stored_experts": 10240,
+    "ternary_experts_by_layer": {
+      "0": 8
+    },
+    "remaining_experts": "affine Q4",
+    "local_fragments": 108,
+    "fully_covered_source_shards": [
+      "model-00013-of-00033.safetensors"
+    ],
+    "remaining_planned_transfer_bytes": 64383182128,
+    "free_space_required_at_admission_bytes": 69841473024,
+    "phase_estimates_bytes": {
+      "linked_candidate_and_retained_codes": 52841473024,
+      "lower": 51617327384,
+      "staged_one_visit": 44743750680
+    },
+    "projected_distribution_bytes_before_link_overhead": 30115289088,
+    "scope": "Offline preparation. Uses the released BF16 source as teacher, four-bit PLE for the candidate, and the eight layer-zero ternary experts measured in the prior trial. Package size assumes the predicted extent savings. Actual size, quality and throughput require a completed candidate."
+  },
+  "standalone_build_profile": {
+    "inputs_sha256": "ef95139aac2afd7b1ed4d1d58348a7d4c57c67deb074cd3a12ba6f3fe115a0e7",
+    "plan_sha256": "d3866c9abc390dfa418ccc1f715e8633b3463f20f140bea2119e74e0d535c5a7",
+    "free_space_required_at_admission_bytes": 67841473024,
+    "planned_transfer_bytes": 64383182128,
+    "first_layer_fit": {
+      "receipt_sha256": "73755871bed10ed89597a036b8145363bdd59b5c4f0924cbc558a138a41c37ab",
+      "rows": 160,
+      "tokens_per_row": 512,
+      "codes_bytes": 441073664,
+      "seconds": 412.76736366702244,
+      "peak_group_rss_bytes": 2156838912
+    },
+    "verification_scope": "The standalone build calibrates weights and targets a single visible chat reply. Search, the independent quality gate and throughput measurements belong to a separate qualification."
   }
 }
