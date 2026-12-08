@@ -43,7 +43,7 @@ The staged compiler can read each of the 33 BF16 weight shards once. For the fir
 | --- | --- |
 | Generation and inspection | `generate` supports greedy and sampled decoding. `serve` is a long-lived greedy or benchmark process. `score` and `logits` accept token IDs for evaluation. |
 | Context and reuse | `info` advertises the positional KV formats. Looped Inkling also maintains per-application FP16 local rings and convolution state. Prompt reuse depends on retained state, restart position and backend. |
-| Drafting | CPU prompt lookup works without a draft checkpoint. DSpark needs an eligible Inkling binary, the original BF16 readout and sidecar, and FP16 KV. Tiny tests cover verification and fallback. Real-weight parity and speed are open. |
+| Drafting | CPU prompt lookup works without a draft checkpoint. DSpark needs an eligible Inkling binary, the original BF16 readout and sidecar, and FP16 KV. Tiny tests cover verification and fallback. On two held-out prompts the BF16 depth-three drafter preserved greedy output and reduced decode from 9.40 to 0.92 tok/s at 6 GiB and from 14.21 to 1.03 at 8 GiB. [Inkling pilot](../../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification) |
 | Backends | CPU/NEON is the common path. SME requires compatible hardware and shapes. Full or split Metal prefill is restricted to eligible dense schedules. Opt-in hybrid Metal runs selected operations in eligible schedules with CPU-owned state. ANE probes are standalone. |
 | Agent integration | A local caller can launch the CLI or exchange requests and responses with `serve` over standard streams. The Python client supplies tokenization and chat templates. HTTP, MCP and tool execution are outside this interface. |
 

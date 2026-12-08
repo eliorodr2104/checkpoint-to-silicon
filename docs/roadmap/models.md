@@ -213,3 +213,14 @@ A runtime ablation can also compare two weight allocations when a recovered link
 
 - **Held-out M4 pilot** Thirty of 32 cases qualified with one timed ABBA block each. The interpreted driver was unavailable in the retained schedule and the CPU fallback was unnecessary after the hybrid matched. The export records each intervention, payload, input, cap and output checksum. Equal-byte candidate plans still require independent qualification. [Held-out comparison protocol and results](../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification)
 - **Fixed-weight second lowering** The second comparison held runtime, packed bytes and tuning fixed. Four blocks isolated dispatch and workspace inside the newly lowered binary, and two ABBA blocks compared the full packages. Prefill rose by 76.11 and 20.45 ms in the package comparison, while decode changed by +8.69 and −6.04 ms. The two retained binaries reproduced the archived rows and short checksum. The independent full gate remains attached to the original build. [M4 evidence](../measurements/evidence.md#second-lowering-from-the-inkling-calibration-cache)
+
+<a id="model-sustained"></a>
+
+## MODEL-SUSTAINED · Measure sustained generation with growing context
+
+**Priority** P1 · **Models** servable models · **Area** sustained inference · **Stage** planned · **Tiny** fresh-process and multi-turn harnesses exist · **Real** idle-host session pending · **Depends on** [MODEL-ABLATION](#model-ablation)
+
+- **EN** Grow one session under a fixed RAM limit. Record actual context, reused tokens, prefill and decode rates, RSS, swap and thermal state over time. Preserve partial results on a safety stop and identify unavailable sensor readings.
+- **IT** Fai crescere una sessione a RAM fissata. Registra nel tempo contesto effettivo, token riusati, prefill, decode, RSS, swap e stato termico. Conserva le misure parziali in caso di arresto e indica i sensori indisponibili.
+- **ES-VE** Haz crecer una sesión con un límite fijo de RAM. Registra el contexto efectivo, los tokens reutilizados, las tasas de prefill y decodificación, la RAM residente, el intercambio y el estado térmico. Conserva los resultados parciales si se activa la protección e identifica las lecturas no disponibles.
+- **Evidence** [Host observations](../../tools/bench_ablation.py) · [Multi-turn driver](../../tools/qualify_draft.py)

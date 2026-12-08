@@ -214,3 +214,58 @@ On the four-layer fixture, native BF16, INT8, INT6 and INT4 tables passed the sa
 - **Evidence** Model import and composition share the parsed checkpoint configuration and one recipe registry. Router renormalization is resolved from the recipe field used by the MoE op. Storage layout still requires a recognized recipe. The original real Inkling schedule contains 48 visits and 36 distinct block/layer pairs. Repeated visits with the same block and stored layer now share immutable binding rows. Each visit retains its own KV, convolution state, control and prefetch position. With `MODELC_COALESCE_READ_NORM=1` a single-query read writes directly to its RMSNorm destination when the old temporary has no remaining consumer. Carry and alias conflicts retain the original graph. The block transformation pass resolves which controller calls can share a dispatch before assigning row lifetimes. Both the unplanned fallback and the static workspace emitter consume that same call sequence. On tiny Inkling the refactor preserved both headers and both packed payloads byte for byte. [Block transformations](../../src/lower/block_plan.c) · [Legality tests](../../tests/test_lower_plan.c) A generic rewrite needs parity and measurable benefit before replacing them. [Compiler pipeline](../en/compiler/pipeline.md) · [Lowering](../../src/lower/general.c)
 - **Implementation and next check** The pass coalesces compatible residual queries with their normalizations. Shared last-use planning also reaches the simple and general lowering paths. Isolate individual changes after confirming same-payload parity. [Transformation tests](../../tests/test_lower_plan.c)
 - **Fixed-weight second lowering** The second lowering emitted 36 binding rows for 48 visits, down from 48 rows in the retained headers. The weights and tuning matched, as did archived prefill/decode rows and short logit checksums. The new package includes multiple passes. Separate measurements are needed to attribute the result to one pass. [M4 evidence](../measurements/evidence.md#second-lowering-from-the-inkling-calibration-cache)
+
+<a id="cmp-incremental-search"></a>
+
+## CMP-INCREMENTAL-SEARCH · Recompile the affected calibration regions and their dependents
+
+**Priority** P1 · **Models** calibrated models · **Area** build cache · **Stage** planned · **Tiny** existing cache and staged receipts · **Real** cross-plan equivalence pending · **Depends on** [CMP-CACHE](#cmp-cache)
+
+- **EN** Trace a bit change through its packed region, activation outputs, router refits and shared-layer visits. Reuse artifacts only with matching effective inputs. Compare a resumed build byte for byte with a clean build of the changed plan.
+- **IT** Segui una modifica di bit fino ai pesi impacchettati, alle attivazioni, ai refit del router e alle visite condivise. Riusa i risultati con input effettivi identici. Confronta la build incrementale byte per byte con una build pulita del nuovo piano.
+- **ES-VE** Sigue un cambio de bits a través de los pesos empaquetados, las activaciones, el reajuste del enrutador y las visitas compartidas. Reutiliza resultados con entradas efectivas idénticas. Compara byte por byte con una compilación limpia del plan modificado.
+- **Evidence** Segment caching already reuses a matching prefix. Staged predecessor receipts also bind the whole width plan. Cross-plan reuse requires an identity for the effective prefix and its calibration dependencies, including the incoming activations. [Staged predecessor checks](../../src/quant/layer_stage.c) · [Calibration](../../src/quant/calibrate.c)
+
+<a id="cmp-robust-alloc"></a>
+
+## CMP-ROBUST-ALLOC · Account for sampling uncertainty when allocating bits
+
+**Priority** P1 · **Models** quantized models · **Area** bit allocation · **Stage** planned · **Tiny** domain allocator exists · **Real** independent quality gate pending · **Depends on** [CMP-DOMAIN-ALLOC](#cmp-domain-alloc)
+
+- **EN** At equal packed bytes, account for variation across independent calibration rows in each domain. Exercise sparse and unseen experts. Keep a conservative fallback when the available observations cannot distinguish candidate widths.
+- **IT** A parità di byte, considera la variabilità tra righe di calibrazione indipendenti in ciascun dominio. Verifica gli esperti rari e mai osservati. Conserva una scelta prudente quando i dati non distinguono due precisioni.
+- **ES-VE** Con el mismo presupuesto de bytes, considera la variabilidad entre filas de calibración independientes de cada dominio. Incluye expertos poco frecuentes y sin observaciones. Conserva una opción prudente cuando los datos no distingan dos precisiones.
+- **Evidence** The Code-aware candidate improved the three code search panels but reached +5.053% perplexity on independent code prefill against a +5% threshold. Use the paired rows to stress selection. Aggregate domain tables alone cannot recover sampling variance. [Gate](../measurements/inkling-projection-gate.json) · [MoE sensitivity and allocation](../../src/analysis/moe.c) · [Domain fixtures](../../tests/test_domain_alloc.c)
+
+<a id="cmp-error-propagation"></a>
+
+## CMP-ERROR-PROPAGATION · Estimate interactions between quantization errors
+
+**Priority** P2 · **Models** quantized and looped models · **Area** error estimation · **Stage** planned · **Tiny** matched perturbations pending · **Real** interaction estimates pending · **Depends on** [CMP-SENS](#cmp-sens)
+
+- **EN** On the same rows, compare a baseline, two separate perturbations and their joint application. Estimate the excess joint loss for selected layer or expert pairs, including repeated visits. Validate any predictor on unused pairs or rows.
+- **IT** Sulle stesse righe confronta il controllo, due perturbazioni singole e le due applicate insieme. Stima quanto la perdita congiunta si discosta dalla somma dei contributi, anche per visite ripetute. Valida su coppie o righe escluse dalla stima.
+- **ES-VE** Compara la referencia, dos cambios individuales y el cambio conjunto en las mismas filas. Estima cuánto se aparta la pérdida conjunta de la suma de las individuales, incluso con visitas repetidas. Valida con pares o filas reservados.
+- **Evidence** [Sensitivity measurement](../../src/analysis/sensitivity.c) · [Existing search panels](#cmp-domain-alloc)
+
+<a id="cmp-closed-loop"></a>
+
+## CMP-CLOSED-LOOP · Update the cost model from qualified runtime measurements
+
+**Priority** P1 · **Models** measured runtime configurations · **Area** cost feedback · **Stage** planned · **Tiny** offline fitter and validation guards exist · **Real** automatic update cycle pending · **Depends on** [CMP-COST-MODEL](#cmp-cost-model)
+
+- **EN** Replay comparable native observations to fit a candidate profile. Validate it on held-out requests under the matching hardware, runtime and memory cap. Preserve the previous profile if validation fails. Measure the effect on the next compiler choice.
+- **IT** Riusa misure native confrontabili per stimare un profilo candidato. Validalo su richieste riservate con hardware, runtime e limite RAM corrispondenti. Mantieni il profilo precedente se la validazione fallisce. Osserva la scelta della compilazione successiva.
+- **ES-VE** Usa mediciones nativas comparables para ajustar un perfil candidato. Valídalo con solicitudes reservadas bajo el mismo hardware, runtime y límite de RAM. Conserva el perfil anterior si falla la validación. Comprueba qué elige el compilador en la siguiente ejecución.
+- **Evidence** [Offline fit and held-out selection](../../tools/expert_cost.py) · [Cost model tests](../../tests/test_expert_cost.py)
+
+<a id="cmp-draft"></a>
+
+## CMP-DRAFT · Compile and quantize a speculative drafter
+
+**Priority** P2 · **Models** models with a compatible drafter · **Area** draft lowering · **Stage** planned · **Tiny** BF16 draft path exists · **Real** quantized draft qualification pending · **Depends on** [INK-MTP](inkling.md#ink-mtp)
+
+- **EN** Start from a compatible draft checkpoint. Verify loading, packing and the target-verification path on a small fixture. Compare accepted tokens, draft and verification costs, target output and total decode time against direct decode.
+- **IT** Parti da un checkpoint draft compatibile. Verifica caricamento, quantizzazione e verifica del target su una fixture piccola. Confronta token accettati, costi del draft e della verifica, output del target e tempo complessivo contro il decode diretto.
+- **ES-VE** Parte de un checkpoint de borrador compatible. Comprueba la carga, cuantización y verificación con el modelo principal en una prueba pequeña. Compara los tokens aceptados, el costo de proponer y verificar, la salida y el tiempo total frente a la decodificación directa.
+- **Evidence** [DSpark loader](../../src/frontend/dspark.c) · [Draft qualification](../../tools/qualify_draft.py)

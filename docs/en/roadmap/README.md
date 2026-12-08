@@ -34,6 +34,13 @@ Keep the corpus split and token IDs fixed for each comparison. Thin evidence on 
 - [Loop passes versus expert widths](../../roadmap/inkling.md#ink-loop) · [English/Italian readout](../../roadmap/inkling.md#ink-vocab)
 - [Fresh prefill, prefix reuse and hybrid Metal](../../roadmap/inkling.md#ink-prefill)
 
+## Follow-ups for expert streaming and compilation
+
+- Admission and retention · [RUN-IO-DEADLINE](../../roadmap/runtime.md#run-io-deadline) · [RUN-LOOP-RETENTION](../../roadmap/runtime.md#run-loop-retention)
+- Bit allocation and error interactions · [CMP-ROBUST-ALLOC](../../roadmap/compiler.md#cmp-robust-alloc) · [CMP-ERROR-PROPAGATION](../../roadmap/compiler.md#cmp-error-propagation)
+- Build reuse and measured costs · [CMP-INCREMENTAL-SEARCH](../../roadmap/compiler.md#cmp-incremental-search) · [CMP-CLOSED-LOOP](../../roadmap/compiler.md#cmp-closed-loop)
+- Drafting and sustained operation · [CMP-DRAFT](../../roadmap/compiler.md#cmp-draft) · [RUN-IO-ENERGY](../../roadmap/runtime.md#run-io-energy) · [MODEL-SUSTAINED](../../roadmap/models.md#model-sustained)
+
 ## Compiler and validation
 
 - [Build cost](../../roadmap/compiler.md#cmp-cost) · [Compiler memory](../../roadmap/compiler.md#cmp-memory)

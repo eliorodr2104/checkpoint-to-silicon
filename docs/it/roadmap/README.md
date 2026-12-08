@@ -34,6 +34,13 @@ Mantieni fissi split e ID dei token per ogni confronto. Un risultato tiny può m
 - [Passaggi del loop e bit degli esperti](../../roadmap/inkling.md#ink-loop) · [Readout inglese e italiano](../../roadmap/inkling.md#ink-vocab)
 - [Prefill a freddo, riuso del prefisso e Metal ibrido](../../roadmap/inkling.md#ink-prefill)
 
+## Lavori successivi su esperti e compilazione
+
+- Letture anticipate e permanenza in RAM · [RUN-IO-DEADLINE](../../roadmap/runtime.md#run-io-deadline) · [RUN-LOOP-RETENTION](../../roadmap/runtime.md#run-loop-retention)
+- Allocazione dei bit e interazioni degli errori · [CMP-ROBUST-ALLOC](../../roadmap/compiler.md#cmp-robust-alloc) · [CMP-ERROR-PROPAGATION](../../roadmap/compiler.md#cmp-error-propagation)
+- Riuso delle build e costi misurati · [CMP-INCREMENTAL-SEARCH](../../roadmap/compiler.md#cmp-incremental-search) · [CMP-CLOSED-LOOP](../../roadmap/compiler.md#cmp-closed-loop)
+- Draft e funzionamento prolungato · [CMP-DRAFT](../../roadmap/compiler.md#cmp-draft) · [RUN-IO-ENERGY](../../roadmap/runtime.md#run-io-energy) · [MODEL-SUSTAINED](../../roadmap/models.md#model-sustained)
+
 ## Compilatore e validazione
 
 - [Costo della build](../../roadmap/compiler.md#cmp-cost) · [Memoria del compilatore](../../roadmap/compiler.md#cmp-memory)

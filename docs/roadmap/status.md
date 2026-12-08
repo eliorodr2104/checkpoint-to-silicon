@@ -11,7 +11,7 @@
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 - [MODEL-QWEN4](models.md#model-qwen4) · P0 · Generic Qwen4-35B-A3B composition
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (15)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (17)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -27,6 +27,8 @@
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-EXPERT-SCHEDULER](runtime.md#run-expert-scheduler) · P1 · Schedule expert reads against their consumption time
+- [RUN-IO-DEADLINE](runtime.md#run-io-deadline) · P1 · Schedule expert reads against the time of consumption
+- [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
 ## Implemented · Implementato · Implementado (14)
@@ -46,9 +48,15 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (0)
+## Planned · In programma · Previsto (7)
 
-—
+- [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
+- [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
+- [CMP-ERROR-PROPAGATION](compiler.md#cmp-error-propagation) · P2 · Estimate interactions between quantization errors
+- [CMP-INCREMENTAL-SEARCH](compiler.md#cmp-incremental-search) · P1 · Recompile the affected calibration regions and their dependents
+- [CMP-ROBUST-ALLOC](compiler.md#cmp-robust-alloc) · P1 · Account for sampling uncertainty when allocating bits
+- [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
+- [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
 
 ## Blocked · Bloccato · Bloqueado (0)
 

@@ -159,6 +159,7 @@
 
 **Priority** P1 · **Models** streamed MoE, including shared layers in loops · **Area** compiler lowering and decode I/O · **Stage** validation · **Tiny** compiler schedule, native I/O policy and comparison protocol · **Real** matched runtime qualification pending · **Depends on** [RUN-EXPERT-LOCALITY](#run-expert-locality), [RUN-PREFETCH-BUDGET](#run-prefetch-budget)
 
+- **Scope** The combined switch exercises [prefetch admission](#run-io-deadline) and [shared-weight retention](#run-loop-retention) together. The child records track their separate acceptance criteria.
 - **EN** Compare temporal admission and retention with the previous prefetch policy on identical weights, budgets and routes. Require matching output, report exposed main-thread wait per decode step, total decode time and bytes read. Include a repeated-layer workload and a single-pass MoE. Count a rejected speculation as a scheduling decision.
 - **IT** Confronta le politiche di lettura anticipata e di mantenimento in RAM a parità di pesi, budget e routing. Verifica l’identità dell’output e misura attesa del thread principale per passo, durata del decode e byte letti. Includi un modello con layer ripetuti e un MoE senza loop. Conta anche le letture speculative rifiutate.
 - **ES-VE** Compara las políticas de lectura anticipada y permanencia en caché con los mismos pesos, presupuesto y rutas. Verifica que la salida coincida y mide la espera del hilo principal por paso, el tiempo de decodificación y los bytes leídos. Incluye una carga con capas repetidas y un MoE de una sola pasada. Cuenta también las lecturas especulativas descartadas.
@@ -175,3 +176,36 @@
 - **ES-VE** Ajusta y reutiliza la profundidad de prefetch según los bytes disponibles para expertos después de reservar el núcleo, la KV y la memoria temporal. Fuera del intervalo medido, compara varias profundidades usando el enrutamiento nativo de textos reservados. Comprueba los bytes solicitados, las lecturas anticipadas útiles, la espera, la salida y las latencias de cola al crecer la KV. Conserva independientes los límites de compilación e inferencia.
 - **Evidence** This follow-up comes from the fixed-weight comparison. The retained schedule tuned expert residency with 512 MiB and applies those settings below 768 MiB. A 4 GiB process assigns about 2.60 GiB to experts and falls back to the router’s top-k of eight. Reducing the horizon to two changes reads and latency on an identical token sequence. The opt-in policy now selects its starting depth from the effective expert bytes and slot layout, then uses completed reads and useful hits to adjust it. An explicit depth still takes precedence. [Runtime fixture](../../tests/test_expert_io.c) [Native budget selection](../../runtime/native.c) · [Measured trade-off](../measurements/inkling-runtime.md)
 - **Held-out M4 pilot** Eight → two reduced logical decode expert reads by 24–33% on the three validation inputs at each cap. The same test with 128 configured slots on code at 8 GiB cut reads but increased exposed wait. Each comparison has one timed block. Repeat on longer requests as KV grows before choosing a default. [Matched depth and residency measurements](../measurements/inkling-runtime.md#held-out-fixed-weight-runtime-qualification)
+
+<a id="run-io-deadline"></a>
+
+## RUN-IO-DEADLINE · Schedule expert reads against the time of consumption
+
+**Priority** P1 · **Models** streamed MoE · **Area** critical-path I/O · **Stage** validation · **Tiny** native deadline and urgent-read ordering tested · **Real** paired timings pending · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
+
+- **EN** The scheduler already estimates overlap, eviction and contention. Compare against the previous policy with identical payloads, outputs and RAM. Report exposed wait per decode step and end-to-end decode time.
+- **IT** Lo scheduler stima già sovrapposizione, sfratti e contesa. Confronta le politiche a parità di pesi, output e RAM. Riporta attesa esposta per passo e durata totale del decode.
+- **ES-VE** El planificador ya estima el solapamiento, los desalojos y la contención. Compara ambas políticas con los mismos pesos, salida y RAM. Registra la espera por paso y la duración total de la decodificación.
+- **Evidence** [Native scheduling and feedback](../../runtime/tech/moe.c) · [Priority regression](../../tests/test_expert_io.c)
+
+<a id="run-loop-retention"></a>
+
+## RUN-LOOP-RETENTION · Retain experts according to upcoming visits to shared weights
+
+**Priority** P1 · **Models** looped MoE · **Area** expert residency · **Stage** validation · **Tiny** shared groups and token wrap tested · **Real** isolated retention comparison pending · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
+
+- **EN** Use the compiled next visit to the same stored group when pricing a victim. To attribute the benefit to retention, keep admission fixed and isolate victim selection. Check payload, output, reread bytes and exposed wait.
+- **IT** Il lowering identifica la prossima visita allo stesso gruppo di pesi. Per attribuire un guadagno alla retention, fissa la politica di ammissione e varia solo la scelta della vittima. Confronta pesi, output, byte riletti e attesa.
+- **ES-VE** El compilador identifica la próxima visita al mismo grupo de pesos. Para medir el aporte de la retención, mantén fija la admisión y cambia solo la selección del experto que se desaloja. Compara pesos, salida, bytes releídos y espera.
+- **Evidence** [Visit table](../../src/lower/expert_schedule.c) · [Replacement and wrap regression](../../tests/test_expert_io.c)
+
+<a id="run-io-energy"></a>
+
+## RUN-IO-ENERGY · Estimate the energy cost of streaming expert weights
+
+**Priority** P2 · **Models** streamed MoE · **Area** energy measurement · **Stage** planned · **Tiny** existing process and system meters · **Real** idle-host paired measurement pending · **Depends on** [MODEL-COMPARE](models.md#model-compare)
+
+- **EN** Compare matched resident and streamed workloads and record joules per token, output, elapsed time, logical read bytes and wait. Label the difference as whole-workload energy attributable to the configuration. Direct SSD energy requires a separately verified hardware counter.
+- **IT** Confronta carichi residenti e in streaming a parità di lavoro. Riporta joule per token, output, tempo, byte logici e attesa. La differenza misura l’effetto della configurazione sull’intero carico. Per attribuire joule all’SSD serve un contatore hardware verificato.
+- **ES-VE** Compara cargas equivalentes con pesos residentes y en streaming. Registra julios por token, salida, duración, bytes lógicos y espera. La diferencia mide el efecto de la configuración sobre toda la carga. Para atribuir energía al SSD hace falta un contador de hardware verificado.
+- **Evidence** [Energy meter](../../tools/energy.c) · [Paired measurement](../../tools/bench_ablation.py)
