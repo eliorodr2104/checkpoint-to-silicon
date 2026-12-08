@@ -452,7 +452,7 @@ double general_fixed_bytes(const struct model *m)
     const struct composition *c = m->composition;
     const struct binding **seen = NULL;
     size_t count = 0;
-    double bytes = 0;
+    double bytes = (double)ple_bundle_bytes(m->ple);
     for (unsigned i = 0; i < c->prologue_count; ++i) bytes += fixed_op(c, c->prologue + i, -1, &seen, &count);
     for (unsigned i = 0; i < c->epilogue_count; ++i) bytes += fixed_op(c, c->epilogue + i, -1, &seen, &count);
     for (unsigned a = 0; a < c->run_count; ++a) {

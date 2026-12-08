@@ -16,6 +16,7 @@
 #include "eval/bench.h"
 #include "eval/eval.h"
 #include "frontend/corpus.h"
+#include "frontend/ple.h"
 #include "lower/lower.h"
 #include "lower/tune.h"
 #include "quant/block.h"
@@ -686,17 +687,19 @@ int compile_model(const struct compile_options *o)
         check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
               o->keep_build, strerror(errno));
     const unsigned checkpoint_passes = m.composition->loop.passes;
+    const bool from_quality = !o->budget && !o->reduction && !o->bits;
+    check(!m.experts || !from_quality, "compile: a MoE model takes --budget, --reduction or --bits (an attempt is hours of "
+                                       "quantization and an expert file of gigabytes)");
+    double room, budget = weight_budget(&m, o->reduction, o->budget, &room), dense = 0;
+    const size_t ple_bytes = ple_bundle_bytes(m.ple);
+    check(!ple_bytes || (double)ple_bytes < budget, "compile: the PLE table alone needs %zu bytes; budget %.0f", ple_bytes, budget);
+    if (m.experts) room = budget - moe_fixed_bytes(&m);  // the budget includes fixed tensors, PLE and expert codes
     // Streaming compilation: the reference stays mapped and widens one layer at a time, unless block
     // reconstruction needs every layer of the quantized model in memory.
     struct reference r;
     open_reference(&r, &m, o->reconstruct);
     char (*checkpoint_hash)[65] = checked_malloc(m.file_count * sizeof(*checkpoint_hash));
     for (size_t i = 0; i < m.file_count; ++i) sha256_mapped(m.files[i], checkpoint_hash[i]);
-    const bool from_quality = !o->budget && !o->reduction && !o->bits;
-    check(!m.experts || !from_quality, "compile: a MoE model takes --budget, --reduction or --bits (an attempt is hours of "
-                                       "quantization and an expert file of gigabytes)");
-    double room, budget = weight_budget(&m, o->reduction, o->budget, &room), dense = 0;
-    if (m.experts) room = budget - moe_fixed_bytes(&m);  // the budget counts the expert file too
     for (size_t i = 0; i < m.tensor_count; ++i) dense += 2.0 * tensor_elements(m.tensors + i);
     const double limit = log1p(o->quality / 100), aim = limit - QUALITY_MARGIN;
     // --languages and --focus: which languages the size search and the gate read, and how hard (worst_gap).
@@ -936,6 +939,15 @@ int compile_model(const struct compile_options *o)
             payload += (size_t)side.st_size;
             free(path);
         }
+        if (ple_bytes) {
+            struct stat side;
+            const size_t end = strlen(weights);
+            strcat(weights, ".ple");
+            check(!stat(weights, &side) && S_ISREG(side.st_mode) && side.st_size == (off_t)ple_bytes &&
+                  payload <= SIZE_MAX - ple_bytes, "compile: invalid PLE sidecar %s", weights);
+            weights[end] = '\0';
+            payload += ple_bytes;
+        }
         if (from_quality) budget = payload;
         check(payload <= budget, "compile: payload %zu bytes exceeds the budget %.0f", payload, budget);
 
@@ -1117,6 +1129,7 @@ int compile_model(const struct compile_options *o)
     }
     fprintf(out, "], \"skipped_attempt_matrix_bytes\": %.0f, \"gate_retries\": %d, \"gate_fallback\": %s,\n ",
             skipped, retries, fallback ? "true" : "false");
+    if (ple_bytes) fprintf(out, "\"ple_file_bytes\": %zu,\n ", ple_bytes);
     if (o->loop_passes)
         fprintf(out, "\"loop_passes\": {\"checkpoint\": %u, \"compiled\": %u},\n ", checkpoint_passes, o->loop_passes);
     fputs("\"languages\": [", out);
@@ -1193,7 +1206,16 @@ int compile_model(const struct compile_options *o)
     if (agrees) sha256_file(o->output, hash), fprintf(out, ", \"binary\": \"%s\"", hash);
     fputs("}}\n", out);
     check(fclose(out) == 0, "cannot write %s", o->report ? o->report : report_path);
-    if (!agrees) remove(o->output);  // a binary that disagrees with its own C model is broken whatever its size
+    if (!agrees) {
+        // This distribution disagrees with its own C model.
+        remove(o->output);
+        if (ple_bytes) {
+            char *side = checked_malloc(strlen(o->output) + sizeof(".ple"));
+            sprintf(side, "%s.ple", o->output);
+            remove(side);
+            free(side);
+        }
+    }
     fprintf(stderr, "compile: %s%s, report %s\n", !agrees ? "binary removed: "
             : search ? "SEARCH SCREENED, binary kept: " : sample ? "SAMPLED, binary kept: "
             : passed ? "" : "GATE FAILED, binary kept: ",
@@ -1202,9 +1224,15 @@ int compile_model(const struct compile_options *o)
     char *forward = path_sibling(schedule, "forward.h");  // lower's driver, one for every attempt
     if (o->keep_build) {
         keep_build_file(weights, o->keep_build, "weights.bin");
+        const size_t end = strlen(weights);
         if (m.experts) {
             strcat(weights, ".experts");
             keep_build_file(weights, o->keep_build, "weights.bin.experts");
+            weights[end] = '\0';
+        }
+        if (ple_bytes) {
+            strcat(weights, ".ple");
+            keep_build_file(weights, o->keep_build, "weights.bin.ple");
         }
         keep_build_file(forward, o->keep_build, "forward.h");
         keep_build_file(schedule, o->keep_build, "schedule.h");
@@ -1215,7 +1243,9 @@ int compile_model(const struct compile_options *o)
     for (int i = 0; i < count; ++i) {
         attempt_files(work, i, attempt_schedule, weights, length + 24);
         remove(attempt_schedule), remove(weights), free(attempts[i].widths);
-        if (m.experts) strcat(weights, ".experts"), remove(weights);
+        const size_t end = strlen(weights);
+        if (m.experts) strcat(weights, ".experts"), remove(weights), weights[end] = '\0';
+        if (ple_bytes) strcat(weights, ".ple"), remove(weights);
     }
     rmdir(work);
     free(work), free(schedule), free(weights), free(scratch), free(report_path), free(checkpoint_hash);
