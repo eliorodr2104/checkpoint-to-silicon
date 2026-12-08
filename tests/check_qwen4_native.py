@@ -15,6 +15,10 @@ MODEL_LIMIT = 2_500_000
 VOCAB = 320
 PACKED_NLL_LIMIT = 0.025  # same per-token agreement limit as a compiler search
 NATIVE_MODE_LIMIT = 2e-6
+DOMAINS = ("en", "it", "code", "math", "reasoning")
+PANELS = ("heldout", "second_test", "audit")
+METADATA = ("config.json", "generation_config.json", "tokenizer.json")
+PANEL_ROWS, PANEL_LENGTH = 6, 512
 SETTINGS = dict(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1",
                 MODELC_MOE_REFIT="0", MODELC_METAL_HYBRID="0",
                 MODEL_THREADS="1", MODEL_PREFILL="neon", MODEL_DECODE="cpu", MODEL_SME_DECODE="0",
@@ -30,6 +34,10 @@ def require(condition, message):
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def file_identity(path):
+    return dict(bytes=path.stat().st_size, sha256=digest(path))
 
 
 def read_json(path):
@@ -56,8 +64,8 @@ def inputs(path):
             "vendor oracle does not cover the expected vocabulary and positions")
     require(oracle["arithmetic"] == "FP32 CPU, BF16 checkpoint weights", "unexpected oracle arithmetic")
     variant = rows[:-2] + [(rows[-2] + 1) % VOCAB, (rows[-1] + 3) % VOCAB]
-    binding = {p.name: dict(bytes=p.stat().st_size, sha256=digest(p))
-               for p in weights + [path / name for name in ("config.json", "model.safetensors.index.json", "oracle.json", "tokenizer.json")]}
+    binding = {p.name: file_identity(p)
+               for p in weights + [path / name for name in (*METADATA, "model.safetensors.index.json", "oracle.json")]}
     return (rows, variant, rows), oracle, context, binding
 
 
@@ -135,6 +143,33 @@ def served(data):
     return replies
 
 
+def checked_compile_report(path, artifacts, source):
+    report = read_json(path)
+    require(report["verification"] == dict(mode="search", full_gate="deferred", native_c_agrees=True),
+            "compile did not record successful search-only agreement")
+    hashes = report["sha256"]
+    require(sorted(hashes["checkpoint"]) == sorted(value["sha256"] for key, value in source.items() if key.endswith(".safetensors")),
+            "compile report names different checkpoint weights")
+    for field, name in (("payload", "weights.bin"), ("experts", "bin.experts"), ("binary", "bin"),
+                        *((name, f"bin.{name}") for name in METADATA)):
+        require(hashes[field] == artifacts[name]["sha256"], f"compile published a different digest for {field}")
+    require(report["ple_file_bytes"] == artifacts["bin.ple"]["bytes"], "compile report has a different PLE size")
+    tokens = PANEL_ROWS * (PANEL_LENGTH - 1)
+    for result in (report, report["native"]):
+        panels = result["panels"]
+        require(set(panels) == set(PANELS)
+                and all(set(panel) == set(DOMAINS) and all(row["tokens"] == tokens for row in panel.values())
+                        for panel in panels.values()), "compile changed calibration-independent search coverage")
+    cohorts = report["workload_cohorts"]
+    require(cohorts["calibration_rows"] == len(DOMAINS) and cohorts["calibration_tokens_per_row"] == PANEL_LENGTH
+            and cohorts["gate_ids_sha256"] is None, "compile report has an unexpected calibration or gate cohort")
+    return dict(report=file_identity(path), verification=report["verification"], search_cohort=report["search_cohort"],
+                nll_gap=report["native_nll_gap"], rows=len(PANELS) * len(DOMAINS) * PANEL_ROWS,
+                target_tokens=len(PANELS) * len(DOMAINS) * tokens,
+                domains={name: dict(c=report["quality"][name], native=report["native"]["quality"][name])
+                         for name in DOMAINS})
+
+
 def execute(args, rows, oracle, context, identity):
     out, checkpoint = args.out, args.fixture
     c2si, peer = args.c2si, args.peer
@@ -183,7 +218,7 @@ def execute(args, rows, oracle, context, identity):
                     "short fixture was refused for the wrong compile reason")
     run("peer", [peer, "peer", checkpoint, recipe, corp, cache or "-", ids, reference])
     files = ("weights.bin", "weights.bin.experts", "weights.bin.ple", "schedule.h", "forward.h")
-    checksums = {name: digest(payload / name) for name in files}
+    artifacts = {name: file_identity(payload / name) for name in files}
     for name in files:
         if name == "schedule.h" and args.entry == "compile":
             # A normal compile appends target tuning constants after lowering.
@@ -193,13 +228,22 @@ def execute(args, rows, oracle, context, identity):
                     and all(line.startswith(b"#define TUNE_") for line in compiled[len(lowered):].splitlines()),
                     "compile changed the schedule before tuning definitions")
         else:
-            require(digest(reference / name) == checksums[name], f"CLI and packed reference disagree on {name}")
+            require(file_identity(reference / name) == artifacts[name], f"CLI and packed reference disagree on {name}")
     sys.path.insert(0, str(c2si.parent.parent))
     from tools.bench_ablation import embedded_payload
-    require(embedded_payload(binary) == {"bytes": (payload / "weights.bin").stat().st_size, "sha256": checksums["weights.bin"]},
-            "linked core differs from lowering")
-    require(digest(binary.with_suffix(".experts")) == checksums["weights.bin.experts"]
-            and digest(binary.with_suffix(".ple")) == checksums["weights.bin.ple"], "linked sidecar differs from lowering")
+    require(embedded_payload(binary) == artifacts["weights.bin"], "linked core differs from lowering")
+    artifacts["bin"] = file_identity(binary)
+    for suffix in ("experts", "ple"):
+        linked = file_identity(binary.with_suffix(f".{suffix}"))
+        require(linked == artifacts[f"weights.bin.{suffix}"], f"linked {suffix} sidecar differs from lowering")
+        artifacts[f"bin.{suffix}"] = linked
+    search = None
+    if args.entry == "compile":
+        for name in METADATA:
+            linked = file_identity(binary.with_suffix(f".{name}"))
+            require(linked == identity[name], f"compiled {name} differs from checkpoint")
+            artifacts[f"bin.{name}"] = linked
+        search = checked_compile_report(out / "compile.json", artifacts, identity)
     info = json.loads(run("info", [binary, "info"]))
     require(info["context_limit"] == context and info["vocab_size"] == VOCAB and info["layers"] == 4,
             "native runtime reports different admitted geometry")
@@ -220,6 +264,13 @@ def execute(args, rows, oracle, context, identity):
     cold = [served(run(f"serve-cold-{i}", [binary, "serve"], command))[0] for i, command in enumerate(commands)]
     require(actual == cold, "recurrent serve rewind disagrees with a cold process")
 
+    boundary = ((rows[0] * ((context + len(rows[0]) - 1) // len(rows[0])))[:context],)
+    prefill_boundary = score_scores(run("score-prefill-boundary", [binary, "score"], ids_bytes(boundary)), boundary)[0]
+    decode_boundary = score_scores(run("score-decode-boundary", [binary, "score"], ids_bytes(boundary),
+                                       MODEL_SCORE_STEP="1"), boundary)[0]
+    boundary_gap = abs(prefill_boundary - decode_boundary) / (context - 1)
+    require(boundary_gap <= NATIVE_MODE_LIMIT, "native prefill and decode differ at the admitted context boundary")
+
     comparisons = []
     for i, row in enumerate(rows):
         count = len(row) - 1
@@ -233,12 +284,15 @@ def execute(args, rows, oracle, context, identity):
 
     source = compare(c_teacher[0], oracle["prefill"], rows[0])
     require(source["max_abs"] <= 2e-5, "unaltered C fixture prefill differs from the vendor BF16 oracle")
-    measurements = dict(schema=1, entry=args.entry, context=context, checkpoint=identity, lowered_sha256=checksums,
+    measurements = dict(schema=2, entry=args.entry, context=context, checkpoint=identity, artifacts=artifacts, search=search,
+                        boundary_prefill_decode_gap=boundary_gap,
                         settings=SETTINGS, packed_nll_limit=PACKED_NLL_LIMIT, native_mode_limit=NATIVE_MODE_LIMIT,
                         per_row=comparisons, c_source_vs_vendor=source, packed_vs_vendor=compare(packed[0], oracle["prefill"], rows[0]),
                         native_vs_vendor_decode=compare(native[0], oracle["decode"], rows[0]),
                         recurrent_replay_matches_cold=True, note="synthetic fixture only")
-    (out / "result.json").write_text(json.dumps(measurements, indent=2, allow_nan=False) + "\n")
+    receipt = out / "result.json.tmp"
+    receipt.write_text(json.dumps(measurements, indent=2, allow_nan=False) + "\n")
+    receipt.replace(out / "result.json")
     print(out / "result.json")
 
 
