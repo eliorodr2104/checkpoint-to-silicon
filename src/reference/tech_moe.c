@@ -235,10 +235,36 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
     free(rows), free(quantized);
 }
 
+static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, float *out)
+{
+    const size_t W = M(ROUTER)->columns;
+    const struct matrix shared[] = {*M(SHARED_GATE), *M(SHARED_UP), *M(SHARED_DOWN)};
+    float *result = tech_scratch(SCRATCH_EXPERT, T * W);
+    tech_ffn(&(struct ffn_p){.hidden = p->shared_hidden}, shared, x, T, result, NULL);
+    float *scale = NULL;
+    if (M(SHARED_EXPERT_GATE)->data) {
+        scale = tech_scratch(SCRATCH_ROUTER, T);
+        tech_linear(x, T, M(SHARED_EXPERT_GATE), NULL, scale);
+    }
+    for (size_t t = 0; t < T; ++t) {
+        const float factor = scale ? sigmoid(scale[t]) : 1;
+        for (size_t j = 0; j < W; ++j) out[t * W + j] += factor * result[t * W + j];
+    }
+}
+
 void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
               bool nvfp4, const float *x, size_t T, float *out, const struct interpret_taps *taps)
 {
-    check(!p->shared_hidden && !M(SHARED_GATE)->data, "reference: shared experts are not supported yet");
+    const size_t W = M(ROUTER)->columns, F = p->shared_hidden;
+    const struct matrix *sg = M(SHARED_GATE), *su = M(SHARED_UP), *sd = M(SHARED_DOWN), *mix = M(SHARED_EXPERT_GATE);
+    if (F) {
+        check(p->score == SCORE_SOFTMAX && sg->data && su->data && sd->data
+              && sg->rows == F && sg->columns == W && su->rows == F && su->columns == W
+              && sd->rows == W && sd->columns == F && (!mix->data || (mix->rows == 1 && mix->columns == W)),
+              "reference: invalid shared expert shapes");
+    } else {
+        check(!sg->data && !su->data && !sd->data && !mix->data, "reference: shared weights need a declared shared expert");
+    }
     uint32_t *chosen = checked_malloc(T * p->top_k * sizeof(uint32_t));
     if (p->score == SCORE_SIGMOID) {
         check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
@@ -248,6 +274,8 @@ void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_
         check(!p->gate_cap && !M(ROUTER_BIAS)->data && p->scale == 1, "reference: softmax routing with caps or bias");
         moe_softmax(p, w, weights, x, T, out, chosen);
     }
+    // The vendor adds the shared output after the ordered sum of routed experts.
+    if (F) moe_add_shared(p, w, x, T, out);
     if (taps && taps->route) taps->route(taps->context, chosen, T);
     free(chosen);
 }

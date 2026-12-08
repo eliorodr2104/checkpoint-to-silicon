@@ -424,6 +424,45 @@ for number, mixer in enumerate((delta_mixer, gated_gqa, None)):
         put("mh.logits", [v for t in range(GT) for v in matvec(logits, 7, GW, inputs[t * GW:(t + 1) * GW])])
 
 
+# Qwen4MoeTextSparseMoeBlock: packed expert rows, softmax/top-k and a gated shared expert.
+SE, SW, SF, SS, SK, ST = 3, 6, 3, 4, 2, 5
+sw = dict(x=rnd(ST * SW, 0.6), router=rnd(SE * SW, 0.4), gu=rnd(SE * 2 * SF * SW, 0.5), d=rnd(SE * SW * SF, 0.5),
+          gate=rnd(SS * SW, 0.4), up=rnd(SS * SW, 0.4), down=rnd(SW * SS, 0.4), sg=rnd(SW, 0.5))
+for name, data in sw.items():
+    put("sh." + name, data)
+
+
+def vendor_shared_moe(x_rows, weights, normalize=True):
+    output, routes = [], []
+    for end in range(SW, len(x_rows) + 1, SW):
+        x = x_rows[end - SW:end]
+        router = matvec(weights["router"], SE, SW, x)
+        p = [math.exp(v - max(router)) for v in router]
+        p = [v / sum(p) for v in p]
+        order = sorted(range(SE), key=lambda k: -p[k])[:SK]
+        assert len(set(router)) == SE
+        routes.extend(order)
+        score = sum(p[k] for k in order) if normalize else 1.0
+        y = [0.0] * SW
+        for e in sorted(order):
+            row = e * 2 * SF * SW
+            z = matvec(weights["gu"][row:row + 2 * SF * SW], 2 * SF, SW, x)
+            act = [silu(z[j]) * z[j + SF] for j in range(SF)]
+            row = e * SW * SF
+            down = matvec(weights["d"][row:row + SW * SF], SW, SF, act)
+            y = [a + p[e] / score * b for a, b in zip(y, down)]
+        g, u = [matvec(weights[name], SS, SW, x) for name in ("gate", "up")]
+        shared = matvec(weights["down"], SW, SS, [silu(a) * b for a, b in zip(g, u)])
+        shared_scale = sigmoid(matvec(weights["sg"], 1, SW, x)[0])
+        output.extend(a + shared_scale * b for a, b in zip(y, shared))
+    return output, routes
+
+
+sh_out, sh_experts = vendor_shared_moe(sw["x"], sw)
+put("sh.out", sh_out)
+put("sh.experts", sh_experts, 'q')
+put("sh.unscaled", vendor_shared_moe(sw["x"], sw, False)[0])
+
 with open(sys.argv[1], 'wb') as f:
     for name, kind, data in records:
         f.write(name.encode().ljust(16, b'\0') + kind.encode().ljust(4, b'\0') + struct.pack('<I', len(data)))

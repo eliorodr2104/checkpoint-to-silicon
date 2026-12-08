@@ -193,8 +193,60 @@ static void mixer_composition_against_python(void)
     json_free(config);
 }
 
+enum { SHARED_EXPERTS = 3, SHARED_WIDTH = 6, ROUTED_FFN = 3, SHARED_FFN = 4, SHARED_TOP = 2, SHARED_TOKENS = 5 };
+struct shared_fixture { const float *gate_up, *down; uint32_t *chosen; };
+
+static struct matrix fixture_stacked_experts(const void *fixture, unsigned expert, int which, float *into)
+{
+    (void)into;
+    const struct shared_fixture *source = fixture;
+    if (which == 2) return (struct matrix){(float *)source->down + expert * SHARED_WIDTH * ROUTED_FFN, SHARED_WIDTH, ROUTED_FFN};
+    assert(which == 0 || which == 1);
+    const size_t row = (2 * expert + (unsigned)which) * ROUTED_FFN;
+    return (struct matrix){(float *)source->gate_up + row * SHARED_WIDTH, ROUTED_FFN, SHARED_WIDTH};
+}
+
+static void fixture_shared_routes(void *fixture, const uint32_t *values, size_t T)
+{
+    const struct shared_fixture *source = fixture;
+    memcpy(source->chosen, values, T * SHARED_TOP * sizeof(*values));
+}
+
+static void shared_moe_against_python(void)
+{
+    const struct matrix m[SLOT_READ_QUERIES - SLOT_ROUTER] = {
+        [0] = {(float *)F("sh.router"), SHARED_EXPERTS, SHARED_WIDTH},
+        [SLOT_SHARED_GATE - SLOT_ROUTER] = {(float *)F("sh.gate"), SHARED_FFN, SHARED_WIDTH},
+        [SLOT_SHARED_UP - SLOT_ROUTER] = {(float *)F("sh.up"), SHARED_FFN, SHARED_WIDTH},
+        [SLOT_SHARED_DOWN - SLOT_ROUTER] = {(float *)F("sh.down"), SHARED_WIDTH, SHARED_FFN},
+        [SLOT_SHARED_EXPERT_GATE - SLOT_ROUTER] = {(float *)F("sh.sg"), 1, SHARED_WIDTH},
+    };
+    float out[SHARED_TOKENS * SHARED_WIDTH];
+    uint32_t chosen[SHARED_TOKENS * SHARED_TOP];
+    struct shared_fixture fixture = {F("sh.gu"), F("sh.d"), chosen};
+    const struct layer_weights weights = {.slot = m, .expert = fixture_stacked_experts, .context = &fixture};
+    struct interpret_taps taps = {.route = fixture_shared_routes, .context = &fixture};
+    struct moe_p p = {.experts = SHARED_EXPERTS, .top_k = SHARED_TOP, .hidden = ROUTED_FFN,
+                      .shared_hidden = SHARED_FFN, .score = SCORE_SOFTMAX, .renormalize = true, .scale = 1};
+    const uint64_t *gold = record("sh.experts", 'q', NULL);
+    tech_moe(&p, m, &weights, false, false, F("sh.x"), SHARED_TOKENS, out, &taps);
+    for (unsigned j = 0; j < SHARED_TOKENS * SHARED_TOP; ++j) {
+        uint64_t expected;
+        memcpy(&expected, (const uint8_t *)gold + j * sizeof(expected), sizeof(expected));
+        assert(chosen[j] == expected);
+    }
+    expect("shared MoE prefill vs vendor math", gap(out, F("sh.out"), SHARED_TOKENS * SHARED_WIDTH), 5e-6);
+    for (unsigned t = 0; t < SHARED_TOKENS; ++t)
+        tech_moe(&p, m, &weights, false, false, F("sh.x") + t * SHARED_WIDTH, 1, out + t * SHARED_WIDTH, NULL);
+    expect("shared MoE tokenwise vs vendor math", gap(out, F("sh.out"), SHARED_TOKENS * SHARED_WIDTH), 5e-6);
+    p.renormalize = false;
+    tech_moe(&p, m, &weights, false, false, F("sh.x"), SHARED_TOKENS, out, NULL);
+    expect("shared MoE unnormalized routes vs vendor math", gap(out, F("sh.unscaled"), SHARED_TOKENS * SHARED_WIDTH), 5e-6);
+}
+
 static void reference_against_python(void)
 {
+    shared_moe_against_python();
     gated_attention_against_python();
     mixer_composition_against_python();
     // Gated DeltaNet: 20 tokens, then 17 more with the state and the convolution ring carried
@@ -825,7 +877,8 @@ int main(int argc, char **argv)
     }
     const bool gated_only = argc == 3 && !strcmp(argv[1], "--gated-attention");
     const bool mixers_only = argc == 3 && !strcmp(argv[1], "--mixers");
-    FILE *f = fopen(gated_only || mixers_only ? argv[2] : argv[1], "rb");
+    const bool shared_only = argc == 3 && !strcmp(argv[1], "--shared-moe");
+    FILE *f = fopen(gated_only || mixers_only || shared_only ? argv[2] : argv[1], "rb");
     assert(f);
     fseek(f, 0, SEEK_END);
     records_size = (size_t)ftell(f);
@@ -839,6 +892,10 @@ int main(int argc, char **argv)
     }
     if (mixers_only) {
         mixer_composition_against_python();
+        return failed;
+    }
+    if (shared_only) {
+        shared_moe_against_python();
         return failed;
     }
     srand(1);
