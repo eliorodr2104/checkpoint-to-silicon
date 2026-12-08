@@ -1,0 +1,60 @@
+{
+  "retained_chat": {
+    "prompt": "Quanto fa 7 + 5? Rispondi solo con il numero.",
+    "binary_sha256": "ec962ae7d1548422bea862ac5b4ffd5b7aee207d32b9d2eefd437f5aec0b5a01",
+    "settings": {
+      "memory": "8G",
+      "effort": "none",
+      "greedy": true,
+      "max_tokens": 96
+    },
+    "visible_text": "12",
+    "time_to_first_visible_byte_seconds": 9.496436084154993,
+    "wall_seconds": 10.03016170905903,
+    "prompt_tokens": 29,
+    "generated_tokens": 75,
+    "prefill_seconds_rounded": 1.34,
+    "decode_seconds_rounded": 4.59,
+    "decode_steps": 72,
+    "accepted_drafts": 2,
+    "peak_rss_group_bytes": 8150958080,
+    "peak_group_footprint_bytes": 4782300768
+  },
+  "fixed_weight_cpu_prefill": {
+    "binary_sha256": "13787ade49270eaa2118318a5c8caa57f30a1aba1c9df326f06fcd14864d8572",
+    "core_sha256": "e7b337d879c13f0fb75c8f17e98e437636d1e23372bb873ed6bf7ab6cbf91806",
+    "sidecar_sha256": "632a561fce5cf339b8baca99c281bd23a083bbd1832595aa8a632a577d7781f8",
+    "input_sha256": "77d6558946c139cc7ed9004eba5df14dd791485306b9fd41a19732c534bc6fff",
+    "prompt_tokens": 1024,
+    "continuation_tokens": 1,
+    "matched_logit_checksum": false,
+    "timed_abba_blocks": 0,
+    "controls": {
+      "MODEL_MEMORY": "8G",
+      "MODEL_THREADS": "4",
+      "MODEL_KV": "0",
+      "MODEL_DECODE": "cpu",
+      "MODEL_REUSE": "0",
+      "MODEL_DRAFT": "0",
+      "MODEL_BENCH_STEP": "1",
+      "MODEL_SKIP": "0",
+      "MODEL_SME_TOKENS": "32",
+      "MODEL_SME_FUSED": "1",
+      "MODEL_PROFILE": "score-attention"
+    },
+    "checks": [
+      {
+        "prefill": "neon",
+        "prefill_ms": 16348.320375,
+        "checksum": "b8c8b61959ada838",
+        "native_peak_rss_bytes": 8080343040
+      },
+      {
+        "prefill": "cpu",
+        "prefill_ms": 11451.830042,
+        "checksum": "fb01497d00bfc350",
+        "native_peak_rss_bytes": 8095350784
+      }
+    ]
+  }
+}
