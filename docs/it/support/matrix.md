@@ -21,6 +21,8 @@ Una fixture separata con limite di 512 posizioni ha completato la ricerca del no
 
 Per scaricare il checkpoint pubblicato servono 113,68 GB. Per il decoder testuale con proiezioni ed esperti a quattro bit stimiamo 2,25 GB per il nucleo, 17,28 GB per gli esperti instradati e 41,04 GB per la tabella PLE in BF16 con il suo indice. Durante il lowering coesistono i pesi appena quantizzati e i file in uscita. Su un unico volume APFS la stima di spazio libero prima del download è di 208,65 GB, inclusi 15 GB di margine per il sistema. Il calcolo usa le intestazioni dei 33 file. [Calcolo dello spazio](../../measurements/qwen4-storage-plan.json)
 
+Una proposta in due passaggi prevede di scaricare di nuovo i file dei pesi del decoder per la calibrazione, dopo aver registrato il riferimento BF16. Dagli header del checkpoint si stimano 92,30 GB di picco su disco per le fasi conteggiate e 188,89 GB di trasferimenti complessivi. Restano da misurare gli eventuali file temporanei aggiuntivi, il costo del filesystem e gli scaricamenti ripetuti in caso di errore. Per la compilazione attuale vale ancora la stima con il checkpoint completo.
+
 [Prove di funzionalità](../../../tests/features.sh) · [MoE tiny](../../../tests/test_moe_native.c) · [Inkling tiny](../../../tests/test_inkling_native.c) · [Test delle tecnologie](../../../tests/test_tech.c) · [Checkpoint misurati](../measurements/results.md) · [Roadmap Qwen4](../../roadmap/models.md#model-qwen4)
 
 ## Cosa può fare il binario

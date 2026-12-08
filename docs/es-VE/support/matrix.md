@@ -21,6 +21,8 @@ Una prueba separada con límite de 512 posiciones completó la búsqueda del com
 
 La descarga del checkpoint publicado ocupa 113,68 GB. Para el decoder de texto con las proyecciones y los expertos a cuatro bits, se estiman 2,25 GB para el núcleo, 17,28 GB para los expertos enrutados y 41,04 GB para la tabla PLE en BF16 con su índice. Durante el lowering, los pesos recién cuantizados y los archivos de salida ocupan espacio al mismo tiempo. Si se usa un solo volumen APFS, se estiman 208,65 GB libres antes de la descarga, con 15 GB de margen para el sistema. El cálculo usa los encabezados de los 33 archivos. [Cálculo del espacio](../../measurements/qwen4-storage-plan.json)
 
+Una propuesta de compilación en dos pasadas volvería a descargar los archivos de pesos del decodificador para la calibración después de registrar la referencia BF16. A partir de los encabezados del checkpoint se estiman un pico de 92,30 GB en disco para las fases contabilizadas y 188,89 GB de transferencias en total. Falta medir los archivos temporales adicionales, el espacio del sistema de archivos y las descargas repetidas por reintentos. Para compilar con la versión actual sigue vigente la estimación que incluye todo el checkpoint.
+
 [Pruebas de funcionalidad](../../../tests/features.sh) · [MoE tiny](../../../tests/test_moe_native.c) · [Inkling tiny](../../../tests/test_inkling_native.c) · [Pruebas de tecnologías](../../../tests/test_tech.c) · [Checkpoints medidos](../measurements/results.md) · [Plan para Qwen4](../../roadmap/models.md#model-qwen4)
 
 ## Qué puede hacer el binario

@@ -21,6 +21,8 @@ A separate fixture with a 512-position limit completed the normal compile search
 
 The released checkpoint needs 113.68 GB to stage. Its text decoder at uniform four-bit precision would use about 2.25 GB for the core, 17.28 GB for routed experts and 41.04 GB for the BF16 PLE table and its index. During lowering the packed codes and output coexist. On one APFS volume the estimated peak for staging and building is 208.65 GB, including 15 GB left free for the host. These estimates come from the 33 file headers. [Storage calculation](../../measurements/qwen4-storage-plan.json)
 
+A proposed two-pass build would download the text shards again for calibration after recording the BF16 reference. From the pinned headers, the peak of the accounted phases is 92.30 GB of disk and the two passes would transfer 188.89 GB. Extra spills, filesystem overhead and retries remain unmeasured. Building with the current compiler still requires the full staging estimate above.
+
 [Feature checks](../../../tests/features.sh) · [Tiny MoE](../../../tests/test_moe_native.c) · [Tiny Inkling](../../../tests/test_inkling_native.c) · [Technology checks](../../../tests/test_tech.c) · [Measured checkpoints](../measurements/results.md) · [Qwen4 roadmap](../../roadmap/models.md#model-qwen4)
 
 ## What a linked binary can do

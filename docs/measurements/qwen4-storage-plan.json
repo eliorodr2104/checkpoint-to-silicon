@@ -26,5 +26,56 @@
   "build_reserve_bytes": 79972662528,
   "host_reserve_bytes": 15000000000,
   "free_bytes_to_stage_and_build_from_empty": 208648330513,
-  "scope": "Planning only. Actual disk peak, executable size, process memory, throughput and quality require a full run. Different widths and caches change these estimates."
+  "scope": "Planning only. Actual disk peak, executable size, process memory, throughput and quality require a full run. Different widths and caches change these estimates.",
+  "layer_streaming_experiment": {
+    "status": "metadata forecast with implementation and measurement pending",
+    "recorded_source_headers_sha256": "7a8ba4477def33199c25222fd58522b18e32256730fa79b3d869a8e02ec42e1d",
+    "preload_text_shards": [
+      31,
+      32,
+      33
+    ],
+    "then_text_shards_inclusive": [
+      11,
+      30
+    ],
+    "ple_shards_inclusive": [
+      1,
+      11
+    ],
+    "layout": "Preload the split layer tails, embedding and head before layer zero. Export the canonical authenticated PLE bundle as source shards arrive. Process and release complete text layers in order.",
+    "rows_at_512_tokens": {
+      "calibration": 160,
+      "teacher_search_and_gate": 410,
+      "sensitivity_heldout": 10
+    },
+    "planned_process_tree_memory_limit_bytes": 6000000000,
+    "host_and_workspace_margin_bytes": 16000000000,
+    "forecast_after_qwen3_bytes": {
+      "available_before_cleanup": 89702400000,
+      "code_cleanup_logical_unmeasured": 18310755740,
+      "qwen3_download": 61084157680,
+      "qwen3_distribution_and_protected_work_estimate": 13013265920,
+      "qwen3_source_retained": 33915732140,
+      "qwen3_source_released_after_qualification": 94999889820
+    },
+    "raw_window_and_phase_forecast_bytes": {
+      "one_verified_shard_plus_pending_tensor_slices": 11969190104,
+      "above_plus_transient_copy_of_current_required_slices": 15727286488,
+      "teacher_and_sensitivity_pass": 92229776344,
+      "calibration_and_single_aligned_packed_output_pass": 92299552208,
+      "final_distribution_and_host_reserve": 75572863488,
+      "link_with_retained_core_and_mach_o_core": 78824275200
+    },
+    "second_pass_peak_shard": 30,
+    "two_pass_shard_transfer_bytes": 188892565424,
+    "transfer_assumptions": "Read 33 original shards for the fused teacher and sensitivity pass, then 23 text-bearing shards for the selected calibration widths. The estimate excludes metadata and retries. The gate consumes a sealed teacher and never needs an additional source pass in this design.",
+    "requirements": [
+      "Authenticate each whole shard against the pinned source before use. Preserve row grouping, FP arithmetic, and exact calibration/search/gate IDs and report cohort identities.",
+      "Replace the model-wide mapped input with per-layer lifetimes. Stream one aligned packed output instead of keeping a second complete codes file. Use the same immutable PLE bytes in reference and runtime.",
+      "Verify the original teacher, NLL and top probabilities across all fixed rows on a bounded fixture. Gate reuse needs a verified teacher receipt accepted without reopening the complete BF16 checkpoint.",
+      "Remeasure actual APFS free space after any authorized cleanup. APFS clones do not count as releasable physical copies. Only the source-released Qwen3 case has forecast headroom."
+    ],
+    "exclusions": "The phase sums cover listed payloads and carry files only. Extra activation and readout spills, final core alignment, filesystem metadata, optional calibration caches, parallel candidate builds, APFS snapshot effects and download retries require separate accounting. Recompute the timeline from the selected widths and enforce phase limits before admission."
+  }
 }
