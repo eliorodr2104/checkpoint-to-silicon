@@ -48,6 +48,42 @@ static void vendor_head(float *x, const float *norm, unsigned position)
     }
 }
 
+static void check_kv_rotation(void)
+{
+    enum { WIDTH = 32, HEADS = 4, KV_HEADS = 2 };
+    _Static_assert(KV_HEAD_FORMATS(48) == 0x15 && KV_HEAD_FORMATS(192) == 0x15,
+                   "non-power-of-two heads may use FP16, e4m3 and KIVI");
+    _Static_assert(KV_HEAD_FORMATS(WIDTH) == 0x3f && KV_HEAD_FORMATS(128) == 0x3f,
+                   "power-of-two heads keep all six formats");
+    float kv[KV_HEADS][WIDTH], shared[HEADS][WIDTH], expected[HEADS][WIDTH];
+    for (unsigned h = 0; h < KV_HEADS; ++h)
+        for (unsigned j = 0; j < WIDTH; ++j) kv[h][j] = ((int)((13 * j + 23 * h) % 97) - 48) * .015625f;
+    for (unsigned h = 0; h < HEADS; ++h) memcpy(shared[h], kv[h / 2], sizeof(shared[h]));
+    memcpy(expected, shared, sizeof(shared));
+    rotate_kv(shared[0], HEADS, false);
+    rotate_kv(kv[0], KV_HEADS, false);
+    for (unsigned h = 0; h < HEADS; ++h) assert(!memcmp(shared[h], kv[h / 2], sizeof(shared[h])));
+    rotate_kv(shared[0], HEADS, true);
+    for (unsigned h = 0; h < HEADS; ++h)
+        for (unsigned j = 0; j < WIDTH; ++j) assert(fabsf(shared[h][j] - expected[h][j]) < 2e-7f);
+
+    const uint64_t signs = 0x9e3779b97f4a7c15ULL;
+    for (unsigned width = 64; width <= 256; width *= 2)
+        for (unsigned back = 0; back < 2; ++back) {
+            float original[HEADS * 256], changed[HEADS * 256];
+            const unsigned n = HEADS * width;
+            for (unsigned i = 0; i < n; ++i)
+                original[i] = changed[i] = ((int)((29 * i + 17) % 127) - 63) * .015625f;
+            rotate_kv_heads(changed, HEADS, width, back);
+            for (unsigned i = 0; i < n && !back; ++i)
+                if (signs >> i % 64 & 1) original[i] = -original[i];
+            hadamard(original, n, width);
+            const float scale = 1 / sqrtf(width);
+            for (unsigned i = 0; i < n; ++i) original[i] *= back && signs >> i % 64 & 1 ? -scale : scale;
+            assert(!memcmp(changed, original, n * sizeof(*original)));
+        }
+}
+
 static void check_gated_gqa(void)
 {
     struct attention_w w = {.q = gated_matrix(0, TEST_QROWS), .k = gated_matrix(1, MODEL_KV),
@@ -415,6 +451,7 @@ static void check_relative(void)
 
 int main(void)
 {
+    check_kv_rotation();
     check_gated_gqa();
     check_bf16();
     check_bf16_batch();

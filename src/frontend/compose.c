@@ -8,6 +8,7 @@
 #include "../common/json.h"
 #include "../ir/model.h"
 #include "recipes.h"
+#include "../../runtime/tech/kv_head_formats.h"
 
 const enum slot slot_first[TECH_COUNT + 1] = {
     [TECH_EMBED] = SLOT_EMBED_WEIGHT, [TECH_NORM] = SLOT_NORM_WEIGHT, [TECH_ATTENTION] = SLOT_Q,
@@ -813,7 +814,7 @@ struct tech_caps tech_caps(const struct op *o)
     switch (o->tech) {
     case TECH_ATTENTION: {
         const struct attention_p *a = &o->p.attention;
-        k.kv_formats = a->window ? 0x1 : 0x3f, k.state = a->window ? "window ring (FP16)" : "positional KV";
+        k.kv_formats = a->window ? 0x1 : KV_HEAD_FORMATS(a->head_dim), k.state = a->window ? "window ring (FP16)" : "positional KV";
         k.restart = !a->window && !a->taps, k.sme = true;
         k.metal = !a->window && !a->taps && !a->d_rel && !a->qk_clip && !a->value_norm && a->rope != ROPE_NONE && a->inputs == 1;
         break;

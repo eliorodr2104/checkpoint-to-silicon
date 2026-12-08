@@ -29,6 +29,7 @@
 
 #include "expert_format.h"
 #include "expert_layout.h"
+#include "tech/kv_head_formats.h"
 
 struct weight { size_t offset; unsigned bits; };
 // Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
@@ -276,12 +277,13 @@ enum { KV_FP16, KV_INT8, KV_E4M3, KV_INT8_KEYS, KV_KIVI, KV_COMPACT };
 #ifndef MODEL_KV_FORMATS
 #define MODEL_KV_FORMATS 0x3f
 #endif
+#define ACTIVE_KV_FORMATS (MODEL_KV_FORMATS & KV_HEAD_FORMATS(MODEL_HEAD_WIDTH))
 // Default state, the one home of the policy: without a measured KV_FORMAT (a binary from link alone, for another
 // target, a tune that did not finish, or a tune whose sweep kept FP16, which then writes no KV knob) KIVI keys from
 // 8,192 positions where the target has SME (on the 0.5B +0.0005 +- 0.0002 nat on
 // 4,096-token rows for ~+20% decode at 16k); below 8,192 positions bit for bit FP16, and a cache of at most 8,192
 // positions has no codes.
-#if !defined(KV_FORMAT) && defined(__ARM_FEATURE_SME2) && (MODEL_KV_FORMATS & 0x10)
+#if !defined(KV_FORMAT) && defined(__ARM_FEATURE_SME2) && (ACTIVE_KV_FORMATS & 0x10)
 #define KV_FORMAT KV_KIVI
 #ifndef KIVI_FROM
 #define KIVI_FROM 8192
@@ -307,7 +309,7 @@ static inline size_t kv_bytes(unsigned type)
 #ifndef KV_FORMAT
 #define KV_FORMAT KV_FP16
 #endif
-_Static_assert(MODEL_KV_FORMATS >> KV_FORMAT & 1, "KV_FORMAT: not a format this model's attention keeps (MODEL_KV_FORMATS)");
+_Static_assert(ACTIVE_KV_FORMATS >> KV_FORMAT & 1, "KV_FORMAT: not a format this model's attention keeps (ACTIVE_KV_FORMATS)");
 struct compiled_workspace {
     float logits[MODEL_READOUT], frequency[MODEL_HEAD_WIDTH / 2];
     void *cache;
@@ -926,15 +928,21 @@ static void rotate_row(float *v, unsigned n)
 // is and spreads an outlier dimension (Qwen2.5's key biases) over the head; the attention output is rotated back.
 // Not for e4m3, whose error is relative to each value: spread outliers make every value's error large (0.5B, 20
 // tokens at 2k: NLL +0.15 nat unrotated, +1.1 rotated; int8 +0.06 unrotated, +0.007 rotated).
-static void rotate_kv(float *x, unsigned heads, bool back)
+static void rotate_kv_heads(float *x, unsigned heads, unsigned width, bool back)
 {
     const uint64_t signs = 0x9e3779b97f4a7c15ULL;
-    const unsigned n = heads * MODEL_HEAD_WIDTH;
+    const unsigned n = heads * width, sign_mask = width < 64 ? width - 1 : 63;
+    // Width is a power of two. Each query head and its shared KV head use the same local column signs.
     for (unsigned i = 0; i < n && !back; ++i)
-        if (signs >> i % 64 & 1) x[i] = -x[i];
-    hadamard(x, n, MODEL_HEAD_WIDTH);
-    const float scale = 1 / sqrtf(MODEL_HEAD_WIDTH);
-    for (unsigned i = 0; i < n; ++i) x[i] *= back && signs >> i % 64 & 1 ? -scale : scale;
+        if (signs >> (i & sign_mask) & 1) x[i] = -x[i];
+    hadamard(x, n, width);
+    const float scale = 1 / sqrtf(width);
+    for (unsigned i = 0; i < n; ++i) x[i] *= back && signs >> (i & sign_mask) & 1 ? -scale : scale;
+}
+
+static void rotate_kv(float *x, unsigned heads, bool back)
+{
+    rotate_kv_heads(x, heads, MODEL_HEAD_WIDTH, back);
 }
 
 static size_t quant_row_bytes(unsigned bits, unsigned cols)
@@ -4172,7 +4180,7 @@ static void score_variants(struct compiled_model *model, unsigned *ids, const ch
                        "MODEL_SCORE_VARIANTS: dense, kv0..kv5, yarn0|yarn1 joined by '+', or selected");
             setting += n + (setting[n] == '+');
         }
-        check(MODEL_KV_FORMATS >> v->format & 1, "MODEL_SCORE_VARIANTS: a KV format this model's attention does not keep");
+        check(ACTIVE_KV_FORMATS >> v->format & 1, "MODEL_SCORE_VARIANTS: a KV format this model's attention does not keep");
 #ifndef MODEL_YARN_ORIGINAL
         check(v->yarn == yarn_on, "MODEL_SCORE_VARIANTS: this model has no dynamic YaRN (no RoPE, or RoPE scaled otherwise)");
 #endif
@@ -4935,7 +4943,7 @@ int main(int argc, char **argv)
                (unsigned)TUNE_GPU_TOKENS_ECO, (unsigned)TUNE_GPU_TOKENS_ECO_SERVE, (unsigned)KV_FORMAT, verify_cost[0][0], verify_cost[0][1],
                verify_cost[0][2], verify_cost[0][3], verify_cost[0][4], verify_cost[0][5], verify_cost[0][6], verify_cost[0][7],
                verify_cost[1][0], verify_cost[1][1], verify_cost[1][2], verify_cost[1][3], verify_cost[1][4], verify_cost[1][5],
-               verify_cost[1][6], verify_cost[1][7], (unsigned)TUNE_VERIFY_LONG, MODEL_GPU_LACKS, (unsigned)MODEL_KV_FORMATS,
+               verify_cost[1][6], verify_cost[1][7], (unsigned)TUNE_VERIFY_LONG, MODEL_GPU_LACKS, (unsigned)ACTIVE_KV_FORMATS,
 #ifdef MODEL_EXPERTS  // the MoE technology's record: the expert tiers serve these collections, their settings apply
                (size_t)MODEL_EXPERT_FILE_BYTES, (unsigned)MODEL_EXPERT_COLLECTIONS,
 #else
@@ -4972,7 +4980,7 @@ int main(int argc, char **argv)
         check(false, "attention-trace: requires the simple dense driver");
 #endif
         const char *kv = SETTING("KV"), *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE");
-        check(kv && !strcmp(kv, "0") && (MODEL_KV_FORMATS & 1) && prefill && !strcmp(prefill, "neon") &&
+        check(kv && !strcmp(kv, "0") && (ACTIVE_KV_FORMATS & 1) && prefill && !strcmp(prefill, "neon") &&
               decode && !strcmp(decode, "cpu"), "attention-trace: set MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu");
     }
     struct sampler sampler = {0, 1, 0, 0x9e3779b97f4a7c15ULL};
@@ -4996,9 +5004,9 @@ int main(int argc, char **argv)
         if (SETTING("KV")) fputs("MODEL_KV: score variants store the prefix in FP16 (name formats as variants: kvN)\n", stderr);
         model.format = KV_FP16;
     }
-    if (!(MODEL_KV_FORMATS >> model.format & 1)) {
+    if (!(ACTIVE_KV_FORMATS >> model.format & 1)) {
         fprintf(stderr, "MODEL_KV=%u: this model's attention keeps only the KV formats of mask 0x%x; it runs in FP16\n",
-                model.format, MODEL_KV_FORMATS);
+                model.format, ACTIVE_KV_FORMATS);
         model.format = KV_FP16;
     }
     const char *reuse_for_selection = SETTING("REUSE");
