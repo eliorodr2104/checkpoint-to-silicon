@@ -151,6 +151,8 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Local model settings' in screen)
                 os.write(master, b'\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'effort low'] in events())
+                screen.clear()
+                resize(30, 100)  # curses sends changed cells only, so force a full repaint before scraping
                 wait_for(lambda: b'RAM budget' in screen and b'Context window' in screen)
                 screen.clear()
                 os.write(master, b'\x1bOB\r')
@@ -186,6 +188,11 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'/experiments' in screen)
                 os.write(master, b'\t\r')
                 wait_for(lambda: b'Decoder experiments' in screen and b'Expert borrowing' in screen)
+                wait_for(lambda: b'Not in this build' in screen and b'PLE read-ahead' in screen)
+                os.write(master, b'\x1bOB\r')  # KV cache choices explain the highlighted format
+                wait_for(lambda: b'KIVI' in screen)
+                os.write(master, b'\x1b\x1bOA')
+                wait_for(lambda: b'Where attention keeps past tokens' in screen or b'Enter edit' in screen)
                 os.write(master, b'\x1bOB\x1bOB\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'borrow on'] in events())
                 resize(12, 42)

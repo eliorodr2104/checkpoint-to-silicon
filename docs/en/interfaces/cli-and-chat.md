@@ -16,7 +16,7 @@ The chat opens with the first discovered model. The input takes one row. The row
 
 Open Settings with F3 or `/settings`. Use `/effort`, `/ram`, `/context` or `/output` to reach a setting directly. For example, `/ram 4` sets a 4 GiB runtime memory budget and `/context 8192` requests an 8,192-token context limit. The limit can go up to the native model maximum. The operating system's resident memory can differ from the runtime budget. Settings apply between turns in the current session and preserve the conversation and any draft. The context limit covers prompt and reply. If the conversation already fills the requested window, the chat tells you and keeps the current limit.
 
-Open `/experiments` or press Tab in F3 Settings. Each row explains what the selected decoder can do. Use ↑/↓ and Enter to change a setting between turns. The conversation is retained.
+Open `/experiments` or press Tab in F3 Settings. Each row explains what the selected decoder can do. Use ↑/↓ and Enter to change a setting between turns. The conversation is retained. When you open a setting, the highlighted choice is described under the list. Features the decoder lacks are named under "Not in this build".
 
 - **KV cache** selects compact KV in RAM (`kv5`) or a 1 GiB hot tier with cold groups on disk (`disk5`). **QSA index** controls sparse attention on packages with an index. The shortcuts `/kv disk5` and `/qsa on` select these independently.
 - **Draft decoding** offers **Prompt lookup** to verify up to two tokens from repeated sequences. On a compatible Qwen choose **KV cache → disk5** first, then **Draft decoding → Prompt lookup**. Compare with drafting off on the same prompt and RAM budget. **DSpark** requires compatible local draft weights and FP16 KV in RAM.

@@ -33,12 +33,18 @@ static struct overview overview(const struct app *app)
 
 static struct panel_bounds panel_bounds(const struct app *app)
 {
-    int height = app->editing && setting_has_modes(app->field) ? 5 + (int)app->settings.modes[app->field].count
-               : app->experiments ? 13 : 11;
+    int height = app->editing && setting_has_modes(app->field) ? 8 + (int)app->settings.modes[app->field].count
+               : app->experiments ? 15 : 11;
     if (height < 8) height = 8;
     if (height > LINES) height = LINES;
     int width = COLS < 62 ? COLS : 62;
     return (struct panel_bounds){(LINES - height) / 2, (COLS - width) / 2, height, width};
+}
+
+// Rows under the choice list for the highlighted choice's description. Dropped when the panel is cramped.
+static int detail_rows(const struct app *app, const struct panel_bounds *b)
+{
+    return b->height >= 8 + (int)app->settings.modes[app->field].count ? 3 : 0;
 }
 
 static const char *mode_text(enum setting field, const char *value)
@@ -69,14 +75,36 @@ static const wchar_t *field_detail(const struct app *app)
     case OUTPUT: return L"Reasoning counts. Long answers can continue automatically.";
     case CONTEXT: return L"Token limit for the prompt and reply.";
     case EFFORT: return app->settings.modes[EFFORT].count ? L"Reasoning level used for the next reply." : L"No adjustable effort.";
-    case KV_CACHE: return L"disk5 keeps recent compact KV in RAM and pages older groups to a temporary file.";
-    case QSA_INDEX: return L"On selects indexed positions. Off uses full attention over the retained history.";
-    case EXPERT_BORROW: return L"Use spare prefill memory for extra expert slots during decode. Off keeps the usual pool.";
-    case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow.";
-    case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode.";
-    case DRAFT: return L"Propose up to two tokens and verify them before use. Off advances one token at a time.";
+    case KV_CACHE: return L"Where attention keeps past tokens, and in what precision. Enter lists the formats this decoder supports.";
+    case QSA_INDEX: return L"On attends to indexed positions only: faster on long contexts, approximate. Off attends to the full retained history.";
+    case EXPERT_BORROW: return L"Use spare prefill memory for extra expert slots during decode. Faster when routing repeats. Off keeps the usual pool.";
+    case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow. Hides disk latency. Off reads on demand.";
+    case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode. Hides disk latency. Off reads on demand.";
+    case DRAFT: return L"Propose up to two tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
     default: return L"";
     }
+}
+
+// What the highlighted choice does, shown under the choice list. NULL when the name says enough.
+static const wchar_t *choice_detail(enum setting field, const char *value)
+{
+    if (field == KV_CACHE) {
+        if (!strcmp(value, "kv0")) return L"Full precision, largest. The reference format.";
+        if (!strcmp(value, "kv1")) return L"INT8 keys and values: about half the size of kv0.";
+        if (!strcmp(value, "kv2")) return L"E4M3 8-bit floats: about half the size of kv0.";
+        if (!strcmp(value, "kv3")) return L"INT8 keys with FP16 values: keeps value precision.";
+        if (!strcmp(value, "kv4")) return L"KIVI: very low-bit keys and values for the longest contexts. Lossier.";
+        if (!strcmp(value, "kv5")) return L"Compact INT8 groups, all in RAM. Needed for drafts with disk5.";
+        if (!strcmp(value, "disk5")) return L"Same format as kv5. Recent groups stay in RAM, older ones page to a temporary file, so context can exceed RAM. Prompt lookup works; DSpark does not.";
+    }
+    if (field == DRAFT) {
+        if (!strcmp(value, "default")) return L"Whatever the runtime picks when nothing is set.";
+        if (!strcmp(value, "off")) return L"One token per step. Works with every KV format.";
+        if (!strcmp(value, "lookup2")) return L"Copies likely continuations from the prompt, then verifies them. Needs no extra model. Best when the reply repeats the context. Not with PLE read-ahead.";
+        if (!strcmp(value, "dspark2")) return L"A small draft model proposes tokens. Needs KV0 in RAM.";
+    }
+    if (field == QSA_INDEX && !strcmp(value, "fixed-on")) return L"This build always uses the index.";
+    return NULL;
 }
 
 static void field_value(const struct app *app, enum setting field, wchar_t *out, size_t count)
@@ -132,17 +160,24 @@ void settings_sheet_draw(struct app *app)
         if (!view.count) {
             const wchar_t *empty = L"No experiments are available for this decoder.";
             draw_text(row++, left, empty, wcslen(empty), room);
+            const wchar_t *why = L"This build has no optional runtime features to switch.";
+            draw_text(row++, left, why, wcslen(why), room);
         }
     } else if (setting_has_modes(app->field)) {
-        const int area = b.height - 5;
+        const int reserved = detail_rows(app, &b), area = b.height - 5 - reserved;
         const size_t first = first_choice(app->level, area);
-        for (size_t i = first; i < app->settings.modes[app->field].count && row < b.y + b.height - 2; i++) {
+        for (size_t i = first; i < app->settings.modes[app->field].count && row < b.y + b.height - 2 - reserved; i++) {
             wchar_t name[64];
             swprintf(name, 64, L"%hs", mode_text(app->field, app->settings.modes[app->field].levels[i]));
             const int style = i == app->level ? A_REVERSE : A_NORMAL;
             attron(style);
             draw_text(row++, left, name, wcslen(name), room);
             attroff(style);
+        }
+        const wchar_t *detail = reserved ? choice_detail(app->field, app->settings.modes[app->field].levels[app->level]) : NULL;
+        if (detail) {
+            struct viewport view = {.row=b.y + b.height - 2 - reserved, .rows=reserved, .width=room, .x=left, .paint=true};
+            viewport_wrap(&view, detail, wcslen(detail), A_DIM);
         }
         hint = L"↑↓ select   Enter apply   Esc back";
     } else {
@@ -160,6 +195,17 @@ void settings_sheet_draw(struct app *app)
         const wchar_t *detail = field_detail(app);
         struct viewport view = {.row=row, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
         if (view.rows > 0) viewport_wrap(&view, detail, wcslen(detail), A_DIM);
+        // Name the experiments this decoder lacks, so a missing row reads as "not built in", not "hidden".
+        wchar_t missing[160] = L"Not in this build: ";
+        size_t used = wcslen(missing), absent = 0;
+        for (enum setting i = QSA_INDEX; app->experiments && app->settings.modes[app->field].current[0] && i < SETTING_COUNT; i++) {
+            if (app->settings.modes[i].current[0] || used + wcslen(setting_names[i]) + 3 >= 160) continue;
+            used += (size_t)swprintf(missing + used, 160 - used, L"%ls%ls", absent++ ? L", " : L"", setting_names[i]);
+        }
+        if (absent && view.rows > 0) {
+            viewport_line(&view, L"", 0, A_DIM);
+            viewport_wrap(&view, missing, wcslen(missing), A_DIM);
+        }
     }
     if (!app->editing && app->setting_error.len) {
         struct viewport view = {.row=row, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
@@ -200,7 +246,7 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
             app->field = view.fields[choice];
         }
         else if (app->editing && setting_has_modes(app->field)) {
-            size_t i = first_choice(app->level, b.height - 5) + (size_t)choice;
+            size_t i = first_choice(app->level, b.height - 5 - detail_rows(app, &b)) + (size_t)choice;
             if (i >= app->settings.modes[app->field].count) return;
             app->level = i;
         } else return;
