@@ -227,3 +227,14 @@ On Inkling AOT at a 3 GiB cap, the prior executable and both modes of the relink
 - **IT** Confronta carichi residenti e in streaming a parità di lavoro. Riporta joule per token, output, tempo, byte logici e attesa. La differenza misura l’effetto della configurazione sull’intero carico. Per attribuire joule all’SSD serve un contatore hardware verificato.
 - **ES-VE** Compara cargas equivalentes con pesos residentes y en streaming. Registra julios por token, salida, duración, bytes lógicos y espera. La diferencia mide el efecto de la configuración sobre toda la carga. Para atribuir energía al SSD hace falta un contador de hardware verificado.
 - **Evidence** [Energy meter](../../tools/energy.c) · [Paired measurement](../../tools/bench_ablation.py)
+
+<a id="run-compact-experts"></a>
+
+## RUN-COMPACT-EXPERTS · Use compact expert formats within the resident memory budget
+
+**Priority** P0 · **Models** streamed MoE · **Area** expert layout and kernels · **Stage** planned · **Tiny** base-3 disk packing and expanded slots exist · **Real** matched residency pending · **Depends on** [CMP-PROJECTION-PRECISION](compiler.md#cmp-projection-precision), [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit), [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels)
+
+- **EN** Compare base-3 payloads (five trits per byte) and two-bit compute layouts with identical weights. Measure unpacking, direct consumption and a cache that can hold differently sized experts. Report actual disk and resident bytes, useful resident experts, exposed read wait, throughput and energy when available. Include metadata, workspace and generated kernel size in the cost model.
+- **IT** Confronta gli stessi pesi in base 3 (cinque trit per byte) e nel layout di calcolo a due bit. Misura espansione, calcolo diretto e una cache per esperti di dimensione diversa. Registra byte su disco e residenti, esperti utili in RAM, attesa di lettura, token/s ed energia quando misurabile. Conta anche metadati, memoria di lavoro e dimensione del codice.
+- **ES-VE** Compara los mismos pesos en base 3 (cinco dígitos ternarios por byte) y en el formato de cálculo de dos bits. Mide la expansión, el cálculo directo y una caché para expertos de distintos tamaños. Registra bytes en disco y en RAM, expertos útiles residentes, espera por lecturas, tokens/s y energía cuando se pueda medir. Incluye metadatos, memoria de trabajo y tamaño del código.
+- **Evidence** [Native expert cache](../../runtime/native.c) · [Measured format costs](compiler.md#cmp-cost-model)

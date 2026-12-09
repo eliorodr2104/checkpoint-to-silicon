@@ -12,6 +12,12 @@ Cada ficha incluye prioridad, dependencias, criterios de aceptación en español
 
 La vista por estado agrupa en **Pendiente de mediciones** las fichas que ya tienen una ruta de comparación. Cada ficha enlaza el código e indica qué prueba falta para validarlo.
 
+## Próximas prioridades P0 de precisión mixta
+
+Las primeras cuatro fichas implementan y validan los formatos en modelos pequeños. La quinta compila un candidato Qwen4 para compararlo con el ejecutable Q4 actual.
+
+[CMP-PROJECTION-PRECISION](../../roadmap/compiler.md#cmp-projection-precision) → [CMP-TERNARY-FIT](../../roadmap/compiler.md#cmp-ternary-fit) → [CMP-TERNARY-KERNELS](../../roadmap/compiler.md#cmp-ternary-kernels) → [RUN-COMPACT-EXPERTS](../../roadmap/runtime.md#run-compact-experts) → [MODEL-QWEN4-MIXED](../../roadmap/models.md#model-qwen4-mixed)
+
 ## Cómo cambia el orden de trabajo con la revisión de arquitectura
 
 El primer experimento parte de un solo checkpoint ya enlazado. Mide por separado el prefill con un prompt nuevo y el decode greedy. Conserva los pesos y repite las mismas entradas con 6 y 8 GiB de memoria del runtime. El límite de 4 GiB durante la compilación corresponde a otro proceso. Una referencia externa temprana da contexto. La calidad para publicar se comprueba en los cinco dominios reservados.

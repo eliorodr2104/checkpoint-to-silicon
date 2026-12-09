@@ -12,6 +12,12 @@ Ogni scheda riporta priorità, dipendenze, criteri di accettazione in italiano e
 
 La vista per stato raggruppa sotto **In attesa delle misure** i ticket per cui è già disponibile il percorso di confronto. Ogni scheda collega il codice alla prova che serve per qualificarlo.
 
+## Prossimi P0 sulla precisione mista
+
+Le prime quattro schede implementano e verificano i formati su modelli piccoli. La quinta compila un candidato Qwen4 da confrontare con l’eseguibile Q4 conservato.
+
+[CMP-PROJECTION-PRECISION](../../roadmap/compiler.md#cmp-projection-precision) → [CMP-TERNARY-FIT](../../roadmap/compiler.md#cmp-ternary-fit) → [CMP-TERNARY-KERNELS](../../roadmap/compiler.md#cmp-ternary-kernels) → [RUN-COMPACT-EXPERTS](../../roadmap/runtime.md#run-compact-experts) → [MODEL-QWEN4-MIXED](../../roadmap/models.md#model-qwen4-mixed)
+
 ## Come la revisione cambia l’ordine dei lavori
 
 Il primo esperimento parte da un solo checkpoint già collegato. Separa il prefill su prompt nuovo dal decode greedy, conserva il payload e ripeti gli stessi input a 6 e 8 GiB di memoria del runtime. Il limite di 4 GiB della compilazione riguarda un processo diverso. Una baseline esterna iniziale dà un termine di confronto. La qualità per il rilascio si verifica sui cinque domini riservati.

@@ -16,14 +16,13 @@ The chat opens with the first discovered model. The input takes one row. The row
 
 Open Settings with F3 or `/settings`. Use `/effort`, `/ram`, `/context` or `/output` to reach a setting directly. For example, `/ram 4` sets a 4 GiB runtime memory budget and `/context 8192` requests an 8,192-token context limit. The limit can go up to the native model maximum. The operating system's resident memory can differ from the runtime budget. Settings apply between turns in the current session and preserve the conversation and any draft. The context limit covers prompt and reply. If the conversation already fills the requested window, the chat tells you and keeps the current limit.
 
-In F3 Settings, **QSA index** controls sparse attention and **KV cache** selects storage for positional keys and values. On switchable decoders the index starts off. Use `/qsa on` to enable it or `/qsa off` for dense attention. Use `/kv kv5` for compact KV in RAM or `/kv disk5` to page compact KV to disk. Choose another advertised format to stop paging. On initial launch the TUI uses the native default format, falling back from compact KV5 to FP16 when available. `c2si chat --qsa --kv-spill` enables both on compatible decoders. Changing either setting restarts the decoder between turns and retains the conversation. Older decoders with a built-in index show `fixed-on`. [Disk-backed context](../runtime/context-and-cache.md#disk-backed-context-with-compact-kv)
+Open `/experiments` or press Tab in F3 Settings. Each row explains what the selected decoder can do. Use ↑/↓ and Enter to change a setting between turns. The conversation is retained.
 
-For the experimental Inkling expert pool, start `MODEL_LOCK=0 MODEL_EXPERT_BORROW=1 c2si` and select Inkling. Its decode phase may spend unused prompt workspace on expert slots within the selected RAM cap. For Qwen prompt lookup, start the command below and select Qwen. It uses greedy CPU verification with FP16 KV. On a repeated sequence, Qwen can verify up to two proposed tokens together. Under memory pressure it can continue one token at a time.
+- **KV cache** selects compact KV in RAM (`kv5`) or a 1 GiB hot tier with cold groups on disk (`disk5`). **QSA index** controls sparse attention on packages with an index. The shortcuts `/kv disk5` and `/qsa on` select these independently.
+- **Draft decoding** offers **Prompt lookup** to verify up to two tokens from repeated sequences. On a compatible Qwen choose **KV cache → disk5** first, then **Draft decoding → Prompt lookup**. Compare with drafting off on the same prompt and RAM budget. **DSpark** requires compatible local draft weights and FP16 KV in RAM.
+- **Expert borrowing** lets Inkling use released prefill workspace for extra resident experts. **Expert scheduler** starts useful reads early and considers future visits when choosing what to retain. **PLE read-ahead** starts reading hashed embedding rows before the layer consumes them.
 
-```sh
-MODEL_DRAFT=2 MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu \
-  MODEL_GENERATED_Q4=0 MODEL_DELTANET_DIRECT_TOKENS=3 c2si
-```
+The menu uses the capabilities of the installed executable. [Context storage](../runtime/context-and-cache.md)
 
 Set the maximum size of each generation with `/output 1024`. Reasoning and visible text share that budget, which defaults to the smaller of 4,096 tokens and the executable’s context length.
 

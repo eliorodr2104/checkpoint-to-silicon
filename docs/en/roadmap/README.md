@@ -12,6 +12,12 @@ The linked records give the priority, dependencies, acceptance criteria and supp
 
 The status view groups measurement-ready work under **Awaiting measurements**. Each record links the code and names the comparison that can qualify it.
 
+## Next P0 work on mixed precision
+
+The first four records implement and qualify the formats on small fixtures. The fifth builds one Qwen4 candidate for comparison with the retained Q4 executable.
+
+[CMP-PROJECTION-PRECISION](../../roadmap/compiler.md#cmp-projection-precision) → [CMP-TERNARY-FIT](../../roadmap/compiler.md#cmp-ternary-fit) → [CMP-TERNARY-KERNELS](../../roadmap/compiler.md#cmp-ternary-kernels) → [RUN-COMPACT-EXPERTS](../../roadmap/runtime.md#run-compact-experts) → [MODEL-QWEN4-MIXED](../../roadmap/models.md#model-qwen4-mixed)
+
 ## How the architectural review changes the order of work
 
 The first experiment uses a single linked checkpoint. Separate fresh prefill from greedy decode, preserve the payload and test the same inputs at 6 and 8 GiB of runtime memory. The compiler’s 4 GiB cap describes a different process. An early external baseline gives context; the independent five-domain gate still determines release quality.

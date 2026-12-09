@@ -16,14 +16,13 @@ La chat si apre con il primo modello rilevato. La riga sotto il campo di input m
 
 Apri Settings con F3 o `/settings`. Usa `/effort`, `/ram`, `/context` o `/output` per accedere direttamente a una voce. Per esempio, `/ram 4` imposta un budget di 4 GiB per il runtime e `/context 8192` richiede un limite di 8.192 token. Puoi arrivare fino al limite nativo del modello. La memoria residente misurata dal sistema operativo può differire dal budget del runtime. Le impostazioni valgono per la sessione e si applicano tra un turno e l’altro, mantenendo la cronologia e il testo in bozza. Il limite di contesto comprende prompt e risposta. Se la cronologia occupa già la finestra richiesta, la chat spiega il problema e conserva il limite corrente.
 
-Nel pannello F3, **QSA index** controlla l’attenzione sparsa e **KV cache** sceglie come conservare chiavi e valori posizionali. Nei decoder configurabili l’indice parte spento. Usa `/qsa on` per attivarlo e `/qsa off` per l’attenzione densa. Usa `/kv kv5` per la cache compatta in RAM o `/kv disk5` per spostare i gruppi freddi su disco. Scegli un altro formato disponibile per terminare lo streaming. All’avvio la TUI usa il formato nativo predefinito e, se questo è KV5, sceglie FP16 quando disponibile. Con `c2si chat --qsa --kv-spill` attivi entrambe le funzioni sui decoder compatibili. Il cambio di impostazione riavvia il decoder tra due turni e mantiene la conversazione. I vecchi decoder con indice fisso mostrano `fixed-on`. [Contesto su disco](../runtime/context-and-cache.md#contesto-su-disco-con-kv-compatta)
+Apri `/experiments` o premi Tab da F3 Settings. Ogni voce spiega cosa offre il decoder selezionato. Usa ↑/↓ e Invio per cambiare impostazione tra un turno e l’altro. La conversazione viene conservata.
 
-Per provare la gestione sperimentale degli esperti avvia `MODEL_LOCK=0 MODEL_EXPERT_BORROW=1 c2si` e scegli Inkling. Durante il decode il modello può usare la memoria di lavoro liberata dal prompt per tenere più esperti entro il limite di RAM scelto. Per provare Qwen avvia il comando qui sotto e selezionalo nella TUI. Con KV in FP16 e decode greedy su CPU, Qwen può verificare insieme fino a due token proposti quando una sequenza si ripete. Sotto pressione di memoria può proseguire un token alla volta.
+- **KV cache** seleziona la cache compatta in RAM (`kv5`) oppure fino a 1 GiB di cache calda con i gruppi freddi su disco (`disk5`). **QSA index** controlla l’attenzione sparsa sui pacchetti con indice. I comandi `/kv disk5` e `/qsa on` agiscono indipendentemente.
+- **Draft decoding** offre **Prompt lookup** per verificare fino a due token ricavati da sequenze ripetute. Su un Qwen compatibile scegli prima **KV cache → disk5**, poi **Draft decoding → Prompt lookup**. Confrontalo con il draft spento usando gli stessi prompt e budget RAM. **DSpark** richiede i pesi di draft compatibili in locale e KV FP16 in RAM.
+- **Expert borrowing** permette a Inkling di usare la memoria liberata dopo il prefill per tenere più esperti residenti. **Expert scheduler** anticipa le letture utili e tiene conto delle visite future per decidere chi mantenere in cache. **PLE read-ahead** avvia la lettura delle righe della tabella di embedding prima che il layer le richieda.
 
-```sh
-MODEL_DRAFT=2 MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu \
-  MODEL_GENERATED_Q4=0 MODEL_DELTANET_DIRECT_TOKENS=3 c2si
-```
+Il menu legge le capacità dell’eseguibile installato. [Gestione del contesto](../runtime/context-and-cache.md)
 
 Con `/output 1024` imposti la lunghezza massima di ogni generazione. Ragionamento e testo visibile condividono il budget. Il valore iniziale è il minore tra 4.096 token e il contesto dell’eseguibile.
 

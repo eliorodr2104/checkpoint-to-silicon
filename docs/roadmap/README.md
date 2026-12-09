@@ -61,6 +61,12 @@ Los IDs y las prioridades conservan los del documento original. Los prototipos d
 
 **Current P0.** Test overlapping KV and routed-expert reads on the same SSD at a bounded memory budget. [CTX-SPILL](models.md#ctx-spill)
 
+### Next P0 implementation and model build
+
+[CMP-PROJECTION-PRECISION](compiler.md#cmp-projection-precision) → [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) → [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) → [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) → [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed)
+
+The final record runs after the compiler and resident-cache work. Its acceptance criteria compare the new build with the retained Q4 executable and independent BF16 scores.
+
 ### Follow-up from the Inkling memory measurements
 
 [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) tracks how to select expert read-ahead when the inference budget falls outside the range measured during compilation. This P1 entry comes from the fixed-weight 4, 6 and 8 GiB comparisons and extends §8.2. [Measurements](../measurements/inkling-runtime.md)

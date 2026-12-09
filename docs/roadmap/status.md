@@ -50,13 +50,18 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (6)
+## Planned · In programma · Previsto (11)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
 - [CMP-ERROR-PROPAGATION](compiler.md#cmp-error-propagation) · P2 · Estimate interactions between quantization errors
+- [CMP-PROJECTION-PRECISION](compiler.md#cmp-projection-precision) · P0 · Choose precision per expert projection from routed activations
 - [CMP-ROBUST-ALLOC](compiler.md#cmp-robust-alloc) · P1 · Account for sampling uncertainty when allocating bits
+- [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) · P0 · Fit ternary thresholds, rotations and sparse residuals
+- [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations
+- [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed) · P0 · Build and qualify Qwen4 with compiler-selected mixed precision
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
+- [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) · P0 · Use compact expert formats within the resident memory budget
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
 
 ## Blocked · Bloccato · Bloqueado (0)

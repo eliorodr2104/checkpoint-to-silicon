@@ -275,3 +275,55 @@ On the indexed tiny fixture, block sizes 1, 2, 4 and 8 produced identical logit 
 On the relinked Qwen4 35B, a repeated-number prompt generated the same 12 greedy tokens with lookup off and at depth two. All eight proposals across four blocks were accepted. Both runs used FP16 KV, CPU decode and a 3 GiB budget. Decode took 2.390 s with lookup off and 2.366 s at depth two. One short repetitive prompt establishes acceptance and output parity for this case. A speed comparison still needs repeated trials and ordinary prompts.
 
 - **Evidence** [DSpark loader](../../src/frontend/dspark.c) · [Draft qualification](../../tools/qualify_draft.py)
+
+<a id="cmp-projection-precision"></a>
+
+## CMP-PROJECTION-PRECISION · Choose precision per expert projection from routed activations
+
+**Priority** P0 · **Models** routed and shared FFN projections · **Area** calibration and allocation · **Stage** planned · **Tiny** expert scoring and paired widths exist · **Real** mixed candidate pending · **Depends on** [CMP-DOMAIN-ALLOC](#cmp-domain-alloc), [CMP-ROBUST-ALLOC](#cmp-robust-alloc), [CMP-ERROR-PROPAGATION](#cmp-error-propagation)
+
+- **EN** Compare ternary, Q3 and Q4 on the actual inputs to gate, up and down. Replay the recomposed expert with router weights. Record uncertainty for rare experts and preserve per-domain limits. Allocate against actual packed bytes including scales and alignment, with measured kernel, fusion and I/O costs. Emit the chosen precision per projection and an explanation of the decision.
+- **IT** Confronta ternario, Q3 e Q4 sugli ingressi reali di gate, up e down. Valuta insieme le tre proiezioni pesando l’uscita dell’esperto con il router. Stima l’incertezza per esperti rari e proteggi ogni dominio. Scegli in base ai byte impacchettati, scale e allineamento inclusi, e al costo misurato di kernel, fusioni e I/O. Salva la scelta per proiezione e la sua motivazione.
+- **ES-VE** Compara ternario, Q3 y Q4 con las entradas reales de gate, up y down. Evalúa el experto completo con los pesos del enrutador. Estima la incertidumbre de los expertos poco frecuentes y protege cada dominio. Incluye escalas, alineación y costos medidos de los kernels, las fusiones y las lecturas. Guarda la precisión elegida para cada proyección y la razón.
+For each expert, estimate time per request from visits × measured resident compute time plus misses × measured **exposed** read wait. Fit prefill and decode separately at the target RAM budget. Frequently routed experts get more weight in the compute estimate. Compressing cold experts can fit a larger working set in cache and change the miss count for other experts, so replay the proposed layout on held-out routes. Keep uncertainty and quality bounds by domain even when an expert has very few visits. Report estimated and measured changes separately.
+
+Per ogni esperto stima il tempo a richiesta con le visite per il costo del kernel residente e i miss per l’attesa di lettura esposta. Misura prefill e decode separatamente a RAM fissata. Ridurre il costo di un esperto caldo può incidere molto sul throughput. Comprimere quelli freddi può aumentare la capacità effettiva della cache e abbassare i miss anche degli altri. Verifica gli effetti con tracce riservate. Per esperti rari proteggi codice e ragionamento con limiti per dominio e stime d’incertezza.
+
+Estima el tiempo de cada experto por solicitud a partir de las visitas y del costo de cálculo en memoria, más los fallos de caché y la espera de lectura que realmente retrasa la respuesta. Mide prefill y decode por separado con un presupuesto fijo de RAM. Comprimir un experto frecuente puede reducir el tiempo de cálculo. Comprimir los poco frecuentes también puede liberar espacio y reducir los fallos de otros expertos. Compruébalo con rutas reservadas y protege la calidad en código y razonamiento aunque haya pocas observaciones.
+
+The retained Qwen4 core also stores the BF16 low-rank hyper-connection projections of every decoder layer: two blocks per layer of about 8.4 MB each, roughly 0.65 GB in total by the schedule offsets. Treat them as candidates in the same activation-based comparison. Their error feeds the residual stream, so accept a narrower format only after a held-out prompt panel shows no loss in any domain.
+
+Il core Qwen4 conservato mantiene anche le proiezioni a basso rango delle hyper-connection in BF16, in ogni layer: due blocchi da circa 8,4 MB per layer, circa 0,65 GB in totale secondo gli offset dello schedule. Inseriscile tra i candidati dello stesso confronto sulle attivazioni. L’errore entra nel flusso residuo: accetta un formato più stretto solo se un pannello di prompt riservati non peggiora in nessun dominio.
+
+El núcleo conservado de Qwen4 también guarda en BF16 las proyecciones de bajo rango de las hyper-connections de cada capa: dos bloques de unos 8,4 MB por capa, cerca de 0,65 GB en total según los desplazamientos del schedule. Inclúyelas como candidatas en la misma comparación con activaciones. Su error pasa al flujo residual, así que acepta un formato más estrecho solo si un panel de prompts reservados no empeora en ningún dominio.
+
+- **Evidence** [Existing allocator](../../src/analysis/moe.c) · [Expert descriptor](../../runtime/expert_format.h) · [MoPEQ](https://arxiv.org/abs/2509.02512) · [MxMoE](https://proceedings.mlr.press/v267/duanmu25a.html)
+
+<a id="cmp-ternary-fit"></a>
+
+## CMP-TERNARY-FIT · Fit ternary thresholds, rotations and sparse residuals
+
+**Priority** P0 · **Models** quantized linear operators · **Area** weight representation · **Stage** planned · **Tiny** base-3 packing and block rotations exist · **Real** candidate pending · **Depends on** [CMP-PROJECTION-PRECISION](#cmp-projection-precision)
+
+- **EN** Fit threshold and scale against activation error. Compare the existing block rotation with the identity, sharing a rotated input only where the graph allows it. Shortlist a ternary base with a structured sparse correction read from the same extent. Count its indices and scales and compare against plain ternary, Q3 and Q4 on held-out rows. Keep independent gate/up formats only when their gain justifies the cost of splitting a fused kernel.
+- **IT** Ottimizza soglia e scala sull’errore delle attivazioni. Confronta rotazione a blocchi e identità, condividendo l’ingresso ruotato dove il grafo lo permette. Valuta un residuo sparso strutturato nello stesso blocco dei pesi, contando indici e scale. Confronta ternario semplice, ternario con residuo, Q3 e Q4 su righe riservate. Misura il costo di separare gate e up quando il kernel li fonde.
+- **ES-VE** Ajusta umbral y escala con el error de las activaciones. Compara la rotación por bloques con la identidad y comparte la entrada rotada cuando el grafo lo permita. Prueba una corrección dispersa estructurada en el mismo bloque de pesos, contando índices y escalas. Compara ternario simple, ternario con corrección, Q3 y Q4 con filas reservadas. Mide cuánto cuesta separar gate y up si usan un kernel fusionado.
+- **Evidence** [Ternary packing and fitting](../../src/quant/quant.c) · [QTEA](https://arxiv.org/abs/2609.00224) · [RoleQ](https://arxiv.org/abs/2610.21808)
+
+<a id="cmp-ternary-kernels"></a>
+
+## CMP-TERNARY-KERNELS · Generate and select native kernels for four ternary representations
+
+**Priority** P0 · **Models** linear operators with eligible ternary weights · **Area** generated code and target selection · **Stage** planned · **Tiny** existing base-3 packer and two-bit compute layout · **Real** direct-kernel comparison pending · **Depends on** [CMP-TERNARY-FIT](#cmp-ternary-fit), [CMP-KERNEL-IR](#cmp-kernel-ir)
+
+| Representation | Generated kernel candidate | Cost to include |
+| --- | --- | --- |
+| T1.6 | Read five base-3 weights from a byte and unpack within the kernel | Base-3 decode, scales and tails |
+| T2 | Decode a two-bit symbol with bitwise operations | Additional bytes read in exchange for simpler vector decode |
+| T2 bitplanes | Separate positive and negative masks and add or subtract the matching activations | Mask extraction, reductions and lane utilization |
+| Ternary + residual | Accumulate the ternary dot and its sparse correction in the same output tile | Residual values, indices and extra arithmetic |
+
+- **EN** Generate kernels by operator, shape and target. Consume packed weights directly where supported and avoid materializing a persistent two-bit copy of T1.6. A fused tile can apply the group scale after accumulating signed activation sums. Check each kernel against reference arithmetic including zero groups, tails and residuals. Compare with the optimized Q4 kernel on NEON, SME and Metal where available. Record decode and batched prefill separately, temporary expansion, resident bytes and energy when available. Select a ternary kernel only at a measured advantage within the quality budget.
+- **IT** Genera i kernel da operazione, forma e target. Leggi direttamente T1.6 dove possibile senza espandere tutti i pesi a due bit. Per le maschere separate prova somme e sottrazioni delle attivazioni con scala per gruppo. Verifica zeri, code dei blocchi e residui contro l’aritmetica di riferimento. Confronta le quattro rappresentazioni col Q4 vettorizzato su NEON, SME e Metal dove disponibili. Misura decode, prefill a blocchi, espansione temporanea, byte residenti ed energia quando disponibile. Mantieni il kernel migliore per forma, hardware e qualità.
+- **ES-VE** Genera los kernels por operación, forma y destino. Lee T1.6 directamente cuando sea posible, sin mantener todos los pesos expandidos a dos bits. Con máscaras separadas, prueba sumar o restar activaciones y aplicar la escala del grupo. Verifica ceros, bloques incompletos y residuos con la aritmética de referencia. Compara los cuatro formatos con Q4 vectorizado en NEON, SME y Metal cuando estén disponibles. Mide decode, prefill por lotes, expansión temporal, bytes residentes y energía cuando se pueda medir. Selecciona por forma, hardware y calidad.
+- **Evidence** [Current weight packing](../../src/quant/quant.c) · [Native expert dispatch](../../runtime/native.c) · [Target cost model](#cmp-cost-model)
