@@ -148,6 +148,12 @@ A and B reproduced the first archived row per domain in prefill and in stepwise 
 
 The matrix alternated all four cells in four blocks, with one timed fresh process per cell in each block. Planning saved one 9 MiB row buffer in both modes. Decode changes crossed zero across blocks for every switch. For example, interpreter minus direct with the planned workspace ranged from −10.11 to +103.01 ms. Across the two package ABBA blocks, A → B changed pool allocation from 16 to 14 buffers (144 → 126 MiB). Prefill was slower in both package blocks (+76.11 and +20.45 ms). Decode changed by +8.69 and −6.04 ms. Peak sampled group RSS was 5,415.23 MiB for the matrix and 5,417.45 MiB for the package comparison, with a 6 GiB cap and 96 MiB reserve. These short decode timings vary by block. Long-context, Metal and draft comparisons and energy measurements remain open for the new lowering. [Matching and block order](../../tools/bench_ablation.py) · [Per-block observations](inkling-lowering-qualification.json)
 
+## Memory budgets for streamed MoE models
+
+On the base M4, C2Si ran the same frozen prompt and 16 supplied decode tokens for each memory budget within each model. With a 64-token prompt, Qwen4 decoded at 6.24, 12.92 and 17.13 tok/s at 3, 6 and 8 GiB. Inkling with expert scheduling enabled reached 4.46, 11.00 and 16.16 tok/s. The logical expert bytes requested during the 16 decode steps fell as more experts fit in memory.
+
+The Qwen 64-token timings use requests to the same server after one warmup. Each Inkling time comes from the first request to a fresh server. Each model used its own tokenizer and input IDs. The receipt includes prefill, decode, sampled memory, the 256-token runs and separate scheduler controls on Inkling. [M4 memory-budget measurements](moe-memory-6g-8g.json)
+
 ## Retained Inkling runtime comparisons
 
 The M4 relink reused the final tuned schedule and packed weights from the 4 GiB build. It generated single-token Q4 kernels for widths 1,152, 2,304 and 3,072. Linking took 8.7 s inside a 13.73 s invocation. Peak sampled process-group RSS was 1,947 MiB. The two retained headers and the embedded core were unchanged by SHA-256. The new executable is 955,933,728 bytes, 128 bytes larger than the original. Its expert sidecar is an APFS clone of the same 9,951,903,744-byte payload.
