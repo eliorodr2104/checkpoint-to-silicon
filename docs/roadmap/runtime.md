@@ -157,13 +157,14 @@
 
 ## RUN-EXPERT-SCHEDULER · Schedule expert reads against their consumption time
 
-**Priority** P1 · **Models** streamed MoE, including shared layers in loops · **Area** compiler lowering and decode I/O · **Stage** validation · **Tiny** compiler schedule, native I/O policy and comparison protocol · **Real** matched runtime qualification pending · **Depends on** [RUN-EXPERT-LOCALITY](#run-expert-locality), [RUN-PREFETCH-BUDGET](#run-prefetch-budget)
+**Priority** P1 · **Models** streamed MoE, including shared layers in loops · **Area** compiler lowering and decode I/O · **Stage** validation · **Tiny** compiler schedule, native I/O policy and comparison protocol · **Real** Inkling smoke parity and policy activity verified · **Depends on** [RUN-EXPERT-LOCALITY](#run-expert-locality), [RUN-PREFETCH-BUDGET](#run-prefetch-budget)
 
 - **Scope** The combined switch exercises [prefetch admission](#run-io-deadline) and [shared-weight retention](#run-loop-retention) together. The child records track their separate acceptance criteria.
 - **EN** Compare temporal admission and retention with the previous prefetch policy on identical weights, budgets and routes. Require matching output, report exposed main-thread wait per decode step, total decode time and bytes read. Include a repeated-layer workload and a single-pass MoE. Count a rejected speculation as a scheduling decision.
 - **IT** Confronta le politiche di lettura anticipata e di mantenimento in RAM a parità di pesi, budget e routing. Verifica l’identità dell’output e misura attesa del thread principale per passo, durata del decode e byte letti. Includi un modello con layer ripetuti e un MoE senza loop. Conta anche le letture speculative rifiutate.
 - **ES-VE** Compara las políticas de lectura anticipada y permanencia en caché con los mismos pesos, presupuesto y rutas. Verifica que la salida coincida y mide la espera del hilo principal por paso, el tiempo de decodificación y los bytes leídos. Incluye una carga con capas repetidas y un MoE de una sola pasada. Cuenta también las lecturas especulativas descartadas.
 - **Evidence** The generated test schedule drives the native slot service. A completed speculative read of 16,384 bytes is consumed once. When demand arrives before dispatch, one demand read supplies the same bytes. With demand already in flight, the policy starts zero speculative bytes. The two resulting MoE output rows match the resident reference byte for byte. [Compiler visit table](../../src/lower/expert_schedule.c) · [Generated fixture](../../tests/test_expert_schedule.c) · [Native I/O test](../../tests/test_expert_io.c) · [Controlled comparison](../../tools/bench_ablation.py) · [Usage and interpretation](../en/runtime/decode-and-prefill.md#which-expert-is-worth-reading-now)
+- **Inkling M4 smoke** The recorded greedy request for each setting used the same AOT-enabled relink, weights and input. Both settings emitted the same 12 token IDs over 11 decode steps. The runtime limit was 3 GiB under a sampled 4 GiB group RSS guard. The scheduler ran on all 528 visits, rejected 1,746 candidates on estimated value, and started zero speculative reads. In the enabled arm, the victim chosen for a demand read differed from the legacy choice for the same slot state 1,704 times. The smoke verifies output and policy activity on this input. End-to-end gains and the effect of retention alone remain unmeasured. [Smoke receipt](../measurements/inkling-expert-scheduler.json)
 
 <a id="run-prefetch-budget"></a>
 
@@ -181,23 +182,25 @@
 
 ## RUN-IO-DEADLINE · Schedule expert reads against the time of consumption
 
-**Priority** P1 · **Models** streamed MoE · **Area** critical-path I/O · **Stage** validation · **Tiny** native deadline and urgent-read ordering tested · **Real** paired timings pending · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
+**Priority** P1 · **Models** streamed MoE · **Area** critical-path I/O · **Stage** validation · **Tiny** native deadline and urgent-read ordering tested · **Real** rejection path observed on Inkling · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
 
 - **EN** The scheduler already estimates overlap, eviction and contention. Compare against the previous policy with identical payloads, outputs and RAM. Report exposed wait per decode step and end-to-end decode time.
 - **IT** Lo scheduler stima già sovrapposizione, sfratti e contesa. Confronta le politiche a parità di pesi, output e RAM. Riporta attesa esposta per passo e durata totale del decode.
 - **ES-VE** El planificador ya estima el solapamiento, los desalojos y la contención. Compara ambas políticas con los mismos pesos, salida y RAM. Registra la espera por paso y la duración total de la decodificación.
 - **Evidence** [Native scheduling and feedback](../../runtime/tech/moe.c) · [Priority regression](../../tests/test_expert_io.c)
+- **Inkling smoke** The admission policy rejected every candidate in this request. A real request that starts a speculative read and paired timings are still needed to evaluate useful overlap. [Smoke receipt](../measurements/inkling-expert-scheduler.json)
 
 <a id="run-loop-retention"></a>
 
 ## RUN-LOOP-RETENTION · Retain experts according to upcoming visits to shared weights
 
-**Priority** P1 · **Models** looped MoE · **Area** expert residency · **Stage** validation · **Tiny** shared groups and token wrap tested · **Real** isolated retention comparison pending · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
+**Priority** P1 · **Models** looped MoE · **Area** expert residency · **Stage** validation · **Tiny** shared groups and token wrap tested · **Real** changed victim choices on Inkling · **Depends on** [RUN-EXPERT-SCHEDULER](#run-expert-scheduler)
 
 - **EN** Use the compiled next visit to the same stored group when pricing a victim. To attribute the benefit to retention, keep admission fixed and isolate victim selection. Check payload, output, reread bytes and exposed wait.
 - **IT** Il lowering identifica la prossima visita allo stesso gruppo di pesi. Per attribuire un guadagno alla retention, fissa la politica di ammissione e varia solo la scelta della vittima. Confronta pesi, output, byte riletti e attesa.
 - **ES-VE** El compilador identifica la próxima visita al mismo grupo de pesos. Para medir el aporte de la retención, mantén fija la admisión y cambia solo la selección del experto que se desaloja. Compara pesos, salida, bytes releídos y espera.
 - **Evidence** [Visit table](../../src/lower/expert_schedule.c) · [Replacement and wrap regression](../../tests/test_expert_io.c)
+- **Inkling smoke** The retention counter measures different demand-victim choices within the combined policy. An isolated comparison with the same admission policy in both arms is still needed. [Smoke receipt](../measurements/inkling-expert-scheduler.json)
 
 <a id="run-io-energy"></a>
 

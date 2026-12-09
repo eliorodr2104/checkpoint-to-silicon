@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "model": "Inkling 2 Mini",
+  "target": "apple-m4",
+  "scope": "One recorded successful greedy smoke request per setting on the same relink of the retained TUI weights and driver",
+  "source_receipt_sha256": "830a026527963140ee5b490f1d3aeb282d504dc867f85de4ecda37a4f3737c86",
+  "artifact": {
+    "runtime_revision": "b52704b5bb00d59abf1dbf1e8ab92c76b2026833",
+    "binary_sha256": "af6c728966d0f447c0dddaf228b5cc973c3f19e83ddb493b277f2bdc2368a605",
+    "core": {
+      "bytes": 947775744,
+      "sha256": "e7b337d879c13f0fb75c8f17e98e437636d1e23372bb873ed6bf7ab6cbf91806"
+    },
+    "experts_sha256": "632a561fce5cf339b8baca99c281bd23a083bbd1832595aa8a632a577d7781f8",
+    "experts_bytes": 9951903744,
+    "forward_sha256": "2dca415fc604c8d3bab740f35f62c81118ff5abe36c9c1041a5ddece0359c38a",
+    "schedule_sha256": "026fbf6852d9ff5efb4bbd4d9e485d511e9a27f69d356647c86801af8f52e177",
+    "aot_sha256": "e93ddd2a8735b42e3b36a18c77e4e6a132a32370fbf76dc38d304470e2c91751",
+    "passes": 3,
+    "run_count": 48
+  },
+  "fixed_settings": {
+    "MODEL_ADAPTIVE_PLAN": "0",
+    "MODEL_DECODE": "cpu",
+    "MODEL_DRAFT": "0",
+    "MODEL_KV": "0",
+    "MODEL_LOCK": "0",
+    "MODEL_MEMORY": "3G",
+    "MODEL_PREFETCH": "8",
+    "MODEL_PREFETCH_HISTORY": "0",
+    "MODEL_PREFILL": "neon",
+    "MODEL_REUSE": "0",
+    "MODEL_SKIP": "0",
+    "MODEL_THREADS": "4"
+  },
+  "group_rss_cap_bytes": 4294967296,
+  "input_ids_sha256": "85d162e173633e7d4d5dfc9e5ca90c8ee2e50c60647f06d3759c8dc6ce23e8f3",
+  "output_ids_sha256": "f3cf0871fb4be7a8a0e4d0703a72b9b7f3116305279b87a049ee446919a81187",
+  "same_output_ids": true,
+  "output_tokens": 12,
+  "decode_steps": 11,
+  "arms": {
+    "scheduler_0": {
+      "guard_exit": 0,
+      "peak_group_rss_bytes": 2758459392
+    },
+    "scheduler_1": {
+      "guard_exit": 0,
+      "peak_group_rss_bytes": 2758852608,
+      "expert_scheduler": {
+        "cancelled": 0,
+        "cancelled_for_demand": 0,
+        "considered": 1746,
+        "denied_busy": 0,
+        "denied_value": 1746,
+        "read_bytes": 0,
+        "retained": 1704,
+        "started": 0,
+        "visits": 528
+      }
+    }
+  },
+  "timing_qualified": false,
+  "isolated_retention_comparison": false
+}
