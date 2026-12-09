@@ -282,6 +282,32 @@
       "decode_tokens_per_s": 6.120226411530859
     }
   },
+  "longer_code_turn": {
+    "source_receipt_sha256": "0ed76137fe6ceebcf8231e937e005e47c2e53859dcb7392cda2edf61b8703d02",
+    "prior_eos_answers_reused": 4,
+    "input_ids_sha256": "0e68a16bd1043be8bb7bf6380ffee5a9f10ae64a4824e5e4896d46fc0517bc4c",
+    "prompt": "What does Python print for print(list(range(2, 8, 2))[-1])? Answer with the number only.",
+    "effort": "off",
+    "prompt_tokens": 50,
+    "generation_limit": 256,
+    "generated_tokens": 42,
+    "first_12_tokens_identical": true,
+    "stop": "eos",
+    "visible_text": "**8**\n\n`range(2, 8, 2)` produces 2, 4, 6 (the stop value 8 is excluded), so the last element is **6**.",
+    "expected": "6",
+    "exact_answer": false,
+    "native_timing": {
+      "decode_steps": 41,
+      "prefill_ms": 2443.748792,
+      "decode_ms": 7796.266042,
+      "memory_budget_bytes": 3221225472,
+      "peak_rss_bytes": 3072950272,
+      "prefill_tokens_per_s": 20.460368170281228,
+      "decode_tokens_per_s": 5.258927771208041
+    },
+    "group_cap_bytes": 4294967296,
+    "peak_group_rss_bytes": 3094937600
+  },
   "scope": {
     "bf16_teacher_available": false,
     "full_gate": "not_run",
