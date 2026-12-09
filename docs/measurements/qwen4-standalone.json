@@ -1,0 +1,85 @@
+{
+  "scope": "production text executable, one native TUI prompt",
+  "model": "Qwen4-35B-A3B",
+  "bf16_checkpoint_revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "compiler_source_revision": "ded4e06bec69a75749be026b2bbabb0ef7209af4",
+  "builder_sha256": "a9da3a4a360d43f7591873b2351780bfda1c1f5388c9b732ac54e0b4e2fd0863",
+  "source_manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+  "plan_sha256": "d3866c9abc390dfa418ccc1f715e8633b3463f20f140bea2119e74e0d535c5a7",
+  "source_receipts_sha256": {
+    "lowering": "3889ec3fff6deb50a086f1b9f9308024760ed5d294a4464e6a8a860fd7e74da0",
+    "candidate": "48a78707e8163cff1dceee0aec7e834f5a68d91a4fc130b511051b16e0d5046d",
+    "standalone": "56994154363e581d9e494ffd24f3fa3955a9e34e6440e53458c73a81c02163e2",
+    "process": "45cea5522642e3ad2d15bd89c6b6a58706c83353d7e698eac182bed2041a274d",
+    "terminal": "93c13030f2df63b4fbff1130200ee1acd52b6925d44725a7bdc295bce9c7cd42",
+    "source_retirement": "017558c2257e3349852dc62e3efd02b86a98f6192db2f1a320cca74e1e80cb3d"
+  },
+  "decoder_layers": 40,
+  "context_limit": 2048,
+  "calibration": {
+    "rows": 160,
+    "tokens_per_row": 512,
+    "stage_count": 42
+  },
+  "packing": {
+    "matrix_bits": 4,
+    "default_routed_expert_bits": 4,
+    "layer_zero_ternary_experts": [
+      10,
+      126,
+      141,
+      150,
+      152,
+      160,
+      201,
+      213
+    ],
+    "ple_bits": 4
+  },
+  "lowered_core": {
+    "sha256": "2296ef81d5c7fdfa36a2b86c4454b3e9f82c2aa9614781209c2865fa3a50ea7c",
+    "bytes": 2251411712
+  },
+  "artifacts": {
+    "binary": {
+      "bytes": 2269905112,
+      "sha256": "e6d089f5753f7d759ceb041635616cc54b8828084668f8a655723a0e3244f228"
+    },
+    "experts": {
+      "bytes": 17272668160,
+      "sha256": "5358de6c52a16adb680e9ce6e8fcbf9ec25f4d626034aec1a9d7b88610dd05eb"
+    },
+    "ple": {
+      "bytes": 10591209216,
+      "sha256": "0be23a8b9ea6afc43a489318ceaa7664c361c64bbed2d6552317cf1fea7f1c34"
+    }
+  },
+  "packed_weight_bytes_before_link": 30115289088,
+  "executable_and_sidecar_bytes": 30133782488,
+  "functional_check": {
+    "target": "apple-m4",
+    "prefill_backend": "neon",
+    "decode_backend": "cpu",
+    "threads": 2,
+    "tui_catalogued": true,
+    "prompt_count": 1,
+    "prompt_tokens": 41,
+    "effort": "off",
+    "output_ids": [
+      16,
+      15,
+      17,
+      248046
+    ],
+    "visible_reply": "102",
+    "stop": "eos",
+    "runtime_memory_budget_bytes": 3774873600,
+    "model_peak_rss_bytes": 3623223296,
+    "process_group_peak_rss_bytes_sampled": 3832053760,
+    "process_group_cap_bytes": 4294967296
+  },
+  "original_source_weights_retired_after_functional_check": true,
+  "full_gate": "not_run",
+  "throughput_benchmark": "not_run",
+  "qualified": false
+}

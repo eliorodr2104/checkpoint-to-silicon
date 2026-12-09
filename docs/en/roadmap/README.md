@@ -4,7 +4,9 @@
 
 [Browse by status](../../roadmap/status.md) · [Measurement results](../measurements/results.md) · [Original review IDs and P0–P3 mapping](../../roadmap/README.md#architectural-review)
 
-Finish the Inkling measurements first, then qualify Qwen4-35B-A3B. The next check compares the packed weights, generated schedule and native outputs of the staged compiler with the ordinary compiler on a tiny checkpoint. A production run follows once the artifacts agree and disk space is verified. Measuring Qwen3-30B-A3B again would require restoring its checkpoint and rebuilding its executable.
+C2Si compiled the Qwen4-35B-A3B text executable in stages and verified one reply in the terminal chat. The independent quality gate and throughput measurements are pending. [35B functional check](../../measurements/qwen4-standalone.json)
+
+Measuring Qwen3-30B-A3B again would require restoring its checkpoint and rebuilding its executable.
 
 The linked records give the priority, dependencies, acceptance criteria and supporting measurements. `Tiny` is fixture evidence. `Real` tracks the checkpoint at its intended scale. `Implemented` indicates that the code exists, while `Complete` closes the scope named in that record. `Deferred` records scheduled for later keep their own acceptance criteria. Build times and throughput estimates serve as comparison points.
 
