@@ -58,7 +58,7 @@ Mantieni fissi split e ID dei token per ogni confronto. Un risultato tiny può m
 
 ## Contesto lungo e modelli successivi
 
-- [Basi di KV e YaRN](../../roadmap/models.md#ctx-base) · [Attenzione selettiva](../../roadmap/models.md#ctx-select) · [Traccia di località](../../roadmap/models.md#ctx-trace) · [Livello su SSD](../../roadmap/models.md#ctx-spill)
+- [Basi di KV e YaRN](../../roadmap/models.md#ctx-base) · [Attenzione selettiva](../../roadmap/models.md#ctx-select) · [Traccia di località](../../roadmap/models.md#ctx-trace) · [P0 · Streaming da SSD](../../roadmap/models.md#ctx-spill)
 - [Prefetch KV](../../roadmap/models.md#ctx-prefetch) · [Opzioni per il contesto](../../roadmap/models.md#ctx-options) · [Qualifica del contesto lungo](../../roadmap/models.md#ctx-qualify)
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Qwen4-35B-A3B generico](../../roadmap/models.md#model-qwen4) · [Funzionalità opzionali MoE e Qwen4](../../roadmap/models.md#model-options) · [Energia e confronto esterno](../../roadmap/models.md#model-compare)
 - [MODEL-LOOP-ADAPTER · Adattatori di profondità ricorrente dopo Qwen4 base](../../roadmap/models.md#model-loop-adapter)

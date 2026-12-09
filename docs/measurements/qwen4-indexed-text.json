@@ -1,0 +1,50 @@
+{
+  "scope": "One CPU text relink of Qwen4-35B-A3B and two functional checks on Apple M4",
+  "base_package": "qwen4-standalone.json",
+  "source_manifest_sha256": "31e566f5361264ce03ba0194d169aca27fb4355f0c680c2965126fe41ce91d6d",
+  "qsa": {
+    "context_limit": 1048576,
+    "weight_receipt_sha256": "36aec81ebd984275e22f80a73e729954184cc12242bd959a99c01f71c04c474e",
+    "retained_core_sha256": "2296ef81d5c7fdfa36a2b86c4454b3e9f82c2aa9614781209c2865fa3a50ea7c",
+    "retained_core_bytes": 2251411712
+  },
+  "artifacts": {
+    "binary": "d7fa95e60298da48c05bf42dfbe6afca4c68c3c79cca0e8037a6b3d9924f1afc",
+    "payload": "c0adae1f9e662c1110f960cc638e9cc7cd522f1951530dbff6e2828b36e99122",
+    "experts": "5358de6c52a16adb680e9ce6e8fcbf9ec25f4d626034aec1a9d7b88610dd05eb",
+    "ple": "0be23a8b9ea6afc43a489318ceaa7664c361c64bbed2d6552317cf1fea7f1c34"
+  },
+  "package_bytes": 30160218552,
+  "binary_bytes": 2296341176,
+  "link": {
+    "seconds": 68.20137741602957,
+    "peak_group_rss": 4636327936,
+    "swapout_delta": 0,
+    "receipt_sha256": "5c53128932aaaab2c75205e14578c0cb3a5dc93094200d1f0f1ade876f584f6b"
+  },
+  "context_check": {
+    "model_memory": "3G",
+    "prompt_tokens": 2060,
+    "forced_decode_steps": 1,
+    "prefill_ms": 45798.42025,
+    "decode_ms": 231.002708,
+    "kv_capacity_bytes": 47513600,
+    "peak_group_rss": 3175792640,
+    "receipt_sha256": "a1f74525f61dc06ea048d04ac69e76aa3856a1d0f23d219b2267d06e4df5a2d0"
+  },
+  "chat_tool": {
+    "request": "Read line 2 from proof.txt",
+    "tool": "read_file",
+    "expected_line": "azure-marmot-764",
+    "visible_reply": "azure-marmot-764",
+    "calls": 1,
+    "peak_group_rss": 3323215872,
+    "receipt_sha256": "8310fa9684be19953010e8658243f2aaa6021cb3f3d5156bc86dd1737fee463a"
+  },
+  "qualifications": "Full-window operation, long-context retrieval accuracy and the independent BF16 quality gate were outside these checks.",
+  "artifact_bytes": {
+    "model": 2296341176,
+    "model.experts": 17272668160,
+    "model.ple": 10591209216
+  }
+}

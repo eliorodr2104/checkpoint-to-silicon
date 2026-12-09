@@ -1,0 +1,172 @@
+{
+  "schema": 1,
+  "feature": "CTX-SPILL",
+  "kv_format": 5,
+  "hardware": "Apple M4",
+  "native_regression_commands": [
+    "make -j1 build/test_kv_spill build/test_qsa_native",
+    "build/test_kv_spill build",
+    "build/test_qsa_native build"
+  ],
+  "service": {
+    "exit": 0,
+    "default_hot_payload_bytes": 1073741824,
+    "backing_file_before_spill": false,
+    "readback_byte_exact": true,
+    "pinned_reset_rejected": true,
+    "rejected_dirty_write_preserves_old_record": true,
+    "successful_write_retry": true,
+    "truncated_cold_read_rejected": true
+  },
+  "tiny_qsa": {
+    "binary": {
+      "payload_sha256": "0d7044802de92c7c8c09753f7e2836c999f3723146c367edf30a1dbea2b04c7f",
+      "binary_sha256": "7fcce631adf5dafcac71f28aef8064fcaee3d710bb87aa0ab2bf548d0e0c1de5",
+      "compiler_sha256": "dea389585f2755d6935b0778701ec2d257d507960c23b5082d2c04592e75dc87",
+      "schedule_sha256": "82742fe9b8b5deecf770f96c0ae41faccb767922602f40091ccf5653b62a22c0",
+      "forward_sha256": "09d441971fe71665080316fc91616643205a8e188494164657cad9eea05182b0",
+      "service_sha256": "8d807d63d2870ce84d43768acf97d8b5906c0d3c36d782a30d3aa5192b9a56b4",
+      "native_src_sha256": "7e83ce8390b5866f4c97abb363db3a341ae07f65e0c6dd283d91f1e696195833",
+      "attention_src_sha256": "aba0f44afc929a52aebb2e710599441e4326edcd388db25897bd67d5bcdccd9d"
+    },
+    "context_limit": 512,
+    "score_sha256": "1cb8a20f4f0fcec98b87135ced3bbcd30c08d4952e6e9924f9b011aa326a03c2",
+    "score_rows": [
+      128,
+      130,
+      421
+    ],
+    "score_targets": 676,
+    "score_prefill_partition": "profile: score-attention 3 rows, 676 scored positions, max context 420, 3 CPU bulk blocks (676 positions)",
+    "raw_logits_sha256": "35190de087956c3b17c0d0b99d8d2cd9d98e3fb71e286f846225841a873ca6f7",
+    "logit_rows": 297,
+    "bench_prompt": 417,
+    "bench_steps": 4,
+    "bench_checksum": "0c17b5a2640cef1d",
+    "resident_default": {
+      "hot_limit_bytes": 1073741824,
+      "hot_bytes": 70656,
+      "ring_bytes": 32768,
+      "resident_bytes": 163840,
+      "block_bytes": 17664,
+      "file_open": false,
+      "read_ops": 0,
+      "read_bytes": 0,
+      "read_ms": 0.0,
+      "write_ops": 0,
+      "write_bytes": 0,
+      "write_ms": 0.0,
+      "hot_hits_after_spill": 0,
+      "misses": 0,
+      "evictions": 0
+    },
+    "forced": {
+      "hot_limit_bytes": 68096,
+      "hot_bytes": 35328,
+      "ring_bytes": 32768,
+      "resident_bytes": 163840,
+      "block_bytes": 17664,
+      "file_open": true,
+      "read_ops": 1064,
+      "read_bytes": 18794496,
+      "read_ms": 0.839,
+      "write_ops": 8,
+      "write_bytes": 141312,
+      "write_ms": 0.464,
+      "hot_hits_after_spill": 4094,
+      "misses": 1064,
+      "evictions": 1066
+    },
+    "serve_tokens": [
+      [
+        208,
+        177,
+        278,
+        260
+      ],
+      [
+        318,
+        5,
+        71,
+        25
+      ],
+      [
+        208,
+        177,
+        278,
+        260
+      ]
+    ],
+    "serve_A_B_A_reset": true,
+    "actual_implicit_kv_format": 5,
+    "compact_block_bytes": 17664,
+    "fixed_ring_bytes": 32768,
+    "rejected_incompatible_flags": 3
+  },
+  "qwen4_35b_geometry": {
+    "int8_records": true,
+    "group_tokens": 128,
+    "kv_states": 10,
+    "kv_heads": 2,
+    "head_width": 256,
+    "group_record_bytes": 134144,
+    "warm_fp16_ring_bytes": 2621440,
+    "record_slots_under_1gib_including_ring": 7984,
+    "complete_positions_per_state_under_1gib": 102144
+  },
+  "qwen4_35b": {
+    "status": "published and opened in terminal chat with disk KV5",
+    "previous_attempt": {
+      "status": "relink stopped before parity comparison",
+      "reason": "host memory guard stopped: host pressure departed from normal",
+      "peak_link_rss_bytes": 2180120576,
+      "swapout_delta": 0,
+      "next_admission": {
+        "state": "not admitted",
+        "reason": "host reserve would be breached",
+        "required_stable_headroom_bytes": 5905580032,
+        "compiler_started": false
+      }
+    },
+    "candidate_report_sha256": "9ebb02ed257301dfb615adddf341f21a134fe75dbc79cf9ffa8a83aa12a7d9db",
+    "predecessor_report_sha256": "0399cf35cdf11633502a1348f2f33c29bf7521005a4163249d1e65eebceecdf4",
+    "core_payload_sha256": "c0adae1f9e662c1110f960cc638e9cc7cd522f1951530dbff6e2828b36e99122",
+    "experts_sha256": "5358de6c52a16adb680e9ce6e8fcbf9ec25f4d626034aec1a9d7b88610dd05eb",
+    "ple_sha256": "0be23a8b9ea6afc43a489318ceaa7664c361c64bbed2d6552317cf1fea7f1c34",
+    "binary_bytes": 2296377720,
+    "fixed_weight_link": {
+      "elapsed_seconds": 100.4914320409298,
+      "peak_rss_bytes": 4662575104,
+      "swapout_delta": 0
+    },
+    "parity_check": {
+      "prompt_tokens": 256,
+      "decode_steps": 4,
+      "input_sha256": "d8ede5a370d801d461e08501bb2f4f8278c2d4628596302df10845bc03aee1d1",
+      "kv_format": 5,
+      "runtime_budget_bytes": 3221225472,
+      "hot_default_bytes": 1073741824,
+      "threads": 2,
+      "prefill": "neon",
+      "ram_checksum": "e723ad232ba8a4ba",
+      "paged_checksum": "e723ad232ba8a4ba",
+      "forced_paging": {
+        "hot_limit_bytes": 3276800,
+        "hot_bytes": 536576,
+        "ring_bytes": 2621440,
+        "resident_bytes": 3670016,
+        "block_bytes": 134144,
+        "file_open": true,
+        "read_ops": 110,
+        "read_bytes": 14755840,
+        "read_ms": 14.197,
+        "write_ops": 59,
+        "write_bytes": 7914496,
+        "write_ms": 6.32,
+        "hot_hits_after_spill": 18992,
+        "misses": 80,
+        "evictions": 136
+      }
+    }
+  }
+}

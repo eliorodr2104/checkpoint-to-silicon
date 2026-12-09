@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (19)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (20)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -20,6 +20,7 @@
 - [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline) · P2 · Make graph rewrites explicit and test their legality
 - [CMP-REFERENCE](compiler.md#cmp-reference) · P1 · Reuse weights during cold teacher forward
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
+- [CTX-SPILL](models.md#ctx-spill) · P0 · Stream cold KV pages alongside MoE experts
 - [INK-BUILD](inkling.md#ink-build) · P0 · Reproducible 4 GiB host build
 - [INK-MTP](inkling.md#ink-mtp) · P1 · DSpark native validation
 - [MODEL-ABLATION](models.md#model-ablation) · P0 · Attribute gains with matched, paired runs
@@ -72,9 +73,8 @@
 - [RUN-PERSISTENT-SCHED](runtime.md#run-persistent-sched) · P1 · Reduce synchronization in one measured decode region
 - [RUN-SME](runtime.md#run-sme) · P2 · SME operand precision and long-context attention
 
-## Conditional · Condizionale · Condicional (3)
+## Conditional · Condizionale · Condicional (2)
 
-- [CTX-SPILL](models.md#ctx-spill) · P3 · Conditional KV cold tier
 - [MODEL-OPTIONS](models.md#model-options) · P3 · Optional MoE and Qwen4 runtime features
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
 

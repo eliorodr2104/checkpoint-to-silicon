@@ -4,6 +4,26 @@
 
 Cada aplicación de atención conserva las claves y los valores (KV) que necesitan los tokens posteriores. La caché KV posicional reserva espacio de direcciones y va haciendo residentes las páginas a medida que crece la secuencia. Inkling también tiene búferes circulares FP16 para la ventana deslizante y un historial aparte para la convolución. Las visitas a una misma capa comparten los pesos y conservan un estado por aplicación. [Crecimiento de KV](../../../runtime/native.c#L618), [driver de Inkling](../../../src/lower/general.c)
 
+De forma predeterminada Qwen4 guarda la KV posicional en memoria anónima. El índice disperso selecciona las posiciones anteriores que consulta la atención. Los decodificadores compatibles también admiten KV compacta en disco.
+
+En Qwen4, el ID del token recién aceptado y los dos ID anteriores determinan 16 filas de la tabla de n-gramas. Sus direcciones están disponibles antes de la capa 0. La ruta predeterminada lee las filas en la capa 1. En los binarios compatibles con `MODEL_PLE_PREFETCH=1`, la decodificación de un token puede adelantar un lote de filas autenticadas mientras se ejecuta la capa 0. Antes de usarlas, el motor comprueba el token, la posición, la capa y las direcciones. Si hace falta, lee las filas bajo demanda. Para saber con certeza cuáles expertos se necesitan, hay que esperar al enrutador. Para conocer las páginas KV del historial, hace falta que el índice disperso evalúe la consulta actual. Cada lectura dispone de un margen distinto para ocultar la latencia. [Verificación de direcciones y mediciones de lecturas urgentes en M4](../../measurements/evidence.md#which-qwen4-reads-can-start-before-demand)
+
+Con un presupuesto de 3 GiB en Qwen4 35B, la lectura anticipada alcanzó 5,21 tok/s y la lectura bajo demanda, 5,43 tok/s. Ninguno de los 16 lotes estaba listo cuando el modelo lo necesitó. El motor mantiene la lectura bajo demanda como opción predeterminada. [Comparación con los mismos pesos](../../measurements/evidence.md#fixed-weight-qwen4-35b-comparisons-on-m4)
+
+## Contexto en disco con KV compacta
+
+Los nuevos ejecutables indexados usan atención causal completa de forma predeterminada y conservan todo el historial KV. Usa `MODEL_QSA=1` para activar la selección dispersa. En `info`, `qsa_available` indica si el paquete ofrece la función, `qsa` muestra el modo activo y `qsa_default` da el valor predeterminado. Los ejecutables indexados anteriores requieren volver a enlazarse para obtener la opción. Hasta entonces el índice sigue activo. En los paquetes DeltaNet indexados, ambos ajustes usan de forma predeterminada el barrido directo en FP32.
+
+La verificación durante la compilación sigue el modo de la referencia C. Una compilación solicitada con `--qsa-context` verifica el decodificador nativo con QSA activo y registra la elección en `native_qsa_scored`.
+
+Inicia `c2si chat --kv-spill` y elige un decodificador compatible con KV5 en disco. Puedes indicar un directorio existente, por ejemplo `c2si chat --kv-spill /Volumes/LocalSSD/cache`, para elegir el volumen del archivo temporal. En el ejecutable nativo, `MODEL_KV_SPILL=/ruta/cache` selecciona el mismo formato que `MODEL_KV=5`. Esta ruta requiere un paquete de CPU indexado compatible y también funciona con atención completa. La sesión habitual sigue ofreciendo los formatos KV en RAM.
+
+Las **claves** recientes se guardan en un búfer circular FP16 de dos grupos. Al completar 128 posiciones, el kernel compacto convierte las claves del grupo a INT8 con una escala por canal. Los **valores** se guardan en INT8 desde el principio, con una escala por fila y cabeza KV. Para cada estado de atención, el motor guarda el grupo codificado completo con ambos conjuntos de escalas. Al recuperarlo del disco evita cuantizarlo de nuevo. La máscara dispersa determina qué grupos necesita consultar.
+
+El búfer y los grupos en memoria crecen hasta **1 GiB** dentro del presupuesto total fijado con `/ram`. Una solicitud corta solo ocupa las páginas necesarias y las estructuras de control. Al desalojar el primer grupo modificado, el motor lo escribe en un archivo privado de la sesión. Recupera los grupos bajo demanda y mantiene en memoria los que están en uso. Al reiniciar la sesión se elimina el archivo. El índice QSA, los búferes de trabajo, los expertos y el resto del modelo también consumen RAM. Las métricas nativas `METRICS.kv_spill` indican los bytes en la caché y los transferidos. `/context` configura por separado el límite de tokens de la conversación.
+
+En el decodificador Qwen4 35B, cada grupo ocupa 134.144 bytes en cada uno de los diez estados de atención. Los búferes FP16 de los diez estados ocupan en total 2,5 MiB del mismo presupuesto. Con 1 GiB caben 798 grupos completos en todos los estados, equivalentes a 102.144 posiciones. El cálculo parte de las dimensiones compiladas. El contexto utilizable y la latencia dependen también del índice, los expertos y la memoria disponible en el equipo. [Implementación y verificaciones](../../roadmap/models.md#ctx-spill)
+
 ## Formatos de KV
 
 | `MODEL_KV` | Claves y valores posicionales |

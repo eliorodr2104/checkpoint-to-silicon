@@ -1,0 +1,662 @@
+{
+  "schema": "c2si-qwen-read-lookahead-v1",
+  "host": "Apple M4, 16 GB",
+  "ple_address_replay": {
+    "prompt": 256,
+    "decode_tokens": 16,
+    "decode_ple_rows": 256,
+    "decode_block_reads": 256,
+    "decode_bytes": 4194304,
+    "prefill_block_reads": 4080,
+    "measured_reads": 4336,
+    "measured_ple_ms_prompt_plus_decode": 87.085,
+    "measured_expert_wait_ms_decode": 251.991,
+    "measured_decode_ms": 994.386542,
+    "request_sha256": "d972a0e185a4f9375d1d9efe283e751202419a0ef7f45e7020a11b024120e009",
+    "schedule_sha256": "3c1cc0ce99ae7b00fb46ec32766f51819568544f66ec0cdfd221d7f2270c7752",
+    "decode_blocks_sha256": "aa62296772ee3bf0e87d276f0220216ca9c25c35ff9d5eed92d7b9b2f172a470",
+    "physical_ssd_busy_ms": null,
+    "decode_ple_stall_ms": null
+  },
+  "indexed_package_real_run": {
+    "prompt_tokens": 2060,
+    "decode_steps": 1,
+    "expert_prefix_bytes": 219217920,
+    "prefill": {
+      "elapsed_ms": 45798.42025,
+      "read_bytes": 21320253440,
+      "read_ms": 6730.026,
+      "wait_ms": 6031.956,
+      "wait_fraction_percent": 13.170663894242072
+    },
+    "decode": {
+      "elapsed_ms": 231.002708,
+      "read_bytes": 526516224,
+      "read_ms": 166.066,
+      "wait_ms": 164.04,
+      "wait_fraction_percent": 71.01215454149568
+    },
+    "sha256": "63347213a594b11674b5b540bb6b863cd366b17022fe556357aeae966de28778",
+    "scope": "Independent archived Qwen4 QSA request with native counters. read_ms measures completed intervals with expert work outstanding, including dispatch and slot completion. wait_ms measures consumer blocking on expert readiness. Neither measures physical disk busy time."
+  },
+  "queue_probe": {
+    "schema": 1,
+    "scope": "Synthetic same-file APFS experiment on Apple M4 using the Qwen expert extent size. No model file opened.",
+    "digests": {
+      "source_sha256": "c124fa7c01724165fe34fa17dac05055e2916f3cefa1eccb1ba9f52e5881fc1e",
+      "raw_sha256": "a1494a3b4706b2f001c1c70f8c3a66d6f84a940229a9ee9f6cf9fa4d4abef5e3",
+      "previous_receipt_sha256": "7173060468bc6a8027f988e9a3dc377fedce6f0a06db61457d800b307fe5c189"
+    },
+    "admission": {
+      "lead_ns": 150000,
+      "fixture_bytes": 8323072,
+      "guard_checks": 204,
+      "peak_rss_bytes": 3604480,
+      "minimum_host_headroom_bytes": 5871517696,
+      "swapouts_delta": 0,
+      "bytes_verified": true
+    },
+    "geometry": {
+      "urgent_bytes": 1687552,
+      "kv_runs": 3,
+      "pages_per_kv_run": 4,
+      "page_bytes": 16384
+    },
+    "method": [
+      "Five arms rotated through 20 paired rounds on four preset regions, one persistent helper at most.",
+      "Main and helper use utility thread QoS, process uses utility I/O, and the fixture fd uses F_NOCACHE.",
+      "Urgent release is scheduled 150 us after trial start. The one-slice arm issues one synchronous 64 KiB read before the release, then gives the urgent read priority over all remaining work.",
+      "Two-thread page and coalesced arms submit their KV batch at trial start; coalescing joins only adjacent pages without reading gaps.",
+      "Wall spans bracket pread entry and return. Thread CPU encloses the same call and clock reads. Wall minus CPU includes off-CPU time, which has no unique attribution to storage.",
+      "Process rusage deltas surround each timed trial; process wakeups from interrupts are not physical controller interrupts.",
+      "Kernel-attributed disk read bytes, syscall byte lengths and controller transfers are distinct. Device cache and physical SSD busy time were not observed.",
+      "Read-back verification and host pressure checks are outside the timed interval. The scratch file was unlinked at open.",
+      "Quantiles are per-arm median and nearest-rank p95, small descriptive samples without claims of statistical significance."
+    ],
+    "arms": {
+      "urgent-only": {
+        "samples": 20,
+        "pread_calls": 20,
+        "logical_read_bytes": 33751040,
+        "kernel_attributed_disk_read_bytes": 33751040,
+        "voluntary_context_switches": 393,
+        "involuntary_context_switches": 29,
+        "process_interrupt_wakeups": 20,
+        "urgent_overlaps_kv_samples": 0,
+        "kv_bytes_ready_by_due_mean": 0,
+        "kv_bytes_ready_by_urgent_completion_mean": 0,
+        "ms": {
+          "urgent_ready_after_due": {
+            "p50": 2.548167,
+            "p95": 2.933167,
+            "max": 3.131375
+          },
+          "urgent_issue_after_due": {
+            "p50": 0.6132705,
+            "p95": 0.6165,
+            "max": 0.61675
+          },
+          "urgent_pread_wall": {
+            "p50": 1.93525,
+            "p95": 2.316667,
+            "max": 2.51525
+          },
+          "urgent_pread_thread_cpu": {
+            "p50": 0.314833,
+            "p95": 0.464417,
+            "max": 0.4845
+          },
+          "urgent_pread_wall_minus_thread_cpu": {
+            "p50": 1.576521,
+            "p95": 1.928542,
+            "max": 2.050833
+          },
+          "reads_in_flight_union": {
+            "p50": 1.93525,
+            "p95": 2.316667,
+            "max": 2.51525
+          },
+          "sum_pread_wall": {
+            "p50": 1.93525,
+            "p95": 2.316667,
+            "max": 2.51525
+          },
+          "both_ready_after_due": {
+            "p50": 2.548167,
+            "p95": 2.933167,
+            "max": 3.131375
+          }
+        }
+      },
+      "demand-serial": {
+        "samples": 20,
+        "pread_calls": 80,
+        "logical_read_bytes": 37683200,
+        "kernel_attributed_disk_read_bytes": 37683200,
+        "voluntary_context_switches": 433,
+        "involuntary_context_switches": 22,
+        "process_interrupt_wakeups": 20,
+        "urgent_overlaps_kv_samples": 0,
+        "kv_bytes_ready_by_due_mean": 0,
+        "kv_bytes_ready_by_urgent_completion_mean": 0,
+        "ms": {
+          "urgent_ready_after_due": {
+            "p50": 2.346833,
+            "p95": 2.77975,
+            "max": 2.849375
+          },
+          "urgent_issue_after_due": {
+            "p50": 0.613292,
+            "p95": 0.616416,
+            "max": 0.617791
+          },
+          "urgent_pread_wall": {
+            "p50": 1.73275,
+            "p95": 2.164959,
+            "max": 2.235708
+          },
+          "urgent_pread_thread_cpu": {
+            "p50": 0.333396,
+            "p95": 0.463709,
+            "max": 0.488166
+          },
+          "urgent_pread_wall_minus_thread_cpu": {
+            "p50": 1.4064785,
+            "p95": 1.813791,
+            "max": 1.816208
+          },
+          "reads_in_flight_union": {
+            "p50": 2.1602705,
+            "p95": 3.552125,
+            "max": 3.700542
+          },
+          "sum_pread_wall": {
+            "p50": 2.1602705,
+            "p95": 3.552125,
+            "max": 3.700542
+          },
+          "both_ready_after_due": {
+            "p50": 2.7761245,
+            "p95": 4.168916,
+            "max": 4.316333
+          },
+          "kv_pread_wall_sum": {
+            "p50": 0.3937505,
+            "p95": 1.464834,
+            "max": 1.606958
+          },
+          "kv_pread_cpu_sum": {
+            "p50": 0.077772,
+            "p95": 0.118375,
+            "max": 0.12425
+          }
+        }
+      },
+      "ahead-pages": {
+        "samples": 20,
+        "pread_calls": 260,
+        "logical_read_bytes": 37683200,
+        "kernel_attributed_disk_read_bytes": 37683200,
+        "voluntary_context_switches": 627,
+        "involuntary_context_switches": 71,
+        "process_interrupt_wakeups": 20,
+        "urgent_overlaps_kv_samples": 14,
+        "kv_bytes_ready_by_due_mean": 18841.6,
+        "kv_bytes_ready_by_urgent_completion_mean": 164659.2,
+        "ms": {
+          "urgent_ready_after_due": {
+            "p50": 2.416979,
+            "p95": 2.932541,
+            "max": 2.951792
+          },
+          "urgent_issue_after_due": {
+            "p50": 0.5993335,
+            "p95": 0.603291,
+            "max": 0.603333
+          },
+          "urgent_pread_wall": {
+            "p50": 1.8180205,
+            "p95": 2.332375,
+            "max": 2.35675
+          },
+          "urgent_pread_thread_cpu": {
+            "p50": 0.324729,
+            "p95": 0.394167,
+            "max": 0.449083
+          },
+          "urgent_pread_wall_minus_thread_cpu": {
+            "p50": 1.509771,
+            "p95": 1.954834,
+            "max": 2.019667
+          },
+          "reads_in_flight_union": {
+            "p50": 2.5997905,
+            "p95": 4.401041,
+            "max": 4.478459
+          },
+          "sum_pread_wall": {
+            "p50": 2.7922285,
+            "p95": 6.72429,
+            "max": 6.7915
+          },
+          "both_ready_after_due": {
+            "p50": 2.4945,
+            "p95": 4.264541,
+            "max": 4.34025
+          },
+          "kv_pread_wall_sum": {
+            "p50": 0.7612065,
+            "p95": 4.399082,
+            "max": 4.476834
+          },
+          "kv_pread_cpu_sum": {
+            "p50": 0.206186,
+            "p95": 0.237125,
+            "max": 0.248
+          },
+          "first_kv_issue_after_admission": {
+            "p50": 0.0069375,
+            "p95": 0.009708,
+            "max": 0.011167
+          }
+        }
+      },
+      "ahead-coalesced": {
+        "samples": 20,
+        "pread_calls": 80,
+        "logical_read_bytes": 37683200,
+        "kernel_attributed_disk_read_bytes": 37683200,
+        "voluntary_context_switches": 478,
+        "involuntary_context_switches": 57,
+        "process_interrupt_wakeups": 20,
+        "urgent_overlaps_kv_samples": 2,
+        "kv_bytes_ready_by_due_mean": 52428.8,
+        "kv_bytes_ready_by_urgent_completion_mean": 196608,
+        "ms": {
+          "urgent_ready_after_due": {
+            "p50": 2.3402085,
+            "p95": 2.932959,
+            "max": 2.971291
+          },
+          "urgent_issue_after_due": {
+            "p50": 0.6011665,
+            "p95": 0.60725,
+            "max": 0.607917
+          },
+          "urgent_pread_wall": {
+            "p50": 1.7407085,
+            "p95": 2.330875,
+            "max": 2.370458
+          },
+          "urgent_pread_thread_cpu": {
+            "p50": 0.287667,
+            "p95": 0.436792,
+            "max": 0.466958
+          },
+          "urgent_pread_wall_minus_thread_cpu": {
+            "p50": 1.452459,
+            "p95": 1.962292,
+            "max": 1.975708
+          },
+          "reads_in_flight_union": {
+            "p50": 2.114249,
+            "p95": 3.077,
+            "max": 3.114333
+          },
+          "sum_pread_wall": {
+            "p50": 2.114249,
+            "p95": 4.152376,
+            "max": 5.169875
+          },
+          "both_ready_after_due": {
+            "p50": 2.3402085,
+            "p95": 2.932959,
+            "max": 2.971291
+          },
+          "kv_pread_wall_sum": {
+            "p50": 0.2507505,
+            "p95": 1.781918,
+            "max": 2.839
+          },
+          "kv_pread_cpu_sum": {
+            "p50": 0.072375,
+            "p95": 0.098751,
+            "max": 0.130333
+          },
+          "first_kv_issue_after_admission": {
+            "p50": 0.0069165,
+            "p95": 0.009459,
+            "max": 0.011541
+          }
+        }
+      },
+      "ahead-bounded": {
+        "samples": 20,
+        "pread_calls": 80,
+        "logical_read_bytes": 37683200,
+        "kernel_attributed_disk_read_bytes": 37683200,
+        "voluntary_context_switches": 458,
+        "involuntary_context_switches": 20,
+        "process_interrupt_wakeups": 10,
+        "urgent_overlaps_kv_samples": 0,
+        "kv_bytes_ready_by_due_mean": 32768,
+        "kv_bytes_ready_by_urgent_completion_mean": 65536,
+        "ms": {
+          "urgent_ready_after_due": {
+            "p50": 1.756167,
+            "p95": 2.932209,
+            "max": 3.02575
+          },
+          "urgent_issue_after_due": {
+            "p50": 0.2781665,
+            "p95": 0.73725,
+            "max": 0.740334
+          },
+          "urgent_pread_wall": {
+            "p50": 1.668646,
+            "p95": 2.191875,
+            "max": 2.308375
+          },
+          "urgent_pread_thread_cpu": {
+            "p50": 0.3220205,
+            "p95": 0.459166,
+            "max": 0.4745
+          },
+          "urgent_pread_wall_minus_thread_cpu": {
+            "p50": 1.4078545,
+            "p95": 1.818708,
+            "max": 1.833875
+          },
+          "reads_in_flight_union": {
+            "p50": 2.188958,
+            "p95": 4.086209,
+            "max": 4.156999
+          },
+          "sum_pread_wall": {
+            "p50": 2.188958,
+            "p95": 4.086209,
+            "max": 4.156999
+          },
+          "both_ready_after_due": {
+            "p50": 2.117938,
+            "p95": 3.938584,
+            "max": 4.009958
+          },
+          "kv_pread_wall_sum": {
+            "p50": 0.4214365,
+            "p95": 1.864251,
+            "max": 1.894334
+          },
+          "kv_pread_cpu_sum": {
+            "p50": 0.0772715,
+            "p95": 0.103916,
+            "max": 0.116875
+          },
+          "first_kv_issue_after_admission": {
+            "p50": 0.000208,
+            "p95": 0.00025,
+            "max": 0.00025
+          }
+        }
+      }
+    },
+    "paired_to_demand_serial": {
+      "ahead-pages": {
+        "urgent_delta_ms": {
+          "p50": 0.0635205,
+          "p95": 1.229749,
+          "max": 1.574208
+        },
+        "both_delta_ms": {
+          "p50": -0.217521,
+          "p95": 1.005208,
+          "max": 1.378167
+        },
+        "urgent_improved_rounds": 9,
+        "both_improved_rounds": 13
+      },
+      "ahead-coalesced": {
+        "urgent_delta_ms": {
+          "p50": 0.035542,
+          "p95": 0.545459,
+          "max": 0.971
+        },
+        "both_delta_ms": {
+          "p50": -0.5263755,
+          "p95": 0.320042,
+          "max": 0.420166
+        },
+        "urgent_improved_rounds": 9,
+        "both_improved_rounds": 17
+      },
+      "ahead-bounded": {
+        "urgent_delta_ms": {
+          "p50": -0.3013545,
+          "p95": 0.440042,
+          "max": 1.0015
+        },
+        "both_delta_ms": {
+          "p50": -0.4001875,
+          "p95": 0.21375,
+          "max": 0.899125
+        },
+        "urgent_improved_rounds": 12,
+        "both_improved_rounds": 17
+      }
+    },
+    "prior_fixed_address_real_experts_synthetic_kv": {
+      "serial": {
+        "groups": 24,
+        "concurrent_reader_intervals": 0,
+        "expert_started_first": 24,
+        "expert_ready_ms": {
+          "p50": 0.707479,
+          "p95": 0.751125,
+          "max": 0.945625
+        },
+        "kv_ready_ms": {
+          "p50": 1.945354,
+          "p95": 2.155792,
+          "max": 2.161583
+        },
+        "kv_service_ms": {
+          "p50": 1.1832505,
+          "p95": 1.425709,
+          "max": 1.441333
+        },
+        "both_ready_ms": {
+          "p50": 1.945354,
+          "p95": 2.155792,
+          "max": 2.161625
+        }
+      },
+      "overlap": {
+        "groups": 24,
+        "concurrent_reader_intervals": 24,
+        "expert_started_first": 24,
+        "expert_ready_ms": {
+          "p50": 0.723375,
+          "p95": 0.761834,
+          "max": 0.7705
+        },
+        "kv_ready_ms": {
+          "p50": 1.8031245,
+          "p95": 1.944875,
+          "max": 1.965
+        },
+        "kv_service_ms": {
+          "p50": 1.7967085,
+          "p95": 1.939208,
+          "max": 1.958667
+        },
+        "both_ready_ms": {
+          "p50": 1.805708,
+          "p95": 1.947792,
+          "max": 1.968
+        }
+      }
+    }
+  },
+  "tiny_demand_replay": {
+    "schema": "c2si-demand-replay-v1",
+    "trace_sha256": "5fd39ecbc199afeeb1e889566decd32a60ab8ae6863ccc4cf36155f601bdcf53",
+    "header": {
+      "kind": "header",
+      "schema": "c2si-demand-v1",
+      "prompt_tokens": 72,
+      "decode_tokens": 12,
+      "ticks_numer": 125,
+      "ticks_denom": 3,
+      "kv_tile_rows": 16,
+      "input_sha256": "f17c10d37d7f144fe03a34aaad61fcb5b95b0bdeb1fd6522597f1a24ec226e21"
+    },
+    "kv_row_bytes": 256,
+    "expert_observed": {
+      "classifications": {
+        "miss": 96
+      },
+      "demand_read_bytes": 1572864,
+      "late_demand_read_bytes": 1572864,
+      "readiness_shortfall_at_first_eligibility_ms": {
+        "n": 96,
+        "p50": 0.03841666666666667,
+        "p95": 0.058083333333333334
+      },
+      "route_to_first_eligibility_ms": {
+        "n": 96,
+        "p50": 0.0032083333333333334,
+        "p95": 0.004125
+      },
+      "queue_ms": {
+        "n": 96,
+        "p50": 0.007395833333333333,
+        "p95": 0.014249999999999999
+      },
+      "pread_ms": {
+        "n": 96,
+        "p50": 0.03254166666666666,
+        "p95": 0.04558333333333333
+      },
+      "post_read_to_slot_ready_ms": {
+        "n": 96,
+        "p50": 8.333333333333333e-05,
+        "p95": 0.000125
+      },
+      "blocked_wait_ms": {
+        "n": 65,
+        "p50": 0.035166666666666666,
+        "p95": 0.05466666666666666
+      },
+      "blocked_wait_total_ms": 2.1757916666666666
+    },
+    "previous_token_expert": {
+      "predicted": 88,
+      "observed": 88,
+      "matches": 42,
+      "precision": 0.4772727272727273,
+      "recall": 0.4772727272727273,
+      "uniform_expected_matches": 44.0,
+      "uniform_expected_precision": 0.5,
+      "observed_demand_read_bytes": 1441792,
+      "matching_demand_read_bytes": 688128,
+      "matching_bytes_with_observed_read_time_within_lead": 688128,
+      "matching_late_demand_read_bytes": 688128,
+      "matching_late_bytes_with_observed_read_time_within_lead": 688128,
+      "lead_before_mixer_ms": {
+        "n": 44,
+        "p50": 0.30974999999999997,
+        "p95": 0.418375
+      },
+      "lead_before_route_ms": {
+        "n": 44,
+        "p50": 0.3197291666666667,
+        "p95": 0.429
+      },
+      "lead_to_first_expert_eligibility_ms": {
+        "n": 42,
+        "p50": 0.3216875,
+        "p95": 0.4317083333333333
+      },
+      "matched_miss_lead_ms": {
+        "n": 42,
+        "p50": 0.3216875,
+        "p95": 0.4317083333333333
+      }
+    },
+    "previous_layer_expert": {
+      "predicted": 72,
+      "observed": 72,
+      "matches": 35,
+      "precision": 0.4861111111111111,
+      "recall": 0.4861111111111111,
+      "uniform_expected_matches": 36.0,
+      "uniform_expected_precision": 0.5,
+      "observed_demand_read_bytes": 1179648,
+      "matching_demand_read_bytes": 573440,
+      "matching_bytes_with_observed_read_time_within_lead": 557056,
+      "matching_late_demand_read_bytes": 573440,
+      "matching_late_bytes_with_observed_read_time_within_lead": 557056,
+      "lead_before_mixer_ms": {
+        "n": 36,
+        "p50": 0.05991666666666667,
+        "p95": 0.14416666666666667
+      },
+      "lead_before_route_ms": {
+        "n": 36,
+        "p50": 0.0755,
+        "p95": 0.15387499999999998
+      },
+      "lead_to_first_expert_eligibility_ms": {
+        "n": 35,
+        "p50": 0.07829166666666666,
+        "p95": 0.15729166666666666
+      },
+      "matched_miss_lead_ms": {
+        "n": 35,
+        "p50": 0.07829166666666666,
+        "p95": 0.15729166666666666
+      }
+    },
+    "previous_token_kv": {
+      "known_positions_before_index": 18,
+      "selected_positions": 786,
+      "selected_newly_written_positions": 11,
+      "optional_positions": {
+        "predicted": 713,
+        "observed": 702,
+        "matches": 590,
+        "precision": 0.8274894810659187,
+        "recall": 0.8404558404558404,
+        "uniform_expected_matches": 590.1306599832916,
+        "uniform_expected_precision": 0.8276727348994272
+      },
+      "optional_tiles": {
+        "predicted": 51,
+        "observed": 51,
+        "matches": 51,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "optional_matched_logical_bytes": 151040,
+      "prior_mask_to_current_dispatch_ms": {
+        "n": 11,
+        "p50": 0.32087499999999997,
+        "p95": 0.43345833333333333
+      },
+      "mask_ready_to_dispatch_ms": {
+        "n": 12,
+        "p50": 0.00016666666666666666,
+        "p95": 0.00025
+      },
+      "runtime_kv_file_reads": 0
+    },
+    "scope": [
+      "Predictions replay observed results. They issued no reads.",
+      "Expert matching bytes refer to demand misses in the observed run, regardless of earlier slot residency.",
+      "Misses are late if the slot becomes ready after the first gate eligibility, even if other experts hide the wait.",
+      "Read availability compares baseline service with lead alone. It does not account for interference or eviction.",
+      "KV prediction counts earlier positions. Tiles already needed by the known tail are excluded from optional tile counts.",
+      "KV tiles are logical mask tiles. They have no filesystem backing in this runtime."
+    ]
+  }
+}

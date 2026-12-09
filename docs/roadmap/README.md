@@ -55,9 +55,11 @@ Los IDs y las prioridades conservan los del documento original. Los prototipos d
 | P2 | Microkernel generati, trasformazioni del grafo e vite dei buffer | [CMP-KERNEL-IR](compiler.md#cmp-kernel-ir) · [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline) · [CMP-MEMORY-PLAN](compiler.md#cmp-memory-plan) |
 | P2 | Scelta fra piani precompilati sotto pressione | [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) |
 | P2 | Estensioni dei backend misurate sul modello; baseline di prefill già in P0 | [RUN-SME](runtime.md#run-sme) · [RUN-GPU-KERNELS](runtime.md#run-gpu-kernels) · [INK-PREFILL](inkling.md#ink-prefill) |
-| P3 | Selezione delle pagine, qualità, tracce, cold tier SSD e prefetch | [CTX-SELECT](models.md#ctx-select) · [CTX-TRACE](models.md#ctx-trace) · [CTX-SPILL](models.md#ctx-spill) · [CTX-PREFETCH](models.md#ctx-prefetch) · [CTX-QUALIFY](models.md#ctx-qualify) |
+| P3 | Selezione delle pagine, qualità, tracce e prefetch | [CTX-SELECT](models.md#ctx-select) · [CTX-TRACE](models.md#ctx-trace) · [CTX-PREFETCH](models.md#ctx-prefetch) · [CTX-QUALIFY](models.md#ctx-qualify) |
 | P3 | Generalizzazione Qwen3, Qwen4 e funzionalità opzionali | [MODEL-QWEN3](models.md#model-qwen3) · [MODEL-QWEN4](models.md#model-qwen4) · [MODEL-OPTIONS](models.md#model-options) |
 | P3 | LUTI4 e fattibilità ANE | [RUN-FORMAT](runtime.md#run-format) |
+
+**Current P0.** Test overlapping KV and routed-expert reads on the same SSD at a bounded memory budget. [CTX-SPILL](models.md#ctx-spill)
 
 ### Follow-up from the Inkling memory measurements
 

@@ -4,6 +4,26 @@
 
 Each attention application owns the keys and values (KV) needed by later tokens. Positional KV reserves address space and makes pages resident as the sequence grows. Inkling also has bounded FP16 sliding-window rings and separate convolution history. A stored layer can be visited repeatedly with shared weights and independent application state. [KV growth](../../../runtime/native.c#L618), [Inkling driver](../../../src/lower/general.c)
 
+By default Qwen4 keeps positional KV in anonymous memory. The sparse index chooses the past positions that attention consumes. Disk-backed compact KV is available on decoders that advertise the capability.
+
+In Qwen4 the ID of an accepted token and the two preceding IDs determine 16 n-gram table rows. Their addresses are available before layer 0. The default path fetches them at layer 1. In builds with `MODEL_PLE_PREFETCH=1`, single-token decode can start one authenticated row batch while layer 0 runs. The consumer checks the token, position, layer and row IDs and can fall back to an on-demand read. Expert IDs become certain when the router runs, and the historical KV groups become certain when the sparse index evaluates the query. These three signals give different amounts of time to hide a read. [M4 address replay and urgent-read measurements](../../measurements/evidence.md#which-qwen4-reads-can-start-before-demand)
+
+With a 3 GiB budget on Qwen4 35B, the early reader delivered 5.21 tok/s and demand reads delivered 5.43 tok/s. None of the 16 batches was ready at consumption. Demand reads remain the default. [Fixed-weight comparison](../../measurements/evidence.md#fixed-weight-qwen4-35b-comparisons-on-m4)
+
+## Disk-backed context with compact KV
+
+New indexed executables use full causal attention by default and retain the whole KV history. Set `MODEL_QSA=1` to enable sparse selection. In `info`, `qsa_available` reports package support, `qsa` reports the active mode, and `qsa_default` gives the default. Older indexed binaries need a relink to gain the switch. Their indexed mode stays active until then. On indexed DeltaNet packages, both settings keep the direct FP32 DeltaNet scan by default.
+
+Compilation-time verification follows the compiler's reference mode. A build requested with `--qsa-context` checks the native scorer with QSA enabled and records that choice as `native_qsa_scored`.
+
+Run `c2si chat --kv-spill` and select a decoder with disk KV5 support. An optional directory, for example `c2si chat --kv-spill /Volumes/LocalSSD/cache`, selects an existing volume for the temporary file. The native interface is `MODEL_KV_SPILL=/path/to/cache`. It selects the same format as `MODEL_KV=5`. This spill path requires a compatible indexed CPU package and also works with full attention. The ordinary RAM-backed formats remain available by launching without the spill option.
+
+The recent **keys** occupy a two-group FP16 ring. At 128 positions the existing compact kernel quantizes the group's keys to INT8 with a scale per channel. **Values** use INT8 from insertion, with one scale per row and KV head. For a state and group, the runtime pages the complete encoded record, including both sets of scales. Eviction therefore adds no quantization pass. The sparse mask determines which groups attention actually reads.
+
+By default, the ring and hot records can grow to **1 GiB** within the process budget set by `/ram`. Short requests allocate only the working pages plus bookkeeping. A dirty victim is written to a private per-session file on first eviction. Cold records are read on demand and a record in active use stays pinned. Resetting the session discards the file. The QSA index, staging buffers, experts and other model state also count towards total memory. Native `METRICS.kv_spill` reports hot bytes and transfers. `/context` sets the conversation's token limit separately.
+
+For the Qwen4 35B decoder, one group in one of the ten attention states takes 134,144 bytes, and the shared hot budget includes 2.5 MiB for their FP16 rings. With 1 GiB, 798 complete groups across all states fit, covering 102,144 positions. This is KV capacity calculated from the compiled dimensions. Achievable context and decode latency also depend on the index, experts and the host memory budget. [Runtime implementation and qualification](../../roadmap/models.md#ctx-spill)
+
 ## KV formats
 
 | `MODEL_KV` | Positional keys and values |

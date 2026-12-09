@@ -14,11 +14,28 @@ c2si
 
 The chat opens with the first discovered model. The input takes one row. The row below it shows the current model, Settings and context usage. Open the model picker with Tab, F2, a click on the model name or `/models`. Use ↑/↓ to select and Enter to open. Changing models starts a new session.
 
-Open Settings with F3 or `/settings`. Use `/effort`, `/ram` or `/context` to reach a setting directly. For example, `/ram 4` sets a 4 GiB runtime memory budget and `/context 8192` requests an 8,192-token context limit. The limit can go up to the native model maximum. The operating system's resident memory can differ from the runtime budget. Settings apply between turns in the current session and preserve the conversation and any draft. The context limit covers prompt and reply. If the conversation already fills the requested window, the chat tells you and keeps the current limit.
+Open Settings with F3 or `/settings`. Use `/effort`, `/ram`, `/context` or `/output` to reach a setting directly. For example, `/ram 4` sets a 4 GiB runtime memory budget and `/context 8192` requests an 8,192-token context limit. The limit can go up to the native model maximum. The operating system's resident memory can differ from the runtime budget. Settings apply between turns in the current session and preserve the conversation and any draft. The context limit covers prompt and reply. If the conversation already fills the requested window, the chat tells you and keeps the current limit.
+
+In F3 Settings, **QSA index** controls sparse attention and **KV cache** selects storage for positional keys and values. On switchable decoders the index starts off. Use `/qsa on` to enable it or `/qsa off` for dense attention. Use `/kv kv5` for compact KV in RAM or `/kv disk5` to page compact KV to disk. Choose another advertised format to stop paging. On initial launch the TUI uses the native default format, falling back from compact KV5 to FP16 when available. `c2si chat --qsa --kv-spill` enables both on compatible decoders. Changing either setting restarts the decoder between turns and retains the conversation. Older decoders with a built-in index show `fixed-on`. [Disk-backed context](../runtime/context-and-cache.md#disk-backed-context-with-compact-kv)
+
+For the experimental Inkling expert pool, start `MODEL_LOCK=0 MODEL_EXPERT_BORROW=1 c2si` and select Inkling. Its decode phase may spend unused prompt workspace on expert slots within the selected RAM cap. For Qwen prompt lookup, start the command below and select Qwen. It uses greedy CPU verification with FP16 KV. On a repeated sequence, Qwen can verify up to two proposed tokens together. Under memory pressure it can continue one token at a time.
+
+```sh
+MODEL_DRAFT=2 MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu \
+  MODEL_GENERATED_Q4=0 MODEL_DELTANET_DIRECT_TOKENS=3 c2si
+```
+
+Set the maximum size of each generation with `/output 1024`. Reasoning and visible text share that budget, which defaults to the smaller of 4,096 tokens and the executable’s context length.
+
+When history leaves little room for a reply, chat first omits earlier reasoning from the prompt on supported models, then removes the oldest complete turns as needed. It tries to leave the smaller of the output setting and a quarter of the active window available. If the current turn takes more space, it can use the remaining tokens. The current question, tool calls and their results stay together. The terminal keeps the full transcript and shows a notice when older content drops out of the model’s input. This uses no additional inference.
+
+If a generation reaches its limit, chat can continue the same reply automatically with the exact tokens from the previous chunk. It streams one answer and reports combined timing. If the prefix no longer fits, it can reuse an excerpt of the question and the end of the actual answer, and it tells you when it does. A tool call already in progress needs the exact prefix. Tools still require a complete, validated call and file writes still require your approval.
+
+Chat stops on the model’s end token, lack of progress or exhaustion of the continuation budget. The maximum number of extra tokens per turn is the active context window. If only reasoning is produced, chat continues on exact tokens while there is progress. In that phase, the extra allowance is `/output` bounded between 256 and 4,096 tokens. The chat also stops starting requests after two minutes without visible output in that phase. A request already running can finish. Send “continue” after an incomplete answer to pick up from the visible text. If it stops during reasoning, increase `/output` or lower `/effort`, then resend the question. Ctrl-C during generation stops the process and keeps the visible transcript. The new model session starts without that history.
 
 Type `/` and start entering a command to filter the list. Use ↑/↓ to select, Tab to complete, Enter to execute or Esc to close. F1 or `/help` shows the shortcuts and the project path. `/reset` starts a fresh session. PgUp and PgDn scroll the transcript or a tool preview.
 
-The current directory is the workspace for file tools. Inkling can list a directory, read lines and propose a file edit. When it shows a diff, press `y` to approve the proposed write or `n` to decline it.
+The current directory is the workspace for file tools. Qwen4 and Inkling can list a directory, read lines and propose a file edit. When it shows a diff, press `y` to approve the proposed write or `n` to decline it.
 
 The Assistant turn shows `Thinking…` while the model emits reasoning. Ctrl-T or `/think` reveals or hides the reasoning during generation and after the turn. It appears within the Assistant turn in gray on 256-color terminals and dim on other terminals. To request more reasoning from Inkling, use `/effort low`.
 

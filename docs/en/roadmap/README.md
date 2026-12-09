@@ -58,7 +58,7 @@ Keep the corpus split and token IDs fixed for each comparison. Thin evidence on 
 
 ## Long context and later models
 
-- [KV and YaRN foundations](../../roadmap/models.md#ctx-base) · [Selected attention](../../roadmap/models.md#ctx-select) · [Locality trace](../../roadmap/models.md#ctx-trace) · [SSD tier](../../roadmap/models.md#ctx-spill)
+- [KV and YaRN foundations](../../roadmap/models.md#ctx-base) · [Selected attention](../../roadmap/models.md#ctx-select) · [Locality trace](../../roadmap/models.md#ctx-trace) · [P0 · SSD streaming](../../roadmap/models.md#ctx-spill)
 - [KV prefetch](../../roadmap/models.md#ctx-prefetch) · [Context options](../../roadmap/models.md#ctx-options) · [Long-context qualification](../../roadmap/models.md#ctx-qualify)
 - [Qwen3-30B-A3B](../../roadmap/models.md#model-qwen3) · [Generic Qwen4-35B-A3B](../../roadmap/models.md#model-qwen4) · [Optional MoE and Qwen4 features](../../roadmap/models.md#model-options) · [Energy and external comparisons](../../roadmap/models.md#model-compare)
 - [MODEL-LOOP-ADAPTER · Trained recurrent-depth adapters after Qwen4 base](../../roadmap/models.md#model-loop-adapter)

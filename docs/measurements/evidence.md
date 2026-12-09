@@ -182,6 +182,124 @@ A separate M4 relink at `8c5d1ac` reused the original 10.91 GB build’s core an
 
 The repository includes the [hybrid parity check](../../tests/check_hybrid.py), [ring regression](../../tests/test_sme_ring.c), [tiny Inkling generator](../../tools/make_tiny_inkling.py) and [checkpoint comparison tool](../../tools/check_inkling.py).
 
+### Concurrent reads of MoE experts and cold KV pages
+
+On Apple M4, the probe issued one 1,687,552-byte expert read and twelve 16 KiB KV page reads per group. It used the real Qwen4 Q4 QSA expert sidecar. The expert offsets came from calibration counts. Of 80 candidates beyond the mapped expert prefix measured on the 3 GiB Qwen run, 12 had no resident pages. The probe skipped the other 68. The KV demands were synthetic. Each page held eight FP16 positions with two KV heads of width 256.
+
+The serial arm read the expert first and then the KV pages. The overlapping arm let one worker read KV while the caller read the expert. Both ran at utility priority. Four passes over the same 12 groups in serial, overlap, overlap, serial order gave 24 observations per mode. Times below include the dispatch needed to make each result available. The p95 is the nearest-rank percentile.
+
+| Time from group start | Serial median | Overlap median | Serial p95 | Overlap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Expert and KV ready | 1.945 ms | 1.806 ms | 2.156 ms | 1.948 ms |
+| Urgent expert ready | 0.707 ms | 0.723 ms | 0.751 ms | 0.762 ms |
+
+The four passes read 90,439,680 logical bytes. Process RSS peaked at 3,850,240 bytes and the host swapout counter stayed constant. The 16 MiB temporary KV file was unlinked. Both descriptors used `F_NOCACHE`. The probe checked page residency before each measured read and invalidated only its private KV file. The returned KV bytes and a scalar attention reduction matched the resident reference. The expert digests matched across all four passes. [Probe source](../../tools/ctx_stream.c)
+
+The measured benefit assumes that both addresses are known at group start. In Qwen’s full-attention layers the router uses the output of attention. Overlap in a live decode therefore requires useful advance demand, for instance an expert predicted for a later layer. A long-context trace must identify the pages that can be evicted, the cost of writing them and the deadlines for reading them back. [Roadmap record](../roadmap/models.md#ctx-spill)
+
+To replay these exact offsets, set `experts` to the regular expert sidecar with SHA-256 `5358de6c52a16adb680e9ce6e8fcbf9ec25f4d626034aec1a9d7b88610dd05eb` and `scratch` to an empty writable directory on the same local APFS volume. If any of these 12 spans are resident the probe exits immediately. It never evicts expert data to force this run.
+
+```sh
+cc -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+  tools/ctx_stream.c -o "$scratch/ctx_stream"
+printf '%s 1687552\n' \
+  342573056 334135296 335822848 347635712 \
+  340885504 345948160 339197952 344260608 \
+  351010816 352698368 337510400 349323264 | "$scratch/ctx_stream" "$scratch" "$experts" 17272668160
+```
+
+### Which Qwen4 reads can start before demand?
+
+| Data | Earliest reliable signal in decode | Consumer and current behaviour |
+|---|---|---|
+| N-gram (PLE) rows | The accepted token ID and two previous IDs determine all 16 row addresses. | This package injects the embeddings at layer 1 (the second layer). The default driver hashes and reads there. The opt-in PLE path can issue one batch at token acceptance. Preserve EOS resets, rollback and per-request state when testing early issue. [Hash and fetch](../../runtime/tech/ngram.c) · [Injection](../../runtime/tech/ngram_driver.c) |
+| Routed experts | The current layer's router commits its top-k. Prior-token or cross-layer guesses have an earlier issue time and can be wrong. | The gated projection waits for the selected expert. Measure the lead to first use, bytes already resident, I/O queue delay, victim cost and whether the urgent thread actually waits. [MoE path](../../runtime/tech/moe.c) |
+| Sparse KV pages | QSA resolves the selected historical groups from the current query. The previous mask is a candidate hint. | Native attention reads anonymous memory. A historical mask can overlap heavily simply because the index still selects the entire short prefix. An SSD admission decision requires a trace in the selective regime and a measured completion time. [QSA driver](../../runtime/tech/qsa_driver.c) |
+
+**Address replay.** For a saved full-model run with a 256-token prompt and 16 supplied decode tokens, we replayed one ID at a time through the native n-gram hash and the C reference. Every row matched. The compact layout maps the 256 decode rows to 256 reads of 16 KiB (4 MiB). Including the prompt reproduces the 4,336 reads and 71,041,024 logical bytes recorded by the executable. At 8 GiB the whole request spent 87.085 ms in the PLE row service. Its timers combine prefill and decode. In the expert path the consumer waited for 251.991 ms across the 994.387 ms decode. The replay determines addresses without accessing the weight files. Timing the window between token acceptance and layer 1 in a running decoder remains necessary to price the overlap.
+
+The indexed 35B package at 3 GiB also has a saved run at 2,060 prompt tokens. Its single forced decode step took 231.003 ms with 164.040 ms exposed expert wait and 526,516,224 logical expert bytes. The entire request spent 564.830 ms in the PLE service across prompt and decode. One step cannot establish sustained speed. The expert-service active timer overlaps the consumer's wait timer.
+
+**Queue and OS costs.** A separate APFS fixture rotated five strategies for 20 paired rounds each. A worker could start on twelve 16 KiB pages arranged in three adjacent runs. A 1,687,552-byte expert request was scheduled 150 µs after trial start. The main thread typically reached issue about 0.6 ms after that deadline, including wake-up and scheduling delay. All returned bytes were checked. Peak process RSS was 3.44 MiB with zero additional system swapouts.
+
+| Strategy | p95 until expert ready | p95 until both ready | Total `pread` calls over 20 rounds |
+|---|---:|---:|---:|
+| Urgent expert alone | 2.933 ms | 2.933 ms | 20 |
+| Urgent expert, then three contiguous reads | 2.780 ms | 4.169 ms | 80 |
+| Start twelve page reads early | 2.933 ms | 4.265 ms | 260 |
+| Start three contiguous reads early | 2.933 ms | 2.933 ms | 80 |
+| Start one 64 KiB read, then serve the expert | 2.932 ms | 3.939 ms | 80 |
+
+Grouping adjacent pages reduced voluntary process context switches from 627 to 478 compared with issuing early reads page by page. Both arms read exactly 37,683,200 bytes. Compared with demand-first, early grouped reads made both results available sooner in 17/20 paired rounds, and the urgent result sooner in only 9/20. Prioritise exposed wait and urgent tail latency when selecting the policy. Darwin's process interrupt-wakeup counter includes timer activity. These observations cannot attribute hardware IRQs or physical disk busy time to the decoder.
+
+**Does a previous mask predict demand?** On a small Qwen4 fixture we captured 12 forced decode steps after 72 prompt tokens, with trace-on and trace-off producing the same checksum. Reusing the preceding token’s route in the same layer matched 42 of 88 suggestions. This fixture chooses two of four experts, so uniform guesses would average 44 matches. The old QSA mask matched 590 of 713 optional position hints. Under uniform selection of the same number of complete groups at each step, the expected overlap with those same hints was 590.13. A high overlap on this short prefix gives no evidence of a predictive advantage. All 96 expert misses were still outstanding at the first opportunity to run the consumer. At the median, only 3.2 µs elapsed from routing to that opportunity, while queue delay alone was 7.4 µs. A matching suggestion from the preceding token would have had a median 322 µs lead. No speculative I/O ran and the KV cache stayed in RAM. The full model's longer and more selective context remains to be measured. [M4 measurement counters](qwen4-read-lookahead.json)
+
+**Other implementations.** In an opt-in oMLX experiment on a 16 GB M1 Pro with 12.5% expert residency, a paired T=1 control delivered 5.199 tok/s. A 91.64%-precise lookahead delivered 5.156 tok/s. Lowering its admission threshold increased recall from 35.76% to 40.90% and yielded 5.489 tok/s with matching greedy output. ds4 reads only the requested Qwen4 n-gram rows by default and lets the OS cache hot rows. Colibrì reports that its first Vulkan request loads experts into GPU memory and subsequent requests are faster on a 24 GB RTX PRO 4000 with 62 GB host RAM. The residency and backend matter when comparing throughput. [oMLX experiment](https://github.com/jundot/omlx/discussions/5990) · [ds4 Qwen4 guide](https://github.com/antirez/ds4/blob/main/docs/QWEN4_35B.md) · [Colibrì Qwen4 runs](https://github.com/JustVugg/colibri/blob/main/docs/qwen38.md)
+
+### Qwen4 placement and read amplification
+
+In the retained Q4 layout, the selected n-gram blocks for the 16 supplied decode tokens are far apart. Joining requests across up to 16 unused 16 KiB pages removed zero of the 256 decode reads. During the 256-token prefill, accepting six unused pages removed one of 4,080 reads at a cost of 98,304 extra bytes. A hypothetical permutation learned from the first 128 tokens reduced exact reads in the remaining prefill from 2,040 to 1,848 and in decode from 256 to 254. It would require an authenticated remapping of the sidecar. These estimates come from one prompt.
+
+The two most frequently used experts in each stored layer lie 65,814,528 bytes apart between extents. On this file, reading each such pair through the gap across 40 layers would transfer 2.77 GB for 135 MB of expert payload. Per-expert frequency alone cannot establish that the pair is missing and demanded at the same time. Packing should count joint misses and preserve the resident prefix.
+
+A separate APFS fixture used this prompt’s six-page gap with an urgent expert due. Physically adjacent placement halved KV read calls and brought median KV thread CPU time from 44.2 to 25.9 µs without reading extra bytes. It gave no reliable improvement in urgent p95. Darwin takes a single starting file offset for a vectored read. Independent offsets still require separate requests or a different file layout. The application can schedule submission and observe completion, while the OS and controller handle interrupts. [Darwin read implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_generic.c) · [Darwin file advice and cache flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h)
+
+### Disk-backed compact KV
+
+On the Qwen4 tiny CPU fixture, resident and disk-backed format 5 produced byte-identical raw logits for 297 rows and identical scores for 676 targets, including the 128-token group boundary. A/B/A requests in the same server produced the original four token IDs again after reset. With the normal 1 GiB allowance the decoder charged 163,840 bytes for the KV store and performed zero file I/O. Forcing two hot records (68,096-byte allowance) caused 1,064 logical reads and eight writes in a 417-token prefill plus four decode steps. The count includes the prefill. It measures demand under deliberate eviction. [Fixture results and memory accounting](compact-kv-spill.json)
+
+The fixed-weight Qwen4 35B relink completed in 100.5 s and preserved the embedded payload and both sidecar digests. With 256 prefill tokens, the four forced decode steps gave the same raw-logit checksum (`e723ad232ba8a4ba`) on the previous resident KV5 decoder and the new disk-backed decoder. A diagnostic 3,200 KiB hot limit forced 110 reads (14,755,840 bytes) and 59 writes (7,914,496 bytes) across the request. The terminal session advertised `disk KV5`. Throughput and contention at the normal 1 GiB hot limit still need a sustained long-context measurement. [35B receipt](compact-kv-spill.json)
+
+### Measuring read deadlines in decode
+
+**N-gram addresses.** An accepted decode token and its two predecessors determine the required hash rows. On the 35B package the first injection consumes 16 rows in layer 1 (zero-based). With `MODEL_PLE_PREFETCH=1` the runtime queues the reads before layer 0 and checks the IDs again at consumption. The feature defaults off. In an INT4 host fixture with two visits per token and a simulated 0.5 ms interval per visit, all 24 jobs finished before demand. Both modes returned identical values and read 393,216 bytes in 24 calls. Total measured foreground wait fell from 0.686 to 0.128 ms. This fixture establishes correctness and the opportunity to overlap work. [Implementation](../../runtime/tech/ngram_driver.c) · [Regression](../../tests/test_ple_prefetch.c)
+
+**Expert addresses.** The compiler knows which router runs next and which stored matrices later visits share. The router's input depends on the token and intermediate activations. On an AOT-scheduled package, `MODEL_BENCH_ROUTER_PROBE=1` with `MODEL_BENCH_DEMAND_TRACE=FILE` runs the next router on an earlier activation, before its actual input exists. The trace records predictions and cold bytes alongside the later requests. Prediction in this mode issues no reads. Replay compares the time available with the observed service time on each matching cold expert. A short tiny run matched all 18 predicted IDs but had sufficient lead for only one of the 18 reads. The production flag for scheduling is `MODEL_EXPERT_SCHEDULER=1`; its admission and eviction decisions also depend on residency and the urgent queue. [Trace replay](../../tools/demand_trace.py) · [Native admission](../../runtime/tech/moe.c)
+
+**KV addresses.** A synthetic Qwen checkpoint ran native inference at 320 prompt tokens and 16 decode steps, five times the 64-position selection budget. The preceding mask predicted 48 of 240 selected groups, compared with 46.91 expected under uniform selection and 50 from a contiguous-window heuristic. Its median lead was 0.285 ms. The definitive mask appeared 0.083 µs before attention dispatch. Counting 16 KiB pages gave 30/30 matches because each plane page spans 128 tiny-model positions and the expected count under uniform selection was already 29.996. On logical tiles of 16 positions, bridging a one-tile gap reduced simulated plane reads from 156 to 80 and increased bytes from 753,664 to 909,312. These are replayed addresses with KV in RAM. The package's actual row width and an SSD service deadline determine the benefit on the full model.
+
+#### Fixed-weight Qwen4-35B comparisons on M4
+
+The measurement executable mapped the published native package's authenticated core and used the original expert and n-gram sidecars. On the same 64 input tokens and 16 supplied decode tokens, the installed executable and the measurement path returned the same logit checksum, 3,086 demand misses and 5,207,785,472 expert bytes in decode. Their mapped prefixes differed by 32 KiB and contained the same 197 complete affine experts. Both had 193 active streaming slots under a 3 GiB budget. The instrumented expert trace used 192 active slots.
+
+Each row below is a separate ABBA comparison on that 35B measurement executable with the same input IDs. Each mode ran twice in new processes. Timing covers only the 16 decode steps. The n-gram comparison disabled expert prefetch. The expert comparison kept depth four and disabled n-gram prefetch.
+
+| Change | Baseline → candidate decode tok/s | Baseline → candidate exposed wait across 16 steps | Observation |
+|---|---:|---:|---|
+| N-gram reads on demand → early on a serial queue | 5.43 → 5.21 | N-gram 8.71 → 13.43 ms | Both runs consumed all 16 hints and neither had any job ready at demand. Each mode issued 256 decode reads for exactly 4 MiB. |
+| Legacy expert prefetch → AOT deadline and retention policy | 4.90 → 4.43 | Experts 1,587 → 2,064 ms | Median logical expert bytes fell from 5.979 to 5.730 GB, but demand misses rose from 2,229 to 3,332. The legacy policy started 1,314 prefetches in each run, the AOT policy started 1 and 126. |
+
+Output checksums matched within both comparisons. N-gram wait accounted for 0.30% of baseline decode time. This sample supports keeping the existing settings. Mac load and file cache varied, and a single ABBA block provides no sustained throughput estimate. The two rows have different controls. [Counters and settings](qwen4-read-scheduling.json)
+
+The early-router trace covered 585 visits across 16 decode steps. Evaluating the successor router on an earlier activation predicted 2,920 of 4,680 selected IDs. Taking the eight most frequent calibration experts in the same layers matched 342. Uniform selection at the same width gives an expectation of 146.25. Of 1,454 correct cold hints, 236 had enough lead to cover their measured queue and service time in full. Partial overlap may still help. Issuing all cold hints would also request 2.656 GB of experts that the consumer never selected. The highest-ranked hint matched 533 of 585 expert selections. Across all 640 visits there were 624 with two or more demand misses and zero pairs of cold extents directly adjacent in the file.
+
+The preceding token's route in the same layer also provides a different starting point. It matched 2,459 of 4,800 suggested IDs with a median lead of 192 ms to first eligibility. The 1.421 GB corresponding to matched demand misses fit their individual service windows in replay. Reserving them all would consume slots and compete with more urgent traffic. Test retention and admission with a shared queue before attributing any saved wait to these hints. [Prediction and placement counts](qwen4-read-scheduling.json)
+
+**Long-context limit of the measurement.** The 35B was also submitted for an 8,192-token prompt and 16 decode steps. One attempt stopped before launch and the host pressure guard stopped two during prefill. The final process ran 220.75 seconds, with a peak footprint of 776 MB and 2.568 GB RSS, before macOS reported warning pressure. System swapouts were unchanged. There is no sealed full-model sparse-mask trace from this run. From the compiled geometry, KV history and pooled index for 8,208 tokens need at most 172.8 MiB together. A 192 MiB tier could keep them all. With a 64 MiB tier, up to 108.8 MiB would fall outside that allowance. The addresses actually reread under that constraint still require a selective trace on the 35B. [Guard receipts, tiny replay and memory geometry](qwen4-read-scheduling.json)
+
+### Stage Qwen4 sparse-index weights for an existing package
+
+Given the pinned layout and the original local BF16 shards that contain the
+text indexer, stage the compact operands and pass the returned pin to the
+indexed relink. The staging command uses the compiler's shard extractor to
+verify each required source shard in full and copies only the QSA extents.
+The original Qwen4-35B-A3B source uses shards 31, 32 and 33 for these
+operands.
+
+```sh
+QSA_PIN=$(python3 tools/stage_qwen4_index.py "$LAYOUT" "$MANIFEST_SHA256" "$LOCAL_SHARDS" "$QSA_DIR")
+c2si link-staged "$LAYOUT" "$MANIFEST_SHA256" "$LOWER_PIN" "$NEW_PACKAGE" \
+  --target m4 --qsa-context "$CONTEXT" --qsa-weights "$QSA_PIN"
+```
+
+Set `QSA_DIR` and `NEW_PACKAGE` to new directories. The local shard
+directory needs only the shard files that contain the text indexer.
+`LOWER_PIN` identifies the retained lowering receipt in
+`SHA256:/absolute/path` form. Relinking retains the packed core as an
+exact prefix and reuses the experts and PLE sidecars. Independent model
+quality is evaluated separately.
+[Staging tool](../../tools/stage_qwen4_index.py) · [Tiny upgrade check](../../tests/check_qsa_upgrade.py)
+
 ### Synthetic Qwen4 compile at 512 positions
 
 The four-layer fixture ran the normal `c2si compile --verification search` path

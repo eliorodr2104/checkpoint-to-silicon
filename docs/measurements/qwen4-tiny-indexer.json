@@ -1,0 +1,45 @@
+{
+  "scope": "Four-layer synthetic Qwen4 text decoder with BF16 source and a packed native candidate",
+  "vendor_source_sha256": "c9631783e2a1ed9719a325a7a681f19b4e53b3763eaf943bc18d40e5ee0ed164",
+  "tokens_per_row": 99,
+  "budget": 64,
+  "group": 4,
+  "first_sparse_row_zero_based": 67,
+  "reference_logit_count": 31680,
+  "max_logit_error_vendor_stable": 1.6391277313232422e-07,
+  "vendor_default_different_mask_rows": [
+    67,
+    69,
+    70,
+    71,
+    73,
+    74,
+    77,
+    79,
+    80,
+    81,
+    82,
+    85,
+    89,
+    98
+  ],
+  "vendor_default_max_logit_delta": 0.014622405171394348,
+  "dense_ablation_max_logit_delta": 0.01967272162437439,
+  "native_predictions_per_scan": 294,
+  "native_sparse_top1_agreement": [
+    {
+      "top1_matches": 32,
+      "rows": 32
+    },
+    {
+      "top1_matches": 32,
+      "rows": 32
+    }
+  ],
+  "native_vs_packed_nll_abs_max": 6.636410148298544e-05,
+  "direct_vs_tokenwise_nll_abs_max": 0.0,
+  "chunk_vs_tokenwise_nll_abs_max": 7.107738571932032e-06,
+  "native_reset_exact": true,
+  "native_packed_receipt_sha256": "f9e32095d4c06fa9d3f9161b857ca39cf3c72916cf19ca6c920830a05557ac56",
+  "upgrade": "Independent legacy tiny addendum preserved the core prefix and expert/PLE digests, rejected a changed tensor offset, scored seven targets."
+}
