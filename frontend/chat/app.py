@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ''):
@@ -59,6 +60,25 @@ def model_folder(binary):
     return None
 
 
+def display_label(binary, fallback):
+    """Read an optional UTF-8 label without opening a decoder or changing its receipts."""
+    for artifact in dict.fromkeys((binary, binary.resolve())):
+        path = artifact.with_name(artifact.name + '.chat-label')
+        try:
+            if not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                raw = stream.read(258)  # 64 four-byte characters, optional LF, and one overflow byte
+            if len(raw) >= 258:
+                continue
+            label = raw.decode('utf-8').removesuffix('\n')
+            if 0 < len(label) <= 64 and label == label.strip() and label.isprintable():
+                return label
+        except (OSError, UnicodeError):
+            continue
+    return fallback
+
+
 def discover(roots):
     models = {}
     for root in roots:
@@ -86,12 +106,13 @@ def discover(roots):
                     label = str(binary.relative_to(root))
                     if name in ('bin', 'model'):
                         label = str(folder.relative_to(root)) if folder != root else folder.name
-                    models[binary.resolve()] = (label, binary, metadata)
+                    models[binary.resolve()] = (display_label(binary, label), binary, metadata)
     # Distinguish identically named bundles supplied via multiple library roots.
     counts = {}
     for label, _, _ in models.values():
-        counts[label] = counts.get(label, 0) + 1
-    return sorted(((label if counts[label] == 1 else str(binary), binary, metadata)
+        key = label.casefold()
+        counts[key] = counts.get(key, 0) + 1
+    return sorted(((label if counts[label.casefold()] == 1 else str(binary), binary, metadata)
                    for label, binary, metadata in models.values()), key=lambda item: (item[0].casefold(), str(item[1])))
 
 
@@ -100,12 +121,16 @@ def terminal_text(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="c2si chat", description=__doc__)
+    parser = argparse.ArgumentParser(prog="c2si chat", description=__doc__,
+                                     epilog="A BINARY.chat-label file can set the decoder's display name.")
     parser.add_argument('--models-dir', type=Path, action='append', metavar='DIR',
                         help='search this trusted directory for compiled bundles (repeatable)')
     parser.add_argument('--workspace', type=Path, default=Path.cwd(), help='project directory for chat tools')
     parser.add_argument('--effort', choices=('none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
                         help='request a reasoning effort supported by the selected model')
+    parser.add_argument('--qsa', action='store_true', help='enable the sparse index on compatible decoders')
+    parser.add_argument('--kv-spill', nargs='?', const='', metavar='DIR',
+                        help='use compact KV format 5 with a temporary disk cache on compatible decoders (default directory: system temp)')
     parser.add_argument('--list', action='store_true', help='list available decoders and exit')
     args = parser.parse_args()
     roots = args.models_dir or [ROOT / 'data/builds', ROOT / 'build']
@@ -125,6 +150,13 @@ def main():
         parser.error('build the terminal interface with make chat-ui')
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error('interactive chat needs a terminal')
+    if args.qsa:
+        os.environ['C2SI_CHAT_QSA'] = '1'
+    if args.kv_spill is not None:
+        directory = Path(args.kv_spill or tempfile.gettempdir()).resolve()
+        if not directory.is_dir():
+            parser.error('--kv-spill needs an existing directory')
+        os.environ['C2SI_CHAT_KV_SPILL'] = str(directory)
     argv = [ui, sys.executable, Path(__file__).with_name('session.py').resolve(), args.workspace.resolve()]
     for model in models:
         argv.extend(model)

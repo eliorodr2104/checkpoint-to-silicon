@@ -108,7 +108,7 @@ class SessionTest(unittest.TestCase):
         self.workspace = WorkspaceTools(self.folder)
         self.codec = FixtureTokenizer()
 
-    def simulate(self, request, replies, *, tools=True, ordinary_output=False, metrics=()):
+    def simulate(self, request, replies, *, tools=True, ordinary_output=False, metrics=(), output_limit=None):
         rows = iter(replies)
         measurements = iter(metrics)
         captured = []
@@ -140,6 +140,8 @@ class SessionTest(unittest.TestCase):
         chat = session.Chat(Engine('mock-decoder', []), self.codec, encode, TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],)),
                             4096, controls=CONTROLS,
                             workspace=self.workspace, tools=('list_files', 'read_file', 'write_file') if tools else ())
+        if output_limit is not None:
+            chat.set(f'output {output_limit}')
         with patch.object(Engine, 'request', fake_request), patch.object(session.secrets, 'token_hex', return_value=NONCE):
             session.run(session.Wire(BytesIO(request), stdout), chat)
         self.telemetry = events(stdout, telemetry=True)
@@ -270,6 +272,49 @@ class SessionTest(unittest.TestCase):
             expected = initial.get('MODEL_MEMORY', '3G')
             self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], expected)
             self.assertEqual(inspect.call_args.kwargs['env']['MODEL_MEMORY'], expected)
+
+    def test_disk_context_uses_the_selected_decoders_capability(self):
+        spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
+        files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
+        files['config.json'].write_text('{}')
+        for capable, fmt, enabled in ((True, 5, True), (False, None, False), (True, 0, False)):
+            with self.subTest(capable=capable, fmt=fmt):
+                info = {'context_limit': 512, 'kv_spill_available': capable, 'kv_spill_format': fmt}
+                with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+                      patch.dict(session.os.environ, {'C2SI_CHAT_KV_SPILL': str(self.folder)}, clear=True),
+                      patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
+                      patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(info)))):
+                    chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
+                    self.assertEqual(chat.engine.environment['env'].get('MODEL_KV_SPILL'), str(self.folder) if enabled else None)
+
+    def test_qsa_and_kv_are_independent_and_restart_only_between_turns(self):
+        spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
+        files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
+        info = {'context_limit': 512, 'qsa_available': True, 'qsa': False, 'kv': 5,
+                'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5}
+        with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+              patch.dict(session.os.environ, {}, clear=True),
+              patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
+              patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(info)))):
+            chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
+        self.assertEqual(chat.decoder_modes, {'qsa': ('off', ('off', 'on')), 'kv': ('kv0', ('kv0', 'kv4', 'kv5', 'disk5'))})
+        chat.messages.append({'role': 'user', 'content': 'Question'})
+        chat.spill_dir = str(self.folder)
+        with patch.object(chat.engine, 'close') as close:
+            chat.set('qsa on')
+            chat.set('kv disk5')
+            env = chat.engine.environment['env']
+            self.assertEqual((env['MODEL_QSA'], env['MODEL_KV'], env['MODEL_KV_SPILL']), ('1', '5', str(self.folder)))
+            chat.set('qsa off')
+            self.assertEqual(chat.engine.environment['env']['MODEL_KV_SPILL'], str(self.folder))
+            chat.set('kv kv5')
+            self.assertNotIn('MODEL_KV_SPILL', chat.engine.environment['env'])
+            self.assertEqual(chat.engine.environment['env']['MODEL_KV'], '5')
+            with self.assertRaises(ValueError):
+                chat.set('kv kv1')
+            chat.set('kv kv5')
+            self.assertEqual(close.call_count, 4)
+            self.assertEqual(chat.messages[0]['content'], 'Question')
 
     def test_effort_reaches_both_inkling_renderers_and_qwen4_profile(self):
         from frontend.chat import qwen4
@@ -406,7 +451,213 @@ class SessionTest(unittest.TestCase):
                     session.run(session.Wire(BytesIO(frame('SEND', 'ask')), out), chat)
                     request.assert_not_called()
                 self.assertEqual(events(out, telemetry=True), [('CONTEXT', f'{count} 8'),
-                    ('ERROR', 'The prompt needs a matching vocabulary and free context.'), ('DONE', '')])
+                    ('ERROR', f'The prompt uses {count} tokens of 8 available. At least one token is needed '
+                              'for the reply. Shorten and resend this prompt.'), ('DONE', '')])
+
+    def test_compaction_uses_a_bounded_reserve_and_keeps_the_inkling_transcript(self):
+        def user(content):
+            return {'role': 'user', 'content': content}
+
+        old = [user('Old ' + 'x' * 40), {'role': 'assistant', 'content': 'Old answer'}]
+        assistant = {'role': 'assistant', 'content': 'Recent answer', 'reasoning_content': 'private' * 40}
+        recent = [user('Recent prompt'), assistant]
+        current = user('Latest prompt')
+        captured = []
+
+        def encode(messages):
+            captured.append(messages)
+            return encode_tool_messages(formatted, messages, self.codec, set(BY_TOKEN))
+
+        kept = [recent[0], {'role': 'assistant', 'content': assistant['content']}, current]
+        desired = len(encode(kept))
+        context = 256
+        reserve = min(220, context // 4)
+        kept[-1]['content'] += 'y' * (context - reserve - desired)
+        chat = session.Chat(Engine('fixture', []), self.codec, encode, TextSpec(VOCAB, context, (CONTROLS[session.STOP],)),
+                            context, controls=CONTROLS, templated=True)
+        chat.messages = old + recent
+        chat.set('output 220')
+        # An individually oversized prompt must not commit an omission or make a native request.
+        failed = StringIO()
+        with patch.object(Engine, 'request') as native:
+            session.run(session.Wire(BytesIO(frame('SEND', 'z' * context)), failed), chat)
+        native.assert_not_called()
+        self.assertEqual(chat.messages, old + recent)
+        self.assertEqual((chat.history_start, chat.omit_reasoning), (0, False))
+        self.assertNotIn('NOTICE', [tag for tag, _ in events(failed)])
+        reply = [CONTROLS[session.MODEL], CONTROLS[session.TEXT], ord('A'), CONTROLS[session.STOP]]
+        out = StringIO()
+        with patch.object(Engine, 'request', return_value=(iter(
+                [f'TOKEN {i}\n' for i in reply] + ['METRICS {}\n']), None)) as native:
+            session.run(session.Wire(BytesIO(frame('SEND', current['content'])), out), chat)
+        self.assertEqual(native.call_args.args[1], reserve)
+        self.assertEqual(captured[-1], kept)
+        self.assertEqual(chat.messages[:5], old + recent + [current])
+        self.assertEqual((chat.history_start, chat.omit_reasoning), (2, True))
+        self.assertIn(('NOTICE', 'Earlier reasoning is excluded from subsequent prompts. '
+                       'Omitted 1 older turn from the model prompt. The transcript is still available.'), events(out))
+        captured.clear()
+        chat.fit_prompt([*chat.messages, user('Next')], len(chat.messages))
+        self.assertNotIn(old[0], captured[0])
+
+    def test_output_limit_automatically_extends_one_answer_and_aggregates_stats(self):
+        stop = CONTROLS[session.STOP]
+        chat = session.Chat(Engine('fixture', []), self.codec, lambda _: [42], TextSpec(VOCAB, 32, (stop,)),
+                            32, controls={})
+        chat.set('output 4')
+        out = StringIO()
+        chunks = ['Part', ' two', ' and', ' con', 'tinu', ' ing']
+        bodies = iter([list(map(ord, chunk)) for chunk in chunks] + [[ord('!'), stop]])
+
+        def native(ids, cap):
+            self.assertEqual(cap, 4)
+            metrics = {'prompt_tokens': len(ids), 'reused_tokens': len(ids) - 1, 'prefill_ms': 2, 'decode_ms': 1}
+            return iter([f'TOKEN {i}\n' for i in next(bodies)] + [f'METRICS {json.dumps(metrics)}\n']), None
+
+        with patch.object(Engine, 'request', side_effect=native) as request:
+            session.run(session.Wire(BytesIO(frame('SEND', 'question')), out), chat)
+        answer = ''.join(chunks) + '!'
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         [[42, *map(ord, ''.join(chunks[:i]))] for i in range(len(chunks) + 1)])
+        self.assertEqual(events(out), [('TEXT', answer),
+                                     ('STATS', 'Prefill 7 tok · 500.0 tok/s   Decode 19 tok · 2714.3 tok/s'), ('DONE', '')])
+        self.assertEqual([m['content'] for m in chat.messages], ['question', answer])
+        self.assertIsNone(chat.partial_turn)
+
+    def test_auto_compaction_preserves_the_tail_without_a_hidden_transcript_turn(self):
+        context = 200
+        question, answer = 'Original ' + 'x' * 161, '0123456789uvwxyz'
+        rendered = []
+        def encode(messages):
+            rendered.append('\n'.join(m['content'] for m in messages))
+            return list(map(ord, rendered[-1]))
+        chat = session.Chat(Engine('fixture', []), self.codec, encode, TextSpec(VOCAB, context, ()),
+                            context, controls={})
+        chat.set('output 16')
+        out = StringIO()
+        rows = [iter([f'TOKEN {ord(c)}\n' for c in chunk] + ['METRICS {}\n']) for chunk in [answer, '!']]
+        with patch.object(Engine, 'request', side_effect=[(row, None) for row in rows]) as request:
+            session.run(session.Wire(BytesIO(frame('SEND', question)), out), chat)
+        self.assertEqual(request.call_count, 2)
+        self.assertIn('Earlier question (excerpt): Original', rendered[-1])
+        self.assertIn('wxyz', rendered[-1])
+        self.assertEqual([m['content'] for m in chat.messages], [question, answer + '!'])
+        self.assertEqual([k for k, _ in events(out)], ['TEXT', 'NOTICE', 'DONE'])
+
+    def test_auto_continuation_stops_after_repetition_error_or_closed_wire(self):
+        for stop in ('repeat', 'error', 'closed'):
+            with self.subTest(stop=stop):
+                chat = session.Chat(Engine('fixture', []), self.codec, lambda _: [42], TextSpec(VOCAB, 64, ()),
+                                    64, controls={})
+                chat.set('output 4')
+                out = StringIO()
+                wire = session.Wire(BytesIO(frame('SEND', 'question')), out)
+                calls = []
+                chunk = 'Part'
+
+                def native(ids, cap):
+                    calls.append(ids)
+                    if len(calls) == 1 and stop == 'closed':
+                        wire.closed = True
+                    if len(calls) == 2 and stop == 'error':
+                        return iter(('TOKEN 88\n', f'TOKEN {VOCAB}\n')), None
+                    return iter([f'TOKEN {ord(c)}\n' for c in chunk] + ['METRICS {}\n']), None
+
+                with patch.object(Engine, 'request', side_effect=native):
+                    session.run(wire, chat)
+                self.assertEqual(len(calls), 1 if stop == 'closed' else 2)
+                self.assertEqual(chat.messages[-1]['content'],
+                                 chunk * 2 if stop == 'repeat' else chunk + ('X' if stop == 'error' else ''))
+                if stop != 'closed':
+                    self.assertIn('invalid token IDs' if stop == 'error' else 'no visible progress',
+                                  next(v for k, v in events(out) if k == 'NOTICE'))
+
+    def test_thinking_keeps_exact_ids_until_visible_answer_or_real_limit(self):
+        stop, think = CONTROLS[session.STOP], CONTROLS[session.THINK]
+        pieces = [[think, ord('a'), ord('b')], [ord('c'), CONTROLS[session.END], CONTROLS[session.MODEL]],
+                  [CONTROLS[session.TEXT], ord('A'), stop]]
+        for deadline, expected in ((None, 3), (session.CONTINUATION_SECONDS, 2)):
+            with self.subTest(deadline=deadline):
+                ctx = 32
+                chat = session.Chat(Engine('fixture', []), self.codec, lambda _: [42],
+                                    TextSpec(VOCAB, ctx, (stop,)), ctx, controls=CONTROLS)
+                chat.set('output 3')
+                out = StringIO()
+                rows = [[*piece] for piece in pieces]
+                if deadline is not None:
+                    rows[1] = list(map(ord, 'cde'))  # Still reasoning at the second cutoff.
+                streams = [(iter([f'TOKEN {i}\n' for i in row] + ['METRICS {}\n']), None) for row in rows]
+                with (patch.object(Engine, 'request', side_effect=streams) as request,
+                      patch.object(session.time, 'monotonic', side_effect=[0, deadline] if deadline is not None else [0])):
+                    session.run(session.Wire(BytesIO(frame('SEND', 'question')), out), chat)
+                self.assertEqual(request.call_count, expected)
+                self.assertEqual(request.call_args_list[1].args[0], [42, *rows[0]])
+                if deadline is None:
+                    self.assertEqual(events(out), [('TEXT', 'A'), ('DONE', '')])
+                    self.assertEqual(chat.messages[-1]['reasoning_content'], 'abc')
+                else:
+                    self.assertIn('timed out', next(v for k, v in events(out) if k == 'NOTICE'))
+                    self.assertFalse(chat.messages)
+
+    def test_complete_inkling_tool_crosses_an_exact_chunk_boundary_once(self):
+        request = tool('write_file', {'path': 'cross-chunk.txt', 'content': 'fixture'})
+        ids = self.codec.encode(request, add_special_tokens=False).ids
+        cap = len(ids) // 2 + 2
+        pieces = [self.codec.decode(ids[:cap], skip_special_tokens=False), self.codec.decode(ids[cap:], skip_special_tokens=False)]
+        out, prompts, messages = self.simulate(frame('SEND', 'save') + frame('YES', NONCE),
+                                               [*pieces, 'Saved.' + session.STOP], output_limit=cap)
+        self.assertEqual([k for k, _ in out], ['TOOL', 'CONFIRM', 'TEXT', 'DONE'])
+        self.assertEqual(prompts[1], prompts[0] + ids[:cap])
+        self.assertEqual([m['role'] for m in messages], ['user', 'assistant', 'tool', 'assistant'])
+        self.assertEqual((self.folder / 'cross-chunk.txt').read_text(), 'fixture')
+
+    def test_continua_pins_or_extracts_the_previous_visible_answer(self):
+        def encode(messages):
+            return list(map(ord, '\n'.join(m['content'] for m in messages)))
+
+        for context, excerpts in ((512, False), (170, True), (24, None)):
+            with self.subTest(context=context):
+                original = 'Original question ' + 'x' * 140
+                partial = 'Long answer ' + 'y' * 150 + ' last visible words'
+                chat = session.Chat(Engine('fixture', []), self.codec, encode, TextSpec(VOCAB, context, ()),
+                                    context, controls={})
+                history = [{'role': 'user', 'content': original}, {'role': 'assistant', 'content': partial}]
+                chat.messages = history.copy()
+                chat.partial_turn = 0
+                out = StringIO()
+                with patch.object(Engine, 'request', return_value=(iter(('TOKEN 65\n', 'METRICS {}\n')), None)) as native:
+                    session.run(session.Wire(BytesIO(frame('SEND', 'continua')), out), chat)
+                if excerpts is None:
+                    native.assert_not_called()
+                    self.assertIn('excerpts', next(v for k, v in events(out) if k == 'ERROR'))
+                else:
+                    native.assert_called_once()
+                    prompt = ''.join(map(chr, native.call_args.args[0]))
+                    self.assertIn('last visible words', prompt)
+                    self.assertTrue(prompt.endswith('continua'))
+                    self.assertEqual(original in prompt, not excerpts)
+                    self.assertEqual(partial in prompt, not excerpts)
+                    self.assertNotIn('transcript', prompt)
+                    self.assertEqual(any(k == 'NOTICE' for k, _ in events(out)), excerpts)
+                self.assertEqual(chat.messages[:2], history)
+
+    def test_thinking_or_truncated_call_does_not_create_a_fake_answer(self):
+        for body in ([CONTROLS[session.THINK], ord('A'), ord('B')],
+                     [CONTROLS[session.MODEL], CONTROLS[session.INVOKE], ord('{')]):
+            with self.subTest(body=body):
+                chat = session.Chat(Engine('fixture', []), self.codec, lambda _: [42],
+                                    TextSpec(VOCAB, 4, (CONTROLS[session.STOP],)), 4, controls=CONTROLS,
+                                    workspace=self.workspace, tools=('write_file',), effort_options=('low',))
+                chat.set('output 3')
+                out = StringIO()
+                with patch.object(Engine, 'request', return_value=(iter(
+                        [f'TOKEN {i}\n' for i in body] + ['METRICS {}\n']), None)) as native:
+                    session.run(session.Wire(BytesIO(frame('SEND', 'question')), out), chat)
+                native.assert_called_once()
+                self.assertEqual(chat.messages, [])
+                self.assertFalse(any(tag in ('TEXT', 'TOOL', 'CONFIRM') for tag, _ in events(out)))
+                notice = next(v.casefold() for tag, v in events(out) if tag == 'NOTICE')
+                self.assertIn('not run' if CONTROLS[session.INVOKE] in body else 'resend', notice)
 
     def test_decode_protocol_failure_still_reports_last_valid_count(self):
         chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda _: [24] * 2,
@@ -431,7 +682,7 @@ class SessionTest(unittest.TestCase):
                 self.assertEqual(session.main(args), 0)
             mode = 'project tools' if tools else 'text only'
             self.assertEqual(events(output, telemetry=True), [('READY', f'{label} · {mode}'),
-                ('SETTINGS', 'effort - -\nram 3221225472 16\ncontext 4096 4096'), ('CONTEXT', '0 4096')])
+                ('SETTINGS', 'effort - -\nram 3221225472 16\ncontext 4096 4096\noutput 4096'), ('CONTEXT', '0 4096')])
 
     def test_effort_and_context_updates_are_atomic_and_keep_history(self):
         def renderer(mode):
@@ -462,7 +713,23 @@ class SessionTest(unittest.TestCase):
             'ERROR', 'SETTINGS', 'DONE', 'ERROR', 'SETTINGS', 'DONE'])
         self.assertIn(('ERROR', 'The existing conversation uses 8 tokens and needs space for a reply.'), parts)
         self.assertIn(('ERROR', 'incompatible template'), parts)
-        self.assertIn(('SETTINGS', 'effort high low,high,off\nram 3221225472 16\ncontext 10 12'), parts)
+        self.assertIn(('SETTINGS', 'effort high low,high,off\nram 3221225472 16\ncontext 10 12\noutput 12'), parts)
+
+    def test_output_budget_honors_free_context_and_settings(self):
+        chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda _: [1] * 100,
+                            TextSpec(VOCAB, 2048, ()), 2048, controls={})
+        wire = session.Wire(BytesIO(), StringIO())
+        reply = SimpleNamespace(tokens=[], metrics={})
+        with patch.object(chat.engine, 'stream', return_value=reply) as stream:
+            for setting, expected in ((None, 1948), ('output 512', 512), ('context 300', 200)):
+                if setting:
+                    chat.set(setting)
+                chat.generate([], wire)
+                self.assertEqual(stream.call_args.args[1], expected)
+            for invalid in ('output 0', 'output 2049'):
+                with self.assertRaises(ValueError):
+                    chat.set(invalid)
+            self.assertEqual(chat.output_limit, 512)
 
     def test_incompatible_ram_and_unsupported_effort_do_not_update_engine(self):
         chat = session.Chat(Engine('mock-decoder', [], env={'MODEL_MEMORY': '640M'}), self.codec, lambda _: [1],
@@ -475,7 +742,7 @@ class SessionTest(unittest.TestCase):
         close.assert_not_called()
         self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], '640M')
         self.assertEqual([body for kind, body in events(out) if kind == 'SETTINGS'],
-                         ['effort - -\nram 671088640 4\ncontext 64 64'] * 5)
+                         ['effort - -\nram 671088640 4\ncontext 64 64\noutput 64'] * 5)
 
     def test_ram_is_lazy_and_failed_native_start_keeps_transcript(self):
         script = self.folder / 'serve.py'

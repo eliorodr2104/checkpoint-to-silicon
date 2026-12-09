@@ -15,19 +15,36 @@ struct panel_bounds { int y, x, height, width; };
 
 static struct panel_bounds panel_bounds(const struct app *app)
 {
-    int height = app->editing && app->field == EFFORT ? 5 + (int)app->settings.count : 11;
+    int height = app->editing && setting_has_modes(app->field) ? 5 + (int)app->settings.modes[app->field].count : 12;
     if (height < 8) height = 8;
     if (height > LINES) height = LINES;
     int width = COLS < 56 ? COLS : 56;
     return (struct panel_bounds){(LINES - height) / 2, (COLS - width) / 2, height, width};
 }
 
+static const char *mode_text(enum setting field, const char *value)
+{
+    if (!value[0] || !strcmp(value, "-")) return "Unavailable";
+    if (field == KV_CACHE) {
+        static const char *const labels[] = {"kv0  FP16 in RAM", "kv1  INT8 in RAM", "kv2  E4M3 in RAM",
+            "kv3  INT8 keys, FP16 values in RAM", "kv4  KIVI in RAM", "kv5  Compact in RAM"};
+        if (!strncmp(value, "kv", 2) && value[2] >= '0' && value[2] <= '5' && !value[3])
+            return labels[value[2] - '0'];
+        if (!strcmp(value, "disk5")) return "disk5  Compact on disk";
+    }
+    return value;
+}
+
 static void field_value(const struct app *app, enum setting field, wchar_t *out, size_t count)
 {
-    if (field == EFFORT)
-        swprintf(out, count, L"%hs", app->settings.count ? app->settings.effort : "Unavailable");
+    if (setting_has_modes(field)) {
+        const char *value = app->settings.modes[field].current;
+        swprintf(out, count, L"%hs", mode_text(field, value));
+    }
     else if (field == RAM)
         swprintf(out, count, L"%.3g GiB", (double)app->settings.ram_bytes / 1073741824.0);
+    else if (field == OUTPUT)
+        swprintf(out, count, L"%ju tokens", (uintmax_t)app->settings.output);
     else swprintf(out, count, L"%ju tokens", (uintmax_t)app->settings.context);
 }
 
@@ -50,24 +67,26 @@ void settings_sheet_draw(struct app *app)
     row += 2;
     const wchar_t *hint = L"↑↓ select   Enter edit   Esc close";
     if (!app->editing) {
-        for (int i = 0; i < SETTING_COUNT; i++) {
+        const int area = b.height - 5;
+        const int first = (int)first_choice(app->field, area);
+        for (int i = first; i < SETTING_COUNT && i < first + area; i++) {
             wchar_t value[64], line[112];
             field_value(app, (enum setting)i, value, 64);
             const int pad = room >= 32 ? 20 : 10;
             const wchar_t *name = room >= 32 ? setting_names[i] :
-                i == EFFORT ? L"Effort" : i == RAM ? L"RAM" : L"Context";
+                i == EFFORT ? L"Effort" : i == RAM ? L"RAM" : i == OUTPUT ? L"Output" : i == CONTEXT ? L"Context" : setting_names[i];
             swprintf(line, 112, L"%-*ls %ls", pad, name, value);
             const int style = i == (int)app->field ? A_REVERSE : A_NORMAL;
             attron(style);
             draw_text(row++, left, line, wcslen(line), room);
             attroff(style);
         }
-    } else if (app->field == EFFORT) {
+    } else if (setting_has_modes(app->field)) {
         const int area = b.height - 5;
         const size_t first = first_choice(app->level, area);
-        for (size_t i = first; i < app->settings.count && row < b.y + b.height - 2; i++) {
-            wchar_t name[32];
-            swprintf(name, 32, L"%hs", app->settings.levels[i]);
+        for (size_t i = first; i < app->settings.modes[app->field].count && row < b.y + b.height - 2; i++) {
+            wchar_t name[64];
+            swprintf(name, 64, L"%hs", mode_text(app->field, app->settings.modes[app->field].levels[i]));
             const int style = i == app->level ? A_REVERSE : A_NORMAL;
             attron(style);
             draw_text(row++, left, name, wcslen(name), room);
@@ -78,7 +97,9 @@ void settings_sheet_draw(struct app *app)
         wchar_t value[96], bounds[96];
         swprintf(value, 96, L"› %hs", app->value);
         const uintmax_t max = app->field == RAM ? app->settings.max_gib : app->settings.native_context;
-        swprintf(bounds, 96, app->field == RAM ? L"Budget in GiB · host maximum %ju" : L"Window in tokens · model maximum %ju", max);
+        const wchar_t *format = app->field == RAM ? L"Budget in GiB · host maximum %ju"
+            : app->field == OUTPUT ? L"Tokens per generation · model maximum %ju" : L"Window in tokens · model maximum %ju";
+        swprintf(bounds, 96, format, max);
         draw_text(row++, left, value, wcslen(value), room);
         draw_text(row, left, bounds, wcslen(bounds), room);
         hint = L"Type a value   Enter apply   Esc back";
@@ -86,8 +107,11 @@ void settings_sheet_draw(struct app *app)
     if (!app->editing && !app->setting_error.len && row + 1 < b.y + b.height - 2) {
         const wchar_t *detail = app->field == RAM
             ? (app->settings.max_gib ? L"Runtime budget for the next request." : L"Host RAM capacity is unavailable.")
+            : app->field == OUTPUT ? L"Reasoning counts. Long answers can continue automatically."
             : app->field == CONTEXT ? L"Token limit for the prompt and reply."
-            : app->settings.count ? L"Reasoning level used for the next reply." : L"This model has no adjustable effort.";
+            : app->field == KV_CACHE ? L"kv0–kv5 use RAM. disk5 pages compact KV to disk."
+            : app->field == QSA_INDEX ? L"On selects indexed positions. Off uses dense attention."
+            : app->settings.modes[app->field].count ? L"Reasoning level used for the next reply." : L"This model has no adjustable effort.";
         attron(A_DIM);
         draw_text(row + 1, left, detail, wcslen(detail), room);
         attroff(A_DIM);
@@ -119,10 +143,14 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
         int choice = click.y - b.y - 3;
         if (click.x <= b.x || click.x >= b.x + b.width - 1 || choice < 0 ||
             click.y >= b.y + b.height - 2) return;
-        if (!app->editing && choice < SETTING_COUNT) app->field = (enum setting)choice;
-        else if (app->editing && app->field == EFFORT) {
+        if (!app->editing) {
+            choice += (int)first_choice(app->field, b.height - 5);
+            if (choice >= SETTING_COUNT) return;
+            app->field = (enum setting)choice;
+        }
+        else if (app->editing && setting_has_modes(app->field)) {
             size_t i = first_choice(app->level, b.height - 5) + (size_t)choice;
-            if (i >= app->settings.count) return;
+            if (i >= app->settings.modes[app->field].count) return;
             app->level = i;
         } else return;
         enter = true;
@@ -133,10 +161,10 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
         if (enter) app_open_settings(app, app->field);
         return;
     }
-    if (app->field == EFFORT) {
-        if (delta > 0 && app->level + 1 < app->settings.count) app->level++;
+    if (setting_has_modes(app->field)) {
+        if (delta > 0 && app->level + 1 < app->settings.modes[app->field].count) app->level++;
         if (delta < 0 && app->level > 0) app->level--;
-        if (enter) (void)app_apply_setting(app, app->settings.levels[app->level]);
+        if (enter) (void)app_apply_setting(app, app->settings.modes[app->field].levels[app->level]);
         return;
     }
     size_t len = strlen(app->value);

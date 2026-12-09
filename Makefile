@@ -43,6 +43,7 @@ test-chat: chat-ui
 	"$(PYTHON)" -B tests/test_chat_catalog.py
 	"$(PYTHON)" -B tests/test_workspace_tools.py
 	"$(PYTHON)" -B tests/test_chat_session.py
+	"$(PYTHON)" -B tests/test_qwen4_tools.py
 	"$(PYTHON)" -B tests/test_chat_terminal.py
 
 chat: chat-ui

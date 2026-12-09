@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <wchar.h>
 
-#define COMMAND_COUNT 9
+#define COMMAND_COUNT 12
 
 struct command { const wchar_t *name, *description; };
 extern const struct command commands[COMMAND_COUNT];

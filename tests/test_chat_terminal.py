@@ -27,9 +27,10 @@ def record(*fields):
 def send(kind, value=''):
     print(kind + '\\t' + value.encode().hex(), flush=True)
 record('open', a.binary, os.getpid())
-effort, ram, context = 'none', 3, 512
+effort, ram, context, output = 'none', 3, 512, 4096
+qsa, kv = 'off', 'kv4'
 def settings():
-    send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768')
+    send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768\\noutput {output}\\nqsa {qsa} off,on\\nkv {kv} kv4,kv5,disk5')
 send('READY', a.binary + ' · project tools')
 settings()
 for raw in sys.stdin:
@@ -40,7 +41,10 @@ for raw in sys.stdin:
         field, value = value.split(' ')
         if field == 'ram' and int(value) <= 16: ram = int(value)
         elif field == 'context' and 128 <= int(value) <= 32768: context = int(value)
+        elif field == 'output' and 1 <= int(value) <= 32768: output = int(value)
         elif field == 'effort' and value in ('none','low','high'): effort = value
+        elif field == 'qsa' and value in ('off','on'): qsa = value
+        elif field == 'kv' and value in ('kv4','kv5','disk5'): kv = value
         else: send('ERROR', 'Invalid local setting')
         settings()
         send('DONE')
@@ -57,9 +61,15 @@ for raw in sys.stdin:
             if time.monotonic() >= end:
                 raise TimeoutError('PTY did not release the reasoning turn')
             time.sleep(.01)
+        send('NOTICE', 'Omitted older turns from the prompt.')
         send('TEXT', 'Separate response')
+        send('NOTICE', 'Reply ended at its token limit.')
         send('STATS', 'Prefill 32 tok · 64.0 tok/s   Decode 8 tok · 4.0 tok/s')
         send('DONE')
+    elif verb == 'SEND' and value == 'cancellation-test':
+        send('TEXT', 'Visible partial before cancellation')
+        time.sleep(20)
+        send('TEXT', 'Must never reach the transcript')
     elif verb == 'SEND':
         send('CONFIRM', 'nonce-123\\n--- a/test\\n+++ b/test\\n+hello')
     if verb in ('YES','NO'):
@@ -151,7 +161,22 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'8192 tokens' in screen)
                 os.write(master, b'\x1b')
                 wait_for(lambda: b'draft' in screen)
-                os.write(master, b'\x15/ram 30\r')
+                os.write(master, b'\x15/output 1024\r')
+                wait_for(lambda: ['SET', 'output 1024'] in events())
+                resize(30, 101)
+                wait_for(lambda: b'1024 tokens' in screen)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
+                for width, command, setting in ((103, b'/qsa on', 'qsa on'), (104, b'/kv disk5', 'kv disk5')):
+                    screen.clear()
+                    os.write(master, command + b'\r')
+                    wait_for(lambda: ['SET', setting] in events())
+                    resize(30, width)
+                    wait_for(lambda: b'Enter edit' in screen)
+                    os.write(master, b'\x1b')
+                    resize(30, 101)
+                    wait_for(lambda: b'Write a message' in screen)
+                os.write(master, b'/ram 30\r')
                 wait_for(lambda: b'Invalid local setting' in screen)
                 self.assertIn(['SET','ram 30'], events())
                 os.write(master, b'\x1b')
@@ -167,6 +192,8 @@ class ChatTerminal(unittest.TestCase):
                 self.assertNotIn(b'Separate response', screen)
                 (root / 'release-reasoning').touch()
                 wait_for(lambda: b'Separate response' in screen)
+                wait_for(lambda: b'System' in screen and b'Omitted older turns from the prompt.' in screen
+                         and b'Reply ended at its token limit.' in screen)
                 wait_for(lambda: b'Prefill 32 tok' in screen and b'Decode 8 tok' in screen)
                 screen.clear()
                 os.write(master, b'/think\r')
@@ -204,6 +231,17 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Declined' in screen)
                 self.assertIn(['NO', 'nonce-123'], events())
                 old_pid = events()[0][2]
+                os.write(master, b'cancellation-test\r')
+                wait_for(lambda: b'Visible partial before cancellation' in screen)
+                os.write(master, b'\x03')
+                wait_for(lambda: sum(e[:2] == ['open','first'] for e in events()) == 2)
+                screen.clear()
+                resize(30, 101)
+                wait_for(lambda: b'Visible partial before cancellation' in screen and b'Request cancelled.' in screen)
+                self.assertNotIn(b'Must never reach the transcript', screen)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(old_pid, 0)
+                old_pid = next(e[2] for e in reversed(events()) if e[:2] == ['open','first'])
                 screen.clear()
                 os.write(master, b'unsent draft\t')
                 wait_for(lambda: b'Beta' in screen)

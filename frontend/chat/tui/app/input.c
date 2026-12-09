@@ -17,7 +17,7 @@ void app_handle_key(struct app *app, wint_t key, bool special)
     if (!special && key == 3) {                              // Ctrl-C
         if (app->applying) return;
         if (!app->picker && (app->busy || app->confirm))
-            session_select_model(app, app->active, L"Request cancelled. Opened a new session.");
+            session_cancel(app);
         else app->quit = true;
         return;
     }

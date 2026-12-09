@@ -15,7 +15,7 @@
 enum { MAX_GIB = 16, NATIVE_CONTEXT = 32768, THINK_MS = 400, WORD_MS = 60 };
 
 static char effort[16] = "low";
-static unsigned long long ram_gib = 4, context = 8192, used;
+static unsigned long long ram_gib = 4, context = 8192, output = 4096, used;
 
 static void sleep_ms(long ms)
 {
@@ -39,8 +39,8 @@ static void send_text(const char *verb, const char *text)
 static void send_settings(void)
 {
     char wire[128];
-    const int n = snprintf(wire, sizeof(wire), "effort %s none,low,high\nram %llu %d\ncontext %llu %d",
-                           effort, ram_gib << 30, MAX_GIB, context, NATIVE_CONTEXT);
+    const int n = snprintf(wire, sizeof(wire), "effort %s none,low,high\nram %llu %d\ncontext %llu %d\noutput %llu",
+                           effort, ram_gib << 30, MAX_GIB, context, NATIVE_CONTEXT, output);
     send_frame("SETTINGS", wire, (size_t)n);
 }
 
@@ -60,6 +60,7 @@ static void apply_setting(const char *request)
         strcpy(effort, value);
     else if (!strcmp(field, "ram") && number >= 1 && number <= MAX_GIB) ram_gib = number;
     else if (!strcmp(field, "context") && number >= 128 && number <= NATIVE_CONTEXT) context = number;
+    else if (!strcmp(field, "output") && number >= 1 && number <= NATIVE_CONTEXT) output = number;
     else send_text("ERROR", "Invalid local setting");
     send_settings();
     send_context();

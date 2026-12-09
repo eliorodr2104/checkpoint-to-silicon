@@ -41,6 +41,30 @@ class ChatCatalog(unittest.TestCase):
             self.assertEqual(bundle[1][2], saved / 'chat-metadata')
             self.assertFalse(marker.exists())
 
+    def test_display_labels_follow_bundles_and_validate_alias_overrides(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            library = root / 'library'
+            first = library / 'first'
+            self.metadata(first / 'chat-metadata')
+            second = library / 'second'
+            self.metadata(second / 'chat-metadata')
+            target = root / 'outside-model'
+            target.touch(mode=0o700)
+            target.with_name('outside-model.chat-label').write_text('Qwen4 Q4 QSA\n')
+            (first / 'bin').symlink_to(target)
+            (second / 'bin').touch(mode=0o700)
+            label = first / 'bin.chat-label'
+            other = second / 'bin.chat-label'
+            for bad in (b'invalid\tlabel\n', b'row 1\nrow 2\n', b'x' * 65, b'\xff'):
+                label.write_bytes(bad)
+                self.assertEqual([x[0] for x in discover([library])], ['Qwen4 Q4 QSA', 'second'])
+            label.write_text('Inkling AOT\n')
+            other.write_text('Qwen4 Q4\n')
+            self.assertEqual([x[0] for x in discover([library])], ['Inkling AOT', 'Qwen4 Q4'])
+            other.write_text('INKLING AOT\n')
+            self.assertEqual([x[0] for x in discover([library])], [str(first / 'bin'), str(second / 'bin')])
+
     def test_legacy_named_output_finds_source_from_report(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

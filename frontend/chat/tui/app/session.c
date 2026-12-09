@@ -46,6 +46,10 @@ static bool receive_frame(struct app *app, char *line, size_t length)
         struct message *msg = app_assistant_message(app);
         if (!msg || !wide_append_utf8(&msg->text, wire, size)) return false;
         app->status = L"Responding";
+    } else if (!strcmp(verb, "NOTICE")) {
+        struct wide *notice = app_new_message(app, L"System");
+        if (!size || !notice || !wide_append_utf8(notice, wire, size)) return false;
+        app->assistant = SIZE_MAX;
     } else if (!strcmp(verb, "STATS")) {
         struct wide *stats = app_new_message(app, L"Performance");
         if (!size || !stats || !wide_append_utf8(stats, wire, size)) return false;
@@ -149,4 +153,13 @@ void session_select_model(struct app *app, int index, const wchar_t *message)
     app->picker = false;
     if (message) app_notice(app, message);
     app->redraw = true;
+}
+
+void session_cancel(struct app *app)
+{
+    session_stop(app);
+    app->assistant = SIZE_MAX;
+    app->context_used = app->context_limit = 0;
+    app->pending = app->active;
+    app_notice(app, L"Request cancelled. Text above is kept. The model starts a new session without that history.");
 }

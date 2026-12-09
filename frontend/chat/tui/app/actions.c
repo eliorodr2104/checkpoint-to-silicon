@@ -23,13 +23,16 @@ void app_open_settings(struct app *app, int field)
     }
     app->panel = true;
     app->picker = false;
-    app->field = field < 0 ? (app->settings.count ? EFFORT : RAM) : (enum setting)field;
-    app->editing = field >= 0 && (field != EFFORT || app->settings.count) && (field != RAM || app->settings.max_gib);
+    app->field = field < 0 ? (app->settings.modes[EFFORT].count ? EFFORT : RAM) : (enum setting)field;
+    app->editing = field >= 0 && (!setting_has_modes(field) || app->settings.modes[field].count) && (field != RAM || app->settings.max_gib);
+    const struct setting_modes *m = &app->settings.modes[app->field];
     app->level = 0;
-    while (app->level + 1 < app->settings.count && strcmp(app->settings.levels[app->level], app->settings.effort))
+    while (app->level + 1 < m->count && strcmp(m->levels[app->level], m->current))
         app->level++;
     if (app->field == RAM)
         snprintf(app->value, sizeof(app->value), "%ju", (uintmax_t)(app->settings.ram_bytes >> 30));
+    else if (app->field == OUTPUT)
+        snprintf(app->value, sizeof(app->value), "%ju", (uintmax_t)app->settings.output);
     else
         snprintf(app->value, sizeof(app->value), "%ju", (uintmax_t)app->settings.context);
     app->replace_value = true;
@@ -75,7 +78,7 @@ void app_submit_prompt(struct app *app)
         if (*arg && app->panel) {
             char value[32];
             size_t len = wcstombs(value, arg, sizeof(value));
-            if (len < sizeof(value) && (i != EFFORT || app->settings.count)) (void)app_apply_setting(app, value);
+            if (len < sizeof(value) && (!setting_has_modes(i) || app->settings.modes[i].count)) (void)app_apply_setting(app, value);
             else {
                 app->editing = false;
                 const wchar_t *error = L"This setting value is unavailable.";

@@ -11,13 +11,13 @@ static void help_lines(const struct app *app, struct viewport *view)
 {
     static const struct { const wchar_t *heading, *text; } sections[] = {
         {L"Navigation", L"Tab, F2 or a click on the model opens its picker beside the prompt.\n"
-            L"F3 or /settings opens effort, RAM budget and context window.\n"
+            L"F3 or /settings opens effort, memory, context, output, QSA and KV settings.\n"
             L"Type / for commands. Arrows select, Tab completes, Enter runs, Esc closes.\n"
             L"Up / Down selects a model. Enter opens it. Esc goes back.\n"
             L"PgUp / PgDn scrolls chat, a tool preview, or this help."},
         {L"Chat", L"Enter sends your prompt.\n"
             L"Ctrl-T or /think shows or hides model reasoning for all turns in this session.\n"
-            L"/reset starts a new session. Ctrl-C cancels a response and starts a new session.\n"
+            L"/reset starts a new session. Ctrl-C cancels a response, keeps the transcript and starts a new session.\n"
             L"Ctrl-D or /quit exits. F1 or /help opens this help."},
         {L"Workspace tools", L"When a tool asks to make a change, review the preview.\n"
             L"Press y to approve that action or n to decline it."},

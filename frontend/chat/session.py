@@ -11,6 +11,8 @@ import re
 import secrets
 import subprocess
 import sys
+import time
+import tempfile
 from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,13 +31,14 @@ THINK = '<|content_thinking|>'
 INVOKE = '<|content_invoke_tool_json|>'
 END = '<|end_message|>'
 STOP = '<|content_model_end_sampling|>'
-TOOL_START, TOOL_END = '<tool_call>', '</tool_call>'
+TOOL_START, TOOL_END = qwen4.TOOL_OPEN, qwen4.TOOL_CLOSE
 REQUIRED = (MODEL, TEXT, THINK, INVOKE, END, STOP, '<|message_user|>',
             '<|message_tool|>', '<|message_system|>', '<|content_xml|>')
 INKLING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 MAX_INPUT = 2 * 65536 + 32
-MAX_TOKENS = 384
+DEFAULT_OUTPUT_TOKENS = 4096
 MAX_CALLS = 4
+CONTINUATION_SECONDS = 120
 CONTEXT_INTERVAL = 16
 GIB = 1 << 30
 TOOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
@@ -170,16 +173,21 @@ def tool_frames(tokens, special, tokenizer):
 class ResponseStream:
     """Stream visible and deliberative tokens through their native channels."""
 
-    def __init__(self, chat, wire, ids, budget):
-        self.chat, self.wire, self.budget = chat, wire, budget
+    def __init__(self, chat, wire, ids, budget, resumed=None):
+        self.chat, self.wire, self.ids, self.budget = chat, wire, ids, budget
         self.used, self.received, self.stopped = len(ids), 0, False
         self.reported = None
         self.pending, self.chunks = [], {'TEXT': [], 'THINK': []}
         self.has_control = False
         self.state = 'start' if chat.framed else 'TEXT'
         self.before_tool = None
+        self.qwen_turn = qwen4.ToolTurn(chat.controls, chat.tokenizer, chat.qwen_tools) if chat.qwen_tools else None
         start = chat.controls.get(THINK if chat.framed else qwen4.THINK) if chat.reasoning else None
-        if chat.templated and start is not None and starts_in_reasoning(ids, {start}, chat.tokenizer):
+        if resumed is not None:
+            self.state, self.before_tool = resumed.state, resumed.before_tool
+            self.has_control, self.pending = resumed.has_control, resumed.pending.copy()
+            self.qwen_turn = resumed.qwen_turn
+        elif chat.templated and start is not None and starts_in_reasoning(ids, {start}, chat.tokenizer):
             self.state = 'THINK'
             self.has_control = True
         elif chat.templated and chat.framed and starts_in_reasoning(ids, {chat.controls[TEXT]}, chat.tokenizer):
@@ -239,7 +247,10 @@ class ResponseStream:
             self.context()
         control = value in self.chat.control_ids
         self.has_control |= control
-        channel = self.inkling_channel(value, control) if self.chat.framed else self.text_channel(value, control)
+        if self.qwen_turn is not None:
+            channel = self.qwen_turn.step(self.state, value, control)
+        else:
+            channel = self.inkling_channel(value, control) if self.chat.framed else self.text_channel(value, control)
         if channel == 'THINK' and self.state not in ('THINK', 'tool'):
             self.wire.send('THINK')
         if channel != self.state or control:
@@ -258,6 +269,12 @@ class ResponseStream:
             ids = [t for t in reply.tokens if t not in self.chat.spec.stop_ids]
             self.write('TEXT', self.chat.tokenizer.decode(ids, skip_special_tokens=True))
         return ''.join(self.chunks['TEXT'])
+
+
+class ReplyInterrupted(ValueError):
+    def __init__(self, message, output):
+        super().__init__(message)
+        self.output = output
 
 
 class TurnStats:
@@ -364,31 +381,62 @@ class SessionEngine(Engine):
 
 class Chat:
     def __init__(self, engine, tokenizer, encode, spec, context, *, controls, templated=False, workspace=None,
-                 tools=(), effort=None, effort_options=(), render_effort=None, weights_bytes=0):
+                 tools=(), effort=None, effort_options=(), render_effort=None, weights_bytes=0, qwen_tools=None):
         self.engine, self.tokenizer, self.encode = engine, tokenizer, encode
         self.spec, self.context, self.templated = spec, context, templated
         self.context_max, self.used = context, 0
+        self.output_limit = min(DEFAULT_OUTPUT_TOKENS, context)
         self.ram = memory_bytes(engine.environment.get('env', {}).get('MODEL_MEMORY', '3G'))
         self.ram_max = physical_memory_gib()
         self.weights_bytes = weights_bytes
         self.effort, self.effort_options, self.render_effort = effort, effort_options, render_effort
         self.workspace, self.tools, self.controls = workspace, set(tools), controls
+        self.qwen_tools = qwen_tools
         self.control_ids = set(controls.values())
         self.framed = (all(mark in controls for mark in (MODEL, TEXT, THINK, END, STOP))
                        and controls[STOP] in spec.stop_ids and controls[END] not in spec.stop_ids)
         self.reasoning = self.framed or qwen4.THINK in controls and qwen4.DONE in controls
         self.messages = []
+        self.history_start, self.omit_reasoning = 0, False
+        self.partial_turn = None
+        self.decoder_modes = {}
+        self.spill_dir = None
+        self.spill_quota = None
 
     def settings(self, wire):
         modes = ','.join(self.effort_options) or '-'
+        extra = ''.join(f'\n{key} {current} {",".join(options) or "-"}'
+                        for key, (current, options) in self.decoder_modes.items())
         wire.send('SETTINGS', f'effort {self.effort or "-"} {modes}\nram {self.ram} {self.ram_max}\n'
-                              f'context {self.context} {self.context_max}')
+                              f'context {self.context} {self.context_max}\noutput {self.output_limit}{extra}')
 
     def set(self, request):
-        match = re.fullmatch(r'(effort|ram|context) ([a-z0-9]+)', request)
+        match = re.fullmatch(r'(effort|ram|context|output|qsa|kv) ([a-z0-9]+)', request)
         if not match:
-            raise ValueError('Expected effort NAME, ram GIB or context TOKENS.')
+            raise ValueError('Expected effort NAME, ram GIB, context TOKENS, output TOKENS, qsa on|off or kv FORMAT.')
         name, value = match.groups()
+        if name in ('qsa', 'kv'):
+            current, options = self.decoder_modes.get(name, (None, ()))
+            if value not in options:
+                raise ValueError(f'This decoder cannot select {name} {value}.')
+            if current == value:
+                return
+            env = dict(self.engine.environment['env'])
+            if name == 'qsa':
+                env['MODEL_QSA'] = '1' if value == 'on' else '0'
+            else:
+                env['MODEL_KV'] = '5' if value == 'disk5' else value.removeprefix('kv')
+                if value == 'disk5':
+                    env['MODEL_KV_SPILL'] = self.spill_dir or str(Path(tempfile.gettempdir()).resolve())
+                    if self.spill_quota:
+                        env['MODEL_KV_SPILL_RAM'] = self.spill_quota
+                else:
+                    env.pop('MODEL_KV_SPILL', None)
+                    env.pop('MODEL_KV_SPILL_RAM', None)
+            self.engine.close(timeout=3)
+            self.engine.environment['env'] = env
+            self.decoder_modes[name] = value, options
+            return
         if name == 'effort':
             if not self.effort_options:
                 raise ValueError('This model has no configurable reasoning effort.')
@@ -404,6 +452,11 @@ class Chat:
         if not re.fullmatch(r'[0-9]{1,10}', value):
             raise ValueError(f'{name} requires a whole number.')
         amount = int(value)
+        if name == 'output':
+            if not 1 <= amount <= self.context_max:
+                raise ValueError(f'Output limit must be between 1 and {self.context_max} tokens.')
+            self.output_limit = amount
+            return
         if name == 'context':
             if not 2 <= amount <= self.context_max:
                 raise ValueError(f'Context must be between 2 and {self.context_max} tokens.')
@@ -423,19 +476,131 @@ class Chat:
             self.engine.environment['env'] = environment
             self.ram = amount * GIB
 
+    def prompt_view(self, messages, start, turn_start, omit_reasoning):
+        history = messages[start:turn_start]
+        if omit_reasoning:
+            history = [{k: v for k, v in msg.items() if k != 'reasoning_content'}
+                       if msg.get('reasoning_content') else msg for msg in history]
+        return history + messages[turn_start:]
+
     def history_slots(self, encode, limit):
-        # Render the actual history for admission on an effort or context change. Keep the saved messages intact.
-        used = len(encode(self.messages)) if self.messages else 0
+        # Re-evaluate the retained view on a settings change without rewriting the transcript.
+        view = self.prompt_view(self.messages, self.history_start, len(self.messages), self.omit_reasoning)
+        used = len(encode(view)) if view else 0
         if used >= limit:
             raise ValueError(f'The existing conversation uses {used} tokens and needs space for a reply.')
         return used
 
-    def generate(self, messages, wire):
-        ids = self.encode(messages)
-        budget = min(MAX_TOKENS, self.context - len(ids))
-        output = ResponseStream(self, wire, ids, budget)
-        if not ids or budget < 1 or min(ids) < 0 or max(ids) >= self.spec.vocab:
-            raise ValueError('The prompt needs a matching vocabulary and free context.')
+    def fit_prompt(self, messages, turn_start):
+        start, omit_reasoning = self.history_start, self.omit_reasoning
+
+        def encode(at):
+            return self.encode(self.prompt_view(messages, at, turn_start, omit_reasoning))
+
+        # Reserve at most a quarter of the window, and never more than the chosen output cap.
+        target = self.context - min(self.output_limit, max(1, self.context // 4))
+        ids = encode(start)
+        if len(ids) <= target or start == turn_start:
+            return ids, start, omit_reasoning, 0
+        if self.templated and self.reasoning and not omit_reasoning and any(
+                m.get('reasoning_content') for m in messages[start:turn_start]):
+            omit_reasoning = True
+            ids = encode(start)
+        if len(ids) <= target:
+            return ids, start, omit_reasoning, 0
+
+        current = encode(turn_start)
+        if len(current) >= self.context:
+            # Leave history as it was if even the active turn by itself does not fit.
+            if len(ids) < self.context:
+                return ids, start, omit_reasoning, 0
+            return current, self.history_start, self.omit_reasoning, 0
+        # A long current turn may leave less than the usual reserve. Keep the best actual fit.
+        target = max(target, len(current))
+        if len(ids) <= target:
+            return ids, start, omit_reasoning, 0
+
+        # Test whole oldest-turn cut points via binary search instead of re-encoding each suffix.
+        cuts = [i for i in range(start, turn_start) if messages[i]['role'] == 'user'] + [turn_start]
+        low, high = 1, len(cuts) - 1
+        ids = current
+        while low < high:
+            middle = (low + high) // 2
+            candidate = encode(cuts[middle])
+            if len(candidate) <= target:
+                high, ids = middle, candidate
+            else:
+                low = middle + 1
+        return ids, cuts[high], omit_reasoning, high
+
+    def fit_continuation(self, messages, previous, turn_start, cap):
+        target = self.context - min(cap, 32, max(1, self.context // 4))
+        fit = self.fit_prompt(messages, previous)
+        if len(fit[0]) <= target:
+            return fit, False
+
+        older_turns = sum(m['role'] == 'user' for m in messages[self.history_start:previous])
+        old_turn = messages[previous:turn_start]
+        omit_reasoning = self.omit_reasoning or any(m.get('reasoning_content') for m in old_turn)
+        ids = self.encode(self.prompt_view(messages, previous, turn_start, omit_reasoning))
+        if len(ids) <= target:
+            return (ids, previous, omit_reasoning, older_turns), False
+
+        # Preserve the question and the end of the actual partial reply. Do not copy old tool records into an excerpt.
+        question, answer = old_turn[0]['content'], old_turn[-1]['content']
+        head, tail = min(len(question), 512), min(len(answer), 2048)
+        while True:
+            excerpt = [{'role': 'user', 'content': 'Earlier question (excerpt): ' + question[:head]},
+                       {'role': 'assistant', 'content': '… ' + answer[-tail:]}]
+            ids = self.encode(excerpt + messages[turn_start:])
+            if len(ids) <= target:
+                return (ids, previous, omit_reasoning, older_turns), True
+            if head == tail == 1:
+                raise ValueError('The previous answer and this request cannot fit, even as excerpts. '
+                                 'Increase /context or quote the passage you want to continue in a shorter request.')
+            head, tail = max(1, head // 2), max(1, tail // 2)
+
+    def generate(self, messages, wire, *, turn_start=None, previous=None, resume=None, cap=None, deferred=None):
+        cap = self.output_limit if cap is None else cap
+        excerpt, resumed = False, None
+        if resume is not None:
+            ids, resumed = resume
+            start, omit_reasoning, omitted = self.history_start, self.omit_reasoning, 0
+        elif previous is not None:
+            (ids, start, omit_reasoning, omitted), excerpt = self.fit_continuation(messages, previous, turn_start, cap)
+        elif turn_start is None:
+            ids = self.encode(messages)
+            start, omit_reasoning, omitted = self.history_start, self.omit_reasoning, 0
+        else:
+            ids, start, omit_reasoning, omitted = self.fit_prompt(messages, turn_start)
+        budget = min(cap, self.context - len(ids))
+        output = ResponseStream(self, wire, ids, budget, resumed)
+        if not ids or min(ids) < 0 or max(ids) >= self.spec.vocab:
+            raise ValueError('The tokenizer returned no input or an ID outside the decoder vocabulary.')
+        if budget < 1:
+            if turn_start is not None and turn_start < len(messages) - 1:
+                hint = 'This turn includes tool results. Ask again for a narrower action or increase /context if possible.'
+            else:
+                hint = ('Increase /context or shorten the prompt.' if self.context < self.context_max
+                        else 'Shorten and resend this prompt.')
+            raise ValueError(f'The prompt uses {len(ids)} tokens of {self.context} available. '
+                             f'At least one token is needed for the reply. {hint}')
+        notice = []
+        if omit_reasoning and not self.omit_reasoning:
+            notice.append('Earlier reasoning is excluded from subsequent prompts.')
+        if omitted:
+            label = 'turn' if omitted == 1 else 'turns'
+            notice.append(f'Omitted {omitted} older {label} from the model prompt.')
+        if excerpt:
+            notice.append('Continuing from the beginning of the previous question and the end of its partial answer. '
+                          'Any tool exchanges from that turn are excluded from this prompt.')
+        if notice:
+            notice.append('The transcript is still available.')
+            if deferred is None:
+                wire.send('NOTICE', ' '.join(notice))
+            else:
+                deferred.extend(part for part in notice if part not in deferred)
+        self.history_start, self.omit_reasoning = start, omit_reasoning
         if output.state == 'THINK':
             wire.send('THINK')
         try:
@@ -446,54 +611,166 @@ class Chat:
                 raise ValueError('The decoder returned invalid metrics.')
         except (OSError, OverflowError, ValueError, SystemExit) as error:
             self.engine.close(timeout=3)
-            raise ValueError(str(error)) from error
+            raise ReplyInterrupted(str(error), output) from error
         finally:
             output.context()
         return reply, budget, output
 
+    def save_reply(self, messages, turn_start, answer, thinking, partial):
+        self.messages = [*messages, {'role': 'assistant', 'content': answer, 'reasoning_content': thinking}]
+        self.partial_turn = turn_start if partial else None
+
     def send(self, prompt, wire, stats):
         if not prompt.strip():
             raise ValueError('Enter a nonempty prompt.')
+        turn_start = len(self.messages)
+        previous = self.partial_turn if prompt.strip().casefold() in ('continue', 'continua', 'continúa') else None
         messages = [*self.messages, {'role': 'user', 'content': prompt}]
         remaining = MAX_CALLS
-        while True:
-            reply, budget, output = self.generate(messages, wire)
+        extra = self.context
+        thinking_allowance = max(256, min(self.output_limit, DEFAULT_OUTPUT_TOKENS))
+        thinking_extra, deadline = 0, None
+        answer, thinking, last_text, last_thought = '', '', '', ''
+        generated, notices = [], []
+        frame_text_start = 0
+        resume, projected = None, None
+        auto, cap = False, self.output_limit
+
+        while not wire.closed:
+            try:
+                if projected is None:
+                    reply, budget, output = self.generate(messages, wire, turn_start=turn_start, previous=previous,
+                                                          resume=resume, cap=cap)
+                else:
+                    reply, budget, output = self.generate(projected, wire, turn_start=len(projected) - 1,
+                                                          previous=turn_start, cap=cap, deferred=notices)
+            except ValueError as error:
+                if isinstance(error, ReplyInterrupted):
+                    answer += ''.join(error.output.chunks['TEXT'])
+                    thinking += ''.join(error.output.chunks['THINK'])
+                    if answer.strip():
+                        self.save_reply(messages, turn_start, answer, thinking, True)
+                if not auto or not answer.strip():
+                    raise
+                notices.append(str(error))
+                break
+
             stats.record(reply)
-            if self.controls.get(INVOKE) in reply.tokens:
+            if auto:
+                extra -= len(reply.tokens)
+            generated.extend(reply.tokens)
+            chunk = output.text(reply)
+            answer += chunk
+            thought = ''.join(output.chunks['THINK'])
+            thinking += thought
+            limited = len(reply.tokens) == budget and not output.stopped
+            qwen_call = output.qwen_turn is not None and output.qwen_turn.started
+            inkling_call = output.qwen_turn is None and self.controls.get(INVOKE) in generated
+            pending_tool = qwen_call or inkling_call or self.framed and output.state == 'header'
+
+            if limited:
+                # A partially emitted tool is resumable only on the exact token prefix.
+                if answer.strip():
+                    self.save_reply(messages, turn_start, answer, thinking, True)
+                prefix = output.ids + reply.tokens
+                progress = bool(chunk.strip() and chunk.strip() != last_text)
+                reasoning = output.state == 'THINK' and (bool(thought.strip() and thought.strip() != last_thought)
+                                                         or not auto and not thought)
+                if progress:
+                    thinking_extra, deadline = 0, None
+                elif auto and not pending_tool:
+                    thinking_extra += len(reply.tokens)
+                cap = min(self.output_limit, extra)
+                if reasoning and not progress and not pending_tool:
+                    cap = min(cap, thinking_allowance - thinking_extra)
+                floor = min(cap, 32, max(1, self.context // 4))
+                exact = len(prefix) + (1 if pending_tool or reasoning and not progress else max(1, floor)) <= self.context
+                if pending_tool and not exact:
+                    notices.append('The context limit interrupted a tool call. The tool was not run.')
+                elif extra <= 0:
+                    notices.append('Automatic continuation used the extra token budget set by the context window.')
+                elif reasoning and not progress and not exact:
+                    notices.append('Automatic continuation reached the context limit during reasoning.')
+                elif reasoning and not progress and cap <= 0:
+                    notices.append('Automatic continuation reached its reasoning budget without visible progress.')
+                elif reasoning and not progress and deadline is not None and time.monotonic() >= deadline:
+                    notices.append('Automatic continuation timed out while waiting for visible progress.')
+                elif not (pending_tool or progress or reasoning):
+                    boundary = 'context' if output.used >= self.context else 'output'
+                    if answer.strip():
+                        notices.append('Automatic continuation stopped because it made no visible progress.')
+                    else:
+                        notices.append(f'The reply reached the {boundary} limit without visible text.')
+                else:
+                    if reasoning and not progress and not pending_tool and deadline is None:
+                        deadline = time.monotonic() + CONTINUATION_SECONDS
+                    auto, last_text, last_thought = True, chunk.strip(), thought.strip()
+                    if exact:
+                        resume, projected = (prefix, output), None
+                    else:
+                        # The instruction is only in the model prompt. History keeps one assistant answer.
+                        projected = [*messages, {'role': 'assistant', 'content': answer},
+                                     {'role': 'user', 'content': 'Continue the same answer exactly where it stopped. '
+                                                              'Avoid repeating the preceding text.'}]
+                        resume, generated = None, []
+                        frame_text_start = len(answer)
+                    continue
+                if pending_tool and exact:
+                    notices.append('The unfinished tool call was not run.')
+                break
+
+            calls = None
+            if qwen_call:
+                calls = output.qwen_turn.finish(generated)
+            elif inkling_call:
                 if not self.tools:
                     raise ValueError('This session has no compatible workspace tools.')
-                text, thought, calls = tool_frames(reply.tokens, self.controls, self.tokenizer)
-                if len(calls) > remaining:
-                    raise ValueError(f'The request reached the limit of {MAX_CALLS} tool calls.')
-                if any(c['function']['name'] not in self.tools for c in calls):
-                    raise ValueError('The model requested an unadvertised workspace tool.')
-                streamed = ''.join(output.chunks['TEXT'])
-                if text.startswith(streamed):
-                    output.write('TEXT', text[len(streamed):])
-                else:
-                    text = streamed
-                messages.append({'role': 'assistant', 'content': text, 'reasoning_content': thought, 'tool_calls': calls})
-                remaining -= len(calls)
-                for call in calls:
-                    fn = call['function']
-                    name = fn['name']
-                    wire.send('TOOL', f'Workspace tool {name}')
-                    output = self.workspace.execute(name, fn['arguments'], wire.approve)
-                    if wire.closed:
-                        return
-                    if not isinstance(output, str):
-                        raise ValueError('The workspace tool returned an invalid result.')
-                    messages.append({'role': 'tool', 'name': name, 'content': output})
-                # An approved tool may already have changed the workspace even if the answer later runs out of tokens.
-                self.messages = messages.copy()
-                continue
-            answer = output.text(reply)
-            if not answer.strip():
-                reply.thinking = output.state == 'THINK'
-                raise ValueError(no_visible_answer(reply, budget, self.spec.stop_ids))
-            thinking = ''.join(output.chunks['THINK'])
-            self.messages = [*messages, {'role': 'assistant', 'content': answer, 'reasoning_content': thinking}]
-            return
+                framed_text, framed_thought, calls = tool_frames(generated, self.controls, self.tokenizer)
+                streamed = answer[frame_text_start:]
+                if framed_text.startswith(streamed):
+                    extra_text = framed_text[len(streamed):]
+                    output.write('TEXT', extra_text)
+                    answer += extra_text
+                if not thinking:
+                    thinking = framed_thought
+            if calls is None:
+                if not answer.strip():
+                    reply.thinking = output.state == 'THINK'
+                    raise ValueError(no_visible_answer(reply, budget, self.spec.stop_ids))
+                self.save_reply(messages, turn_start, answer, thinking, False)
+                break
+
+            if len(calls) > remaining:
+                raise ValueError(f'The request reached the limit of {MAX_CALLS} tool calls.')
+            if any(c['function']['name'] not in self.tools for c in calls):
+                raise ValueError('The model requested an unadvertised workspace tool.')
+            messages.append({'role': 'assistant', 'content': answer, 'reasoning_content': thinking, 'tool_calls': calls})
+            remaining -= len(calls)
+            for call in calls:
+                fn = call['function']
+                name = fn['name']
+                wire.send('TOOL', f'Workspace tool {name}')
+                result = self.workspace.execute(name, fn['arguments'], wire.approve)
+                if wire.closed:
+                    return
+                if not isinstance(result, str):
+                    raise ValueError('The workspace tool returned an invalid result.')
+                messages.append({'role': 'tool', 'name': name, 'content': result})
+            # Carry completed side effects in history. Only newly generated calls can execute.
+            self.messages = messages.copy()
+            self.partial_turn = None
+            answer, thinking, last_text, last_thought = '', '', '', ''
+            thinking_extra, deadline, frame_text_start = 0, None, 0
+            resume, projected, generated = None, None, []
+            auto, cap = False, self.output_limit
+
+        if notices:
+            if self.partial_turn == turn_start:
+                notices.append('The reply may be incomplete. Send “Continue” to resume from the visible answer.')
+            elif not answer.strip() and len(self.messages) == turn_start:
+                effort = ' lower /effort,' if self.effort_options else ''
+                notices.append(f'Increase /output,{effort} or increase /context if available, then resend the prompt.')
+            wire.send('NOTICE', ' '.join(notices))
 
 
 def tool_renderer(path, source, tools, effort):
@@ -526,6 +803,31 @@ def open_chat(binary, folder, workspace):
     info = json.loads(process.stdout)
     if not isinstance(info, dict):
         raise ValueError('Native info must contain a JSON object.')
+    modes = {}
+    if info.get('qsa_available') is True:
+        enabled = env.get('C2SI_CHAT_QSA') == '1' or env.get('MODEL_QSA') == '1'
+        env['MODEL_QSA'] = '1' if enabled else '0'
+        modes['qsa'] = ('on' if enabled else 'off'), ('off', 'on')
+    elif info.get('qsa') is True:
+        modes['qsa'] = 'fixed-on', ()
+
+    spill_capable = info.get('kv_spill_available') is True and info.get('kv_spill_format') == 5
+    directory = env.get('C2SI_CHAT_KV_SPILL') or env.get('MODEL_KV_SPILL')
+    if directory and spill_capable:
+        env.update(MODEL_KV_SPILL=directory, MODEL_KV='5')
+    elif env.get('MODEL_KV_SPILL'):
+        raise ValueError('This decoder lacks disk-backed KV format 5. Select a decoder linked with compact KV spill.')
+    mask = info.get('kv_formats', 0)
+    if type(mask) is int and mask > 0:
+        formats = tuple(f'kv{i}' for i in range(6) if mask & (1 << i))
+        configured = env.get('MODEL_KV')
+        if configured is None and info.get('kv') == 5 and 'kv0' in formats:
+            configured = env['MODEL_KV'] = '0'
+        current = 'disk5' if env.get('MODEL_KV_SPILL') else f"kv{configured if configured is not None else info.get('kv', 0)}"
+        options = formats + (('disk5',) if spill_capable else ())
+        if current not in options:
+            raise ValueError(f'Unsupported KV format for this decoder: {current}')
+        modes['kv'] = current, options
     context = native_context(spec, info)
     if context is None:
         raise ValueError('Cannot determine the native context length.')
@@ -536,6 +838,7 @@ def open_chat(binary, folder, workspace):
     controls = control_tokens(tokenizer, spec.vocab)
     effort = env.get('C2SI_CHAT_EFFORT')
     target, effort_options = None, ()
+    qwen_tools = None
     if profile:
         qwen4.reasoning_markers(tokenizer)  # Validate the codec's declared protocol.
         if any(mark not in controls for mark in (qwen4.START, qwen4.END, qwen4.THINK, qwen4.DONE)):
@@ -545,11 +848,16 @@ def open_chat(binary, folder, workspace):
         templated = True
         effort_options = qwen4.EFFORTS
         effort = effort or 'high'
+        if TOOL_START in controls and TOOL_END in controls and controls[qwen4.END] in spec.stop_ids:
+            from frontend.chat.workspace_tools import WorkspaceTools
+            target = WorkspaceTools(workspace)
+            qwen_tools = qwen4.tool_schemas(target.schemas)
 
         def render_effort(mode):
+            schemas = target.schemas if target else ()
             def encode(messages):
-                return qwen4.encode(files['tokenizer.json'], qwen4.render(messages, mode))
-            return encode, ()
+                return qwen4.encode(files['tokenizer.json'], qwen4.render(messages, mode, tools=schemas))
+            return encode, qwen_tools or ()
     else:
         config, source = files['tokenizer_config.json'], files['chat_template.jinja']
         templated = config.is_file() or source.is_file()
@@ -603,9 +911,14 @@ def open_chat(binary, folder, workspace):
 
     encode, tool_names = render_effort(effort)
     weights = info.get('weights_bytes', 0)
-    return Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
+    chat = Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
                 templated=templated, workspace=target, tools=tool_names, effort=effort, effort_options=effort_options,
-                render_effort=render_effort, weights_bytes=weights if type(weights) is int and weights > 0 else 0)
+                render_effort=render_effort, weights_bytes=weights if type(weights) is int and weights > 0 else 0,
+                qwen_tools=qwen_tools)
+    chat.decoder_modes = modes
+    chat.spill_dir = directory
+    chat.spill_quota = env.get('MODEL_KV_SPILL_RAM')
+    return chat
 
 
 def run(wire, chat):
@@ -648,7 +961,12 @@ def main(argv=None):
         chat = open_chat(args.binary.resolve(), args.model, args.workspace)
         label = args.binary.parent.resolve().name if args.binary.name in ('bin', 'model') else args.binary.name
         mode = 'project tools' if chat.tools else 'text only'
+        disk = chat.engine.environment.get('env', os.environ).get('MODEL_KV_SPILL')
         wire.send('READY', f'{label} · {mode}')
+        if os.environ.get('C2SI_CHAT_QSA') == '1' and 'qsa' not in chat.decoder_modes:
+            wire.send('NOTICE', 'This decoder has no QSA index. Attention uses its native path.')
+        if os.environ.get('C2SI_CHAT_KV_SPILL') and not disk:
+            wire.send('NOTICE', 'This decoder keeps context in RAM. Select a decoder with disk-backed KV format 5 to enable spill.')
         chat.settings(wire)
         wire.send('CONTEXT', f'0 {chat.context}')
         run(wire, chat)
