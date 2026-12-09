@@ -648,6 +648,22 @@ static void bound_cache_context(struct calibration *x)
     sha256_file(config, digest);
     hash_bytes(&h, digest, sizeof(digest));
     free(config);
+    if (x->c->indexed_attention) {
+        static const char index_version[] = "qsa calibration 1";
+        hash_bytes(&h, index_version, sizeof(index_version));
+        hash_bytes(&h, &x->c->context, sizeof(x->c->context));
+        for (unsigned a = 0; a < x->c->run_count; ++a) {
+            const struct application *visit = x->c->run + a;
+            const struct block *block = x->c->blocks + visit->block;
+            for (unsigned i = 0; i < block->count; ++i) {
+                const struct op *o = block->ops + i;
+                if (o->tech != TECH_ATTENTION || !o->p.attention.index_heads) continue;
+                for (enum slot s = SLOT_QSA_QK; s <= SLOT_QSA_K_NORM; ++s)
+                    hash_binding(&h, x->m, op_binding(x->c, o, visit->layer, s));
+                model_drop_pages(x->m);
+            }
+        }
+    }
     const struct ple_manifest *ple = x->m->ple;
     if (ple) {
         const size_t columns = (ple->order - 1) * ple->heads_per * ple->row_bytes / sizeof(uint16_t);

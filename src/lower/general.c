@@ -46,7 +46,7 @@ static size_t offset_of(const struct binding *b)
 // The slots read as matrix products outside the matrix list: stored as the checkpoint has them, BF16.
 static bool product_slot(enum slot s)
 {
-    return s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
+    return s == SLOT_QSA_QK || s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
            || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN
            || s == SLOT_SHARED_GATE || s == SLOT_SHARED_UP || s == SLOT_SHARED_DOWN || s == SLOT_SHARED_EXPERT_GATE
            || s == SLOT_NGRAM_KEY || s == SLOT_NGRAM_VALUE
@@ -157,7 +157,7 @@ static void put_op(struct payload *p, const struct quantized_model *q, const str
                    const struct readout_order *words)
 {
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
-        const bool norm_offset = s == SLOT_HYPER_NORM
+        const bool norm_offset = s == SLOT_HYPER_NORM || s == SLOT_QSA_Q_NORM || s == SLOT_QSA_K_NORM
                                  || (s >= SLOT_NGRAM_KEY_NORM && s <= SLOT_NGRAM_CONV_NORM)
                                  || (o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         put(p, q, c, op_binding(c, o, layer, s), s, layer, words, norm_offset);
@@ -195,7 +195,7 @@ static void hyper_weights(FILE *f, const struct composition *c, const struct op 
 }
 
 // Attention's q, k/v and o, DeltaNet's input and output projections, and a barrier for unknown expert matrices.
-static unsigned plan_entries(const struct op *o)
+unsigned general_plan_entries(const struct op *o)
 {
     return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_DELTANET ? 2 : o->tech == TECH_MOE;
 }
@@ -559,7 +559,7 @@ static void emit_block_program(FILE *f, const struct composition *c, const struc
         }
         fputs("},\n", f);
         ring += ring_channels(o);
-        plan += plan_entries(o);
+        plan += general_plan_entries(o);
     }
     fputs("};\n", f);
 }
@@ -655,10 +655,14 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
             break;
         case TECH_ATTENTION: {
             const bool three = o->p.attention.inputs == 3;
+            const bool indexed = o->p.attention.index_heads != 0;
             const size_t C = (size_t)o->p.attention.kv_heads * o->p.attention.head_dim;
             if (o->p.attention.taps)
                 fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, conv + %zu * CONV_RING, conv + %zu * CONV_RING, ",
                         constant, field, ring, ring + C);
+            else if (indexed)
+                fprintf(f, "    attention_block_indexed(&%s, &w->%s, &w->%s_index, model, r->state, NULL, NULL, ",
+                        constant, field, field);
             else fprintf(f, "    attention_block(&%s, &w->%s, model, r->state, NULL, NULL, ", constant, field);
             fprintf(f, "b[%u], b[%u], b[%u], T, position, b[%u], r->plan + %u);\n", o->in[0], o->in[three], o->in[2 * three],
                     o->out[0], plan_in);
@@ -681,7 +685,7 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
             break;
         default: break;
         }
-        ring += ring_channels(o), plan_in += plan_entries(o);
+        ring += ring_channels(o), plan_in += general_plan_entries(o);
     }
     if (!hyper) {
         fputs("    s->h = b[0];\n", f);
@@ -779,6 +783,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
     unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
     const struct attention_p *rope = NULL;
+    bool indexed = false;
     unsigned delta_dk = 0, delta_dv = 0;
     size_t delta_workspace = 0;
     unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0, shared_hidden = 0;
@@ -801,6 +806,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             }
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
+            if (a->index_heads) {
+                check(hyper && !a->taps, "lower: sparse indexing requires independent hyper text attention states");
+                indexed = true;
+            }
             check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
             if (a->rope != ROPE_NONE) {
                 check(!rope || (a->theta == rope->theta && rotary_dimensions(a) == rotary_dimensions(rope)),
@@ -866,7 +875,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             const struct op *o = k->ops + i;
             if (has_state(o)) state[a] = o->p.attention.window ? rings++ : positional++;
             if (o->tech == TECH_DELTANET) state[a] = recurrent++;
-            conv += ring_channels(o), plan += plan_entries(o);
+            conv += ring_channels(o), plan += general_plan_entries(o);
         }
     }
     const unsigned slots = window ? (window + RING_MARGIN + 15) / 16 * 16 : 0;
@@ -889,7 +898,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
-    unsigned context = m->context && m->context < 32768 ? m->context : 32768;  // KV capacity follows the emitted context limit.
+    unsigned context = indexed ? c->context : m->context && m->context < 32768 ? m->context : 32768;
+    // KV capacity follows the emitted context limit.
     if (rope && c->context < context) context = c->context;
     const struct op *final_norm = hyper ? NULL : c->epilogue + c->epilogue_count - 2;
     const float norm_eps = hyper ? c->epilogue[0].p.hyper.eps : final_norm->p.norm.eps;
@@ -911,6 +921,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         fprintf(out, "#define MODEL_HYPER_STREAMS %u\n#define MODEL_HYPER_RANK_MAX %u\n#define MODEL_HYPER_BUFFERS %u\n",
                 c->residual.streams, hyper_rank, BUFFERS);
     else emit_dspark(out, m);
+    if (indexed) fputs("#define MODEL_QSA 1\n", out);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
     if (m->ple) emit_ple(out, m, weights_path, ple_hash, published);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
@@ -951,7 +962,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             const struct op *o = k->ops + i;
             snprintf(field, sizeof(field), "o%u_%s", i, o->label), c_name(field, sizeof(field), field, NULL);
             if (o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_CONV) fprintf(out, " size_t %s;", field);
-            else if (o->tech == TECH_ATTENTION) fprintf(out, " struct attention_w %s;", field);
+            else if (o->tech == TECH_ATTENTION) {
+                fprintf(out, " struct attention_w %s;", field);
+                if (o->p.attention.index_heads) fprintf(out, " struct qsa_c %s_index;", field);
+            }
             else if (o->tech == TECH_DELTANET) fprintf(out, " struct delta_w %s;", field);
             else if (o->tech == TECH_HYPER_READ) fprintf(out, " struct hyper_w %s;", field);
             else if (o->tech == TECH_NGRAM) fprintf(out, " struct ple_w %s;", field);
@@ -1052,6 +1066,12 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     weight_of(out, c, o, l, SLOT_GATE);
                     for (int j = 0; j < 9; ++j) fputs(", ", out), vector_of(out, c, o, l, v[j]);
                     fputs("}", out);
+                    if (a->index_heads) {
+                        fprintf(out, ", {%u, %u, %u, %u, ", a->index_heads, a->index_dim, a->index_group, a->index_budget);
+                        vector_of(out, c, o, l, SLOT_QSA_QK), fputs(", ", out);
+                        vector_of(out, c, o, l, SLOT_QSA_Q_NORM), fputs(", ", out);
+                        vector_of(out, c, o, l, SLOT_QSA_K_NORM), fputs("}", out);
+                    }
                     break;
                 }
                 default: break;
@@ -1088,11 +1108,12 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         }
     }
     fprintf(out, "    {1, {%u}, %u, {{%zu, %u}}, false},\n};\n", words->padded, c->width, head_at->offset, head_at->bits);
-    emit_gpu_rule(out, c, q->bits, q->count);
+    if (indexed) fputs("#define MODEL_GPU 0\n#define MODEL_GPU_LACKS \"sparse index attention uses CPU\"\n", out);
+    else emit_gpu_rule(out, c, q->bits, q->count);
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");
     unsigned tags = write_experts(q, out, experts_path);
-    emit_expert_schedule(out, c, plan_entries);
+    emit_expert_schedule(out, c, general_plan_entries);
     for (size_t i = 0; i < places; ++i)
         if (place[i].bits) tags |= neon_dispatch_tag(place[i].bits);
     emit_neon_dispatch(out, tags);

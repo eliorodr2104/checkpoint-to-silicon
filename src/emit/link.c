@@ -129,9 +129,10 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
         if (!strncmp(line, "#define MODEL_", 14)) memcpy(defines + used, line, length), used += length;
         line += length;
     }
-    const bool dense = strstr(text, "#define MODEL_GPU 1") != NULL;
+    const bool indexed = strstr(text, "#define MODEL_QSA 1\n") != NULL;
+    const bool dense = !indexed && strstr(text, "#define MODEL_GPU 1") != NULL;
     const char *enable_hybrid = getenv("MODELC_METAL_HYBRID");
-    const bool hybrid = enable_hybrid && !strcmp(enable_hybrid, "1") && strstr(text, "#define MODEL_GPU_HYBRID 1");
+    const bool hybrid = !indexed && enable_hybrid && !strcmp(enable_hybrid, "1") && strstr(text, "#define MODEL_GPU_HYBRID 1");
     if (!dense && !hybrid) {
         free(r->metallib), free(r->metal_object), free(defines), free(text);
         r->metallib = r->metal_object = NULL;

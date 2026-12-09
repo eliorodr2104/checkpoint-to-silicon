@@ -71,6 +71,7 @@ static int usage(bool help)
           "       c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si gate-teacher MODEL_DIR OUT [--corpora DIR | --gate-rows DIR] [--languages ...] [--memory GIB]\n"
           "       c2si link-staged MODEL_LAYOUT MANIFEST_SHA256 LOWER_SHA256:/RECEIPT OUTPUT [--target PROFILE] [--languages LANGS]\n"
+          "                        [--qsa-context N --qsa-weights SHA256:/RECEIPT]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
@@ -105,6 +106,8 @@ static int usage(bool help)
           "--cache: keep each calibrated layer (its codes and the calibration state after it) in DIR under a key of what\n"
           "it depends on; a later compile reuses every layer before the first one whose widths or inputs changed, byte\n"
           "for byte (compile, quantize, lower; not with --reconstruct on).\n"
+          "--qsa-context N (compile, lower, link-staged): opt in to CPU indexed attention on a supported checkpoint. "
+          "The staged reference tools use the same setting as MODELC_QSA_CONTEXT.\n"
           "lower --cache-only on: require every calibration record (and router refit inputs if enabled) in the cache.\n"
           "Stops on a miss before calibrating or lowering. Use --cache DIR. Default off.\n"
           "--keep-build: keep the chosen schedule.h, forward.h and weights.bin (plus weights.bin.experts for MoE)\n"
@@ -291,7 +294,7 @@ static void hidden(const char *directory, const char *file)
     unsigned T;
     check(scanf("%u", &T) == 1 && T, "hidden: expected COUNT ID ...");
     if (m.composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1)
-        check(T <= m.context, "hidden: row exceeds the %u-position dense scope", m.context);
+        check(T <= m.context, "hidden: row exceeds the %u-position scope", m.context);
     uint32_t *ids = checked_malloc(T * sizeof(*ids));
     for (unsigned i = 0; i < T; ++i) check(scanf("%u", ids + i) == 1, "hidden: expected %u ids", T);
     const size_t W = m.width, V = r.head.rows;
@@ -483,7 +486,7 @@ static void quantize(const struct compile_options *o)
     compile_options_check(&m, o);
     cut_layers(&m);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
-          "quantize: the %u-position dense scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
+          "quantize: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     composition_check_loop_passes(m.composition, o->loop_passes);
     const unsigned checkpoint_passes = m.composition->loop.passes;
     unsigned *widths = read_widths(&m, o->bits);
@@ -617,7 +620,7 @@ static void inspect_metadata(const char *directory)
         unsigned ple_layers = 0;
         for (unsigned j = 0; j < c->layers; ++j) ple_layers += c->ngram_layer && c->ngram_layer[j];
         printf("text_decoder %u recurrent, %u full, %u hyper streams, %u PLE injection layers, "
-               "%u-position dense scope, %zu tensors\n",
+               "%u-position scope, %zu tensors\n",
                recurrent, full, c->residual.streams, ple_layers, c->context, c->tensors_bound);
         composition_free(c);
         for (size_t j = 0; j < mixer->tensor_count; ++j) free(mixer->tensors[j].name);
@@ -936,6 +939,8 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--budget")) o.budget = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--quality")) o.quality = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--bits")) o.bits = argv[i + 1];
+            else if (!strcmp(argv[i], "--qsa-context"))
+                check(!setenv("MODELC_QSA_CONTEXT", argv[i + 1], 1), "--qsa-context: cannot set the indexed context");
             else if (!strcmp(argv[i], "-o")) o.output = argv[i + 1];
             else if (!strcmp(argv[i], "--target")) o.target = argv[i + 1];
             else if (!strcmp(argv[i], "--report")) o.report = argv[i + 1];
@@ -1036,14 +1041,17 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "link-staged")) {
         if (argc < 6 || (argc - 6) % 2) return usage(false);
         unsigned domains = 0;
-        const char *cpu = "native";
+        const char *cpu = "native", *qsa_weights = NULL;
         struct target target;
         for (int i = 6; i < argc; i += 2) {
             if (!strcmp(argv[i], "--languages")) domains = languages_parse(argv[i + 1]);
             else if (!strcmp(argv[i], "--target")) target_for_link(&target, argv[i + 1]), cpu = target.cpu;
+            else if (!strcmp(argv[i], "--qsa-context"))
+                check(!setenv("MODELC_QSA_CONTEXT", argv[i + 1], 1), "--qsa-context: cannot set the indexed context");
+            else if (!strcmp(argv[i], "--qsa-weights")) qsa_weights = argv[i + 1];
             else return usage(false);
         }
-        run_link_stages(argv[2], argv[3], argv[4], argv[5], cpu, domains);
+        run_link_stages(argv[2], argv[3], argv[4], argv[5], cpu, domains, qsa_weights);
         return 0;
     }
     if (!strcmp(argv[1], "link")) {

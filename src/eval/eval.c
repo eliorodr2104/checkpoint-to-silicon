@@ -422,6 +422,16 @@ static bool reference_settings(struct utsname *host, char (*environment)[65])
     return true;
 }
 
+static void reference_index_context(char id[65])
+{
+    const char *context = getenv("MODELC_QSA_CONTEXT");
+    if (!context) return;
+    char indexed[128];
+    const int size = snprintf(indexed, sizeof(indexed), "%s:qsa-v1:%s", id, context);
+    check(size > 0 && (size_t)size < sizeof(indexed), "reference: invalid sparse attention context identity");
+    sha256_bytes((const uint8_t *)indexed, (size_t)size, id);
+}
+
 bool reference_settings_id(char id[65])
 {
     struct utsname host;
@@ -431,6 +441,7 @@ bool reference_settings_id(char id[65])
     memcpy(bytes, &host, sizeof(host));
     memcpy(bytes + sizeof(host), environment, sizeof(environment));
     sha256_bytes(bytes, sizeof(bytes), id);
+    reference_index_context(id);
     return true;
 }
 
@@ -463,6 +474,7 @@ static bool reference_key(const struct reference *r, const struct panels *p, con
     memcpy(bytes + sizeof(metadata) + sizeof(host), inputs, sizeof(inputs));
     if (files) memcpy(bytes + fixed, source->checkpoint, files);
     sha256_bytes(bytes, fixed + files, key);
+    if (m->composition->indexed_attention) reference_index_context(key);
     free(bytes);
     return true;
 }

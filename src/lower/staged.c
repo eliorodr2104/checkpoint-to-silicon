@@ -92,6 +92,8 @@ static void publish_lower(const struct staged_lower_request *r, const struct sta
         unmap_file(output), free(path);
     }
     fputs("}", record);
+    if (r->model->composition->indexed_attention)
+        fprintf(record, ",\"qsa_context\":%u", r->model->context);
     if (r->options->ple_bits)
         fprintf(record, ",\"ple_bits\":%u,\"bf16_ple_receipt_sha256\":\"%s\"",
                 r->options->ple_bits, r->options->ple_receipt_pin);

@@ -480,6 +480,70 @@ static void check_scheduler(void)
     expert_scheduler.enabled = expert_scheduler.decode = false;
 }
 
+static void check_decode_borrow(void)
+{
+    static struct scratch prefill_scratch;
+    static row_t input[2], expected[4], actual[4];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1, input[1][0] = -1;
+    tier.prefetch = 0;
+    memory.bounded = true;
+    // The limit counts whole slots after the prefix and honors an explicit smaller slot ceiling.
+    assert(expert_slot_limit(3 * EXTENT - 1, EXTENT, 2) == 1);
+    assert(expert_slot_limit(3 * EXTENT, EXTENT, 1) == 1);
+    assert(expert_slot_limit(3 * EXTENT, EXTENT, 2) == 2);
+
+    memory.total = 2 * EXTENT;
+    reset_slots(1, 0);
+    memset(scratch_workspace(&prefill_scratch, EXTENT, EXTENT), 1, EXTENT);
+    uint64_t before = expert_stats.misses;
+    for (unsigned i = 0; i < 4; ++i)
+        moe_block(&moe_fixture, &router, NULL, 0, 0, input + i % 2, 1, expected + i, hidden, up, 0);
+    assert(expert_stats.misses - before == 4 && tier.active == 1);
+
+    reset_slots(1, 0);
+    expert_borrow.capacity = 1;    // risk-free no-op when the configured ceiling leaves no loan
+    expert_borrow_begin();
+    assert(tier.active == 1 && !expert_borrow.decode && !expert_borrow.metrics.scratch_bytes && memory.scratch == EXTENT);
+    expert_borrow_end();
+
+    expert_borrow.capacity = 2;
+    expert_borrow_begin();
+    assert(expert_borrow.decode && tier.active == 2 && !memory.scratch && expert_borrow.metrics.scratch_bytes == EXTENT);
+    assert(expert_borrow.metrics.prefill_slots == 1 && expert_borrow.metrics.peak_slots == 2);
+    before = expert_stats.misses;
+    for (unsigned i = 0; i < 4; ++i)
+        moe_block(&moe_fixture, &router, NULL, 0, 0, input + i % 2, 1, actual + i, hidden, up, 0);
+    assert(!memcmp(expected, actual, sizeof(expected)));
+    assert(expert_stats.misses - before == 2 && expert_borrow.metrics.uses == 2 && expert_borrow.metrics.ready_hits == 1);
+
+    memory.level = DISPATCH_MEMORYPRESSURE_WARN;
+    expert_fit();
+    assert(tier.active == 1 && tier.slot_of[1] < 0 && expert_borrow.metrics.pressure_revoked == 1);
+    memory.level = 0;
+    expert_fit();
+    assert(tier.active == 2);
+    // KV growth needs the extra slot back even at normal pressure.
+    memory.kv = EXTENT;
+    memory_fit();
+    assert(tier.active == 1 && expert_borrow.metrics.revoked == 2);
+    memory.kv = 0;
+    expert_borrow_end();
+    assert(!expert_borrow.decode && tier.active == 1);
+    memset(scratch_workspace(&prefill_scratch, EXTENT, EXTENT), 2, EXTENT);
+    assert(tier.active == 1 && memory.scratch == EXTENT);
+    expert_borrow_begin();
+    assert(tier.active == 2 && expert_borrow.metrics.revoked == 0 && expert_borrow.metrics.ready_hits == 0);
+    expert_borrow_end();
+    assert(tier.active == 1 && expert_borrow.metrics.revoked == 1 && expert_borrow.metrics.pressure_revoked == 0);
+
+    assert(scratches[scratch_count - 1] == &prefill_scratch && !munmap(prefill_scratch.base, prefill_scratch.bytes));
+    --scratch_count;
+    expert_borrow.capacity = 0;
+    memory.bounded = false;
+    memory.total = 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
@@ -503,6 +567,7 @@ int main(int argc, char **argv)
     check_adaptive_moe();
     check_budget_prefetch();
     check_scheduler();
+    check_decode_borrow();
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
     puts("Expert reads: exact streamed output, priority, pressure, rewind, adaptive and deadline prefetch");
 }

@@ -196,6 +196,26 @@ static void check_shared_memory(const char *directory)
     free(binary), free(log);
 }
 
+static void check_qsa_server(const char *directory)
+{
+    char *binary = path_join(directory, "qsa-fixture"), *calls = path_join(directory, "qsa-fixture.calls");
+    put(binary, "#!/bin/sh\n"
+                "[ \"$1\" = serve ] || exit 1\n"
+                "printf '%s' \"$MODEL_QSA\" >> \"$0.calls\"\n");
+    assert(!chmod(binary, 0700));
+    assert(!setenv("MODEL_QSA", "1", 1));
+    struct server server = {0};
+    server_open(&server, binary, NULL);
+    server_close(&server);
+    server_open(&server, binary, (const char *const[]){"MODEL_QSA=0", NULL});
+    server_close(&server);
+    assert(!unsetenv("MODEL_QSA"));
+    char *output = read_text(calls, NULL);
+    assert(!strcmp(output, "10"));
+    assert(!unlink(binary) && !unlink(calls));
+    free(output), free(calls), free(binary);
+}
+
 static void check_payload_digest(const char *directory)
 {
     char *payload = path_join(directory, "payload"), *replacement = path_join(directory, "replacement");
@@ -250,6 +270,7 @@ static void check_protocol(const char *directory)
         {11, 1100, 995, false}, {7, 1100, 1022, false},
     }, 5, 15, 1);
     check_payload_digest(directory);
+    check_qsa_server(directory);
     char *source = path_join(directory, "runtime");
     assert(mkdir(source, 0700) == 0);
     char *native = path_join(source, "native.c"), *schedule = path_join(directory, "schedule.h");
@@ -275,6 +296,13 @@ static void check_protocol(const char *directory)
     tuning_defaults(&base, true);
     base.threads = 2;
     assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, key));
+    assert(!setenv("MODEL_QSA", "0", 1));
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && !strcmp(key, other));
+    assert(!setenv("MODEL_QSA", "1", 1));
+    assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && strcmp(key, other));
+    assert(!setenv("MODEL_QSA", "2", 1));
+    assert(!sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other));
+    assert(!unsetenv("MODEL_QSA"));
     inputs.payload_hash = &payload_hash;
     inputs.experts_hash = &experts_hash;
     assert(sweep_cache_id(&inputs, &target, &panels, &base, formats, true, other) && !strcmp(key, other));

@@ -222,7 +222,7 @@ void bound_text_reference_forward(const struct reference *r, const uint32_t *ids
     const struct composition *c = r->model->composition;
     check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER && !c->loop.passes,
           "reference: unsupported bound decoder");
-    check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position dense scope", tokens, c->context);
+    check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position scope", tokens, c->context);
     const size_t floats = (size_t)tokens * c->width * c->residual.streams;
     float *carry = checked_malloc(floats * sizeof(float));
     bound_text_embed(r, ids, tokens, carry, merged);

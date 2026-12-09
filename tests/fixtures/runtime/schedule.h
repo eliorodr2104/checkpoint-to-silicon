@@ -14,10 +14,21 @@
 #define MODEL_KV 64
 #define MODEL_LAYERS 2
 #define MODEL_VOCAB 256
+#ifdef TEST_QSA_CONTEXT
+#define MODEL_CONTEXT TEST_QSA_CONTEXT
+#else
 #define MODEL_CONTEXT 2048
+#endif
 #define MODEL_NORM_EPS 1e-6f
 #define MODEL_ATTENTION_SCALE 0.176776695f
+#ifdef TEST_QSA_NATIVE
+#ifndef MODEL_QSA
+#define MODEL_QSA 1
+#endif
+#define OPERAND_BYTES (36 * MODEL_WIDTH * 2 + 24 * 4)
+#else
 #define OPERAND_BYTES 0
+#endif
 #define MODEL_KV_LAYERS 2
 #ifndef TEST_DENSE_ATTENTION_PAGES
 #define MODEL_RING_STATES 1
@@ -64,4 +75,17 @@ static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS
 
 #ifdef TEST_EXPERT_IO
 #include "expert_schedule.h"
+#endif
+
+#ifdef TEST_PLE_PREFETCH
+#define MODEL_PLE_FORMAT 3
+#define MODEL_PLE_LAYERS 2
+#define MODEL_PLE_ROW_BYTES 256
+#define MODEL_PLE_PAYLOAD_BYTES (4 * 16384)
+#define MODEL_PLE_FILE_BYTES (MODEL_PLE_PAYLOAD_BYTES + 4 * 32)
+#define MODEL_PLE_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
+static const struct ple_layer_desc model_ple_layers[] = {
+    {0, 0, 300, {2, 1, 0, {3, 5}, {300}, {0}}},
+    {1, 2 * 16384, 300, {2, 1, 0, {7, 11}, {300}, {0}}},
+};
 #endif

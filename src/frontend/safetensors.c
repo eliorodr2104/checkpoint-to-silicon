@@ -484,18 +484,19 @@ static void map_fragment_tensor(void *context, const struct tensor *tensor, cons
     t->name = checked_strdup(tensor->name), t->data = fragment->data + offset;
 }
 
-struct file_hash *read_pinned_fragment(struct model *m, const char *path, const char *expected,
-                                      const char *shard, const char *source)
+static struct file_hash *map_pinned_tensors(struct model *m, const char *path, const char *expected,
+                                            const char *shard, const char *source)
 {
     struct stat status;
     int fd;
-    check(sha_pin(source), "%s: invalid source shard pin", path);
+    check(!shard || sha_pin(source), "%s: invalid source shard pin", path);
     struct file_hash *version = open_pinned_safetensors(path, expected, NULL, "fragment", &fd, &status);
     uint64_t header;
     struct json *root = read_shard_header(fd, path, (uint64_t)status.st_size, &header);
     const struct json *meta = json_get(root, "__metadata__");
-    check(!strcmp(shard, json_string(meta, "c2si_source_shard", "")) &&
-          !strcmp(source, json_string(meta, "c2si_source_sha256", "")), "%s: fragment source does not match the pinned shard", path);
+    check(!shard || (!strcmp(shard, json_string(meta, "c2si_source_shard", "")) &&
+                     !strcmp(source, json_string(meta, "c2si_source_sha256", ""))),
+          "%s: fragment source does not match the pinned shard", path);
     const uint8_t *data = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     check(data != MAP_FAILED, "%s: cannot map pinned fragment", path);
     struct mapped_fragment fragment = {m, data};
@@ -504,6 +505,18 @@ struct file_hash *read_pinned_fragment(struct model *m, const char *path, const 
     m->files = checked_realloc(m->files, (m->file_count + 1) * sizeof(*m->files));
     m->files[m->file_count++] = (struct mapped){data, (size_t)status.st_size, fd};
     return version;
+}
+
+struct file_hash *read_pinned_fragment(struct model *m, const char *path, const char *expected,
+                                      const char *shard, const char *source)
+{
+    check(shard && *shard && source, "%s: missing fragment source identity", path);
+    return map_pinned_tensors(m, path, expected, shard, source);
+}
+
+struct file_hash *read_pinned_tensor_file(struct model *m, const char *path, const char *expected)
+{
+    return map_pinned_tensors(m, path, expected, NULL, NULL);
 }
 
 static void write_header_string(FILE *header, const char *name)

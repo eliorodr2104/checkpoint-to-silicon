@@ -1,15 +1,157 @@
 // The generated hyper driver feeds original token IDs and one monotone position stream to this PLE injection.
 #include "ngram.c"
+#include <Block.h>
 
 struct ple_state {
     uint32_t context[NGRAM_MAX_ORDER - 1];
     uint64_t first;
     unsigned end;
     float *ring;
+    size_t bytes;
 };
 static struct ngram_table ple_table;
 static struct ple_state ple_state[MODEL_PLE_LAYERS];
 static struct scratch ple_scratch;
+
+// A single buffer is shared between all injecting layers of the accepted token.
+static struct {
+    dispatch_queue_t queue;
+    dispatch_block_t job;
+    void *data;
+    size_t bytes;
+    unsigned order[MODEL_PLE_LAYERS], visit, token, position, count;
+    uint64_t rows[NGRAM_MAX_HEADS];
+    double issued, finished;
+    bool ok, decode, measure;
+    struct {
+        unsigned issued, used, ready, failed, discarded;
+        double lead_ms, wait_ms;
+    } stats;
+} ple_prefetch;
+
+static unsigned ple_layer_index(unsigned layer)
+{
+    unsigned at = 0;
+    while (at < MODEL_PLE_LAYERS && model_ple_layers[at].layer != layer) ++at;
+    return at;
+}
+
+static bool ple_prefetch_open(const unsigned *order, unsigned n)
+{
+    if (n != MODEL_PLE_LAYERS) return false;
+    bool seen[MODEL_PLE_LAYERS] = {0};
+    unsigned heads_max = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const unsigned at = order[i];
+        if (at >= n || seen[at]) return false;
+        seen[at] = true;
+        const struct ngram_hash_p *hash = &model_ple_layers[at].hash;
+        if (hash->order < 2 || hash->order > NGRAM_MAX_ORDER ||
+            !hash->heads_per || hash->heads_per > NGRAM_MAX_HEADS / (hash->order - 1)) return false;
+        const unsigned heads = (hash->order - 1) * hash->heads_per;
+        if (heads > heads_max) heads_max = heads;
+    }
+    const size_t bytes_per_row = (size_t)MODEL_PLE_ROW_BYTES * (MODEL_PLE_FORMAT == NGRAM_PLE_BF16 ? 1 : 2);
+    const size_t bytes = bytes_per_row * heads_max;
+    if (!bytes || bytes > (64u << 10) || (memory.bounded && memory_room() < page_bytes(bytes))) return false;
+    void *data = malloc(bytes);
+    if (!data) return false;
+    dispatch_queue_t queue = dispatch_queue_create("c2si.ple-prefetch",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    if (!queue) return free(data), false;
+    memory_charge(bytes);
+    ple_prefetch.queue = queue;
+    ple_prefetch.data = data, ple_prefetch.bytes = bytes;
+    memcpy(ple_prefetch.order, order, sizeof(ple_prefetch.order));
+    return true;
+}
+
+static void ple_prefetch_join(void)
+{
+    // On the serial queue this wait can promote the job to the priority of its consumer.
+    dispatch_block_wait(ple_prefetch.job, DISPATCH_TIME_FOREVER);
+    Block_release(ple_prefetch.job);
+    ple_prefetch.job = NULL;
+}
+
+static void ple_prefetch_end(void)
+{
+    if (ple_prefetch.job) {
+        dispatch_block_cancel(ple_prefetch.job);
+        ple_prefetch_join();
+        ++ple_prefetch.stats.discarded;
+    }
+    ple_prefetch.decode = false;
+}
+
+static void ple_prefetch_close(void)
+{
+    ple_prefetch_end();
+    if (!ple_prefetch.queue) return;
+    dispatch_release(ple_prefetch.queue);
+    free(ple_prefetch.data);
+    memory_uncharge(ple_prefetch.bytes);
+    memset(&ple_prefetch, 0, sizeof(ple_prefetch));
+}
+
+static void ple_prefetch_issue(unsigned visit, unsigned token, unsigned position)
+{
+    const unsigned pressure = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    if (pressure & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) return;
+    const unsigned at = ple_prefetch.order[visit];
+    const struct ple_state *s = &ple_state[at];
+    if (position && (!s->ring || s->end != position)) return;
+    const struct ngram_hash_p *hash = &model_ple_layers[at].hash;
+    uint32_t context[NGRAM_MAX_ORDER - 1];
+    if (!position) ngram_hash_reset(hash, context);
+    else memcpy(context, s->context, sizeof(context));
+
+    const unsigned count = (hash->order - 1) * hash->heads_per;
+    ngram_hash_rows(hash, context, &token, 1, ple_prefetch.rows);
+    for (unsigned i = 0; i < count; ++i) ple_prefetch.rows[i] += s->first;
+    ple_prefetch.visit = visit, ple_prefetch.token = token, ple_prefetch.position = position, ple_prefetch.count = count;
+    ple_prefetch.ok = false;
+    dispatch_block_t work = dispatch_block_create(DISPATCH_BLOCK_INHERIT_QOS_CLASS, ^{
+        ple_prefetch.ok = ngram_fetch_rows(&ple_table, ple_prefetch.rows, count, ple_prefetch.data,
+                                          MODEL_PLE_FORMAT != NGRAM_PLE_BF16, true);
+        ple_prefetch.finished = milliseconds();
+    });
+    if (!work) return;
+    ple_prefetch.job = work, ple_prefetch.issued = milliseconds();
+    ++ple_prefetch.stats.issued;
+    dispatch_async(ple_prefetch.queue, work);
+}
+
+static void ple_prefetch_begin(unsigned token, unsigned position)
+{
+    if (ple_prefetch.job) ple_prefetch_end();
+    ple_prefetch.decode = ple_prefetch.measure;
+    if (ple_prefetch.queue) ple_prefetch_issue(0, token, position);
+}
+
+static bool ple_prefetch_take(unsigned at, unsigned token, unsigned position, const uint64_t *rows, unsigned count)
+{
+    if (!ple_prefetch.job) return false;
+    const bool match = ple_prefetch.order[ple_prefetch.visit] == at && ple_prefetch.token == token &&
+                       ple_prefetch.position == position && ple_prefetch.count == count &&
+                       !memcmp(ple_prefetch.rows, rows, count * sizeof(*rows));
+    if (!match) {
+        dispatch_block_cancel(ple_prefetch.job);
+        ple_prefetch_join();
+        ++ple_prefetch.stats.discarded;
+        return false;
+    }
+    const double demand = milliseconds();
+    ple_prefetch_join();
+    if (!ple_prefetch.ok) {
+        ++ple_prefetch.stats.failed;
+        return false;
+    }
+    ++ple_prefetch.stats.used;
+    ple_prefetch.stats.ready += ple_prefetch.finished <= demand;
+    ple_prefetch.stats.lead_ms += demand - ple_prefetch.issued;
+    return true;
+}
 
 static void ple_open(void)
 {
@@ -43,8 +185,7 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
                        unsigned T, unsigned position, float *H)
 {
     if (w->key == SIZE_MAX) return;
-    unsigned at = 0;
-    while (at < MODEL_PLE_LAYERS && model_ple_layers[at].layer != layer) ++at;
+    const unsigned at = ple_layer_index(layer);
     check(at < MODEL_PLE_LAYERS, "PLE: injecting layer is missing from the sidecar");
     struct ple_state *s = ple_state + at;
     const struct ngram_hash_p *hash = &model_ple_layers[at].hash;
@@ -55,6 +196,7 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
             const size_t bytes = (size_t)p->ring * N * sizeof(float);
             memory_charge(bytes);
             s->ring = kv_reserve(bytes);
+            s->bytes = bytes;
         }
         // Earlier positions are invalid at 0; ngram_mix overwrites each future ring slot before reading it.
         ngram_hash_reset(hash, s->context);
@@ -79,12 +221,21 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
         const unsigned n = T - first < cap ? T - first : cap;
         ngram_hash_rows(hash, s->context, ids + first, n, rows);
         for (unsigned i = 0; i < n * heads; ++i) rows[i] += s->first;
+        const bool decode = ple_prefetch.decode && T == 1;
+        const double demand = decode ? milliseconds() : 0;
+        const bool prefetched = decode && ple_prefetch_take(at, ids[first], position, rows, heads);
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
-        check(ngram_fetch(&ple_table, rows, n * heads, packed), "PLE: unreadable or unauthenticated table block");
-        ngram_widen(packed, (size_t)n * E, embeddings);
+        if (!prefetched)
+            check(ngram_fetch(&ple_table, rows, n * heads, packed), "PLE: unreadable or unauthenticated table block");
+        ngram_widen(prefetched ? ple_prefetch.data : packed, (size_t)n * E, embeddings);
 #else
-        check(ngram_fetch_compact(&ple_table, rows, n * heads, embeddings), "PLE: unreadable or unauthenticated compact table block");
+        if (prefetched) memcpy(embeddings, ple_prefetch.data, E * sizeof(*embeddings));
+        else check(ngram_fetch_compact(&ple_table, rows, n * heads, embeddings),
+                   "PLE: unreadable or unauthenticated compact table block");
 #endif
+        if (decode) ple_prefetch.stats.wait_ms += milliseconds() - demand;
+        if (prefetched && ple_prefetch.visit + 1 < MODEL_PLE_LAYERS)
+            ple_prefetch_issue(ple_prefetch.visit + 1, ids[first], position);
         const struct bf16_job products[] = {{bf16_rows(w->key), embeddings, keys, N},
                                             {bf16_rows(w->value), embeddings, values, p->width}};
         bf16_neon(2, products, E, n);

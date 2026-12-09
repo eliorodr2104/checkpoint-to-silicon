@@ -154,6 +154,7 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
     extern char **environ;
     for (char **entry = environ; *entry; ++entry)
         if ((!strncmp(*entry, "MODEL_", 6) || !strncmp(*entry, "QWEN_", 5))
+            && strcmp(*entry, "MODEL_QSA=0") && strcmp(*entry, "MODEL_QSA=1")
             && !(t->threads && !strncmp(*entry, "MODEL_THREADS=", 14))
             && !(t->native_memory_limit && (!strncmp(*entry, "MODEL_MEMORY=", 13)
                                           || !strncmp(*entry, "QWEN_MEMORY=", 12)))) return false;
@@ -191,6 +192,8 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
         CC_SHA256_Update(&digest, "metal-arch", sizeof("metal-arch"));
         CC_SHA256_Update(&digest, metal_arch, (CC_LONG)strlen(metal_arch) + 1);
     }
+    const char *qsa = getenv("MODEL_QSA");
+    if (qsa && !strcmp(qsa, "1")) CC_SHA256_Update(&digest, "qsa", sizeof("qsa"));
     const char *hybrid = getenv("MODELC_METAL_HYBRID");
     if (hybrid && !strcmp(hybrid, "1")) CC_SHA256_Update(&digest, "metal-hybrid", sizeof("metal-hybrid"));
     if (pool_wait && !strcmp(pool_wait, "1")) CC_SHA256_Update(&digest, "wfet", sizeof("wfet"));

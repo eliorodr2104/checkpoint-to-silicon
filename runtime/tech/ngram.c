@@ -135,7 +135,8 @@ static int entry_order(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out, bool compact)
+static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out, bool compact,
+                             bool background)
 {
     const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!t->extent_count || compact != (t->format != NGRAM_PLE_BF16)) return false;
@@ -177,7 +178,7 @@ static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsign
         const struct ngram_read *reads = t->reads;
         ssize_t *got = t->got;
         const unsigned char *digests = t->digests;
-        dispatch_apply(blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+        void (^read_block)(size_t) = ^(size_t i) {
             const struct ngram_read *read = &reads[i];
             do got[i] = pread(read->fd, buffer + i * align, read->bytes, read->offset);
             while (got[i] < 0 && errno == EINTR);
@@ -187,7 +188,11 @@ static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsign
                 const size_t block = (size_t)read->offset / NGRAM_FILE_BLOCK;
                 if (memcmp(hash, digests + block * NGRAM_DIGEST_BYTES, sizeof(hash))) got[i] = -1;
             }
-        });
+        };
+        // One background read at a time leaves the urgent expert and PLE queues free.
+        if (background)
+            for (unsigned i = 0; i < blocks; ++i) read_block(i);
+        else dispatch_apply(blocks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), read_block);
         for (unsigned i = 0; i < blocks; ++i) {
             if (got[i] != reads[i].bytes) return false;
             if (compact) {
@@ -212,12 +217,12 @@ static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsign
 
 static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
 {
-    return ngram_fetch_rows(t, rows, n, out, false);
+    return ngram_fetch_rows(t, rows, n, out, false, false);
 }
 
 static bool ngram_fetch_compact(struct ngram_table *t, const uint64_t *rows, unsigned n, float *out)
 {
-    return ngram_fetch_rows(t, rows, n, out, true);
+    return ngram_fetch_rows(t, rows, n, out, true, false);
 }
 
 static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)

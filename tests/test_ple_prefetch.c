@@ -1,0 +1,148 @@
+// Exercise the real driver's pipeline using two authenticated compact table extents.
+#define TEST_DENSE_ATTENTION_PAGES
+#define TEST_PLE_PREFETCH
+#define main unused_model_main
+#include "../runtime/native.c"
+#undef main
+
+#include <assert.h>
+
+enum { W = 16, E = 128, T = 12 };
+_Static_assert(W % 16 == 0, "the native PLE dot product requires a multiple of 16");
+struct fixture_weights {
+    uint16_t key[W][E], value[W][E];
+    float key_norm[W], query_norm[W], conv_norm[W], conv[2 * W];
+};
+static const struct fixture_weights operands __attribute__((used, section("__MODEL,__weights"))) = {
+#define ROW(i) [i] = {[i] = 0x3f80, [127 - i] = 0xbe80}
+    .key = {ROW(0), ROW(1), ROW(2), ROW(3), ROW(4), ROW(5), ROW(6), ROW(7)},
+    .value = {ROW(7), ROW(6), ROW(5), ROW(4), ROW(3), ROW(2), ROW(1), ROW(0)},
+#undef ROW
+    .key_norm = {[0 ... W - 1] = 1}, .query_norm = {[0 ... W - 1] = 1}, .conv_norm = {[0 ... W - 1] = 1},
+    .conv = {[0 ... W - 1] = 0.125f, [W ... 2 * W - 1] = 0.25f},
+};
+#define OFFSET(field) offsetof(struct fixture_weights, field)
+static const struct ple_w weights = {OFFSET(key), OFFSET(value), OFFSET(key_norm), OFFSET(query_norm), OFFSET(conv_norm), OFFSET(conv)};
+#undef OFFSET
+static const struct ngram_p shape = {1, W, 2, 1, 2, 1e-6f};
+
+static void fixture_table(const char *path, int fd)
+{
+    const unsigned record = ngram_record_bytes(MODEL_PLE_FORMAT, MODEL_PLE_ROW_BYTES);
+    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / record;
+    unsigned char block[NGRAM_FILE_BLOCK], digest[NGRAM_DIGEST_BYTES], index[4 * NGRAM_DIGEST_BYTES];
+    struct ngram_part parts[MODEL_PLE_LAYERS];
+    for (unsigned l = 0; l < MODEL_PLE_LAYERS; ++l) {
+        const struct ple_layer_desc *d = &model_ple_layers[l];
+        parts[l] = (struct ngram_part){path, (off_t)d->offset, d->rows};
+        ple_state[l].first = l ? ple_state[l - 1].first + model_ple_layers[l - 1].rows : 0;
+        for (unsigned row = 0; row < d->rows; row += slots) {
+            memset(block, 0, sizeof(block));
+            for (unsigned j = 0; j < slots && row + j < d->rows; ++j) {
+                uint16_t source[E];
+                for (unsigned c = 0; c < E; ++c) {
+                    const float x = ((int)((row + j + c * (l + 1)) % 15) - 7) * .125f;
+                    uint32_t bits;
+                    memcpy(&bits, &x, sizeof(bits));
+                    source[c] = (uint16_t)(bits >> 16);
+                }
+                assert(ngram_pack_row(source, MODEL_PLE_FORMAT, E, block + j * record));
+            }
+            ngram_compact_block_tag(MODEL_PLE_FORMAT, E, block + sizeof(block) - NGRAM_COMPACT_TAG_BYTES);
+            const off_t off = (off_t)(d->offset + row / slots * NGRAM_FILE_BLOCK);
+            assert(pwrite(fd, block, sizeof(block), off) == (ssize_t)sizeof(block));
+            CC_SHA256(block, sizeof(block), index + off / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES);
+        }
+    }
+    assert(pwrite(fd, index, sizeof(index), MODEL_PLE_PAYLOAD_BYTES) == (ssize_t)sizeof(index));
+    CC_SHA256(index, sizeof(index), digest);
+    assert(ngram_open_published_format(&ple_table, parts, MODEL_PLE_LAYERS, MODEL_PLE_ROW_BYTES, NGRAM_PUBLISHED_ROUND,
+                                       MODEL_PLE_PAYLOAD_BYTES, digest, MODEL_PLE_FORMAT));
+}
+
+static void step_ple(const unsigned id, unsigned pos, float *H)
+{
+    const struct timespec compute = {.tv_nsec = 500000};
+    ple_prefetch_begin(id, pos);
+    nanosleep(&compute, NULL);  // Stand in for work before the first injecting layer.
+    ple_inject(&shape, &weights, 1, &id, 1, pos, H);
+    nanosleep(&compute, NULL);
+    ple_inject(&shape, &weights, 0, &id, 1, pos, H);
+    ple_prefetch_end();
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    char path[PATH_MAX];
+    assert(snprintf(path, sizeof(path), "%s/ple-prefetch.XXXXXX", argv[1]) < (int)sizeof(path));
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    fixture_table(path, fd);
+    assert(!unlink(path));
+    ple_prefetch.measure = true;
+    const unsigned ids[T] = {23, 249, 15, 0, 239, 213, 121, 21, 21, 37, 17, 81};
+    float off[T][W], on[T][W];
+    for (unsigned pos = 0; pos < T; ++pos) {
+        for (unsigned i = 0; i < W; ++i) off[pos][i] = on[pos][i] = (i + pos) * .125f;
+        step_ple(ids[pos], pos, off[pos]);
+    }
+    const typeof(ple_table.stats) original = ple_table.stats;
+    const double demand_ms = ple_prefetch.stats.wait_ms;
+    memset(&ple_table.stats, 0, sizeof(ple_table.stats));
+    memset(&ple_prefetch.stats, 0, sizeof(ple_prefetch.stats));
+    const unsigned order[] = {1, 0}, duplicate[] = {1, 1};
+    assert(!ple_prefetch_open(duplicate, 2));
+    assert(!ple_prefetch_open(order, 1));
+    memory.bounded = true;
+    memory.total = page_bytes(MODEL_PLE_ROW_BYTES * 2) - 1;
+    assert(!ple_prefetch_open(order, 2));
+    memory.total = 8u << 20;
+    assert(ple_prefetch_open(order, 2));
+    assert(memory.scratch == page_bytes(ple_prefetch.bytes));
+    for (unsigned pos = 0; pos < T; ++pos) step_ple(ids[pos], pos, on[pos]);
+    if (memcmp(off, on, sizeof(off)))
+        for (unsigned i = 0; i < T; ++i)
+            for (unsigned j = 0; j < W; ++j)
+                if (off[i][j] != on[i][j])
+                    fprintf(stderr, "mismatch at %u,%u: %g != %g\n", i, j, off[i][j], on[i][j]);
+    assert(!memcmp(off, on, sizeof(off)));
+    bool changed_value = false;
+    for (unsigned pos = 0; pos < T; ++pos)
+        for (unsigned i = 0; i < W; ++i) changed_value |= on[pos][i] != (i + pos) * .125f;
+    assert(changed_value);
+    assert(original.rows == ple_table.stats.rows && original.reads == ple_table.stats.reads &&
+           original.bytes == ple_table.stats.bytes);
+    assert(ple_prefetch.stats.issued == 2 * T && ple_prefetch.stats.used == 2 * T &&
+           !ple_prefetch.stats.failed && !ple_prefetch.stats.discarded);
+    printf("compact PLE: %u decode tokens x 2 visits, %llu bytes & %llu reads (same OFF/ON); %u/%u ready, "
+           "lead %.3f ms, exposed %.3f->%.3f ms; buffer %zu bytes (%zu budgeted)\n",
+           T, (unsigned long long)original.bytes, (unsigned long long)original.reads, ple_prefetch.stats.ready,
+           ple_prefetch.stats.used, ple_prefetch.stats.lead_ms, demand_ms, ple_prefetch.stats.wait_ms,
+           ple_prefetch.bytes, page_bytes(ple_prefetch.bytes));
+
+    // Wrong preview identity must fall back to the causal demand lookup and avoid chaining.
+    float expected[W] = {0}, actual[W] = {0};
+    ple_inject(&shape, &weights, 1, ids, 1, 0, expected);
+    ple_inject(&shape, &weights, 0, ids, 1, 0, expected);
+    ple_prefetch_begin(ids[1], 0);
+    ple_inject(&shape, &weights, 1, ids, 1, 0, actual);
+    ple_inject(&shape, &weights, 0, ids, 1, 0, actual);
+    ple_prefetch_end();
+    assert(ple_prefetch.stats.discarded == 1 && !memcmp(expected, actual, sizeof(actual)));
+    atomic_store_explicit(&memory.level, DISPATCH_MEMORYPRESSURE_WARN, memory_order_relaxed);
+    ple_prefetch_begin(ids[1], 1);
+    assert(!ple_prefetch.job);
+    ple_prefetch_end();
+    atomic_store_explicit(&memory.level, 0, memory_order_relaxed);
+
+    // Flip a byte after admission. The worker must fail the same authenticated read as demand.
+    const unsigned char changed = 0xff;  // First byte of this block is a finite FP16 scale.
+    assert(pwrite(fd, &changed, 1, model_ple_layers[1].offset) == 1);
+    ple_prefetch_begin(0, 0);  // EOS reset with token 0 hashes to the first block.
+    assert(!ple_prefetch_take(1, 0, 0, ple_prefetch.rows, ple_prefetch.count) && ple_prefetch.stats.failed == 1);
+    ple_prefetch_close();
+    ngram_close(&ple_table);
+    assert(!close(fd));
+    puts("compact PLE: parity across EOS/reset, budget and pressure fallback, wrong-ID demand fallback, corrupted-block rejection");
+}

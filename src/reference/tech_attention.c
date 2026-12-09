@@ -10,6 +10,7 @@
 
 #include "interpret.h"
 #include "../../runtime/tech/expf.h"
+#include "../../runtime/tech/qsa.h"
 
 #define A(s) (w + (SLOT_##s - SLOT_Q))
 
@@ -117,6 +118,105 @@ static void softmax_rows(const void *context, size_t begin, size_t end)
 // keep plain RoPE, and so do the hidden states they produce.
 static float sigmoid(float x);
 
+struct sparse_rows {
+    const struct attention_p *p;
+    const float *queries, *pooled, *q, *k, *v;
+    float *out;
+    size_t tokens, index_stride;
+};
+
+static float sparse_dot(const float *a, const float *b, unsigned dim)
+{
+    float dot = 0;
+    for (unsigned j = 0; j < dim; ++j) dot += a[j] * b[j];
+    return dot;
+}
+
+static void sparse_attention_rows(const void *context, size_t begin, size_t end)
+{
+    const struct sparse_rows *j = context;
+    const struct attention_p *p = j->p;
+    const unsigned budget = p->index_budget, group = p->index_group, D = p->head_dim;
+    const size_t Q = (size_t)p->heads * D, KV = (size_t)p->kv_heads * D;
+    const unsigned sharing = p->heads / p->kv_heads;
+    const float scale = (float)(1 / sqrt((double)D));
+    const unsigned limit = budget / group;
+    struct qsa_rank *work = j->tokens / group > limit ? checked_malloc((size_t)limit * sizeof(*work)) : NULL;
+    uint16_t *mask = checked_malloc((j->tokens + QSA_MASK_BITS - 1) / QSA_MASK_BITS * sizeof(*mask));
+    size_t capacity = (size_t)budget + group - 1;
+    if (capacity > j->tokens) capacity = j->tokens;
+    unsigned *positions = checked_malloc(capacity * sizeof(*positions));
+    float *scores = checked_malloc(capacity * sizeof(*scores));
+    for (size_t t = begin; t < end; ++t) {
+        check(qsa_select_groups(j->queries + t * j->index_stride, j->pooled, p->index_heads, p->index_dim,
+                               group, budget, (unsigned)t + 1, work, mask, sparse_dot),
+              "reference: sparse attention encountered nonfinite index scores");
+        unsigned count = 0;
+        for (size_t base = 0; base <= t; base += QSA_MASK_BITS) {
+            unsigned bits = mask[base / QSA_MASK_BITS];
+            while (bits) {
+                positions[count++] = (unsigned)base + (unsigned)__builtin_ctz(bits);
+                bits &= bits - 1;
+            }
+        }
+        check(count && count <= capacity, "reference: invalid sparse selection");
+        for (unsigned h = 0; h < p->heads; ++h) {
+            const float *query = j->q + t * Q + h * D;
+            const size_t kv_head = (size_t)(h / sharing) * D;
+            float peak = -INFINITY;
+            for (unsigned i = 0; i < count; ++i) {
+                scores[i] = scale * sparse_dot(query, j->k + positions[i] * KV + kv_head, D);
+                peak = fmaxf(peak, scores[i]);
+            }
+            expf_rows(scores, count, peak);
+            double total = 0;
+            for (unsigned i = 0; i < count; ++i) total += scores[i];
+            float *target = j->out + t * Q + h * D;
+            memset(target, 0, D * sizeof(*target));
+            for (unsigned i = 0; i < count; ++i) {
+                const float probability = (float)(scores[i] / total);
+                const float *value = j->v + positions[i] * KV + kv_head;
+                for (unsigned k = 0; k < D; ++k) target[k] += probability * value[k];
+            }
+        }
+    }
+    free(work), free(mask), free(positions), free(scores);
+}
+
+static void sparse_attention(const struct attention_p *p, const struct matrix *w, const struct rotary *rotary,
+                             const float *x, size_t T, const float *q, const float *k, const float *v, float *out)
+{
+    const unsigned D = p->index_dim, group = p->index_group, prefix = rotary_dimensions(p);
+    const size_t stride = (p->index_heads + 1ull) * D, queries = stride - D;
+    check(T <= QSA_MAX_CONTEXT && stride <= SIZE_MAX / sizeof(float) / T,
+          "reference: sparse attention workspace overflows");
+    float *qk = checked_malloc(T * stride * sizeof(*qk));
+    float *pooled = checked_malloc(T / group * D * sizeof(*pooled));
+    float *norm = checked_malloc((size_t)D * 3 * sizeof(*norm));
+    float *qn = norm, *kn = qn + D, *sum = kn + D;
+    tech_linear(x, T, A(QSA_QK), NULL, qk);
+    for (unsigned i = 0; i < D; ++i) {
+        qn[i] = 1.f + A(QSA_Q_NORM)->data[i];
+        kn[i] = 1.f + A(QSA_K_NORM)->data[i];
+    }
+    for (unsigned t = 0; t < T; ++t) {
+        float *row = qk + t * stride;
+        for (unsigned h = 0; h < p->index_heads; ++h) {
+            float *head = row + (size_t)h * D;
+            tech_rms_row(head, qn, D, p->eps, head);
+            rope(rotary, head, prefix, t);
+        }
+        const unsigned g = t / group;
+        float *key = pooled + (size_t)g * D;
+        if (qsa_pool_key(key, sum, row + queries, D, group, t)) {
+            tech_rms_row(key, kn, D, p->eps, key);
+            rope(rotary, key, prefix, g * group);
+        }
+    }
+    parallel_for(T, 8, &(struct sparse_rows){p, qk, pooled, q, k, v, out, T, stride}, sparse_attention_rows);
+    free(qk), free(pooled), free(norm);
+}
+
 static void attention_rope(const struct attention_p *p, const struct matrix *w, const float *x, size_t T, float *out,
                            const struct interpret_taps *taps)
 {
@@ -126,7 +226,10 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
     check(!p->yarn_original || yarn, "reference: a row of %zu tokens is past YaRN's longest context", T);
     const size_t plain_rows = yarn > 1 ? (size_t)p->yarn_original : T;
     float *q = tech_scratch(SCRATCH_Q, T * Q), *k = tech_scratch(SCRATCH_K, T * KV), *v = tech_scratch(SCRATCH_V, T * KV);
-    float *mixed = tech_scratch(SCRATCH_MIXED, T * Q), *scores = tech_scratch(SCRATCH_SCORES, T * T);
+    float *mixed = tech_scratch(SCRATCH_MIXED, T * Q);
+    // Use bounded row scratch beyond 16 MiB of dense scores, even if all groups fit the index budget.
+    const bool sparse = p->index_heads && (T > 2048 || T / p->index_group > p->index_budget / p->index_group);
+    float *scores = sparse ? NULL : tech_scratch(SCRATCH_SCORES, T * T);
     float *qy = NULL, *ky = NULL;
     const struct rotary *rotary = rotary_table(p, T, 1);
     const float scale = (float)(1 / sqrt((double)D));
@@ -167,7 +270,8 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
         parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), qn, kn, qy, ky}, rope_rows);
     }
     parallel_for(T, 16, &(struct rope_job){p, rotary, qn, kn, q, k}, rope_rows);
-    for (size_t a = 0; a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
+    if (sparse) sparse_attention(p, w, rotary, x, T, q, k, v, mixed);
+    for (size_t a = 0; !sparse && a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
         const float *qa = q + a * D, *ka = k + (a / group) * D, *va = v + (a / group) * D;
         t0 = seconds();
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)plain_rows, (int)T, (int)D, scale, qa, (int)Q, ka,

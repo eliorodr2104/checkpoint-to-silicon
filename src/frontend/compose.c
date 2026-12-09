@@ -31,6 +31,7 @@ const char *slot_label(enum slot s)
     static const char *const names[SLOT_COUNT] = {
         "weight", "weight", "q", "k", "v", "o", "q_bias", "k_bias", "v_bias", "o_bias", "q_norm", "k_norm", "gate",
         "sink", "relative", "q_scale", "relative_scale", "relative_proj", "k_conv", "v_conv", "k_dynamic", "v_dynamic",
+        "index_qk", "index_q_norm", "index_k_norm",
         "weight", "gate", "up", "down", "router", "router_bias", "expert_gate", "expert_up", "expert_down",
         "expert_gate_up", "shared_gate", "shared_up", "shared_down", "shared_expert_gate", "queries", "-", "down",
         "forget", "gain", "query", "weight", "norm", "down", "up", "inject", "-",
@@ -199,6 +200,17 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
         }
         a->qk_norm_offset = r->flags & OP_QK_NORM_OFFSET;
         a->q_gate_packed = r->flags & OP_PACKED_Q_GATE;
+        if ((r->flags & OP_QSA) && v[F_QSA_CONTEXT]) {
+            a->index_heads = count_of(v, F_QSA_HEADS), a->index_dim = count_of(v, F_QSA_DIM);
+            a->index_group = count_of(v, F_QSA_GROUP), a->index_budget = count_of(v, F_DENSE_INDEX_LIMIT);
+            check(count_of(v, F_QSA_KV_HEADS) == 1 && a->index_heads && a->index_dim >= rotary_dimensions(a) && !(a->index_dim % 4)
+                  && a->index_group && a->index_group <= (unsigned)v[F_QSA_CONTEXT] && a->index_budget >= a->index_group && !(a->index_budget % a->index_group)
+                  && a->index_budget <= QSA_MAX_CONTEXT
+                  && (a->index_heads + 1ull) * a->index_dim <= INT_MAX
+                  && (a->index_heads + 1ull) * a->index_dim <= ((uint64_t)a->heads + a->kv_heads) * a->head_dim
+                  && a->rope == ROPE_PLAIN && !a->yarn_original && !a->window && a->inputs == 1,
+                  "config.json: unsupported sparse attention geometry");
+        }
         break;
     }
     case TECH_CONV: o.p.conv = (struct conv_p){count_of(v, F_WIDTH), count_of(v, F_TAPS)}; break;
@@ -327,7 +339,9 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
             check(!b->tensor, "layer %d: unexpected n-gram injection tensor %s", layer, b->tensor->name);
             continue;
         }
-        const bool required = s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
+        const bool index_slot = s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM;
+        const bool index_required = index_slot && o->p.attention.index_heads;
+        const bool required = index_required || s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
                               || s == SLOT_FFN_UP || s == SLOT_FFN_DOWN || s == SLOT_ROUTER || s == SLOT_EXPERT_DOWN
                               || s == SLOT_CONV_WEIGHT || s == SLOT_EMBED_WEIGHT || s == SLOT_UNEMBED_WEIGHT
                               || o->tech == TECH_MESSAGE || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM
@@ -338,6 +352,9 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
                                   && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         check(b->tensor || !required, "layer %d: %s has no %s (%s)", layer, o->label, slot_label(s), m->model_type);
         if (!b->tensor) continue;
+        if (index_slot)
+            check(index_required && !b->stride && !b->row0 && b->source == SRC_PLAIN && b->tensor->dtype == DTYPE_BF16,
+                  "tensor %s: expected a plain BF16 sparse index weight", b->tensor->name);
         if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM)
             check(!b->stride && !b->row0 && (b->tensor->dtype == DTYPE_BF16 || b->tensor->dtype == DTYPE_F32),
                   "tensor %s: expected a plain BF16 or F32 mixer tensor", b->tensor->name);
@@ -360,6 +377,8 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         case SLOT_K_BIAS: case SLOT_V_BIAS: rows = KV; break;
         case SLOT_O_BIAS: rows = W; break;
         case SLOT_Q_NORM: case SLOT_K_NORM: rows = a->head_dim; break;
+        case SLOT_QSA_QK: rows = (a->index_heads + 1ull) * a->index_dim, columns = W; break;
+        case SLOT_QSA_Q_NORM: case SLOT_QSA_K_NORM: rows = a->index_dim; break;
         case SLOT_FFN_GATE: case SLOT_FFN_UP: rows = o->p.ffn.hidden, columns = W; break;
         case SLOT_FFN_DOWN: rows = W, columns = o->p.ffn.hidden; break;
         case SLOT_ROUTER: rows = o->p.moe.experts, columns = W; break;
@@ -444,7 +463,19 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
     c->layers = count_of(v, F_LAYERS), c->width = count_of(v, F_WIDTH), c->vocab = count_of(v, F_VOCAB);
     c->readout = count_of(v, F_READOUT), c->context = count_of(v, F_CONTEXT), c->tied = v[F_TIED] != 0;
     const unsigned dense_limit = count_of(v, F_DENSE_INDEX_LIMIT);
-    if (dense_limit && c->context > dense_limit) c->context = dense_limit;
+    const char *indexed_context = getenv("MODELC_QSA_CONTEXT");
+    check(!indexed_context || dense_limit, "MODELC_QSA_CONTEXT: no sparse index in this composition");
+    if (indexed_context) {
+        const unsigned limit = c->context < QSA_MAX_CONTEXT ? c->context : QSA_MAX_CONTEXT;
+        char *end;
+        const unsigned long requested = strtoul(indexed_context, &end, 10);
+        check(*indexed_context && *end == '\0' && strspn(indexed_context, "0123456789") == strlen(indexed_context)
+              && requested && requested <= limit,
+              "MODELC_QSA_CONTEXT: expected 1 to %u positions", limit);
+        v[F_QSA_CONTEXT] = c->context = (unsigned)requested;
+    } else if (dense_limit && c->context > dense_limit) {
+        c->context = dense_limit;
+    }
     c->logit_cap = (float)v[F_LOGIT_CAP];
     check(c->layers && c->width && c->vocab && c->readout <= c->vocab, "%s: missing or inconsistent dimensions", path);
     const struct attention_p rope = rope_of(root, c->context);
@@ -562,6 +593,10 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
                 int n[2], found;
                 if (!match(p->pattern, name, n, &found)) continue;
                 bound = true;
+                if (p->slot >= SLOT_QSA_QK && p->slot <= SLOT_QSA_K_NORM && !v[F_QSA_CONTEXT]) {
+                    ignored = true;
+                    break;
+                }
                 if (pass) break;
                 const int layer = found ? n[0] - p->layer_offset : -1;
                 check(layer < (int)c->layers, "tensor %s: layer out of range", t->name);
@@ -593,7 +628,8 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
             }
         }
         check(bound, "tensor %s: unknown for model_type %s", t->name, m->model_type);
-        ++c->tensors_bound;
+        if (ignored) ++c->tensors_ignored;
+        else ++c->tensors_bound;
     }
     free(looped);
 
@@ -612,6 +648,20 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         for (unsigned i = 0; i < k->count; ++i) check_op(c, k->ops + i, c->run[a].layer, m);
     }
 
+    if (v[F_QSA_CONTEXT]) {
+        bool indexed = false;
+        for (unsigned a = 0; a < c->run_count; ++a) {
+            const struct block *k = c->blocks + c->run[a].block;
+            for (unsigned i = 0; i < k->count; ++i) {
+                const struct op *o = k->ops + i;
+                if (o->tech != TECH_ATTENTION) continue;
+                check(o->p.attention.index_heads, "compose: unindexed attention at context %u", c->context);
+                indexed = true;
+            }
+        }
+        check(indexed, "compose: no indexed attention layer");
+        c->indexed_attention = indexed;
+    }
     // The quantizable matrices: the unembedding, each layer's, the embedding when untied.
     size_t per_layer = 0;
     while (per_layer < sizeof(r->matrices) / sizeof(*r->matrices) && r->matrices[per_layer].name) ++per_layer;
@@ -815,8 +865,9 @@ struct tech_caps tech_caps(const struct op *o)
     case TECH_ATTENTION: {
         const struct attention_p *a = &o->p.attention;
         k.kv_formats = a->window ? 0x1 : KV_HEAD_FORMATS(a->head_dim), k.state = a->window ? "window ring (FP16)" : "positional KV";
-        k.restart = !a->window && !a->taps, k.sme = true;
-        k.metal = !a->window && !a->taps && !a->d_rel && !a->qk_clip && !a->value_norm && a->rope != ROPE_NONE && a->inputs == 1;
+        k.restart = !a->window && !a->taps && !a->index_heads, k.sme = true;
+        k.metal = !a->index_heads && !a->window && !a->taps && !a->d_rel && !a->qk_clip && !a->value_norm
+                  && a->rope != ROPE_NONE && a->inputs == 1;
         break;
     }
     case TECH_CONV: k.state = "convolution ring", k.restart = false; break;
@@ -833,7 +884,8 @@ struct tech_caps tech_caps(const struct op *o)
 void composition_features(FILE *out, const struct composition *c)
 {
     if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering CPU with dense-context attention\n", c->context);
+        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering CPU with %s attention\n",
+                c->context, c->indexed_attention ? "sparse indexed" : "dense-context");
         return;
     }
     unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;

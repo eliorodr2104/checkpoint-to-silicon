@@ -66,9 +66,16 @@ void server_open(struct server *s, const char *binary, const char *const *settin
     while (environ[count]) ++count;
     while (settings && settings[extra]) ++extra;
     const char **env = checked_malloc((count + extra + 1) * sizeof(*env));
+    // Keep the scorer's pinned QSA mode even though the timing server filters runtime overrides.
+    bool qsa_given = false;
+    for (size_t i = 0; i < extra; ++i) qsa_given |= !strncmp(settings[i], "MODEL_QSA=", sizeof("MODEL_QSA=") - 1);
     size_t used = 0;
-    for (size_t i = 0; i < count; ++i)
-        if (strncmp(environ[i], "MODEL_", 6) && strncmp(environ[i], "QWEN_", 5)) env[used++] = environ[i];
+    for (size_t i = 0; i < count; ++i) {
+        const char *entry = environ[i];
+        if ((strncmp(entry, "MODEL_", 6) && strncmp(entry, "QWEN_", 5)) ||
+            (!qsa_given && (!strcmp(entry, "MODEL_QSA=0") || !strcmp(entry, "MODEL_QSA=1"))))
+            env[used++] = entry;
+    }
     for (size_t i = 0; i < extra; ++i) env[used++] = settings[i];
     env[used] = NULL;
 

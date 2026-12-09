@@ -15,9 +15,12 @@
 #include "../common/json.h"
 #include "../common/util.h"
 #include "../eval/eval.h"
+#include "../frontend/recipes.h"
 #include "../frontend/safetensors.h"
 #include "../frontend/tokenizer.h"
 #include "../ir/composition.h"
+#include "../lower/expert_schedule.h"
+#include "../lower/lower.h"
 #include "link.h"
 
 enum { SCHEDULE, FORWARD, CORE, EXPERTS, PLE, LINK_INPUTS };
@@ -122,7 +125,8 @@ static void finish_hash(CC_SHA256_CTX *hash, char sha[65])
     for (unsigned i = 0; i < sizeof(bytes); ++i) snprintf(sha + 2 * i, 3, "%02x", bytes[i]);
 }
 
-static struct artifact hash_artifact(const char *path, const char *expected, uint64_t length, const struct artifact *core)
+static struct artifact hash_artifact_range(const char *path, const char *expected, uint64_t length,
+                                            const struct artifact *core, bool embedded)
 {
     struct stat status;
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -135,9 +139,14 @@ static struct artifact hash_artifact(const char *path, const char *expected, uin
     struct file_hash *version = file_hash_record(fd, expected ? expected : empty);
     struct section_64 section = {0};
     if (core) {
-        check(file.bytes >= sizeof(struct mach_header_64), "link-staged: truncated executable");
-        section = embedded_core(fd, file.bytes);
-        check(section.size == core->bytes, "link-staged: embedded core byte count differs");
+        if (embedded) {
+            check(file.bytes >= sizeof(struct mach_header_64), "link-staged: truncated executable");
+            section = embedded_core(fd, file.bytes);
+            check(section.size == core->bytes, "link-staged: embedded core byte count differs");
+        } else {
+            check(core->bytes < file.bytes, "link-staged: missing QSA addendum");
+            section.size = core->bytes;
+        }
     }
     enum { CHUNK = 1 << 20 };
     unsigned char *buffer = checked_malloc(CHUNK);
@@ -161,13 +170,124 @@ static struct artifact hash_artifact(const char *path, const char *expected, uin
     check(!expected || !strcmp(file.sha, expected), "link-staged: %s differs from its pinned digest", path);
     if (core) {
         finish_hash(&core_hash, checked);
-        check(!strcmp(checked, core->sha), "link-staged: embedded core differs from the lowered payload");
+        check(!strcmp(checked, core->sha), "link-staged: preserved bytes differ from the original artifact");
     }
     file.proof = file_hash_record(fd, file.sha);
     file_hash_free(version);
     free(buffer);
     check(!close(fd), "link-staged: cannot close %s", path);
     return file;
+}
+
+static struct artifact hash_artifact(const char *path, const char *expected, uint64_t length, const struct artifact *core)
+{
+    return hash_artifact_range(path, expected, length, core, true);
+}
+
+static size_t append_qsa_weight(struct payload *payload, const struct tensor *t, bool norm)
+{
+    check(t && t->data && t->dtype == DTYPE_BF16, "link-staged: missing pinned BF16 QSA tensor");
+    if (!norm) return append(payload, t->data, t->bytes);
+    const size_t count = (size_t)t->shape[0];
+    float *offset = checked_malloc(count * sizeof(*offset));
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t bits;
+        memcpy(&bits, t->data + 2 * i, sizeof(bits));
+        const uint32_t wide = (uint32_t)bits << 16;
+        float value;
+        memcpy(&value, &wide, sizeof(value));
+        offset[i] = 1.f + value;
+    }
+    const size_t position = append(payload, offset, count * sizeof(*offset));
+    free(offset);
+    return position;
+}
+
+// The original driver's positional and recurrent state counters grow independently, in application order.
+static void upgrade_qsa(const struct composition *c, char *const paths[LINK_INPUTS], struct artifact artifacts[LINK_INPUTS])
+{
+    check(c->indexed_attention && c->residual.kind == RESIDUAL_HYPER && c->run_count == c->layers && !c->loop.passes,
+          "link-staged: QSA upgrade needs an independently applied bound text schedule");
+    char *forward = read_text(paths[FORWARD], NULL);
+    static const char run_header[] = "static const struct run_entry model_run[MODEL_RUN] = {\n";
+    const char *line = strstr(forward, run_header);
+    check(line && !strstr(forward, "attention_block_indexed("), "link-staged: expected a legacy general driver");
+    line += sizeof(run_header) - 1;
+
+    FILE *core = fopen(paths[CORE], "ab"), *schedule = fopen(paths[SCHEDULE], "a");
+    check(core && schedule, "link-staged: cannot stage QSA addendum");
+    (void)fcntl(fileno(core), F_NOCACHE, 1);
+    struct payload payload = {core, (size_t)artifacts[CORE].bytes};
+    fprintf(schedule, "\n#ifdef MODEL_QSA\n#error Expected original unindexed schedule\n#endif\n"
+                      "_Static_assert(MODEL_LAYERS == %u && MODEL_WIDTH == %u, \"QSA source geometry differs\");\n"
+                      "#undef MODEL_CONTEXT\n#define MODEL_CONTEXT %u\n"
+                      "#define MODEL_QSA 1\n#define MODEL_QSA_HAS_ADDENDUM 1\n"
+                      "#undef MODEL_GPU\n#undef MODEL_GPU_HYBRID\n#undef MODEL_GPU_LACKS\n"
+                      "#define MODEL_GPU 0\n#define MODEL_GPU_LACKS \"sparse index attention uses CPU\"\n"
+                      "static const struct qsa_c model_qsa_addendum[MODEL_KV_LAYERS] = {\n",
+            c->layers, c->width, c->context);
+
+    unsigned positional = 0, recurrent = 0, rows[RECIPE_BLOCKS] = {0};
+    uint64_t plan = 0;
+    bool schedule_compatible = true;
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct application *visit = c->run + a;
+        const struct block *k = c->blocks + visit->block;
+        const struct op *attention = NULL;
+        bool delta = false;
+        unsigned phases = 0;
+        for (unsigned i = 0; i < k->count; ++i) {
+            const struct op *o = k->ops + i;
+            phases += general_plan_entries(o);
+            if (o->tech == TECH_ATTENTION) {
+                check(!attention && o->p.attention.index_heads && !o->p.attention.window,
+                      "link-staged: unsupported QSA state geometry");
+                attention = o;
+            }
+            if (o->tech == TECH_DELTANET) {
+                check(!delta, "link-staged: multiple recurrent states in one legacy block");
+                delta = true;
+            }
+        }
+        check((attention != NULL) != delta && visit->block < RECIPE_BLOCKS && visit->layer == a && !visit->control,
+              "link-staged: legacy block must have one mixer");
+        unsigned block, row, layer, control, state, saved_plan;
+        int end = 0;
+        const int fields = sscanf(line, " { %u , %u , %u , %u , %u , %u ,%n",
+                                  &block, &row, &layer, &control, &state, &saved_plan, &end);
+        const unsigned expected_state = attention ? positional : recurrent++;
+        check(fields >= 5 && block == visit->block && row == rows[block]++ &&
+              layer == visit->layer && control == visit->control && state == expected_state,
+              "link-staged: legacy driver state differs at application %u", a);
+        const char *line_end = strchr(line, '\n');
+        check(line_end, "link-staged: truncated legacy driver");
+        if (fields != 6 || !end || line + end > line_end || saved_plan != plan) schedule_compatible = false;
+        plan += phases;
+        line = line_end + 1;
+        if (!attention) continue;
+        size_t offsets[3];
+        for (enum slot s = SLOT_QSA_QK; s <= SLOT_QSA_K_NORM; ++s) {
+            const struct binding *b = op_binding(c, attention, (int)layer, s);
+            offsets[s - SLOT_QSA_QK] = append_qsa_weight(&payload, b->tensor, s != SLOT_QSA_QK);
+        }
+        const struct attention_p *p = &attention->p.attention;
+        fprintf(schedule, "    [%u] = {%u, %u, %u, %u, %zu, %zu, %zu},\n",
+                positional++, p->index_heads, p->index_dim, p->index_group, p->index_budget, offsets[0], offsets[1], offsets[2]);
+    }
+    check(!strncmp(line, "};", 2) && positional, "link-staged: unexpected extra states in legacy driver");
+    fprintf(schedule, "};\n_Static_assert(MODEL_KV_LAYERS == %u, \"QSA KV state count differs\");\n"
+                      "#undef OPERAND_BYTES\n#define OPERAND_BYTES %zu\n", positional, payload.position);
+    if (schedule_compatible) {
+        fputs("#ifndef MODEL_EXPERT_SCHEDULE_V1\n", schedule);
+        emit_expert_schedule(schedule, c, general_plan_entries);
+        fputs("#endif\n", schedule);
+    }
+    check(!ferror(schedule) && !fclose(schedule) && !fclose(core), "link-staged: cannot finish QSA addendum");
+    free(forward);
+    struct artifact original_core = artifacts[CORE], original_schedule = artifacts[SCHEDULE];
+    artifacts[CORE] = hash_artifact_range(paths[CORE], NULL, payload.position, &original_core, false);
+    artifacts[SCHEDULE] = hash_artifact_range(paths[SCHEDULE], NULL, 0, &original_schedule, false);
+    file_hash_free(original_core.proof), file_hash_free(original_schedule.proof);
 }
 
 static void validate_exported_assets(const struct staged_link_request *r, const char *directory)
@@ -189,7 +309,8 @@ static void validate_exported_assets(const struct staged_link_request *r, const 
 
 static void candidate_report(const struct staged_link_request *r, const char *lower, const char *binary,
                              const struct artifact *artifacts, const struct artifact *executable,
-                             const struct artifact *experts, const char *ple, size_t ple_bytes, char pin[65])
+                             const struct artifact *experts, const char *ple, size_t ple_bytes,
+                             const struct artifact *base, char pin[65])
 {
     char *text = NULL, readout_mask[65];
     size_t bytes = 0;
@@ -214,6 +335,13 @@ static void candidate_report(const struct staged_link_request *r, const char *lo
     if (m->tokenizer_source) {
         fputs(",\"tokenizer\":", out);
         tokenizer_profile_json(out, &m->tokenizer_source->profile);
+    }
+    if (m->composition->indexed_attention) {
+        fprintf(out, ",\"qsa\":{\"context_limit\":%u", m->context);
+        if (r->qsa_weights)
+            fprintf(out, ",\"weight_receipt_sha256\":\"%s\",\"retained_core_sha256\":\"%s\",\"retained_core_bytes\":%" PRIu64,
+                    r->qsa_weights, base->sha, base->bytes);
+        fputc('}', out);
     }
     const long before_binding = ftell(out);
     gate_binding_json(out, m, binary, r->domains, readout, readout_mask);
@@ -267,6 +395,10 @@ void link_staged_package(const struct staged_link_request *r)
           json_number(readout, "vocabulary", -1) == m->vocab &&
           files && files->type == JSON_OBJECT && files->count == (m->ple ? LINK_INPUTS : PLE),
           "link-staged: lower receipt source or readout does not match the pinned layout");
+    const double indexed_context = json_number(sealed, "qsa_context", 0);
+    check(r->qsa_weights ? m->composition->indexed_attention && !indexed_context
+                         : indexed_context == (m->composition->indexed_attention ? m->context : 0),
+          "link-staged: sparse attention setting differs from the lowered layout");
     struct stat status;
     check(lstat(r->output, &status) && errno == ENOENT, "link-staged: output directory must be new");
     check(!atexit(discard_link), "link-staged: cannot register candidate cleanup");
@@ -286,6 +418,8 @@ void link_staged_package(const struct staged_link_request *r)
         free(source);
     }
 
+    const struct artifact base = artifacts[CORE];
+    if (r->qsa_weights) upgrade_qsa(m->composition, paths, artifacts);
     struct runtime runtime;
     runtime_build(&runtime, paths[SCHEDULE], r->cpu);
     struct file_hash *published_ple = runtime_link_attested(&runtime, paths[SCHEDULE], paths[CORE], binary, artifacts[PLE].proof);
@@ -309,7 +443,7 @@ void link_staged_package(const struct staged_link_request *r)
         check(sha256_file_cached(ple_path, ple, published_ple) && !strcmp(ple, artifacts[PLE].sha),
               "link-staged: published PLE does not match the lowered bundle");
     candidate_report(r, lower, binary, artifacts, &executable, &experts,
-                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, pin);
+                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, &base, pin);
     sync_package(pending);
     check(sha256_file_cached(binary, executable.sha, executable.proof) && sha256_file_cached(expert_path, experts.sha, experts.proof) &&
           (!published_ple || sha256_file_cached(ple_path, ple, published_ple)), "link-staged: output changed before publication");

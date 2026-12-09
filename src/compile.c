@@ -626,12 +626,27 @@ static unsigned fitted_router_count(const struct quantized_model *q)
     return fitted;
 }
 
+static char *pin_native_qsa(bool indexed)
+{
+    const char *before = getenv("MODEL_QSA");
+    char *saved = before ? checked_strdup(before) : NULL;
+    check(setenv("MODEL_QSA", indexed ? "1" : "0", 1) == 0, "cannot pin the verifier's QSA mode");
+    return saved;
+}
+
+static void restore_native_qsa(char *saved)
+{
+    check((saved ? setenv("MODEL_QSA", saved, 1) : unsetenv("MODEL_QSA")) == 0, "cannot restore MODEL_QSA");
+    free(saved);
+}
+
 struct native_gate_run {
     struct panels panels;
     struct gate *measurements;
     struct gate_teacher teacher;
     struct tokenizer_profile codec;
     const char *teacher_pin, *report_pin;
+    bool indexed_reference;
 };
 
 static int gate_evaluate(const struct compile_options *o, const char *binary, struct native_gate_run *run)
@@ -643,6 +658,7 @@ static int gate_evaluate(const struct compile_options *o, const char *binary, st
     const int fd = mkstemp(scratch);
     check(fd >= 0, "gate: cannot make a scratch file");
     close(fd);
+    char *saved_qsa = run->indexed_reference ? pin_native_qsa(true) : NULL;
     const double limit = log1p(o->quality / 100);
     bool passed = true;
     for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
@@ -661,6 +677,7 @@ static int gate_evaluate(const struct compile_options *o, const char *binary, st
         }
         fputc('\n', stderr);
     }
+    if (run->indexed_reference) restore_native_qsa(saved_qsa);
     fputc('{', stdout);
     gate_json(stdout, gate, QUALITY_Z);
     fputs(", ", stdout);
@@ -697,7 +714,8 @@ static int gate_command(const struct compile_options *o, const char *binary, con
           "gate-teacher: checkpoint context is shorter than the full gate rows");
     const unsigned served = languages_served(&m, o->languages);
     check(o->focus < 0 || (served >> o->focus & 1), "--focus: choose an evaluated domain");
-    struct native_gate_run run = {.measurements = checked_malloc(sizeof(struct gate))};
+    struct native_gate_run run = {.measurements = checked_malloc(sizeof(struct gate)),
+                                  .indexed_reference = m.composition->indexed_attention};
     if (o->gate_rows) {
         const unsigned readout = m.composition->readout;
         panels_open_gate_ids(&run.panels, o->gate_rows, served, readout < m.vocab ? readout : m.vocab);
@@ -765,7 +783,7 @@ int compile_model(const struct compile_options *o)
     model_open(&m, o->model);
     compile_options_check(&m, o);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
-          "compile: the %u-position dense scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
+          "compile: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = o->bits ? read_widths(&m, o->bits) : NULL;
@@ -964,6 +982,8 @@ int compile_model(const struct compile_options *o)
 
     // Lower, link next to the output and gate. When the quality-driven size fails the gate, aim again with the gate's
     // gap over the C model, from the attempts done when one fits, at most GATE_RETRIES times; then ship the largest.
+    const bool native_qsa = m.composition->indexed_attention;
+    char *saved_qsa = pin_native_qsa(native_qsa);
     struct target target;
     stage = seconds();
     target_load(&target, o->target);
@@ -1252,7 +1272,8 @@ int compile_model(const struct compile_options *o)
     fprintf(out, ",\n \"search_cohort\": {\"version\": %d, \"ids_sha256\": \"%s\", \"readout_mask_sha256\": \"%s\"},\n ",
             SEARCH_COHORT_VERSION, cohort.ids, cohort.readout_mask);
     quality_json(out, &quality);
-    fprintf(out, ",\n \"native_nll_gap\": %.6f,\n \"native\": {", disagreement);
+    fprintf(out, ",\n \"native_qsa_scored\": %s,\n \"native_nll_gap\": %.6f,\n \"native\": {",
+            native_qsa ? "true" : "false", disagreement);
     quality_json(out, &native);
     fputs("},\n ", out);
     if (search) {
@@ -1367,6 +1388,7 @@ int compile_model(const struct compile_options *o)
     reference_close(&r);
     model_close(&m);
     free(keep);
+    restore_native_qsa(saved_qsa);
     fprintf(stderr, "time: compile total %.2f s\n", seconds() - started);
     return ((sample || search) ? agrees : passed) ? 0 : 2;
 }

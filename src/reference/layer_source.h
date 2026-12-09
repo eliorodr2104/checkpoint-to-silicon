@@ -41,4 +41,4 @@ void run_staged_width_plan(const char *layout, const char *pin, unsigned width);
 void run_staged_reuse_plan(const char *layout, const char *pin, const char *old_plan, const char *new_plan);
 
 void run_link_stages(const char *layout, const char *pin, const char *lower, const char *output,
-                     const char *cpu, unsigned domains);
+                     const char *cpu, unsigned domains, const char *qsa_weights);

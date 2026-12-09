@@ -3,6 +3,7 @@
 
 struct delta_state {
     float *storage;
+    size_t bytes;
     unsigned end;
 };
 static struct delta_state delta_state[MODEL_DELTANET_STATES];
@@ -61,6 +62,9 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
 {
     check(visit < MODEL_DELTANET_STATES && T && T <= BLOCK && position <= MODEL_CONTEXT && T <= MODEL_CONTEXT - position,
           "DeltaNet: invalid visit, position or block length");
+#ifdef MODEL_EXPERTS
+    if (demand_trace.decode) demand_trace.mixer_enter = demand_tick();
+#endif
     const unsigned C = deltanet_width(p), V = p->v_heads * p->dv, H = p->v_heads;
     const size_t tiled = (size_t)V * p->dk, state_bytes = (tiled + (size_t)C * p->ring) * sizeof(float);
     struct delta_state *state = delta_state + visit;
@@ -68,6 +72,7 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
         check(!position, "DeltaNet: a new state needs its prefix replayed");
         memory_charge(page_bytes(state_bytes));
         state->storage = kv_reserve(state_bytes);
+        state->bytes = state_bytes;
     } else if (!position) {
         memset(state->storage, 0, state_bytes);
         state->end = 0;

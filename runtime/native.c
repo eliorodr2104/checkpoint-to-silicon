@@ -47,6 +47,7 @@ struct attention_w {
     struct weight gate;
     size_t sink, relative, q_scale, relative_scale, relative_proj, k_conv, v_conv, k_dynamic, v_dynamic;
 };
+struct qsa_c { unsigned heads, dim, group, budget; size_t qk, q_norm, k_norm; };
 struct delta_w {
     struct weight qkv, z, a, b, out;  // bits 0: a BF16 matrix kept in the core payload
     size_t conv, a_log, dt_bias, norm;
@@ -88,6 +89,19 @@ struct moe_c {
 // MoE layer's experts).
 struct ahead { unsigned count, rows[4], cols; struct weight weight[4]; bool gated; };
 #include "schedule.h"
+#ifndef MODEL_QSA
+#define MODEL_QSA 0
+#endif
+#if MODEL_QSA != 0 && MODEL_QSA != 1
+#error MODEL_QSA must be zero or one
+#endif
+#if defined(MODEL_QSA_HAS_ADDENDUM) && !MODEL_QSA
+#error MODEL_QSA_HAS_ADDENDUM requires MODEL_QSA
+#endif
+#if MODEL_QSA && (MODEL_CONTEXT < 1 || MODEL_CONTEXT > 1048576)
+#error MODEL_QSA context must be within 1..1048576 positions
+#endif
+static bool qsa_enabled;
 #ifndef MODEL_PLE_FORMAT
 #define MODEL_PLE_FORMAT 0
 #endif
@@ -161,6 +175,9 @@ static unsigned row_of(unsigned id) { return id; }
 #if !MODEL_GPU
 #undef GPU_PREFILL
 #define GPU_PREFILL 0
+#endif
+#if MODEL_QSA && (GPU_PREFILL || !defined(MODEL_GENERAL_ROTARY_PAIRS) || defined(MODEL_YARN_ORIGINAL))
+#error QSA requires the fixed rotary CPU attention driver
 #endif
 #if !GPU_HYBRID || !MODEL_GPU_HYBRID
 #undef MODEL_GPU_HYBRID
@@ -310,6 +327,12 @@ static inline size_t kv_bytes(unsigned type)
 #define KV_FORMAT KV_FP16
 #endif
 _Static_assert(ACTIVE_KV_FORMATS >> KV_FORMAT & 1, "KV_FORMAT: not a format this model's attention keeps (ACTIVE_KV_FORMATS)");
+#include "tech/kv_spill.h"
+#if MODEL_QSA
+static struct kv_spill kv_spill;
+static bool kv_spill_enabled;
+static size_t kv_spill_hot_limit;
+#endif
 struct compiled_workspace {
     float logits[MODEL_READOUT], frequency[MODEL_HEAD_WIDTH / 2];
     void *cache;
@@ -354,12 +377,19 @@ struct kv_layer {
 };
 static unsigned compact_ring[MODEL_KV_LAYERS][2];
 
+static struct kv_layer compact_key_ring(void *cache, unsigned layer)
+{
+    return (struct kv_layer){.keys = (kv_t *)cache + (size_t)layer * 2 * KIVI_GROUP * MODEL_KV,
+                             .ring = compact_ring[layer]};
+}
+
 static struct kv_layer kv_layer(void *cache, unsigned context, unsigned format, unsigned layer)
 {
-    if (format == KV_COMPACT)
-        return (struct kv_layer){.keys = (kv_t *)cache + (size_t)layer * 2 * KIVI_GROUP * MODEL_KV,
-                                 .codes = (int8_t *)cache + COMPACT_RING + (size_t)layer * MODEL_KV_HEADS * COMPACT_BLOCK,
-                                 .ring = compact_ring[layer]};
+    if (format == KV_COMPACT) {
+        struct kv_layer l = compact_key_ring(cache, layer);
+        l.codes = (int8_t *)cache + COMPACT_RING + (size_t)layer * MODEL_KV_HEADS * COMPACT_BLOCK;
+        return l;
+    }
     unsigned char *keys = (unsigned char *)cache + (size_t)layer * context * kv_position_bytes(format);
     const size_t key_bytes = (size_t)context * MODEL_KV * kv_bytes(kv_side(format, 0));
     const size_t value_bytes = (size_t)context * MODEL_KV * kv_bytes(kv_side(format, 1));
@@ -648,14 +678,32 @@ static void rope_rotate(const struct compiled_model *model, unsigned positions, 
 #ifdef MODEL_EXPERTS
 static void forget_expert_forecasts(void);
 #endif
+#if MODEL_QSA
+static void qsa_cache_reset(void);
+#endif
 // Positions from keep on are dead (a rewound or new context): their pages leave the footprint.
 static void kv_rewind(const struct compiled_model *model, unsigned keep)
 {
+#if MODEL_QSA
+    check(!keep, "QSA: this cache supports a full request reset only");
+    qsa_cache_reset();
+    if (kv_spill_enabled) {
+        check(kv_spill_reset(&kv_spill), "MODEL_KV_SPILL: cannot reset the KV session");
+        memset(compact_ring, 0, sizeof(compact_ring));
+        memory.kv = page_bytes(COMPACT_RING) + kv_spill_memory_bytes(&kv_spill);
+    }
+#endif
 #ifdef MODEL_EXPERTS
     forget_expert_forecasts();  // do not learn across requests or from rolled-back draft tokens
 #endif
     if (keep >= kv_valid) return;
     scratch_release_all();
+#if MODEL_QSA
+    if (kv_spill_enabled) {
+        kv_released = kv_valid = 0;
+        return;
+    }
+#endif
     if (rope_scale && keep <= YARN_FROM) rope_rotate(model, keep, 0);  // the kept keys back to plain RoPE
     kv_advise(model, keep, kv_valid, MADV_FREE_REUSABLE);
     kv_released = kv_released > kv_valid ? kv_released : kv_valid, kv_valid = keep;
@@ -675,11 +723,17 @@ static void kv_grow(const struct compiled_model *model, unsigned end)
     if (end <= kv_valid) return;
     check(end <= model->context, "KV: position past the reservation");
     end = kv_round_end(model, end);
-    memory.kv = kv_resident_bytes(model, end);
+#if MODEL_QSA
+    if (!kv_spill_enabled)
+#endif
+        memory.kv = kv_resident_bytes(model, end);
     if (memory.simulate_at && end >= memory.simulate_at) memory.level = memory.simulate_level, memory.simulate_at = 0;
     memory_adapt();
     memory_fit();
-    if (kv_valid < kv_released) kv_advise(model, kv_valid, end, MADV_FREE_REUSE);
+#if MODEL_QSA
+    if (!kv_spill_enabled)
+#endif
+        if (kv_valid < kv_released) kv_advise(model, kv_valid, end, MADV_FREE_REUSE);
     kv_valid = end;
 }
 
@@ -764,30 +818,75 @@ static bool compact_resumable(unsigned position, unsigned layer)
     return position % KIVI_GROUP == 0 || compact_ring[layer][g % 2] == g;
 }
 
-// Compact: positions [position, position + T): keys into the ring, values to int8, each group's keys to codes as it
-// completes.
+// Every value row is encoded immediately. Keys use this group's FP16 ring until it closes.
+static void compact_store_row(const struct kv_layer *l, unsigned position, int8_t *blocks, const float *keys, const float *values)
+{
+    const unsigned g = position / KIVI_GROUP, n = position % KIVI_GROUP;
+    if (!n) l->ring[g % 2] = g;
+    kv_t *ring = (kv_t *)l->keys + (size_t)(position % (2 * KIVI_GROUP)) * MODEL_KV;
+    for (unsigned i = 0; i < MODEL_KV; i += 4) vst1_f16(ring + i, vcvt_f16_f32(vld1q_f32(keys + i)));
+    for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
+        int8_t *block = blocks + (size_t)h * COMPACT_BLOCK;
+        compact_value_scales(block)[n] = quantize_row(values + h * MODEL_HEAD_WIDTH,
+                                                      block + n * COMPACT_ROW + MODEL_HEAD_WIDTH, KV_INT8);
+    }
+    const kv_t *half = (const kv_t *)l->keys + (size_t)(g % 2) * KIVI_GROUP * MODEL_KV;
+    for (unsigned h = 0; n == KIVI_GROUP - 1 && h < MODEL_KV_HEADS; ++h) {
+        int8_t *block = blocks + (size_t)h * COMPACT_BLOCK;
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8)
+            kivi_pack(half + h * MODEL_HEAD_WIDTH + j, block + j, COMPACT_ROW, compact_key_scales(block) + j);
+    }
+}
+
 static void compact_store(const struct kv_layer *l, unsigned layer, unsigned position, unsigned T, const float *keys,
                           const float *values)
 {
     check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
     for (unsigned t = 0; t < T; ++t) {
-        const unsigned q = position + t, g = q / KIVI_GROUP, n = q % KIVI_GROUP;
-        if (!n) l->ring[g % 2] = g;
-        kv_t *ring = (kv_t *)l->keys + (size_t)(q % (2 * KIVI_GROUP)) * MODEL_KV;
-        for (unsigned i = 0; i < MODEL_KV; i += 4) vst1_f16(ring + i, vcvt_f16_f32(vld1q_f32(keys + (size_t)t * MODEL_KV + i)));
-        for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
-            int8_t *block = compact_block(l, g, h);
-            compact_value_scales(block)[n] = quantize_row(values + (size_t)t * MODEL_KV + h * MODEL_HEAD_WIDTH,
-                                                          block + n * COMPACT_ROW + MODEL_HEAD_WIDTH, KV_INT8);
-        }
-        const kv_t *half = (const kv_t *)l->keys + (size_t)(g % 2) * KIVI_GROUP * MODEL_KV;
-        for (unsigned h = 0; n == KIVI_GROUP - 1 && h < MODEL_KV_HEADS; ++h) {
-            int8_t *block = compact_block(l, g, h);
-            for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8)
-                kivi_pack(half + h * MODEL_HEAD_WIDTH + j, block + j, COMPACT_ROW, compact_key_scales(block) + j);
-        }
+        const unsigned q = position + t;
+        const size_t at = (size_t)t * MODEL_KV;
+        compact_store_row(l, q, compact_block(l, q / KIVI_GROUP, 0), keys + at, values + at);
     }
 }
+
+#if MODEL_QSA
+#define KV_SPILL_COMPACT_BLOCK_BYTES ((size_t)MODEL_KV_HEADS * COMPACT_BLOCK)
+
+static void kv_spill_finish(void)
+{
+    kv_spill_close(&kv_spill);
+}
+
+static void kv_spill_store_compact(const struct kv_layer *l, unsigned state, unsigned position, unsigned count,
+                                   const float *keys, const float *values)
+{
+    check(compact_resumable(position, state), "KV: a pass cannot start inside a group the ring no longer holds");
+    for (unsigned first = 0; first < count;) {
+        const unsigned pos = position + first, group = pos / KIVI_GROUP, room = KIVI_GROUP - pos % KIVI_GROUP;
+        const unsigned rows = room < count - first ? room : count - first;
+        const size_t growth = kv_spill_write_growth(&kv_spill, state, group);
+        check(growth != SIZE_MAX && growth <= SIZE_MAX - memory.kv, "MODEL_KV_SPILL: invalid group or budget overflow");
+        if (growth) {
+            memory.kv += growth;
+            memory_fit();
+        }
+        struct kv_spill_lease lease;
+        if (!kv_spill_write_acquire(&kv_spill, state, group, &lease)) {
+            fprintf(stderr, "MODEL_KV_SPILL: KV store failed: %s\n", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        for (unsigned row = 0; row < rows; ++row) {
+            const size_t at = (size_t)(first + row) * MODEL_KV;
+            compact_store_row(l, pos + row, lease.data, keys + at, values + at);
+        }
+        kv_spill_release(&kv_spill, &lease);
+        const size_t resident = page_bytes(COMPACT_RING) + kv_spill_memory_bytes(&kv_spill);
+        check(resident <= memory.kv, "MODEL_KV_SPILL: service exceeded its reserved memory");
+        memory.kv = resident;
+        first += rows;
+    }
+}
+#endif
 
 // Compact: positions below this are read as codes by every token of a pass that stored [position, position + T),
 // since the ring holds only its last two groups; each token reads codes for its own complete groups too.
@@ -1311,6 +1410,11 @@ struct phase {
     unsigned kv_format;
     struct partial *partials;
     unsigned position, chunks;
+#if MODEL_QSA
+    const uint16_t *qsa_mask;  // [query row][positional tile], one bit per retained key/value pair
+    unsigned qsa_stride, kv_spill_state;  // positional state plus one when using the paged store
+    bool qsa_partials, kv_spill_hot_only;
+#endif
 #ifdef MODEL_DENSE_PAGE_SELECTION
     const uint8_t *attention_pages;  // optional [positional page][KV head] read mask for one token
 #endif
@@ -2557,7 +2661,7 @@ static struct {
     const unsigned char *prefix;
     size_t prefix_bytes, budget;
     unsigned char *slots;
-    unsigned count, active;                    // slots allocated; slots in use now (expert_fit), the rest released
+    unsigned count, active;                    // normal slot ceiling; slots in use now (expert_fit)
     bool locked;                               // serve wired the slots (keep_weights)
     uint64_t evicted, *ghost;                  // bytes evicted so far; per entry: evicted at its eviction + 1, 0: none
     int slot_of[MODEL_EXPERT_ENTRIES];         // per entry: its slot, -1: in no slot
@@ -2573,6 +2677,24 @@ static struct {
     _Atomic uint64_t busy_ticks;                // total durations of completed intervals with reads in flight
     float skip;                                // MODEL_SKIP
 } tier = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static struct {
+    unsigned capacity;                          // virtual slot ceiling during decode (0: disabled)
+    bool decode;
+    struct {
+        unsigned prefill_slots, peak_slots;
+        size_t scratch_bytes;
+        uint64_t revoked, pressure_revoked, uses, ready_hits;
+        double revoke_ms;
+    } metrics;
+} expert_borrow;
+
+static unsigned expert_slot_limit(size_t room, size_t prefix, unsigned limit)
+{
+    const size_t fit = room > prefix ? (room - prefix) / MODEL_EXPERT_SLOT_BYTES : 0;
+    return fit < limit ? (unsigned)fit : limit;
+}
+
 // Per expert use: in the prefix (hits), in a slot (slot_hits), read on demand (misses); prefetches: reads of predicted
 // experts, prefetch_hits: those used by the next layer; skipped: cold uses dropped (MODEL_SKIP); bytes: all reads;
 // Only the main thread updates these per-request counters, including its wait for reads.
@@ -2741,7 +2863,7 @@ static void expert_calibration(void)
     tier.calibration_hit = total ? inside / total : 0;
 }
 
-static void open_experts(const struct compiled_model *model)
+static void open_experts(const struct compiled_model *model, bool borrow)
 {
     char path[PATH_MAX + 16];
     uint32_t size = PATH_MAX;
@@ -2763,7 +2885,7 @@ static void open_experts(const struct compiled_model *model)
     check(!fcntl(tier.fd, F_NOCACHE, 1), "could not enable uncached expert reads");
     // Leave room for the first 4,096 positions where possible, with the selected KV layout.
     const size_t slot = MODEL_EXPERT_SLOT_BYTES, floor = MOE_K * slot;
-    size_t budget = 0;
+    size_t budget = 0, cap = SIZE_MAX;
     if (memory.bounded) {
         // Per-entry state in the image is already charged. These are the dynamic slot tables and eviction ghosts.
         const size_t entries = MODEL_EXPERT_ENTRIES;
@@ -2772,7 +2894,14 @@ static void open_experts(const struct compiled_model *model)
                               page_bytes(entries * sizeof(*tier.ghost));
         memory_charge(tables);
         const size_t room = memory_room();
-        const size_t kv = kv_resident_bytes(model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096) - memory.kv;
+        size_t kv = kv_resident_bytes(model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096);
+#if MODEL_QSA
+        if (kv_spill_enabled) {
+            if (kv > kv_spill_hot_limit) kv = kv_spill_hot_limit;
+            kv -= page_bytes(COMPACT_RING);  // the fixed key ring and store metadata are already charged
+        } else
+#endif
+            kv -= memory.kv;
         if (room >= floor) budget = room - (kv < room - floor ? kv : room - floor);
         else {
             if (room < MODEL_EXPERT_FILE_BYTES)
@@ -2782,7 +2911,7 @@ static void open_experts(const struct compiled_model *model)
         }
     }
     if (SETTING("BUDGET")) {
-        const size_t cap = size_setting("MODEL_BUDGET", SETTING("BUDGET"), 1);
+        cap = size_setting("MODEL_BUDGET", SETTING("BUDGET"), 1);
         budget = memory.bounded && budget < cap ? budget : cap;
     }
     tier.budget = budget;
@@ -2802,8 +2931,9 @@ static void open_experts(const struct compiled_model *model)
 #endif
     if (slotless) tier.prefix_bytes = MODEL_EXPERT_FILE_BYTES;
     if (!slotless || (memory.bounded && memory_room() >= floor)) {
-        tier.count = SETTING("SLOTS") ? number(SETTING("SLOTS"), MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: 1 to every expert")
-                                      : slots_default ? slots_default : (unsigned)(budget / 2 / slot);
+        const unsigned slot_limit = SETTING("SLOTS") ? number(SETTING("SLOTS"), MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: 1 to every expert")
+                                                     : MODEL_EXPERT_ENTRIES;
+        tier.count = SETTING("SLOTS") ? slot_limit : slots_default ? slots_default : (unsigned)(budget / 2 / slot);
         tier.count = tier.count < MOE_K ? MOE_K : tier.count > MODEL_EXPERT_ENTRIES ? MODEL_EXPERT_ENTRIES : tier.count;
         if (slotless) tier.count = MOE_K;  // dormant until the growing KV needs the prefix's space
         else {
@@ -2815,12 +2945,19 @@ static void open_experts(const struct compiled_model *model)
             tier.prefix_bytes = budget > tier.count * slot ? (budget - tier.count * slot) / 16384 * 16384 : 0;
             if (tier.prefix_bytes > MODEL_EXPERT_FILE_BYTES) tier.prefix_bytes = MODEL_EXPERT_FILE_BYTES;
         }
-        void *slots = mmap(NULL, tier.count * slot, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        tier.owner = malloc(tier.count * sizeof(*tier.owner)), tier.used = calloc(tier.count, sizeof(*tier.used));
-        tier.ready = malloc(tier.count * sizeof(*tier.ready)), tier.fetched = calloc(tier.count, sizeof(*tier.fetched));
+        unsigned reserve = tier.count;
+        if (borrow && memory.bounded && !slotless && !tier.skip) {
+            const size_t room = memory_room();
+            const unsigned fit = expert_slot_limit(room < cap ? room : cap, tier.prefix_bytes, slot_limit);
+            if (fit > reserve) reserve = fit;
+            expert_borrow.capacity = reserve;
+        }
+        void *slots = mmap(NULL, reserve * slot, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        tier.owner = malloc(reserve * sizeof(*tier.owner)), tier.used = calloc(reserve, sizeof(*tier.used));
+        tier.ready = malloc(reserve * sizeof(*tier.ready)), tier.fetched = calloc(reserve, sizeof(*tier.fetched));
         check(slots != MAP_FAILED && tier.owner && tier.used && tier.ready && tier.fetched, "expert slot allocation failed");
         tier.slots = slots;
-        for (unsigned s = 0; s < tier.count; ++s) tier.owner[s] = -1, atomic_init(tier.ready + s, 1);
+        for (unsigned s = 0; s < reserve; ++s) tier.owner[s] = -1, atomic_init(tier.ready + s, 1);
         tier.active = slotless ? 0 : tier.count;
         check((tier.ghost = calloc(MODEL_EXPERT_ENTRIES, sizeof(*tier.ghost))) != NULL, "expert ghost allocation failed");
         // The system's memory-pressure events, on a queue of their own; expert_fit reads the level at the next batch.
@@ -2845,7 +2982,8 @@ static struct weight at_address(const unsigned char *address, unsigned bits)
     return (struct weight){(size_t)((uintptr_t)address - (uintptr_t)weight_start), bits};  // weight_base undoes it
 }
 
-#ifdef MODEL_EXPERT_SCHEDULE_V1
+#include "tech/demand_trace.h"
+
 static size_t expert_transfer_bytes(const struct expert_collection *c, struct weight w)
 {
 #ifdef MODEL_EXPERT_LOW_WIDTHS
@@ -2854,6 +2992,7 @@ static size_t expert_transfer_bytes(const struct expert_collection *c, struct we
     return expert_size(c, w.bits);
 }
 
+#ifdef MODEL_EXPERT_SCHEDULE_V1
 // Use the last route at the group’s next visit as evidence of reuse. Proximity discounts later uses.
 // Legacy decay/recency still orders equal costs, including groups with no route evidence.
 static double expert_reuse(const struct expert_collection *c, unsigned s)
@@ -2880,8 +3019,9 @@ static double expert_slot_cost(const struct expert_collection *c, unsigned s)
 // Reads run on the global queue, many at a time (the SSD probe reached 3.4 GB/s at queue depth 4 or higher); a slot's ready word
 // turns 1 when its read is in, and its waiters wake.
 // A ternary expert's extent is read into the slot's end and unpacked forward in place (t1_unpack).
-static void read_slot(unsigned s, const struct expert_collection *c, struct weight w, bool speculative)
+static void read_slot(unsigned s, const struct expert_collection *c, struct weight w, bool speculative, struct demand_expert *demand)
 {
+    if (demand) demand->submit = demand_tick();
     unsigned char *slot = tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES;
     const off_t offset = (off_t)w.offset;
     const unsigned F = c->hidden;
@@ -2930,7 +3070,9 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
         }
         const uint64_t started = sample ? mach_absolute_time() : 0;
 #endif
+        if (demand) demand->read_start = demand_tick();
         check(pread(tier.fd, slot + at, bytes, offset) == (ssize_t)bytes, "expert read failed");
+        if (demand) demand->read_end = demand_tick();
 #ifdef MODEL_EXPERT_LOW_WIDTHS
         if (ternary) {
             unsigned char *out = slot;
@@ -2953,22 +3095,27 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
 #endif
         if (--tier.inflight == 0)
             atomic_fetch_add_explicit(&tier.busy_ticks, mach_absolute_time() - tier.busy_since, memory_order_relaxed);
+        if (demand) demand->ready = demand_tick();
         atomic_store_explicit(tier.ready + s, 1, memory_order_release);
         pthread_mutex_unlock(&tier.lock);
         os_sync_wake_by_address_all(tier.ready + s, sizeof(*tier.ready), OS_SYNC_WAKE_BY_ADDRESS_NONE);
     });
 }
 
-static void expert_wait(_Atomic uint32_t *ready)  // NULL: in the prefix
+static void expert_wait_record(_Atomic uint32_t *ready, struct demand_expert *demand)  // NULL: in the prefix
 {
     if (!ready || atomic_load_explicit(ready, memory_order_acquire)) return;
     const uint64_t mark = detail_start();
     const double start = milliseconds();
+    if (demand) demand->wait_start = demand_tick();
     while (!atomic_load_explicit(ready, memory_order_acquire))
         os_sync_wait_on_address(ready, 0, sizeof(*ready), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    if (demand) demand->wait_end = demand_tick();
     expert_stats.wait_ms += milliseconds() - start;
     detail_end(DETAIL_EXPERT_WAIT, mark);
 }
+
+static void expert_wait(_Atomic uint32_t *ready) { expert_wait_record(ready, NULL); }
 
 // Slot replacement: the least frequently used slot the current batch does not hold,
 // the least recently used among equals; -1 when there is none. Frequency: uses per entry, a prompt's routing counts
@@ -3047,7 +3194,7 @@ static void assign_slot(unsigned s, const struct expert_collection *c, unsigned 
 // pressure avoids toggling purgeable state on each slot for each layer and checking for asynchronous purges.
 static void expert_fit(void)
 {
-    unsigned want = tier.count;
+    size_t slots = SIZE_MAX;
     if (memory.bounded) {
         const size_t room = memory_room(), floor = (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES;
         if (!tier.active && tier.prefix_bytes == MODEL_EXPERT_FILE_BYTES && tier.prefix_bytes <= room) return;
@@ -3063,13 +3210,15 @@ static void expert_fit(void)
             tier.prefix_bytes = prefix;
             expert_calibration();
         }
-        const size_t slots = (room - tier.prefix_bytes) / MODEL_EXPERT_SLOT_BYTES;
-        want = slots < want ? (unsigned)slots : want;
+        slots = (room - tier.prefix_bytes) / MODEL_EXPERT_SLOT_BYTES;
     }
     const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    const bool pressure = level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL);
+    const unsigned limit = expert_borrow.decode && !pressure ? expert_borrow.capacity : tier.count;
+    unsigned want = slots < limit ? (unsigned)slots : limit;
     want = level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 0 : level & DISPATCH_MEMORYPRESSURE_WARN ? want / 2 : want;
     want = want < MOE_K ? MOE_K : want;
-    want = want < tier.count ? want : tier.count;
+    want = want < limit ? want : limit;
     if (want == tier.active) return;
     const bool shrink = want < tier.active;
 #ifdef MODEL_EXPERT_SCHEDULE_V1
@@ -3083,7 +3232,48 @@ static void expert_fit(void)
     if (shrink) release_pages(at, bytes);
     else if (!memory.bounded) madvise(at, bytes, MADV_FREE_REUSE);
     if (!shrink && tier.locked) mlock(at, bytes);
+    if (expert_borrow.capacity && shrink && tier.active > tier.count) {
+        const unsigned removed = tier.active - (want > tier.count ? want : tier.count);
+        expert_borrow.metrics.revoked += removed;
+        if (pressure) expert_borrow.metrics.pressure_revoked += removed;
+    }
     tier.active = want;
+    if (expert_borrow.decode && want > expert_borrow.metrics.peak_slots) expert_borrow.metrics.peak_slots = want;
+}
+
+// Kernels and their workers have finished with prefill scratch. Committed KV, model state and the mapped expert
+// prefix retain their usual charges. Slot pages are touched only when the existing service fills them.
+static void expert_borrow_begin(void)
+{
+    if (!expert_borrow.capacity) return;
+    expert_borrow.metrics = (typeof(expert_borrow.metrics)){.prefill_slots = tier.active, .peak_slots = tier.active};
+    if (expert_borrow.capacity <= tier.count || tier.locked) return;
+    expert_borrow.decode = true;
+    const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
+    if (!(level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) {
+        size_t reclaimable = 0;
+        for (unsigned i = 0; i < scratch_count; ++i)
+            if (scratches[i]->charged) reclaimable += page_bytes(scratches[i]->used);
+        const size_t room = memory_room();
+        const unsigned available = expert_slot_limit(room, tier.prefix_bytes, expert_borrow.capacity);
+        const unsigned after_release = expert_slot_limit(room + reclaimable, tier.prefix_bytes, expert_borrow.capacity);
+        if (after_release > available && after_release > tier.count) {
+            const size_t before = memory.scratch;
+            for (unsigned i = 0; i < scratch_count; ++i)
+                if (scratches[i]->charged) scratch_release(scratches[i]);
+            expert_borrow.metrics.scratch_bytes = before - memory.scratch;
+        }
+    }
+    expert_fit();
+}
+
+static void expert_borrow_end(void)
+{
+    if (!expert_borrow.decode) return;
+    const double start = milliseconds();
+    expert_borrow.decode = false;
+    expert_fit();
+    expert_borrow.metrics.revoke_ms = milliseconds() - start;
 }
 
 // Where the experts list[0..n) of a collection's layer are, into where[], and their slots' ready words into pending[]
@@ -3116,12 +3306,22 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
         const unsigned e = list[taken];
         const struct weight w = expert_extent(c, layer, e);
         pending[taken] = NULL;
+        struct demand_expert *demand = demand_for(e);
         if (in_prefix(c, layer, e)) {
+            if (demand) demand->issue = demand_tick(), demand->bytes = expert_transfer_bytes(c, w), demand->source = DEMAND_PREFIX;
             where[taken] = at_address(tier.prefix + w.offset, w.bits), ++expert_stats.hits;
             continue;
         }
         if (held == tier.active) break;
         int s = tier.slot_of[expert_entry(c, layer, e)];
+        if (demand) {
+            demand->issue = demand_tick();
+            demand->bytes = expert_transfer_bytes(c, w);
+            demand->source = s < 0 ? DEMAND_MISS : atomic_load_explicit(tier.ready + s, memory_order_acquire)
+                              ? DEMAND_SLOT_READY : DEMAND_SLOT_BUSY;
+        }
+        const bool borrowed_hit = expert_borrow.decode && s >= (int)tier.count &&
+                                  atomic_load_explicit(tier.ready + s, memory_order_acquire);
         if (s >= 0) {
             ++expert_stats.slot_hits;
             if (tier.fetched[s]) {
@@ -3142,8 +3342,12 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
             if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
                 memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
             assign_slot((unsigned)s, c, layer, e);
-            read_slot((unsigned)s, c, w, false);
+            read_slot((unsigned)s, c, w, false, demand);
             ++expert_stats.misses, ++missed;
+        }
+        if (expert_borrow.decode && (unsigned)s >= tier.count) {
+            ++expert_borrow.metrics.uses;
+            expert_borrow.metrics.ready_hits += borrowed_hit;
         }
         ++held;
         pending[taken] = tier.ready + s;
@@ -3178,7 +3382,7 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
         if (s < 0) return;
         assign_slot((unsigned)s, c, layer, e);
         tier.fetched[s] = true;
-        read_slot((unsigned)s, c, expert_extent(c, layer, e), false);
+        read_slot((unsigned)s, c, expert_extent(c, layer, e), false, NULL);
         ++expert_stats.prefetches;
     }
 }
@@ -3311,7 +3515,7 @@ static inline uint64_t attention_detail_start(void)
 #if MODEL_PLE_FORMAT
 #include "tech/ngram_driver.c"
 #endif
-#define MODEL_FORWARD_ONLY (MODEL_DELTANET_STATES || MODEL_PLE_FORMAT)
+#define MODEL_FORWARD_ONLY (MODEL_DELTANET_STATES || MODEL_PLE_FORMAT || MODEL_QSA)
 #include "tech/sme_attention.c"
 #include "tech/ffn.c"
 #include "tech/loop.c"
@@ -3559,6 +3763,30 @@ static void kv_open(struct compiled_model *model)
 {
     model->context = KV_POSITIONS;
     memory.fixed += page_bytes(RING_BYTES);
+#if MODEL_QSA
+    if (kv_spill_enabled) {
+        const size_t ring = page_bytes(COMPACT_RING);
+        const unsigned groups = (model->context + KIVI_GROUP - 1) / KIVI_GROUP;
+        check(model->format == KV_COMPACT && !MODEL_RING_STATES && kv_spill_hot_limit > ring,
+              "MODEL_KV_SPILL: the hot budget must fit the FP16 key ring and a compact group");
+        const size_t hot = kv_spill_hot_limit - ring;
+        const size_t metadata = kv_spill_open_bytes(MODEL_KV_LAYERS, groups, KV_SPILL_COMPACT_BLOCK_BYTES, hot);
+        if (metadata == SIZE_MAX || metadata > SIZE_MAX - ring) {
+            fprintf(stderr, "MODEL_KV_SPILL: invalid hot budget or geometry: %s\n", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        memory.kv = ring + metadata;
+        memory_fit();
+        if (!kv_spill_open(&kv_spill, SETTING("KV_SPILL"), MODEL_KV_LAYERS, groups, KV_SPILL_COMPACT_BLOCK_BYTES, hot)) {
+            fprintf(stderr, "MODEL_KV_SPILL: cannot open KV store: %s\n", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        check(!atexit(kv_spill_finish), "MODEL_KV_SPILL: cannot register store cleanup");
+        check(kv_spill_memory_bytes(&kv_spill) == metadata, "MODEL_KV_SPILL: store metadata exceeded its reservation");
+        model->work->cache = kv_reserve(ring);
+        return;
+    }
+#endif
     memory.kv = kv_resident_bytes(model, 0);
     memory_fit();
     model->work->cache = kv_reserve(cache_bytes(model->context, model->format));
@@ -3581,7 +3809,11 @@ static size_t kv_resident_bytes(const struct compiled_model *model, unsigned pos
 static size_t kv_grown_bytes(const struct compiled_model *model)
 {
     const size_t rows = kv_valid < MODEL_RING_SLOTS ? kv_valid : MODEL_RING_SLOTS;
-    return kv_cache_bytes(model->format, kv_valid) + (size_t)MODEL_RING_STATES * 2 * rows * MODEL_KV * sizeof(kv_t);
+    size_t bytes = kv_cache_bytes(model->format, kv_valid) + (size_t)MODEL_RING_STATES * 2 * rows * MODEL_KV * sizeof(kv_t);
+#if MODEL_QSA
+    bytes += qsa_cache_bytes();
+#endif
+    return bytes;
 }
 
 // Positions [from, to) of every region of the cache: per layer its keys, values and 8-bit rows' scales, KIVI's codes
@@ -4282,7 +4514,7 @@ static void score_plan(struct compiled_model *model, unsigned *ids)
     }
 }
 
-#if MODEL_RESTART_MARGIN == UINT_MAX  // a model with rings (a stored prefix it cannot restart from) refuses it
+#if MODEL_RESTART_MARGIN == UINT_MAX && !MODEL_QSA  // score variants require restarting from a stored prefix
 // Multi-variant score, MODEL_SCORE_VARIANTS=V,V,...: each row is "COUNT TARGET ID ...",
 // its last TARGET tokens the target span. One prefill of the prefix per row, in FP16 (dense, uncompressed); then per
 // variant the target span is scored from that stored prefix: the prefix's keys and values copied into a cache of the
@@ -4642,6 +4874,13 @@ static void profile_vm(const char *phase, unsigned tokens, const struct rusage *
     putchar('}');
 }
 
+#if defined(MODEL_RUN) && MODEL_DELTANET_STATES && MODEL_HYPER_STREAMS && !MODEL_RING_STATES && MODEL_CONV_FLOATS == 1
+#define FORWARD_LOOKUP_AVAILABLE 1
+#include "tech/forward_lookup.h"
+#else
+#define FORWARD_LOOKUP_AVAILABLE 0
+#endif
+
 static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned limit, bool bench, unsigned verify_step,
                        struct sampler *sampler)
 {
@@ -4651,15 +4890,23 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #ifdef MODEL_EXPERTS
     const char *route_path = getenv("MODEL_BENCH_ROUTES");
     if (route_path) bench_route_open(route_path, ids, count, prompt);
+    const char *demand_path = SETTING("BENCH_DEMAND_TRACE");
+    if (demand_path) demand_open(demand_path, ids, count, prompt);
 #endif
     // A chat's next turn skips its shared prefix and prefills at least its final token. Identical requests with an
     // exact boundary can skip the whole prompt. bench never reuses or keeps prompt state.
     const char *drafts = !bench ? SETTING("DRAFT") : NULL;
     const char *mtp_dir = !bench && limit > 1 && (!drafts || strcmp(drafts, "0")) ? SETTING("MTP_DIR") : NULL;
     if (MODEL_FORWARD_ONLY) {
-        check(!drafts || !strcmp(drafts, "0"), "MODEL_DRAFT: this model state cannot rewind speculative tokens");
         check(!mtp_dir || !*mtp_dir, "MODEL_MTP_DIR: this model state cannot rewind speculative tokens");
     }
+    const unsigned forward_wanted = MODEL_FORWARD_ONLY && drafts && strcmp(drafts, "0")
+                                   ? number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7") : 0;
+    unsigned forward_depth = 0;
+#if FORWARD_LOOKUP_AVAILABLE
+    struct forward_lookup_stats forward_stats = {0};
+    if (forward_wanted) forward_depth = forward_lookup_depth(model, sampler, forward_wanted);
+#endif
     bool using_mtp = false;
     if (mtp_dir && *mtp_dir) {
 #if MODEL_DSPARK
@@ -4742,6 +4989,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     hybrid_prefill = false;
 #endif
     double prefill_ms = milliseconds() - start;
+#if MODEL_PLE_FORMAT
+    const uint64_t ple_reads_before_decode = ple_table.stats.reads, ple_bytes_before_decode = ple_table.stats.bytes;
+#endif
     if (page_profile) check(getrusage(RUSAGE_SELF, &after_prefill) == 0, "could not measure prefill end faults");
 #ifdef MODEL_EXPERTS
     const struct expert_stats prefill_experts = expert_stats;
@@ -4751,6 +5001,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     expert_scheduler.decode = expert_scheduler.enabled;
 #endif
     start = milliseconds();
+#ifdef MODEL_EXPERTS
+    if (bench || limit > 1) expert_borrow_begin();
+    else expert_borrow.metrics = (typeof(expert_borrow.metrics)){0};
+#endif
     const bool check_bench = bench && SETTING("BENCH_VERIFY_CHECK");
     uint64_t bench_checksum = 14695981039346656037ULL;
     if (bench) {
@@ -4760,8 +5014,18 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         float *rows = temporary_workspace(bytes);
         check(step == 1 || rows, "bench allocation failed");
         for (unsigned i = prompt, T; i < count; i += T, ++steps) {
-            if ((T = step) == 1) prefill(model, ids + i, 1, i);
-            else block_step(model, ids + i, T = rope_pass(model, i, count - i < step ? count - i : step), i, rows, true);
+#ifdef MODEL_EXPERTS
+            if (demand_trace.file) demand_trace.decode = true, demand_trace.position = i;
+#endif
+            if ((T = step) == 1) {
+#if MODEL_PLE_FORMAT
+                ple_prefetch_begin(ids[i], i);
+#endif
+                prefill(model, ids + i, 1, i);
+#if MODEL_PLE_FORMAT
+                ple_prefetch_end();
+#endif
+            } else block_step(model, ids + i, T = rope_pass(model, i, count - i < step ? count - i : step), i, rows, true);
             if (check_bench) {
                 const unsigned char *logits = (const unsigned char *)(step == 1 ? model->work->logits : rows);
                 for (size_t b = 0; b < (size_t)T * MODEL_READOUT * sizeof(float); ++b)
@@ -4787,12 +5051,18 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         for (bool done = false; !done;) {
             const unsigned at = prompt + produced;  // next goes here
             ids[at] = next;
+            const bool stop = end_token(next);
+#if MODEL_PLE_FORMAT
+            // PLE compositions are forward-only. Only the accepted token that will enter this pass can issue reads.
+            if (produced + 1 < limit && !stop) ple_prefetch_begin(next, at);
+#endif
             printf("TOKEN %u\n", next);
             fflush(stdout);
-            if (end_token(next) || ++produced == limit) break;
+            if (stop || ++produced == limit) break;
             ++steps;
             unsigned match = 0;
-            const unsigned room = most < limit - produced ? most : limit - produced;
+            const unsigned depth = MODEL_FORWARD_ONLY ? forward_depth : most;
+            const unsigned room = depth < limit - produced ? depth : limit - produced;
             unsigned available = 0;
 #if MODEL_DSPARK
             if (using_mtp) available = mtp_capture_active() ? mtp_depth(at, room) : 0;
@@ -4819,9 +5089,31 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                 mtp_proposed += k;
             }
 #endif
+#if FORWARD_LOOKUP_AVAILABLE
+            if (forward_depth && k) {
+                unsigned accepted;
+                memcpy(ids + at + 1, draft, k * sizeof(*ids));
+                if (forward_lookup_trial(model, ids + at, at, k, limit - produced, &accepted, &next, &forward_stats)) {
+#if MODEL_PLE_FORMAT
+                    ple_prefetch_end();
+#endif
+                    for (unsigned j = 0; j < accepted; ++j) {
+                        printf("TOKEN %u\n", draft[j]);
+                        ++drafted;
+                        done = end_token(draft[j]) || ++produced == limit;
+                    }
+                    fflush(stdout);
+                    continue;
+                }
+                k = 0;
+            }
+#endif
             const double pass_start = milliseconds();
             if (!k) {
                 prefill(model, &next, 1, at);
+#if MODEL_PLE_FORMAT
+                ple_prefetch_end();
+#endif
                 learn_pass(1, milliseconds() - pass_start);
                 next = next_token(model->work->logits, sampler);
                 if (!using_mtp && available && !drafts) learn_depth(match, 1, next == draft[0]);
@@ -4882,10 +5174,12 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     expert_scheduler.decode = false;
 #endif
 #ifdef MODEL_EXPERTS
+    expert_borrow_end();
     if (bench_routes) {
         check(!fclose(bench_routes), "MODEL_BENCH_ROUTES: could not close trace");
         bench_routes = NULL;
     }
+    if (demand_trace.file) demand_close();
     const uint64_t expert_decoded = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
 #endif
     if (verify_step && verify_prefix_safe(model, prompt, count)) {
@@ -4907,7 +5201,34 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
            allocated_row_buffers * sizeof(row_t) * BLOCK);
 #endif
     if (verify_step) printf(",\"verify_reusable\":%s", verify_prefix.prompt ? "true" : "false");
+    if (forward_wanted) {
+        printf(",\"forward_lookup_depth\":%u", forward_depth);
+#if FORWARD_LOOKUP_AVAILABLE
+        printf(",\"forward_lookup_trials\":%u,\"forward_lookup_rejections\":%u,"
+               "\"forward_lookup_replays\":%u,\"forward_lookup_declined\":%u",
+               forward_stats.trials, forward_stats.rejected, forward_stats.replays, forward_stats.declined);
+#endif
+    }
     if (check_bench) printf(",\"bench_checksum\":\"%016llx\"", (unsigned long long)bench_checksum);
+    printf(",\"qsa\":%s", qsa_enabled ? "true" : "false");
+#if MODEL_QSA
+    printf(",\"qsa_index_bytes\":%zu", qsa_cache_bytes());
+#endif
+#if MODEL_QSA
+    if (kv_spill_enabled) {
+        const struct kv_spill_stats *m = &kv_spill.stats;
+        printf(",\"kv_spill\":{\"hot_limit_bytes\":%zu,\"hot_bytes\":%zu,\"ring_bytes\":%zu,"
+               "\"resident_bytes\":%zu,\"block_bytes\":%zu,\"file_open\":%s,"
+               "\"read_ops\":%llu,\"read_bytes\":%llu,\"read_ms\":%.6f,"
+               "\"write_ops\":%llu,\"write_bytes\":%llu,\"write_ms\":%.6f,"
+               "\"hot_hits_after_spill\":%llu,\"misses\":%llu,\"evictions\":%llu}",
+               kv_spill_hot_limit, kv_spill_hot_bytes(&kv_spill), page_bytes(COMPACT_RING),
+               page_bytes(COMPACT_RING) + kv_spill_memory_bytes(&kv_spill), KV_SPILL_COMPACT_BLOCK_BYTES,
+               kv_spill.fd >= 0 ? "true" : "false", (unsigned long long)m->read_ops, (unsigned long long)m->read_bytes,
+               m->read_ticks / 1e6, (unsigned long long)m->write_ops, (unsigned long long)m->write_bytes, m->write_ticks / 1e6,
+               (unsigned long long)m->hot_hits, (unsigned long long)m->misses, (unsigned long long)m->evictions);
+    }
+#endif
 #if GPU_PREFILL
     if (adaptive_prefill_enabled) {
         static const char *const reasons[] = {"tuned-shape", "tuned-backend", "memory-pressure", "memory-budget", "recovery"};
@@ -4938,6 +5259,15 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     printf(",\"ple_rows\":%llu,\"ple_reads\":%llu,\"ple_read_bytes\":%llu,\"ple_read_ms\":%.3f",
            (unsigned long long)ple_table.stats.rows, (unsigned long long)ple_table.stats.reads,
            (unsigned long long)ple_table.stats.bytes, ple_table.stats.ms);
+    printf(",\"ple_decode_reads\":%llu,\"ple_decode_read_bytes\":%llu,"
+           "\"ple_decode_wait_ms\":%.6f,\"ple_prefetch_memory_bytes\":%zu,\"ple_prefetch_issued\":%u,"
+           "\"ple_prefetch_used\":%u,\"ple_prefetch_ready\":%u,\"ple_prefetch_failed\":%u,"
+           "\"ple_prefetch_discarded\":%u,\"ple_prefetch_lead_ms\":%.6f",
+           (unsigned long long)(ple_table.stats.reads - ple_reads_before_decode),
+           (unsigned long long)(ple_table.stats.bytes - ple_bytes_before_decode),
+           ple_prefetch.stats.wait_ms, page_bytes(ple_prefetch.bytes), ple_prefetch.stats.issued, ple_prefetch.stats.used,
+           ple_prefetch.stats.ready, ple_prefetch.stats.failed, ple_prefetch.stats.discarded, ple_prefetch.stats.lead_ms);
+    memset(&ple_prefetch.stats, 0, sizeof(ple_prefetch.stats));
     memset(&ple_table.stats, 0, sizeof(ple_table.stats));
 #endif
     if (page_profile) {
@@ -4960,6 +5290,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                                            b->prefetch_hits - a->prefetch_hits, b->skipped - a->skipped, b->wait_ms - a->wait_ms}};
     printf(",\"expert_budget_bytes\":%zu,\"expert_prefix_bytes\":%zu,\"expert_slots\":%u,\"expert_slots_active\":%u,"
            "\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes, tier.count, tier.active, tier.calibration_hit);
+    if (expert_borrow.capacity) {
+        const typeof(expert_borrow.metrics) *m = &expert_borrow.metrics;
+        const unsigned peak = m->peak_slots > tier.count ? m->peak_slots - tier.count : 0;
+        printf(",\"expert_borrow\":{\"slot_ceiling\":%u,\"prefill_slots\":%u,\"decode_peak_slots\":%u,"
+               "\"peak_loan_bytes\":%zu,\"released_scratch_bytes\":%zu,\"revoked_slots\":%llu,\"pressure_revoked_slots\":%llu,"
+               "\"loan_slot_uses\":%llu,\"loan_slot_ready_hits\":%llu,\"end_revoke_ms\":%.3f}",
+               expert_borrow.capacity, m->prefill_slots, m->peak_slots, (size_t)peak * MODEL_EXPERT_SLOT_BYTES,
+               m->scratch_bytes, (unsigned long long)m->revoked, (unsigned long long)m->pressure_revoked,
+               (unsigned long long)m->uses, (unsigned long long)m->ready_hits, m->revoke_ms);
+    }
 #if SME_PREFILL
     if (sme_capped_epilogue) printf(",\"sme_capped_batches\":%llu", (unsigned long long)sme_capped_batches);
     sme_capped_batches = 0;
@@ -5005,6 +5345,11 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     puts("}");
 }
 
+#if MODEL_QSA && defined(MODEL_RUN) && MODEL_KV_LAYERS && !MODEL_RING_STATES && (ACTIVE_KV_FORMATS & 0x20)
+#define KV_SPILL_AVAILABLE 1
+#else
+#define KV_SPILL_AVAILABLE 0
+#endif
 int main(int argc, char **argv)
 {
     const char *workspace = SETTING("REUSE_WORKSPACE");
@@ -5027,6 +5372,8 @@ int main(int argc, char **argv)
              " | logits PREFIX_TOKENS | attention-trace LAYER | serve | info\n"
              "stdin: token count followed by token IDs. score accepts multiple sequences.\n"
              "MODEL_BENCH_ROUTES=FILE: capture expert choices in a dedicated NEON bench, up to 512 tokens.\n"
+             "MODEL_BENCH_DEMAND_TRACE=FILE: capture expert and QSA demand in up to 16 NEON/FP16 decode steps.\n"
+             "MODEL_BENCH_ROUTER_PROBE=1: capture early successor-router predictions in a demand trace on scheduled MoE packages.\n"
              "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
              "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
              "\"generate MAX_TOKENS\" or \"bench PREFILL_TOKENS\" followed by its token count and IDs; every\n"
@@ -5039,6 +5386,8 @@ int main(int argc, char **argv)
              "memory (the most used ones mapped, MODEL_SLOTS slots for the rest, read from the SSD on a miss).\n"
              "MODEL_MEMORY=N|NK|NM|NG (bare N: GiB) budgets total process memory: core, workspace, rings, KV and experts.\n"
              "MoE default: available memory less 1 GiB, unless MODEL_BUDGET is set alone. Expert caches shrink to make room.\n"
+             "MODEL_EXPERT_BORROW=1: lend unused runtime budget to streamed expert slots during exact decode.\n"
+             "Respects MODEL_SLOTS and MODEL_BUDGET. For serve, use MODEL_LOCK=0.\n"
              "METRICS reports memory_bytes (resident plus compressed, including swapped) and memory_budget_bytes.\n"
              "attention-trace: JSONL for one 1-based dense layer, up to 256 tokens from one input row.\n"
              "Requires MODEL_KV=0 MODEL_PREFILL=neon MODEL_DECODE=cpu, with fixed RoPE.\n"
@@ -5046,11 +5395,19 @@ int main(int argc, char **argv)
              "KIVI (FP16 plus int8 keys per 128-position group, read by decode from MODEL_KIVI_FROM positions on), or compact\n"
              "(5: KIVI's int8 keys without the FP16 copy and int8 values, about half of FP16; Metal prefill runs on a\n"
              "transient FP16 copy of the pass's context, decode stays on the CPU).\n"
+             "MODEL_QSA=1 enables sparse indexed attention on supported builds. Default 0 keeps full attention.\n"
+             "MODEL_KV_SPILL=/directory independently enables the compact KV5 store on supported indexed builds.\n"
+             "Hot pages and the FP16 key ring have a 1 GiB budget; the backing file opens on eviction.\n"
+             "MODEL_KV_SPILL_RAM overrides the hot budget. MODEL_MEMORY still governs total runtime memory.\n"
              "Where it runs: MODEL_PREFILL=auto|cpu|neon|gpu. cpu: the SME matrix unit from MODEL_SME_TOKENS prompt\n"
              "tokens where present (M4), else NEON; neon: NEON only; gpu: Metal. auto: cpu with SME (~40% less energy than\n"
              "the GPU), otherwise GPU from a prompt length measured at compile time; MODEL_GPU_TOKENS sets a GPU threshold.\n"
              "MODEL_DELTANET_DIRECT_TOKENS=N uses the direct FP32 DeltaNet scan in blocks of at most N tokens.\n"
+#if MODEL_QSA && MODEL_DELTANET_STATES
+             "This indexed build uses the direct scan for all blocks by default.\n"
+#else
              "Default 1 keeps the chunked scan for larger blocks. Tune the threshold for the deployed CPU and shape.\n"
+#endif
              "MODEL_PREFILL=hybrid offloads residual reads, message gates and BF16 projections where available.\n"
              "MODEL_HYBRID_OPS selects residual reads (1), message projections (2), BF16 projections (4),\n"
              "convolutions (8), expert projections (16), and FP16 query-key dots (32). Default 0 keeps the CPU path.\n"
@@ -5070,6 +5427,7 @@ int main(int argc, char **argv)
              "MODEL_ATTN_RECENT_PAGES (default 1), MODEL_ATTN_TOP_PAGES=all uses full attention. Serve requires MODEL_REUSE=0.\n"
              "MODEL_ATTN_PREFETCH=1 hints reads of the selected layer's previous optional pages after the preceding FFN.\n"
              "MODEL_ATTN_HIERARCHY=1 tries 512-token superpages with the same shortlist and budget-aware flat fallback.\n"
+             "MODEL_PLE_PREFETCH=1 overlaps the next PLE-table read during one-token decode (experimental, default 0).\n"
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
@@ -5081,7 +5439,10 @@ int main(int argc, char **argv)
              "MODEL_DRAFT=0..7: speculative decoding on the CPU with drafts from the context (prompt lookup), as many per\n"
              "pass as the lookup finds up to this number; unset: chosen per step from their acceptance and the measured cost\n"
              "of a pass (info's verify); 0: off.\n"
-             "Exact for greedy and sampling; ~1.5x decode on average, ~2-2.5x when the answer quotes the prompt.\n"
+             "On the rewinding driver: exact for greedy and sampling.\n"
+             "Forward-only DeltaNet/hyper: off if unset. Explicit greedy lookup needs bounded memory, NEON/CPU,\n"
+             "FP16 RAM KV (MODEL_KV=0), affine NEON kernels, and direct DeltaNet for the verification width.\n"
+             "Use MODEL_DELTANET_DIRECT_TOKENS=N+1 for N drafts. Other arithmetic paths take ordinary steps.\n"
              "MODEL_MTP_DIR=DIR uses DSpark on compatible builds (info's dspark). DIR contains config.json,\n"
              "mtp.safetensors, and the original BF16 model readout. Requires MODEL_KV=0. Requests start with a new\n"
              "draft context. MODEL_DRAFT=0 disables it. Without the sidecar, generation uses prompt lookup.\n"
@@ -5092,6 +5453,10 @@ int main(int argc, char **argv)
         return argc == 1;
     }
     check((uintptr_t)weight_end - (uintptr_t)weight_start == OPERAND_BYTES, "invalid embedded operand size");
+    const char *qsa = SETTING("QSA");
+    check(!qsa || !strcmp(qsa, "0") || !strcmp(qsa, "1"), "MODEL_QSA: expected 0 or 1");
+    qsa_enabled = qsa && *qsa == '1';
+    check(!qsa_enabled || MODEL_QSA, "MODEL_QSA: this executable has no sparse indexer");
     const char *q4 = SETTING("GENERATED_Q4");
     check(!q4 || !strcmp(q4, "0") || !strcmp(q4, "1"), "MODEL_GENERATED_Q4: expected 0 or 1");
     generated_q4 = USE_EMITTED_Q4 && (!q4 || q4[0] == '1');
@@ -5106,7 +5471,11 @@ int main(int argc, char **argv)
 #else
         fputs("{\"block_program_available\":false,", stdout);
 #endif
-        printf("\"workspace_plan_available\":%s,", MODEL_HAS_WORKSPACE_PLAN ? "true" : "false");
+        printf("\"workspace_plan_available\":%s,\"kv_spill_available\":%s,\"kv_spill_default_hot_bytes\":%zu,",
+               MODEL_HAS_WORKSPACE_PLAN ? "true" : "false", KV_SPILL_AVAILABLE ? "true" : "false", KV_SPILL_DEFAULT_HOT);
+#if KV_SPILL_AVAILABLE
+        printf("\"kv_spill_format\":%u,", KV_COMPACT);
+#endif
 #if MODEL_PLE_FORMAT
         printf("\"ple_file_bytes\":%zu,\"ple_layers\":%u,\"ple_index_sha256\":\"%s\",",
                (size_t)MODEL_PLE_FILE_BYTES, (unsigned)MODEL_PLE_LAYERS, MODEL_PLE_INDEX_SHA256);
@@ -5132,6 +5501,8 @@ int main(int argc, char **argv)
         fputs("\"readout_mask_sha256\":\"", stdout);
         for (size_t i = 0; i < sizeof(mask_hash); ++i) printf("%02x", mask_hash[i]);
         fputs("\",", stdout);
+        printf("\"qsa_available\":%s,\"qsa\":%s,\"qsa_default\":false,",
+               MODEL_QSA ? "true" : "false", qsa_enabled ? "true" : "false");
         fputs("\"stop_ids\":[", stdout);
         for (size_t j = 0; j < sizeof(model_stop_ids) / sizeof(*model_stop_ids); ++j)
             printf("%s%u", j ? "," : "", model_stop_ids[j]);
@@ -5174,7 +5545,8 @@ int main(int argc, char **argv)
         return 0;
     }
 #if MODEL_DELTANET_STATES
-    delta_direct_tokens = setting("DELTANET_DIRECT_TOKENS", 1, BLOCK);
+    // QSA can turn small changes in the recurrent inputs into a different sparse mask.
+    delta_direct_tokens = setting("DELTANET_DIRECT_TOKENS", MODEL_QSA ? BLOCK : 1, BLOCK);
     check(delta_direct_tokens, "MODEL_DELTANET_DIRECT_TOKENS: use at least one token");
 #endif
     memory_open();
@@ -5186,6 +5558,33 @@ int main(int argc, char **argv)
     bool serve = !strcmp(argv[1], "serve");
     check(((score || serve) && argc == 2) || ((bench || generate || logits || attn_trace) && argc == 3) || (generate && argc == 7),
           "see qwen --help");
+    const char *spill_path = SETTING("KV_SPILL"), *spill_ram = SETTING("KV_SPILL_RAM");
+    check(!spill_ram || spill_path, "MODEL_KV_SPILL_RAM: requires MODEL_KV_SPILL");
+    if (spill_path) {
+        check(KV_SPILL_AVAILABLE && !attn_trace, "MODEL_KV_SPILL: requires the positional CPU QSA driver with compact KV");
+#if MODEL_QSA
+        const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *kv = SETTING("KV");
+        const char *reuse = SETTING("REUSE"), *skip = SETTING("SKIP");
+        check(*spill_path && (!prefill || !strcmp(prefill, "auto") || !strcmp(prefill, "cpu") || !strcmp(prefill, "neon")) &&
+              (!decode || !strcmp(decode, "cpu")) && (!kv || !strcmp(kv, "5")), "MODEL_KV_SPILL: requires CPU and compact KV (MODEL_KV=5)");
+        check((!reuse || !strcmp(reuse, "0")) &&
+              (!skip || !strcmp(skip, "0")) && !SETTING("MTP_DIR") && !SETTING("SCORE_VARIANTS") &&
+              !SETTING("BENCH_DEMAND_TRACE"),
+              "MODEL_KV_SPILL: reuse, skip, MTP, score variants and demand trace must be off");
+        kv_spill_hot_limit = spill_ram ? size_setting("MODEL_KV_SPILL_RAM", spill_ram, 1) : KV_SPILL_DEFAULT_HOT;
+        kv_spill_enabled = true;
+#endif
+    }
+    if (SETTING("BENCH_DEMAND_TRACE")) {
+#ifdef MODEL_EXPERTS
+        const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *step = SETTING("BENCH_STEP"), *kv = SETTING("KV");
+        check(bench && prefill && !strcmp(prefill, "neon") && decode && !strcmp(decode, "cpu") && kv && !strcmp(kv, "0") &&
+              (!step || !strcmp(step, "1")) && !getenv("MODEL_BENCH_ROUTES"),
+              "MODEL_BENCH_DEMAND_TRACE: requires direct bench with NEON, CPU, FP16 KV and one-token decode");
+#else
+        check(false, "MODEL_BENCH_DEMAND_TRACE: requires a compiled MoE model");
+#endif
+    }
     if (getenv("MODEL_BENCH_ROUTES")) {
 #ifdef MODEL_EXPERTS
         const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *step = SETTING("BENCH_STEP");
@@ -5219,7 +5618,7 @@ int main(int argc, char **argv)
     check(model.work && ids, "workspace allocation failed");
     for (unsigned i = 0; i < MODEL_HEAD_WIDTH / 2; ++i)
         model.work->frequency[i] = model_frequency[i];
-    model.format = setting("KV", KV_FORMAT, KV_COMPACT);  // MODEL_KV
+    model.format = setting("KV", spill_path ? KV_COMPACT : KV_FORMAT, KV_COMPACT);  // MODEL_KV
     if (score && SETTING("SCORE_VARIANTS")) {  // the prefix in FP16; the variants name their formats
         if (SETTING("KV")) fputs("MODEL_KV: score variants store the prefix in FP16 (name formats as variants: kvN)\n", stderr);
         model.format = KV_FP16;
@@ -5234,7 +5633,7 @@ int main(int argc, char **argv)
     attention_pages_open(model.format, independent_requests && !attn_trace);
 #ifndef MODEL_EXPERTS  // the expert tiers' settings mean nothing here: said, not silently dropped
     static const char *const EXPERT_SETTINGS[] = {"MODEL_BUDGET", "MODEL_SLOTS", "MODEL_SKIP", "MODEL_DECAY", "MODEL_PREFETCH", "MODEL_PREFETCH_HISTORY",
-                                                  "MODEL_EXPERT_FILE", "MODEL_SME_CAPPED", "MODEL_EXPERT_SCHEDULER"};
+                                                  "MODEL_EXPERT_FILE", "MODEL_SME_CAPPED", "MODEL_EXPERT_SCHEDULER", "MODEL_EXPERT_BORROW"};
     for (size_t i = 0; i < sizeof(EXPERT_SETTINGS) / sizeof(*EXPERT_SETTINGS); ++i)
         if (getenv(EXPERT_SETTINGS[i])) fprintf(stderr, "%s: this model has no experts; ignored\n", EXPERT_SETTINGS[i]);
 #endif
@@ -5247,9 +5646,29 @@ int main(int argc, char **argv)
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
 #if MODEL_PLE_FORMAT
     ple_open();
+    ple_prefetch.measure = SETTING("PLE_PREFETCH") && (bench || generate || serve);
+    if (setting("PLE_PREFETCH", 0, 1) && ple_prefetch.measure) {
+        unsigned order[MODEL_PLE_LAYERS], count = 0;
+#ifdef MODEL_RUN
+        for (unsigned i = 0; i < MODEL_RUN; ++i) {
+            const unsigned at = ple_layer_index(model_run[i].layer);
+            if (at == MODEL_PLE_LAYERS) continue;
+            if (count < MODEL_PLE_LAYERS) order[count] = at;
+            ++count;
+        }
+#endif
+        if (ple_prefetch_open(order, count)) atexit(ple_prefetch_close);
+        else fputs("MODEL_PLE_PREFETCH: unsupported visit order or no buffer budget; reading on demand\n", stderr);
+    }
+#else
+    if (SETTING("PLE_PREFETCH")) fputs("MODEL_PLE_PREFETCH: no compiled PLE tables; ignored\n", stderr);
 #endif
 #ifdef MODEL_EXPERTS
-    open_experts(&model);
+    const bool borrow = setting("EXPERT_BORROW", 0, 1);
+    const char *lock = SETTING("LOCK");
+    open_experts(&model, borrow && (bench || generate || serve) && (!serve || (lock && !strcmp(lock, "0"))));
+    if (borrow && !expert_borrow.capacity)
+        fputs("MODEL_EXPERT_BORROW: requires a total memory cap, streamed experts, MODEL_SKIP=0 and unlocked decode; ignored\n", stderr);
     if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
         if (tier.skip != 0) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
         else adaptive_experts.enabled = tier.count && (!adaptive_experts.explicit_depth || tier.prefetch);
@@ -5383,7 +5802,7 @@ int main(int argc, char **argv)
         fputs("adaptive prefill: this binary has no full Metal prefill path\n", stderr);
 #endif
 #endif
-#if MODEL_RESTART_MARGIN == UINT_MAX
+#if MODEL_RESTART_MARGIN == UINT_MAX && !MODEL_QSA
     if (score && SETTING("SCORE_VARIANTS")) score_variants(&model, ids, SETTING("SCORE_VARIANTS"));
     else
 #else

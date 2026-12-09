@@ -132,7 +132,7 @@ static void interpret_block(const struct composition *c, const struct applicatio
     const bool hyper = c->residual.kind == RESIDUAL_HYPER;
     const size_t scratch_width = hyper && streams > W ? streams : W;
     check(!hyper || (streams && T <= UINT_MAX && !s->mapped_bytes), "reference: unsupported hyper carry storage");
-    check(!hyper || L <= c->context, "reference: hyper mixer row exceeds the validated dense context");
+    check(!hyper || L <= c->context, "reference: hyper mixer row exceeds the validated context");
     control(s, a->control, hyper ? streams * W : W);
     float *buffer[BUFFERS] = {s->h};
     unsigned last[BUFFERS] = {0};

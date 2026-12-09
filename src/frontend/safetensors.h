@@ -29,6 +29,9 @@ size_t read_pinned_shard_hashes(const struct json *index, const struct json *sha
 struct file_hash *read_pinned_fragment(struct model *model, const char *path, const char *expected,
                                       const char *shard, const char *source);
 
+// Read a pinned safetensors file whose source/range identities are authenticated separately.
+struct file_hash *read_pinned_tensor_file(struct model *model, const char *path, const char *expected);
+
 struct shard_output {
     const char *path;
     char *const *names;

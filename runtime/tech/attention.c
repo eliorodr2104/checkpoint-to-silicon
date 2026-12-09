@@ -43,6 +43,15 @@ static unsigned attention_span(unsigned positions)
     return span < 32 ? 32 : span > 512 ? 512 : span;
 }
 
+#if MODEL_QSA
+// Keep at most eight chunks as the indexed context grows. Only selected tiles perform attention arithmetic.
+static unsigned qsa_attention_span(unsigned positions)
+{
+    const unsigned span = ((positions + 7) / 8 + ATTENTION_TILE - 1) / ATTENTION_TILE * ATTENTION_TILE;
+    return span < 32 ? 32 : span;
+}
+#endif
+
 // A head's query in int8 on its own scale, which it returns.
 static float query_int8(const float *x, int8x16_t q8[MODEL_HEAD_WIDTH / 16])
 {
@@ -158,7 +167,12 @@ static void attend_group(const struct phase *p, unsigned task)
     const unsigned t = task / (p->chunks * MODEL_KV_HEADS), last = p->position + t;
     // A window: positions from first on, chunks from its tile; all a function of the token alone, as without one.
     const unsigned first = p->window && last + 1 > p->window ? last + 1 - p->window : 0;
-    const unsigned from = first / ATTENTION_TILE * ATTENTION_TILE, span = attention_span(last + 1 - from);
+    const unsigned from = first / ATTENTION_TILE * ATTENTION_TILE;
+    const unsigned span =
+#if MODEL_QSA
+        p->qsa_partials ? qsa_attention_span(last + 1 - from) :
+#endif
+        attention_span(last + 1 - from);
     const unsigned begin = from + chunk * span;
     const unsigned end = begin + span < last + 1 ? begin + span : last + 1;
     struct partial *out = p->partials + task;
@@ -195,9 +209,17 @@ static void attend_group(const struct phase *p, unsigned task)
     uint64_t stage[4] = {0};
     mark = mark ? mach_absolute_time() : 0;
 #if SME_PREFILL
+#if MODEL_QSA
+    if (!p->qsa_partials && !p->kv_spill_state)
+#endif
     sme_end = sme_decode_scores(p, (const float (*)[MODEL_HEAD_WIDTH])query, group, begin, end, closed, sme_weight);
 #endif
     unsigned row = p->slots ? begin % p->slots : begin;
+#if MODEL_QSA
+    _Static_assert(KIVI_GROUP % ATTENTION_TILE == 0, "attention tiles cannot straddle compact KV groups");
+    struct kv_spill_lease spill = {0};
+    unsigned spill_group = UINT_MAX;
+#endif
     for (unsigned tile = begin; tile < end; tile += ATTENTION_TILE) {
 #ifdef MODEL_DENSE_PAGE_SELECTION
         if (p->attention_pages && !p->attention_pages[(size_t)(tile / ATTENTION_TILE) * MODEL_KV_HEADS + group]) {
@@ -206,6 +228,13 @@ static void attend_group(const struct phase *p, unsigned task)
         }
 #endif
         const unsigned n = end - tile < ATTENTION_TILE ? end - tile : ATTENTION_TILE;
+#if MODEL_QSA
+        const uint16_t selected = p->qsa_mask ? p->qsa_mask[(size_t)t * p->qsa_stride + tile / ATTENTION_TILE] : UINT16_MAX;
+        if (!selected) {
+            row += ATTENTION_TILE;
+            continue;
+        }
+#endif
         // KIVI: a tile of a group in codes scores in int8, each head's query times the group's channel scales.
         const bool codes = tile < closed;
         const unsigned tile_type = codes ? KV_INT8 : key_type;
@@ -217,7 +246,26 @@ static void attend_group(const struct phase *p, unsigned task)
         const float *value_scale = NULL, *channel = NULL;
         size_t key_stride = MODEL_KV, value_stride = MODEL_KV, scale_stride = MODEL_KV_HEADS;
         if (compact) {
-            const int8_t *block = compact_block(&p->kv, tile / KIVI_GROUP, group);
+            const unsigned g = tile / KIVI_GROUP;
+            const int8_t *block;
+#if MODEL_QSA
+            if (__builtin_expect(p->kv_spill_state != 0, 0)) {
+                if (spill_group != g) {
+                    if (spill.slot) kv_spill_release(&kv_spill, &spill);
+                    const unsigned state = p->kv_spill_state - 1;
+                    const bool found = p->kv_spill_hot_only ? kv_spill_hot_page(&kv_spill, state, g, &spill)
+                                                            : kv_spill_acquire(&kv_spill, state, g, &spill);
+                    if (!found) {
+                        fprintf(stderr, "MODEL_KV_SPILL: KV load failed: %s\n", strerror(p->kv_spill_hot_only ? EIO : errno));
+                        fflush(stderr);
+                        _Exit(EXIT_FAILURE);  // other workers can still hold leases
+                    }
+                    spill_group = g;
+                }
+                block = (const int8_t *)spill.data + (size_t)group * COMPACT_BLOCK;
+            } else
+#endif
+                block = compact_block(&p->kv, g, group);
             key16 = keys16 + (size_t)(tile % (2 * KIVI_GROUP)) * MODEL_KV + group * MODEL_HEAD_WIDTH;
             keys8 = block + tile % KIVI_GROUP * COMPACT_ROW, values = keys8 + MODEL_HEAD_WIDTH;
             key_stride = value_stride = COMPACT_ROW, scale_stride = 1;
@@ -293,6 +341,11 @@ static void attend_group(const struct phase *p, unsigned task)
         for (unsigned h = 0; h < GROUP_HEADS; ++h) {
             for (unsigned i = 0; key_type == KV_E4M3 && i < n; ++i) weight[h][i] *= key_scale[i * MODEL_KV_HEADS];
             for (unsigned i = 0; tile + i < first && i < n; ++i) weight[h][i] = -INFINITY;  // before the window
+#if MODEL_QSA
+            if (selected != UINT16_MAX)
+                for (unsigned i = 0; i < n; ++i)
+                    if (!(selected >> i & 1)) weight[h][i] = -INFINITY;
+#endif
             if (p->proj) {  // the relative bias of each position closer than extent
                 const float *r = p->relative + ((size_t)t * MODEL_HEADS + group * GROUP_HEADS + h) * p->d_rel;
                 relative_tile(weight[h], n, last - (tile + n - 1), r, p->proj, p->d_rel, p->extent);
@@ -327,6 +380,18 @@ static void attend_group(const struct phase *p, unsigned task)
             for (unsigned h = 0; h < GROUP_HEADS; ++h)
                 acc[h][0] = vld1q_f32(out->sum[h] + slice), acc[h][1] = vld1q_f32(out->sum[h] + slice + 4);
             unsigned i = 0;
+#if MODEL_QSA
+            if (selected != UINT16_MAX) {
+                // Inactive lanes have no values, even if a masked-out cached value is nonfinite.
+                for (; i < n; ++i) {
+                    if (!(selected >> i & 1)) continue;
+                    float32x4_t v[2];
+                    value_row(value_type, values, slice + (size_t)i * value_stride, v);
+                    for (unsigned h = 0; h < GROUP_HEADS; ++h)
+                        for (unsigned k = 0; k < 2; ++k) acc[h][k] = vfmaq_n_f32(acc[h][k], v[k], weight[h][i]);
+                }
+            }
+#endif
             for (; i + 4 <= n; i += 4) {
                 float32x4_t w[GROUP_HEADS], v[4][2];
                 for (unsigned h = 0; h < GROUP_HEADS; ++h) w[h] = vld1q_f32(weight[h] + i);
@@ -352,6 +417,9 @@ static void attend_group(const struct phase *p, unsigned task)
         if (row == p->slots) row = 0;
         mark = detail_lap(mark, &stage[3]);
     }
+#if MODEL_QSA
+    if (spill.slot) kv_spill_release(&kv_spill, &spill);
+#endif
     if (mark)
         for (unsigned i = 0; i < 4; ++i)
             atomic_fetch_add_explicit(&detail_ticks[DETAIL_ATTENTION_QK + i], stage[i], memory_order_relaxed);
@@ -1149,6 +1217,10 @@ static struct {
     float (*wide_key)[MODEL_KV], (*wide_value)[MODEL_KV];
 } att;
 
+#if MODEL_QSA
+#include "qsa_driver.c"
+#endif
+
 // Per token after the products and convolutions: attention options, head repetition, the int8 formats' rotation.
 static void attention_prepare(const struct phase *p, unsigned t)
 {
@@ -1253,9 +1325,9 @@ static void attention_ring_halves(kv_t keys[][MODEL_KV], kv_t values[][MODEL_KV]
 // sink rows, k/v convolutions (rings k_ring, v_ring), the per-token options, the state's keys and values, attention
 // (SME from sme_tokens tokens, else chunked NEON tasks and their merge), the gate, o into out. plan: the op's entries
 // in model_plan (q/gate, k/v, o).
-static void attention_block(const struct attention_c *c, const struct attention_w *w, struct compiled_model *model,
-                            unsigned state, float *k_ring, float *v_ring, row_t *qh, row_t *kh, row_t *vh, unsigned T,
-                            unsigned position, row_t *out, unsigned plan)
+static void attention_run_block(const struct attention_c *c, const struct attention_w *w, const struct qsa_c *index,
+                                struct compiled_model *model, unsigned state, float *k_ring, float *v_ring, row_t *qh,
+                                row_t *kh, row_t *vh, unsigned T, unsigned position, row_t *out, unsigned plan)
 {
     static float query[BLOCK][MODEL_Q], gate[BLOCK][MODEL_Q], mixed[BLOCK][MODEL_Q], key[BLOCK * MODEL_KV],
         value[BLOCK * MODEL_KV], conv_key[BLOCK * MODEL_KV], conv_value[BLOCK * MODEL_KV], wide_key[BLOCK][MODEL_KV],
@@ -1263,6 +1335,13 @@ static void attention_block(const struct attention_c *c, const struct attention_
         dynamic[2][BLOCK * MODEL_DYNAMIC_MAX];
     static kv_t own_keys[BLOCK][MODEL_KV], own_values[BLOCK][MODEL_KV];
     static struct scratch partial_scratch, packed_scratch;
+#if MODEL_QSA
+    static struct scratch indexed_partials;
+#endif
+#ifdef MODEL_EXPERTS
+    const uint64_t demand_enter = demand_trace.decode ? demand_tick() : 0;
+    if (demand_enter) demand_trace.mixer_enter = demand_enter;
+#endif
     const unsigned Q = MODEL_Q, C = c->kv_heads * c->head_width, width = MODEL_WIDTH;
     const bool ring = c->window != 0;
     const unsigned format = ring ? KV_FP16 : model->format;
@@ -1350,8 +1429,34 @@ static void attention_block(const struct attention_c *c, const struct attention_
     struct phase options = {.window = c->window, .slots = ring ? MODEL_RING_SLOTS : 0, .extent = c->extent, .d_rel = c->d_rel,
                             .sinks = c->sink ? sink[0] : NULL, .relative = c->d_rel ? relative : NULL,
                             .proj = c->d_rel ? vector_f32(w->relative_proj) : NULL};
+#if MODEL_QSA
+    // Keep the bounded reduction geometry when running full attention on an indexed layer.
+    options.qsa_partials = index != NULL;
+    if (qsa_enabled && index) {
+        check(!ring && !c->d_rel && !c->taps && !c->sink && !c->qk_clip && !c->log_floor &&
+              (c->options & ATTENTION_FIXED_ROPE) && qh == kh && qh == vh,
+              "QSA: unsupported attention options or input binding");
+        qsa_prepare(&options, index, qh[0], c->eps, state, position, T);
+    }
+#ifdef MODEL_EXPERTS
+    const uint64_t mask_ready = demand_enter && qsa_enabled && index ? demand_tick() : 0;
+#endif
+#else
+    (void)index;
+#endif
     struct kv_layer kv;
     kv_t *ring_keys = NULL, *ring_values = NULL;
+#if MODEL_QSA
+    if (kv_spill_enabled) {
+        check(index && !ring && format == KV_COMPACT, "MODEL_KV_SPILL: encountered unsupported attention state");
+        kv = compact_key_ring(model->work->cache, state);
+        kv_grow(model, position + T);
+        kv_spill_store_compact(&kv, state, position, T, att.wide_key[0], att.wide_value[0]);
+        kv.quantized = compact_closed(position, T);
+        options.kv_spill_state = state + 1;
+        options.kv_spill_hot_only = !kv_spill.spilled;
+    } else
+#endif
     if (ring) {
         ring_keys = ring_base + (size_t)state * 2 * MODEL_RING_SLOTS * MODEL_KV, ring_values = ring_keys + (size_t)MODEL_RING_SLOTS * MODEL_KV;
         kv = (struct kv_layer){.keys = ring_keys, .values = ring_values};
@@ -1364,7 +1469,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
         kv.quantized = format == KV_COMPACT ? compact_closed(position, T) : position >= kivi_from ? kivi_done[state] : 0;
     }
 #if MODEL_GPU_HYBRID_ATTENTION
-    if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION_FULL) && T > 1) {
+    if (!index && hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION_FULL) && T > 1) {
         if (format == KV_FP16) {
             if (ring) attention_ring_halves(own_keys, own_values, T);
             const struct gpu_attention input = {
@@ -1388,7 +1493,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
     }
 #endif
 #if SME_PREFILL
-    if (use_sme && T >= sme_tokens) {
+    if (!index && use_sme && T >= sme_tokens) {
 #if MODEL_GPU_HYBRID_ATTENTION
         if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && T > 1) ++hybrid_attention_fallbacks;
 #endif
@@ -1413,12 +1518,22 @@ static void attention_block(const struct attention_c *c, const struct attention_
             unsigned chunks = 1;
             for (unsigned t = t0; t < t0 + m; ++t) {
                 const unsigned last = position + t, first = c->window && last + 1 > c->window ? last + 1 - c->window : 0;
-                const unsigned from = first / ATTENTION_TILE * ATTENTION_TILE, need = (last - from) / attention_span(last + 1 - from) + 1;
+                const unsigned from = first / ATTENTION_TILE * ATTENTION_TILE;
+                const unsigned span =
+#if MODEL_QSA
+                    index ? qsa_attention_span(last + 1 - from) :
+#endif
+                    attention_span(last + 1 - from);
+                const unsigned need = (last - from) / span + 1;
                 chunks = need > chunks ? need : chunks;
             }
             const unsigned tasks = m * MODEL_KV_HEADS * chunks;
-            const unsigned most = (KV_POSITIONS - 1) / attention_span(KV_POSITIONS) + 1;
-            struct partial *partials = scratch_workspace(&partial_scratch, tasks * sizeof(struct partial),
+            unsigned most = (KV_POSITIONS - 1) / attention_span(KV_POSITIONS) + 1;
+            struct scratch *storage = &partial_scratch;
+#if MODEL_QSA
+            if (index) most = 8, storage = &indexed_partials;
+#endif
+            struct partial *partials = scratch_workspace(storage, tasks * sizeof(struct partial),
                                                          (size_t)BLOCK * MODEL_KV_HEADS * most * sizeof(struct partial));
             struct phase *p = next_phase();
             *p = options;
@@ -1427,7 +1542,7 @@ static void attention_block(const struct attention_c *c, const struct attention_
             if (p->sinks) p->sinks = sink[t0];
             if (p->relative) p->relative = relative + (size_t)t0 * MODEL_HEADS * c->d_rel;
 #if MODEL_GPU_HYBRID_ATTENTION
-            if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && m > 1) {
+            if (!index && hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && m > 1) {
                 if (format == KV_FP16) {
                     const struct gpu_attention input = {
                         .query = query[t0], .keys = kv.keys, .tokens = m, .position = position + t0,
@@ -1442,6 +1557,9 @@ static void attention_block(const struct attention_c *c, const struct attention_
                 } else ++hybrid_attention_fallbacks;
             }
 #endif
+#if MODEL_QSA && defined(MODEL_EXPERTS)
+            const uint64_t consume = mask_ready ? demand_tick() : 0;
+#endif
             if (m == 1 && position < attend_main) run_here(p);
             else {
                 upcoming = pool_after(plan + 1, T);
@@ -1449,6 +1567,10 @@ static void attention_block(const struct attention_c *c, const struct attention_
                 run_pool(p);
             }
             merge_attention(p, m, mixed[t0]);
+#if MODEL_QSA && defined(MODEL_EXPERTS)
+            if (consume) demand_mask(position, plan, state, index, demand_enter, mask_ready, consume,
+                                     options.qsa_mask, options.qsa_stride);
+#endif
         }
     }
 #if MODEL_GPU_HYBRID_ATTENTION
@@ -1459,3 +1581,26 @@ finish_attention:
     upcoming = pool_after(plan + 2, T);
     quant_multiply_many(1, &w->o, &o, &width, mixed[0], MODEL_Q, T, false, INPUT_O);
 }
+
+static __attribute__((unused)) void attention_block(const struct attention_c *c, const struct attention_w *w,
+                                                     struct compiled_model *model, unsigned state, float *k_ring,
+                                                     float *v_ring, row_t *qh, row_t *kh, row_t *vh, unsigned T,
+                                                     unsigned position, row_t *out, unsigned plan)
+{
+    const struct qsa_c *index = NULL;
+#ifdef MODEL_QSA_HAS_ADDENDUM
+    if (!c->window && state < MODEL_KV_LAYERS && model_qsa_addendum[state].heads) index = &model_qsa_addendum[state];
+#endif
+    attention_run_block(c, w, index, model, state, k_ring, v_ring, qh, kh, vh, T, position, out, plan);
+}
+
+#if MODEL_QSA
+static __attribute__((unused)) void attention_block_indexed(const struct attention_c *c, const struct attention_w *w,
+                                                            const struct qsa_c *index, struct compiled_model *model,
+                                                            unsigned state, float *k_ring, float *v_ring, row_t *qh,
+                                                            row_t *kh, row_t *vh, unsigned T, unsigned position, row_t *out,
+                                                            unsigned plan)
+{
+    attention_run_block(c, w, index, model, state, k_ring, v_ring, qh, kh, vh, T, position, out, plan);
+}
+#endif

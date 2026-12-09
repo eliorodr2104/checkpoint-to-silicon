@@ -26,6 +26,7 @@ enum slot {
     SLOT_Q, SLOT_K, SLOT_V, SLOT_O, SLOT_Q_BIAS, SLOT_K_BIAS, SLOT_V_BIAS, SLOT_O_BIAS, SLOT_Q_NORM, SLOT_K_NORM,
     SLOT_GATE, SLOT_SINK, SLOT_RELATIVE, SLOT_Q_SCALE, SLOT_RELATIVE_SCALE, SLOT_RELATIVE_PROJ,  // output gate, ...
     SLOT_K_CONV, SLOT_V_CONV, SLOT_K_DYNAMIC, SLOT_V_DYNAMIC,             // k/v short convolutions
+    SLOT_QSA_QK, SLOT_QSA_Q_NORM, SLOT_QSA_K_NORM,                       // compressed sparse index
     SLOT_CONV_WEIGHT,
     SLOT_FFN_GATE, SLOT_FFN_UP, SLOT_FFN_DOWN,
     SLOT_ROUTER, SLOT_ROUTER_BIAS, SLOT_EXPERT_GATE, SLOT_EXPERT_UP, SLOT_EXPERT_DOWN, SLOT_EXPERT_GATE_UP,
@@ -80,6 +81,7 @@ struct attention_p {
     bool value_norm;                             // unweighted RMS norm of each value head
     unsigned rotary_dim;                        // rotary prefix of each head; zero: the whole head
     bool qk_norm_offset;                         // Q/K RMS weights store multiplier minus 1
+    unsigned index_heads, index_dim, index_group, index_budget;  // 0 heads: no sparse index
     bool q_gate_packed;                           // SLOT_Q holds alternate head-sized query and output-gate rows
 };
 struct conv_p { unsigned channels, taps; };
@@ -114,7 +116,7 @@ struct op {
     uint16_t first;          // its bindings in the layer's binding row
     const char *label;       // the recipe's name for the instance (its bindings' namespace)
 };
-enum { BUFFER_CARRY = 0, BUFFERS = 8 };
+enum { BUFFER_CARRY = 0, BUFFERS = 8, QSA_MAX_CONTEXT = 1048576 };
 
 struct block { struct op *ops; unsigned count, bindings; const char *name; };
 // One layer application: stored layer, its block, the loop pass (0 outside the loop). control: CONTROL_SAVE (the
@@ -135,7 +137,7 @@ struct composition {
     enum checkpoint_layout checkpoint_layout;
     unsigned width, vocab, readout, layers, context;   // readout: logits used (<= vocab)
     float logit_cap;                                   // tanh(x / cap) cap on the logits, 0: none
-    bool tied;
+    bool tied, indexed_attention;
     struct op prologue[2], epilogue[3];                // embed (+ norm); final read (block residual), norm, unembed
     unsigned prologue_count, epilogue_count;
     struct binding model_bindings[8];                  // the prologue's and epilogue's (op.first indexes it)

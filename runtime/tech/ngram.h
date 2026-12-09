@@ -1,9 +1,8 @@
 // Hashed n-gram embedding run-time kernels and the table's row service. See src/reference/tech_ngram.h
 // for the reference arithmetic. Per token: ngram_hash_rows (16 row ids from the id and its context), the row
 // service reads those rows from the table file, ngram_widen (BF16 rows to FP32), the driver's products key and value,
-// then ngram_mix adds the injection to the streams. The ids of a prompt are known before the forward starts, so the
-// driver issues ngram_fetch_async for them first and waits only at the injecting layer; in decode the next token's
-// rows are read while the layers before it run.
+// then ngram_mix adds the injection to the streams. An accepted token determines its row IDs before the forward.
+// The optional driver starts one layer ahead during accepted one-token decode.
 #pragma once
 
 #include <dispatch/dispatch.h>

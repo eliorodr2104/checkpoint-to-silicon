@@ -15,7 +15,8 @@ enum field {
     F_EXPERT_HIDDEN, F_SHARED_HIDDEN, F_RENORMALIZE, F_ROUTE_SCALE, F_GATE_CAP, F_UP_CAP, F_D_REL, F_TAPS, F_BLOCK,
     F_LOOP_START, F_LOOP_END, F_PASSES, F_RANK, F_QK_CLIP, F_REL_CLIP, F_LOG_FLOOR, F_LOG_ALPHA, F_LOGIT_CAP, F_ROTARY_FRACTION, F_HYPER_STREAMS, F_HYPER_RANK,
     F_DELTA_HEADS, F_DELTA_VALUE_HEADS, F_DELTA_KEY_WIDTH, F_DELTA_VALUE_WIDTH, F_DELTA_TAPS, F_DENSE_INDEX_LIMIT,
-    F_NGRAM_EMBED, F_NGRAM_TAPS, F_NGRAM_DILATION, F_FIELDS
+    F_NGRAM_EMBED, F_NGRAM_TAPS, F_NGRAM_DILATION,
+    F_QSA_HEADS, F_QSA_KV_HEADS, F_QSA_DIM, F_QSA_GROUP, F_QSA_CONTEXT, F_FIELDS
 };
 // keys: config names separated by '|' (the first present wins), a '.' descends into an object.
 struct recipe_key { enum field field; const char *keys; double fallback; };
@@ -23,7 +24,8 @@ struct recipe_key { enum field field; const char *keys; double fallback; };
 // Op flags: attention of a local (sliding) layer, three separate inputs, no RoPE, log scaling, value heads normed;
 // sigmoid router scores; the partial write of a block attention residual.
 enum { OP_LOCAL = 1, OP_THREE = 2, OP_NO_ROPE = 4, OP_LOG_SCALE = 8, OP_VALUE_NORM = 16, OP_SIGMOID = 32,
-       OP_PARTIAL = 64, OP_QK_NORM_OFFSET = 128, OP_PACKED_Q_GATE = 256, OP_FIXED_ROPE = 512, OP_SHARED_GATE = 1024 };
+       OP_PARTIAL = 64, OP_QK_NORM_OFFSET = 128, OP_PACKED_Q_GATE = 256, OP_FIXED_ROPE = 512, OP_SHARED_GATE = 1024,
+       OP_QSA = 2048 };
 // n: read queries, message index. Ops with one label share their bindings.
 struct recipe_op { enum tech tech; const char *label; uint8_t in[3], out[3]; unsigned flags, n; };
 enum { RECIPE_OPS = 24, RECIPE_BLOCKS = 4, RECIPE_TENSORS = 64 };

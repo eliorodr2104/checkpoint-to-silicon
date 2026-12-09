@@ -241,6 +241,13 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
         for (unsigned k = 0; k < F / group.block; ++k) atomic_store_explicit(group_ready[j] + k, 0, memory_order_relaxed);
         bytes[0] += 2.0 * F * quant_row_bytes(gate, MODEL_WIDTH), bytes[1] += (double)MODEL_WIDTH * quant_row_bytes(down, F);
     }
+    if (demand_trace.visit) {
+        const uint64_t consume = demand_tick();
+        for (unsigned i = 0; i < m; ++i) {
+            struct demand_expert *d = demand_for(group.expert[group.run[i]]);
+            if (d) d->consume = consume;
+        }
+    }
     group.unit = expert_unit(2 * quant_row_bytes(gate_bits, MODEL_WIDTH), F, group.block, gate_bits);
     group.units = (F + group.unit - 1) / group.unit;
     struct phase *p = next_phase();
@@ -266,11 +273,22 @@ static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
     group_down_in.cols = group.c->experts->hidden, group_down_in.tokens = group.rows;
     group_down_in.residual = (RESIDUAL_INPUTS & INPUT_DOWN) != 0;
     unsigned m = 0, later[MODEL_EXPERTS], waiting = 0;
+    if (demand_trace.visit) {
+        const uint64_t eligible = demand_tick();
+        for (unsigned j = 0; j < group.count; ++j) {
+            struct demand_expert *d = demand_for(group.expert[j]);
+            if (d) d->eligible = eligible;
+        }
+    }
     for (unsigned j = 0; j < group.count; ++j)
         if (!group.pending[j] || atomic_load_explicit(group.pending[j], memory_order_acquire)) group.run[m++] = j;
         else later[waiting++] = j;
     group_phases(plan, m, last && !waiting);
-    for (unsigned i = 0; i < waiting; ++i) expert_wait(group.pending[later[i]]), group.run[i] = later[i];
+    for (unsigned i = 0; i < waiting; ++i) {
+        const unsigned j = later[i];
+        expert_wait_record(group.pending[j], demand_for(group.expert[j]));
+        group.run[i] = j;
+    }
     group_phases(plan, waiting, last);
     for (unsigned j = 0; j < group.count; ++j)
         for (unsigned r = group.first[j]; r < group.first[j + 1]; ++r) expert_add(out[group.token[r]], group_down[r], group.weight[r]);
@@ -480,7 +498,7 @@ static void expert_scheduler_end(const struct expert_collection *experts, const 
     if (best != UINT_MAX) {
         assign_slot((unsigned)slot, experts, layer, best);
         tier.fetched[slot] = true;
-        read_slot((unsigned)slot, experts, expert_extent(experts, layer, best), true);
+        read_slot((unsigned)slot, experts, expert_extent(experts, layer, best), true, NULL);
     }
 done:
     expert_scheduler.visit = 0;
@@ -542,6 +560,38 @@ static void trace_refit_routes(unsigned layer, unsigned T, const float *x, const
 }
 #endif
 
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+// Only bindings observed on an earlier token may supply the next visit's router. No expert read is issued.
+static void probe_successor_router(const struct moe_c *c, const struct moe_w *w, const struct moe_w *next,
+                                   unsigned next_layer, const float *x)
+{
+    struct demand_moe *v = demand_trace.visit;
+    v->config = c;
+    v->weights = w;
+    const unsigned visit = model_expert_visit_at_plan[v->plan];
+    if (!visit || !next || demand_trace.visit_count < MODEL_EXPERT_VISITS) return;
+    const struct expert_visit *src = &model_expert_visits[visit - 1];
+    const struct expert_visit *dst = &model_expert_visits[src->next];
+    if (dst->run <= src->run || dst->layer != next_layer) return;
+    const struct demand_moe *last = &demand_trace.visits[demand_trace.visit_count - MODEL_EXPERT_VISITS];
+    if (last->position + 1 != v->position || last->plan != dst->plan || last->weights != next ||
+        !last->config || last->config->experts != c->experts) return;
+
+    struct route predicted;
+    v->early_start = demand_tick();
+    route_token(last->config, next, next_layer, x, true, &predicted);
+    v->early_end = demand_tick();
+    v->next_plan = dst->plan;
+    v->early_count = last->config->top_k;
+    for (unsigned i = 0; i < v->early_count; ++i) {
+        const unsigned e = predicted.expert[i];
+        v->early_ids[i] = e;
+        v->cold_bytes[i] = expert_resident(c->experts, next_layer, e) ? 0 :
+            expert_transfer_bytes(c->experts, expert_extent(c->experts, next_layer, e));
+    }
+}
+#endif
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
@@ -555,6 +605,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     static float weight[BLOCK];
     const struct expert_collection *experts = c->experts;
     const unsigned E = experts->count, F = experts->hidden;
+    const uint64_t demand_enter = demand_trace.decode ? demand_tick() : 0;
     if (T == 1) route_token(c, w, layer, x[0], true, routes);
     else if (c->bf16_router) {  // a BF16 router: one product for the block (SME from sme_tokens), then each token's choice
         static float logits[BLOCK][MODEL_EXPERTS];
@@ -587,6 +638,10 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                 r->expert[K] = r->expert[k], kept += r->weight[K++] = r->weight[k];
             else ++expert_stats.skipped;
         for (unsigned k = 0; K < c->top_k && k < K; ++k) r->weight[k] /= kept;
+    }
+    if (demand_enter) {
+        check(T == 1, "demand trace requires one-token decode");
+        demand_route(demand_enter, plan, layer, routes[0].expert, K);
     }
     if (bench_routes) {
         const uint32_t header[] = {plan, layer, T, K};
@@ -700,6 +755,13 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         group_in.tokens = group.rows;
     }
     group_flush(plan, out, true);
+    if (demand_trace.visit) {
+#ifdef MODEL_EXPERT_SCHEDULE_V1
+        if (demand_trace.router_probe) probe_successor_router(c, w, next, next_layer, x[0]);
+#endif
+        demand_trace.visit->exit = demand_tick();
+        demand_trace.visit = NULL;
+    }
 #ifdef MODEL_EXPERT_SCHEDULE_V1
     if (scheduled) expert_scheduler_end(experts, x[0], routes[0].expert[0]);
 #endif

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 import torch
@@ -52,7 +53,58 @@ def export_weights(model, text, directory):
 
 
 @torch.inference_mode()
-def generate(directory, indexer_budget):
+def sparse_oracle(model, directory, text):
+    budget = text["indexer_budget"]
+    group = text["indexer_compress_ratio"]
+    length = budget + 8 * group + 3
+    if length > text["max_position_embeddings"]:
+        raise ValueError("the fixture must support positions beyond the indexer budget")
+    ids = torch.randint(2, text["vocab_size"], (1, length), generator=torch.Generator().manual_seed(41))
+    ordinary = model(ids, use_cache=False).logits[0]
+    # The vendor offers stable selection as well as torch.topk, whose tie order is unspecified.
+    # Record which positions actually change their selection and prove each has an exact cutoff tie.
+    select = vendor.select_topk_indices
+    different_masks = set()
+
+    def stable_selection(scores, budget, deterministic=False):
+        stable = select(scores, budget, deterministic=True)
+        default = select(scores, budget, deterministic=False)
+        different = (stable.sort(-1).values != default.sort(-1).values).any(-1)
+        if different.any():
+            ranks = scores.sort(-1, descending=True).values
+            assert scores.size(-1) > budget
+            assert (ranks[..., budget - 1][different] == ranks[..., budget][different]).all()
+            different_masks.update(torch.where(different)[-1].tolist())
+        return stable
+
+    with patch.object(vendor, "select_topk_indices", stable_selection):
+        sparse = model(ids, use_cache=False).logits[0]
+    unchanged = [i for i in range(length) if i not in different_masks]
+    torch.testing.assert_close(ordinary[unchanged], sparse[unchanged], rtol=0, atol=2e-6)
+    indexers = [m for m in model.modules() if isinstance(m, vendor.Qwen4MoeTextQSAIndexer)]
+    assert indexers
+    for m in indexers:
+        m.token_budget = length + group
+    try:
+        dense = model(ids, use_cache=False).logits[0]
+    finally:
+        for m in indexers:
+            m.token_budget = budget
+    # Until a whole extra group is available, both masks attend to the same causal prefix.
+    first_sparse = budget + group - 1
+    torch.testing.assert_close(sparse[:first_sparse], dense[:first_sparse], rtol=0, atol=2e-6)
+    delta = (sparse[first_sparse:] - dense[first_sparse:]).abs().max().item()
+    assert delta > 1e-4, "fixture did not distinguish sparse selection from dense attention"
+    (directory / "indexed-oracle.f32").write_bytes(sparse.contiguous().numpy().tobytes())
+    (directory / "indexed-oracle.json").write_text(json.dumps(dict(ids=ids[0].tolist(), budget=budget,
+        group=group, first_sparse_row=first_sparse, dense_ablation_max_delta=delta,
+        vendor_default_tie_rows=sorted(different_masks),
+        vendor_default_max_delta=(sparse - ordinary).abs().max().item(),
+        vendor_sha256=hashlib.sha256(Path(vendor.__file__).read_bytes()).hexdigest()), indent=2))
+
+
+@torch.inference_mode()
+def generate(directory, indexer_budget, indexed_oracle=False):
     torch.manual_seed(20261208)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
@@ -85,6 +137,8 @@ def generate(directory, indexer_budget):
     torch.testing.assert_close(rows, decoded, rtol=2e-4, atol=2e-5)
     trace = torch.stack(carries)
     (directory / "oracle-carries.f32").write_bytes(trace.numpy().tobytes())
+    if indexed_oracle:
+        sparse_oracle(model, directory, text)
     export_weights(model, text, directory)
     (directory / "config.json").write_text(json.dumps(dict(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
                                                         text_config=text), indent=2))
@@ -102,6 +156,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--indexer-budget", type=int, choices=(64, 512), default=64,
                         help="512 admits the standard compile search panels; 64 preserves the original fixture")
+    parser.add_argument("--indexed-oracle", action="store_true",
+                        help="also save sparse vendor logits and a dense ablation beyond the 64-token budget")
     args = parser.parse_args()
     dest = args.output.resolve()
     if dest.exists():
@@ -109,5 +165,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp) / "checkpoint"
         stage.mkdir()
-        generate(stage, args.indexer_budget)
+        generate(stage, args.indexer_budget, args.indexed_oracle)
         stage.rename(dest)

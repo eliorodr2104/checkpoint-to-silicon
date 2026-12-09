@@ -35,6 +35,8 @@ enum layer_dependency { LAYER_WEIGHT = 1, PLE_HASH, PLE_TABLE, DEPENDENCY_COUNT 
 struct layer_layout {
     struct model model;
     struct json *manifest, *index;
+    uint64_t *offsets;
+    bool keep_offsets;
     const struct json *shards, *owners;
     const struct application *application;
     uint8_t *needed;
@@ -44,9 +46,13 @@ struct layer_layout {
 static void add_descriptor(void *context, const struct tensor *tensor, const char *path, uint64_t offset)
 {
     (void)path;
-    (void)offset;
-    struct model *m = context;
+    struct layer_layout *layout = context;
+    struct model *m = &layout->model;
     m->tensors = checked_realloc(m->tensors, (m->tensor_count + 1) * sizeof(*m->tensors));
+    if (layout->keep_offsets) {
+        layout->offsets = checked_realloc(layout->offsets, (m->tensor_count + 1) * sizeof(*layout->offsets));
+        layout->offsets[m->tensor_count] = offset;
+    }
     struct tensor *target = m->tensors + m->tensor_count++;
     *target = *tensor;
     target->name = checked_strdup(tensor->name);
@@ -179,7 +185,7 @@ static void load_layout(struct layer_layout *layout, const char *directory, cons
     struct model *m = &layout->model;
     m->model_type = checked_strdup(recipe->model_type);
     m->ple = checked_malloc(sizeof(*m->ple));
-    read_ple_pinned_metadata(directory, layout->index, layout->shards, config, m->ple, add_descriptor, m);
+    read_ple_pinned_metadata(directory, layout->index, layout->shards, config, m->ple, add_descriptor, layout);
     model_bind_layout(m, recipe, config, config_path);
     const struct composition *c = m->composition;
     check(c->layers && c->run_count == c->layers && !c->loop.passes && c->residual.kind == RESIDUAL_HYPER,
@@ -997,17 +1003,96 @@ void run_staged_reuse_plan(const char *directory, const char *pin, const char *o
     json_free(layout.index), json_free(layout.manifest);
 }
 
-void run_link_stages(const char *directory, const char *pin, const char *lower, const char *output,
-                     const char *cpu, unsigned domains)
+static void bind_qsa_upgrade(struct layer_layout *layout, const char *manifest, const char *weights, char pin[65])
 {
-    struct layer_layout layout = {0};
+    const char *receipt = stage_pin_path(weights, pin);
+    struct json *r = read_pinned_json(receipt, pin, NULL);
+    const struct json *listed = json_get(r, "tensors"), *files = json_get(r, "fragments");
+    struct model *m = &layout->model;
+    const struct composition *c = m->composition;
+    check(c->indexed_attention && !strcmp(manifest, json_string(r, "layout_manifest_sha256", "")) &&
+          listed && listed->type == JSON_OBJECT && files && files->type == JSON_OBJECT,
+          "link-staged: QSA weights do not match an indexed composition and its pinned layout");
+
+    bool *needed = calloc(m->tensor_count, sizeof(*needed));
+    check(needed, "out of memory");
+    size_t count = 0, loaded = 0;
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct application *visit = c->run + a;
+        const struct block *block = c->blocks + visit->block;
+        for (unsigned i = 0; i < block->count; ++i) {
+            const struct op *o = block->ops + i;
+            if (o->tech != TECH_ATTENTION || !o->p.attention.index_heads) continue;
+            for (enum slot s = SLOT_QSA_QK; s <= SLOT_QSA_K_NORM; ++s) {
+                const size_t at = (size_t)(op_binding(c, o, visit->layer, s)->tensor - m->tensors);
+                count += !needed[at];
+                needed[at] = true;
+            }
+        }
+    }
+    check(count && listed->count == count && files->count && files->count <= count,
+          "link-staged: QSA weights must describe exactly the source index tensors");
+
+    for (size_t n = 0; n < files->count; ++n) {
+        const char *owner = files->items[n].key;
+        const struct json *file = files->items + n, *source = json_get(layout->shards, owner);
+        const char *source_sha = json_string(file, "source_sha256", ""), *header_sha = json_string(file, "header_sha256", "");
+        check(*owner && !strchr(owner, '/') && strcmp(owner, ".") && strcmp(owner, "..") &&
+              source && strlen(source_sha) == 64 && strlen(header_sha) == 64 &&
+              !strcmp(source_sha, json_string(source, "source_sha256", "")) &&
+              !strcmp(header_sha, json_string(source, "header_sha256", "")),
+              "link-staged: QSA fragment has no pinned source shard %s", owner);
+        char *path = path_sibling(receipt, owner);
+        struct model fragment = {0};
+        struct file_hash *proof = read_pinned_tensor_file(&fragment, path, json_string(file, "fragment_sha256", ""));
+        check(fragment.tensor_count > 0, "link-staged: empty QSA fragment %s", owner);
+        for (size_t i = 0; i < fragment.tensor_count; ++i) {
+            const struct tensor *actual = fragment.tensors + i, *expected = model_tensor(m, actual->name);
+            const struct json *extent = json_get(listed, actual->name);
+            check(expected && expected->rank == actual->rank && expected->dtype == actual->dtype &&
+                  expected->bytes == actual->bytes && !memcmp(expected->shape, actual->shape, sizeof(actual->shape)) &&
+                  !strcmp(owner, json_string(layout->owners, actual->name, "")) &&
+                  !strcmp(owner, json_string(extent, "shard", "")) &&
+                  json_number(extent, "size", -1) == (double)actual->bytes,
+                  "link-staged: QSA fragment differs from the original tensor %s", actual->name);
+            const size_t at = (size_t)(expected - m->tensors);
+            check(needed[at] && !expected->data &&
+                  json_number(extent, "offset", -1) == (double)layout->offsets[at],
+                  "link-staged: extra, duplicate or wrong QSA extent %s", actual->name);
+            uint8_t *copy = checked_malloc(actual->bytes);
+            memcpy(copy, actual->data, actual->bytes);
+            char digest[65];
+            sha256_bytes(copy, actual->bytes, digest);
+            check(!strcmp(digest, json_string(extent, "sha256", "")),
+                  "link-staged: QSA extent digest differs for %s", actual->name);
+            m->tensors[at].data = copy;
+            ++loaded;
+        }
+        char digest[65];
+        check(sha256_file_cached(path, digest, proof), "link-staged: QSA fragment changed during verification");
+        model_close(&fragment), file_hash_free(proof), free(path);
+    }
+    check(loaded == count, "link-staged: missing QSA extents");
+    free(needed), json_free(r);
+}
+
+void run_link_stages(const char *directory, const char *pin, const char *lower, const char *output,
+                     const char *cpu, unsigned domains, const char *qsa_weights)
+{
+    struct layer_layout layout = {.keep_offsets = qsa_weights != NULL};
     load_layout(&layout, directory, pin, NULL);
     struct model *m = &layout.model;
     m->tokenizer_source = verified_layout_codec(&layout, directory);
     struct gate_source_identity origin = layout_origin(&layout);
     const char *generation = json_string(layout.manifest, "generation_config_sha256", NULL);
     domains = languages_served(m, domains);
-    link_staged_package(&(struct staged_link_request){m, &origin, pin, generation, lower, output, cpu, domains});
+    char weights_sha[65];
+    if (qsa_weights) bind_qsa_upgrade(&layout, pin, qsa_weights, weights_sha);
+    link_staged_package(&(struct staged_link_request){m, &origin, pin, generation, lower, output, cpu,
+                                                      domains, qsa_weights ? weights_sha : NULL});
+    if (qsa_weights)
+        for (size_t i = 0; i < m->tensor_count; ++i) free((void *)m->tensors[i].data);
+    free(layout.offsets);
     free((void *)origin.checkpoint);
     free(layout.needed);
     model_close(m);

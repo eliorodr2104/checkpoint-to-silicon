@@ -728,7 +728,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
     check(count >= 2, "reference: nothing to score in rows of %zu tokens", count);
     if (r->model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
         const struct composition *c = r->model->composition;
-        check(count <= c->context, "reference: row exceeds the %u-position dense scope", c->context);
+        check(count <= c->context, "reference: row exceeds the %u-position scope", c->context);
         struct stream carries = rows > 1 ? bound_text_sweep(r, (struct rows){ids, rows, count - 1}, count, NULL, NULL)
                                          : (struct stream){.fd = -1};
         score_bound(r, (struct rows){ids, rows, count}, rows > 1 ? read_carry_stream : NULL, &carries,
