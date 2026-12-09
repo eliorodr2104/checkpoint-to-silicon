@@ -23,7 +23,11 @@ void app_open_settings(struct app *app, int field)
     }
     app->panel = true;
     app->picker = false;
-    app->field = field < 0 ? (app->settings.modes[EFFORT].count ? EFFORT : RAM) : (enum setting)field;
+    app->experiments = field == EXPERIMENTS_OVERVIEW || setting_is_experiment(field);
+    if (field == EXPERIMENTS_OVERVIEW) {
+        app->field = QSA_INDEX;
+        while (app->field < SETTING_COUNT - 1 && !app->settings.modes[app->field].current[0]) app->field++;
+    } else app->field = field < 0 ? (app->settings.modes[EFFORT].count ? EFFORT : RAM) : (enum setting)field;
     app->editing = field >= 0 && (!setting_has_modes(field) || app->settings.modes[field].count) && (field != RAM || app->settings.max_gib);
     const struct setting_modes *m = &app->settings.modes[app->field];
     app->level = 0;
@@ -65,7 +69,12 @@ void app_submit_prompt(struct app *app)
     if (!prompt || !app->prompt.len) return;
     if (!wcscmp(prompt, L"/settings")) {
         app_clear_prompt(app);
-        app_open_settings(app, -1);
+        app_open_settings(app, SETTINGS_OVERVIEW);
+        return;
+    }
+    if (!wcscmp(prompt, L"/experiments")) {
+        app_clear_prompt(app);
+        app_open_settings(app, EXPERIMENTS_OVERVIEW);
         return;
     }
     for (int i = 0; i < SETTING_COUNT && prompt[0] == L'/'; i++) {

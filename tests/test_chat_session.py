@@ -297,9 +297,9 @@ class SessionTest(unittest.TestCase):
               patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
               patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(info)))):
             chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
-        self.assertEqual(chat.decoder_modes, {'qsa': ('off', ('off', 'on')), 'kv': ('kv0', ('kv0', 'kv4', 'kv5', 'disk5'))})
+        self.assertEqual(chat.decoder.modes, {'qsa': ('off', ('off', 'on')), 'kv': ('kv0', ('kv0', 'kv4', 'kv5', 'disk5'))})
         chat.messages.append({'role': 'user', 'content': 'Question'})
-        chat.spill_dir = str(self.folder)
+        chat.decoder.spill_dir = str(self.folder)
         with patch.object(chat.engine, 'close') as close:
             chat.set('qsa on')
             chat.set('kv disk5')
@@ -315,6 +315,118 @@ class SessionTest(unittest.TestCase):
             chat.set('kv kv5')
             self.assertEqual(close.call_count, 4)
             self.assertEqual(chat.messages[0]['content'], 'Question')
+
+    def test_experiments_reach_serve_and_incompatible_changes_leave_the_session_intact(self):
+        spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
+        files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
+        info = {'context_limit': 512, 'qsa_available': True, 'kv': 0, 'kv_formats': 33,
+                'kv_spill_available': True, 'kv_spill_format': 5, 'forward_lookup_available': True,
+                'forward_lookup_kv_formats': 33, 'forward_lookup_disk5_available': True,
+                'expert_borrow_available': True, 'expert_schedule_available': True, 'ple_prefetch_available': True}
+        initial = {'MODEL_PREFILL': 'gpu', 'MODEL_LOCK': '1', 'MODEL_PREFETCH': '0'}
+        with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+              patch.dict(session.os.environ, initial, clear=True),
+              patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
+              patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(info)))):
+            chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
+        chat.messages.append({'role': 'user', 'content': 'Question'})
+        output = StringIO()
+        chat.settings(session.Wire(BytesIO(), output))
+        state = events(output)[0][1]
+        for line in ('borrow off off,on', 'scheduler off off,on', 'ple off off,on', 'draft off off,lookup2'):
+            self.assertIn(line, state.splitlines())
+        chat.ram_max = 16
+        chat.set('ram 4')
+        chat.set('borrow on')
+        chat.set('scheduler on')
+        chat.set('kv disk5')
+        chat.set('draft lookup2')
+        env = chat.engine.environment['env']
+        expected = {'MODEL_MEMORY': '4G', 'MODEL_KV': '5', 'MODEL_DRAFT': '2', 'MODEL_LOCK': '0',
+                    'MODEL_PREFILL': 'neon', 'MODEL_DECODE': 'cpu', 'MODEL_REUSE': '0', 'MODEL_SKIP': '0',
+                    'MODEL_EXPERT_BORROW': '1', 'MODEL_EXPERT_SCHEDULER': '1', 'MODEL_PREFETCH': '1'}
+        self.assertEqual({key: env.get(key) for key in expected}, expected)
+        self.assertIn('MODEL_KV_SPILL', env)
+        self.assertNotIn('MODEL_MTP_DIR', env)
+        fake = self.folder / 'serve.py'
+        keys = sorted(expected.keys() | {'MODEL_KV_SPILL'})
+        fake.write_text(
+            'import json, os, sys\n'
+            'assert sys.stdin.readline().startswith("generate ")\n'
+            'assert sys.stdin.readline().strip() == "1 1"\n'
+            f'print(json.dumps({{key: os.environ[key] for key in {keys!r}}}), flush=True)\n')
+        popen = subprocess.Popen
+
+        def fixture(args, **kwargs):
+            self.assertEqual(args, [self.folder / 'native', 'serve'])
+            return popen([sys.executable, fake], **kwargs)
+
+        self.addCleanup(chat.engine.close, timeout=3)
+        with patch.object(session.subprocess, 'Popen', side_effect=fixture):
+            response, _ = chat.engine.request([1], 1)
+            self.assertEqual(json.loads(response.readline()), expected | {'MODEL_KV_SPILL': env['MODEL_KV_SPILL']})
+        chat.engine.close(timeout=3)
+        self.assertRaisesRegex(ValueError, 'Turn off PLE', chat.set, 'ple on')
+        self.assertIs(chat.engine.environment['env'], env)
+        self.assertEqual(chat.decoder.modes['ple'][0], 'off')
+        chat.decoder.lookup_on_disk = False
+        chat.set('kv kv0')
+        self.assertRaisesRegex(ValueError, 'cannot use disk5. Choose kv0, kv5', chat.set, 'kv disk5')
+        self.assertEqual(chat.decoder.modes['kv'][0], 'kv0')
+        self.assertEqual(chat.messages[0]['content'], 'Question')
+        chat.set('draft off')
+        chat.set('ple on')
+        chat.set('borrow off')
+        chat.set('scheduler off')
+        env = chat.engine.environment['env']
+        self.assertEqual((env['MODEL_PREFILL'], env['MODEL_LOCK'], env['MODEL_PREFETCH']), ('gpu', '1', '0'))
+        self.assertEqual((env['MODEL_DRAFT'], env['MODEL_PLE_PREFETCH']), ('0', '1'))
+        self.assertNotIn('MODEL_KV_SPILL', env)
+
+    def test_legacy_inkling_can_borrow_and_uses_dspark_only_with_staged_assets(self):
+        info = {'dspark': True, 'expert_schedule_available': True, 'expert_file_bytes': 123,
+                'kv_formats': 33, 'kv': 0}
+        bundle = self.folder / 'chat-metadata'
+        bundle.mkdir()
+        decoder = session.DecoderSettings(self.folder / 'bin', bundle, info, {'MODEL_MEMORY': '3G'})
+        self.assertIn('borrow', decoder.modes)
+        self.assertNotIn('dspark2', decoder.modes['draft'][1])
+        draft = self.folder / 'dspark'
+        draft.mkdir()
+        for name in ('config.json', 'mtp.safetensors', 'model.safetensors'):
+            (draft / name).write_bytes(b'fixture')
+        decoder = session.DecoderSettings(self.folder / 'bin', bundle, info, {'MODEL_MEMORY': '3G'})
+        modes = decoder.select('draft', 'dspark2')
+        self.assertEqual(decoder.environment(modes)['MODEL_MTP_DIR'], str(draft.resolve()))
+        decoder.modes = modes
+        self.assertRaisesRegex(ValueError, 'DSpark needs KV0', decoder.environment, decoder.select('kv', 'kv5'))
+        modern = session.DecoderSettings(self.folder / 'bin', bundle, info | {
+            'expert_borrow_available': False, 'kv_spill_available': True, 'kv_spill_format': 5,
+            'legacy_lookup_disk5_available': True, 'yarn_original': 256,
+        }, {})
+        self.assertNotIn('borrow', modern.modes)
+        modern.modes = modern.select('kv', 'disk5')
+        modes = modern.select('draft', 'lookup2')
+        modern.check_context(512, modes)
+        env = modern.environment(modes)
+        self.assertEqual((env['MODEL_DRAFT'], env['MODEL_KV'], env['MODEL_GENERATED_Q4']), ('2', '5', '0'))
+        self.assertNotIn('MODEL_YARN', env)
+        self.assertNotIn('MODEL_DELTANET_DIRECT_TOKENS', env)
+
+    def test_lookup_lists_compatible_cache_formats_and_preserves_yarn_context(self):
+        info = {'kv': 4, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
+                'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
+                'forward_lookup_disk5_available': True, 'yarn_original': 256}
+        decoder = session.DecoderSettings(self.folder / 'bin', self.folder, info, {})
+        self.assertRaisesRegex(ValueError, 'cannot use kv4. Choose kv0, kv5, disk5',
+                               decoder.environment, decoder.select('draft', 'lookup2'))
+        decoder.modes = decoder.select('kv', 'disk5')
+        self.assertNotIn('MODEL_YARN', decoder.environment())
+        modes = decoder.select('draft', 'lookup2')
+        self.assertRaisesRegex(ValueError, 'Set /context 256 or turn drafts off', decoder.check_context, 512, modes)
+        decoder.check_context(256, modes)
+        self.assertEqual(decoder.environment(modes)['MODEL_YARN'], '0')
+        self.assertEqual(decoder.environment(modes)['MODEL_DELTANET_DIRECT_TOKENS'], '3')
 
     def test_effort_reaches_both_inkling_renderers_and_qwen4_profile(self):
         from frontend.chat import qwen4

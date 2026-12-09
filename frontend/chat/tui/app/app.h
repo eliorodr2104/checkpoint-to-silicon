@@ -33,7 +33,7 @@ struct app {
 
     // Settings sheet
     struct settings settings;
-    bool panel, editing, applying, replace_value;
+    bool panel, experiments, editing, applying, replace_value;
     enum setting field;
     size_t level;
     char value[32];

@@ -12,7 +12,6 @@ import secrets
 import subprocess
 import sys
 import time
-import tempfile
 from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +19,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(ROOT))
 
 from frontend.chat import qwen4
+from frontend.chat.experiments import DecoderSettings
 from frontend.chat.run import Engine, chat_assets, no_visible_answer, starts_in_reasoning
 from frontend.chat.template import encode_tool_messages, template_files
 from tools.model_spec import native_context
@@ -381,7 +381,8 @@ class SessionEngine(Engine):
 
 class Chat:
     def __init__(self, engine, tokenizer, encode, spec, context, *, controls, templated=False, workspace=None,
-                 tools=(), effort=None, effort_options=(), render_effort=None, weights_bytes=0, qwen_tools=None):
+                 tools=(), effort=None, effort_options=(), render_effort=None, weights_bytes=0, qwen_tools=None,
+                 decoder=None):
         self.engine, self.tokenizer, self.encode = engine, tokenizer, encode
         self.spec, self.context, self.templated = spec, context, templated
         self.context_max, self.used = context, 0
@@ -399,43 +400,31 @@ class Chat:
         self.messages = []
         self.history_start, self.omit_reasoning = 0, False
         self.partial_turn = None
-        self.decoder_modes = {}
-        self.spill_dir = None
-        self.spill_quota = None
+        self.decoder = decoder
 
     def settings(self, wire):
         modes = ','.join(self.effort_options) or '-'
         extra = ''.join(f'\n{key} {current} {",".join(options) or "-"}'
-                        for key, (current, options) in self.decoder_modes.items())
+                        for key, (current, options) in self.decoder.modes.items()) if self.decoder else ''
         wire.send('SETTINGS', f'effort {self.effort or "-"} {modes}\nram {self.ram} {self.ram_max}\n'
                               f'context {self.context} {self.context_max}\noutput {self.output_limit}{extra}')
 
     def set(self, request):
-        match = re.fullmatch(r'(effort|ram|context|output|qsa|kv) ([a-z0-9]+)', request)
+        match = re.fullmatch(r'(effort|ram|context|output|qsa|kv|borrow|scheduler|ple|draft) ([a-z0-9]+)', request)
         if not match:
-            raise ValueError('Expected effort NAME, ram GIB, context TOKENS, output TOKENS, qsa on|off or kv FORMAT.')
+            raise ValueError('Expected a setting and value. See /settings or /experiments for supported values.')
         name, value = match.groups()
-        if name in ('qsa', 'kv'):
-            current, options = self.decoder_modes.get(name, (None, ()))
-            if value not in options:
+        if name in ('qsa', 'kv', 'borrow', 'scheduler', 'ple', 'draft'):
+            if self.decoder is None:
                 raise ValueError(f'This decoder cannot select {name} {value}.')
-            if current == value:
+            modes = self.decoder.select(name, value)
+            if modes is self.decoder.modes:
                 return
-            env = dict(self.engine.environment['env'])
-            if name == 'qsa':
-                env['MODEL_QSA'] = '1' if value == 'on' else '0'
-            else:
-                env['MODEL_KV'] = '5' if value == 'disk5' else value.removeprefix('kv')
-                if value == 'disk5':
-                    env['MODEL_KV_SPILL'] = self.spill_dir or str(Path(tempfile.gettempdir()).resolve())
-                    if self.spill_quota:
-                        env['MODEL_KV_SPILL_RAM'] = self.spill_quota
-                else:
-                    env.pop('MODEL_KV_SPILL', None)
-                    env.pop('MODEL_KV_SPILL_RAM', None)
+            self.decoder.check_context(self.context, modes)
+            env = self.decoder.environment(modes)
             self.engine.close(timeout=3)
             self.engine.environment['env'] = env
-            self.decoder_modes[name] = value, options
+            self.decoder.modes = modes
             return
         if name == 'effort':
             if not self.effort_options:
@@ -461,6 +450,8 @@ class Chat:
             if not 2 <= amount <= self.context_max:
                 raise ValueError(f'Context must be between 2 and {self.context_max} tokens.')
             if amount != self.context:
+                if self.decoder:
+                    self.decoder.check_context(amount)
                 self.used = self.history_slots(self.encode, amount)
                 self.context = amount
             return
@@ -474,6 +465,8 @@ class Chat:
             environment = dict(self.engine.environment.get('env', os.environ), MODEL_MEMORY=f'{amount}G')
             self.engine.close(timeout=3)
             self.engine.environment['env'] = environment
+            if self.decoder:
+                self.decoder.base_env['MODEL_MEMORY'] = f'{amount}G'
             self.ram = amount * GIB
 
     def prompt_view(self, messages, start, turn_start, omit_reasoning):
@@ -799,35 +792,14 @@ def open_chat(binary, folder, workspace):
     files, _, profile, spec = chat_assets(folder, binary)
     env = dict(os.environ)
     env.setdefault('MODEL_MEMORY', '3G')
-    process = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True, timeout=15, env=env)
+    # Query intrinsic capabilities even if a shell requested QSA on another model.
+    info_env = {key: value for key, value in env.items() if key not in ('MODEL_QSA', 'QWEN_QSA')}
+    process = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True, timeout=15, env=info_env)
     info = json.loads(process.stdout)
     if not isinstance(info, dict):
         raise ValueError('Native info must contain a JSON object.')
-    modes = {}
-    if info.get('qsa_available') is True:
-        enabled = env.get('C2SI_CHAT_QSA') == '1' or env.get('MODEL_QSA') == '1'
-        env['MODEL_QSA'] = '1' if enabled else '0'
-        modes['qsa'] = ('on' if enabled else 'off'), ('off', 'on')
-    elif info.get('qsa') is True:
-        modes['qsa'] = 'fixed-on', ()
-
-    spill_capable = info.get('kv_spill_available') is True and info.get('kv_spill_format') == 5
-    directory = env.get('C2SI_CHAT_KV_SPILL') or env.get('MODEL_KV_SPILL')
-    if directory and spill_capable:
-        env.update(MODEL_KV_SPILL=directory, MODEL_KV='5')
-    elif env.get('MODEL_KV_SPILL'):
-        raise ValueError('This decoder lacks disk-backed KV format 5. Select a decoder linked with compact KV spill.')
-    mask = info.get('kv_formats', 0)
-    if type(mask) is int and mask > 0:
-        formats = tuple(f'kv{i}' for i in range(6) if mask & (1 << i))
-        configured = env.get('MODEL_KV')
-        if configured is None and info.get('kv') == 5 and 'kv0' in formats:
-            configured = env['MODEL_KV'] = '0'
-        current = 'disk5' if env.get('MODEL_KV_SPILL') else f"kv{configured if configured is not None else info.get('kv', 0)}"
-        options = formats + (('disk5',) if spill_capable else ())
-        if current not in options:
-            raise ValueError(f'Unsupported KV format for this decoder: {current}')
-        modes['kv'] = current, options
+    decoder = DecoderSettings(binary, folder, info, env)
+    env = decoder.environment()
     context = native_context(spec, info)
     if context is None:
         raise ValueError('Cannot determine the native context length.')
@@ -911,14 +883,10 @@ def open_chat(binary, folder, workspace):
 
     encode, tool_names = render_effort(effort)
     weights = info.get('weights_bytes', 0)
-    chat = Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
+    return Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
                 templated=templated, workspace=target, tools=tool_names, effort=effort, effort_options=effort_options,
                 render_effort=render_effort, weights_bytes=weights if type(weights) is int and weights > 0 else 0,
-                qwen_tools=qwen_tools)
-    chat.decoder_modes = modes
-    chat.spill_dir = directory
-    chat.spill_quota = env.get('MODEL_KV_SPILL_RAM')
-    return chat
+                qwen_tools=qwen_tools, decoder=decoder)
 
 
 def run(wire, chat):
@@ -961,12 +929,9 @@ def main(argv=None):
         chat = open_chat(args.binary.resolve(), args.model, args.workspace)
         label = args.binary.parent.resolve().name if args.binary.name in ('bin', 'model') else args.binary.name
         mode = 'project tools' if chat.tools else 'text only'
-        disk = chat.engine.environment.get('env', os.environ).get('MODEL_KV_SPILL')
         wire.send('READY', f'{label} · {mode}')
-        if os.environ.get('C2SI_CHAT_QSA') == '1' and 'qsa' not in chat.decoder_modes:
-            wire.send('NOTICE', 'This decoder has no QSA index. Attention uses its native path.')
-        if os.environ.get('C2SI_CHAT_KV_SPILL') and not disk:
-            wire.send('NOTICE', 'This decoder keeps context in RAM. Select a decoder with disk-backed KV format 5 to enable spill.')
+        for notice in chat.decoder.notices if chat.decoder else ():
+            wire.send('NOTICE', notice)
         chat.settings(wire)
         wire.send('CONTEXT', f'0 {chat.context}')
         run(wire, chat)

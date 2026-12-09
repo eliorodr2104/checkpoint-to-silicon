@@ -1,4 +1,4 @@
-// The modal panel for reasoning effort, RAM budget and context window.
+// The modal panel for local settings and decoder experiments.
 #pragma once
 
 #include <stdbool.h>
@@ -7,5 +7,5 @@
 struct app;
 
 void settings_sheet_draw(struct app *app);
-// Arrows and Enter select, edit and apply. Esc or F3 go back or close. Clicks select rows.
+// Arrows and Enter select, edit and apply. Tab changes sheets. Esc or F3 go back or close.
 void settings_sheet_handle_key(struct app *app, wint_t key, bool special);

@@ -11,7 +11,8 @@ static void help_lines(const struct app *app, struct viewport *view)
 {
     static const struct { const wchar_t *heading, *text; } sections[] = {
         {L"Navigation", L"Tab, F2 or a click on the model opens its picker beside the prompt.\n"
-            L"F3 or /settings opens effort, memory, context, output, QSA and KV settings.\n"
+            L"F3 or /settings opens effort, memory, context and output settings.\n"
+            L"/experiments opens the decoder's optional features and KV storage. Tab switches between the two sheets.\n"
             L"Type / for commands. Arrows select, Tab completes, Enter runs, Esc closes.\n"
             L"Up / Down selects a model. Enter opens it. Esc goes back.\n"
             L"PgUp / PgDn scrolls chat, a tool preview, or this help."},

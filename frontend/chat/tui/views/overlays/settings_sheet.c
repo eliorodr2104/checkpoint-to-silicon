@@ -13,12 +13,31 @@
 
 struct panel_bounds { int y, x, height, width; };
 
+struct overview {
+    enum setting fields[SETTING_COUNT];
+    size_t count, selected;
+};
+
+static struct overview overview(const struct app *app)
+{
+    struct overview view = {0};
+    const enum setting start = app->experiments ? QSA_INDEX : EFFORT;
+    const enum setting end = app->experiments ? SETTING_COUNT : QSA_INDEX;
+    for (enum setting i = start; i < end; i++) {
+        if (app->experiments && !app->settings.modes[i].current[0]) continue;
+        if (i == app->field) view.selected = view.count;
+        view.fields[view.count++] = i;
+    }
+    return view;
+}
+
 static struct panel_bounds panel_bounds(const struct app *app)
 {
-    int height = app->editing && setting_has_modes(app->field) ? 5 + (int)app->settings.modes[app->field].count : 12;
+    int height = app->editing && setting_has_modes(app->field) ? 5 + (int)app->settings.modes[app->field].count
+               : app->experiments ? 13 : 11;
     if (height < 8) height = 8;
     if (height > LINES) height = LINES;
-    int width = COLS < 56 ? COLS : 56;
+    int width = COLS < 62 ? COLS : 62;
     return (struct panel_bounds){(LINES - height) / 2, (COLS - width) / 2, height, width};
 }
 
@@ -32,7 +51,32 @@ static const char *mode_text(enum setting field, const char *value)
             return labels[value[2] - '0'];
         if (!strcmp(value, "disk5")) return "disk5  Compact on disk";
     }
+    if (field == DRAFT) {
+        if (!strcmp(value, "default")) return "Runtime default";
+        if (!strcmp(value, "lookup2")) return "Prompt lookup · up to 2 drafts";
+        if (!strcmp(value, "dspark2")) return "DSpark · up to 2 drafts";
+    }
+    if (!strcmp(value, "off")) return "Off";
+    if (!strcmp(value, "on")) return "On";
+    if (!strcmp(value, "fixed-on")) return "On · fixed in this build";
     return value;
+}
+
+static const wchar_t *field_detail(const struct app *app)
+{
+    switch (app->field) {
+    case RAM: return app->settings.max_gib ? L"Runtime budget for the next request." : L"Host RAM capacity is unavailable.";
+    case OUTPUT: return L"Reasoning counts. Long answers can continue automatically.";
+    case CONTEXT: return L"Token limit for the prompt and reply.";
+    case EFFORT: return app->settings.modes[EFFORT].count ? L"Reasoning level used for the next reply." : L"No adjustable effort.";
+    case KV_CACHE: return L"disk5 keeps recent compact KV in RAM and pages older groups to a temporary file.";
+    case QSA_INDEX: return L"On selects indexed positions. Off uses full attention over the retained history.";
+    case EXPERT_BORROW: return L"Use spare prefill memory for extra expert slots during decode. Off keeps the usual pool.";
+    case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow.";
+    case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode.";
+    case DRAFT: return L"Propose up to two tokens and verify them before use. Off advances one token at a time.";
+    default: return L"";
+    }
 }
 
 static void field_value(const struct app *app, enum setting field, wchar_t *out, size_t count)
@@ -61,25 +105,33 @@ void settings_sheet_draw(struct app *app)
     const int left = b.x + 2, room = b.width - 4;
     int row = b.y + 1;
     attron(A_BOLD);
-    const wchar_t *heading = app->editing ? setting_names[app->field] : L"Local model settings";
+    const wchar_t *heading = app->editing ? setting_names[app->field] :
+                             app->experiments ? L"Decoder experiments" : L"Local model settings";
     draw_text(row, left, heading, wcslen(heading), room);
     attroff(A_BOLD);
     row += 2;
-    const wchar_t *hint = L"↑↓ select   Enter edit   Esc close";
+    const wchar_t *hint = app->experiments ? L"Tab settings · ↑↓ Select · Enter edit · Esc"
+                                          : L"Tab experiments · ↑↓ Select · Enter edit · Esc";
     if (!app->editing) {
-        const int area = b.height - 5;
-        const int first = (int)first_choice(app->field, area);
-        for (int i = first; i < SETTING_COUNT && i < first + area; i++) {
+        const struct overview view = overview(app);
+        const int area = b.height - 7;
+        const size_t first = first_choice(view.selected, area);
+        for (size_t j = first; j < view.count && j < first + (size_t)area; j++) {
+            const enum setting i = view.fields[j];
             wchar_t value[64], line[112];
-            field_value(app, (enum setting)i, value, 64);
+            field_value(app, i, value, 64);
             const int pad = room >= 32 ? 20 : 10;
             const wchar_t *name = room >= 32 ? setting_names[i] :
                 i == EFFORT ? L"Effort" : i == RAM ? L"RAM" : i == OUTPUT ? L"Output" : i == CONTEXT ? L"Context" : setting_names[i];
             swprintf(line, 112, L"%-*ls %ls", pad, name, value);
-            const int style = i == (int)app->field ? A_REVERSE : A_NORMAL;
+            const int style = j == view.selected ? A_REVERSE : A_NORMAL;
             attron(style);
             draw_text(row++, left, line, wcslen(line), room);
             attroff(style);
+        }
+        if (!view.count) {
+            const wchar_t *empty = L"No experiments are available for this decoder.";
+            draw_text(row++, left, empty, wcslen(empty), room);
         }
     } else if (setting_has_modes(app->field)) {
         const int area = b.height - 5;
@@ -104,17 +156,10 @@ void settings_sheet_draw(struct app *app)
         draw_text(row, left, bounds, wcslen(bounds), room);
         hint = L"Type a value   Enter apply   Esc back";
     }
-    if (!app->editing && !app->setting_error.len && row + 1 < b.y + b.height - 2) {
-        const wchar_t *detail = app->field == RAM
-            ? (app->settings.max_gib ? L"Runtime budget for the next request." : L"Host RAM capacity is unavailable.")
-            : app->field == OUTPUT ? L"Reasoning counts. Long answers can continue automatically."
-            : app->field == CONTEXT ? L"Token limit for the prompt and reply."
-            : app->field == KV_CACHE ? L"kv0–kv5 use RAM. disk5 pages compact KV to disk."
-            : app->field == QSA_INDEX ? L"On selects indexed positions. Off uses dense attention."
-            : app->settings.modes[app->field].count ? L"Reasoning level used for the next reply." : L"This model has no adjustable effort.";
-        attron(A_DIM);
-        draw_text(row + 1, left, detail, wcslen(detail), room);
-        attroff(A_DIM);
+    if (!app->editing && !app->setting_error.len && (!app->experiments || app->settings.modes[app->field].current[0])) {
+        const wchar_t *detail = field_detail(app);
+        struct viewport view = {.row=row, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
+        if (view.rows > 0) viewport_wrap(&view, detail, wcslen(detail), A_DIM);
     }
     if (!app->editing && app->setting_error.len) {
         struct viewport view = {.row=row, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
@@ -135,6 +180,11 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
         else app->panel = false;
         return;
     }
+    if (!app->editing && !special && key == '\t') {
+        app_open_settings(app, app->experiments ? SETTINGS_OVERVIEW : EXPERIMENTS_OVERVIEW);
+        return;
+    }
+    const struct overview view = overview(app);
     bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));
     if (special && key == KEY_MOUSE) {
         MEVENT click;
@@ -144,9 +194,10 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
         if (click.x <= b.x || click.x >= b.x + b.width - 1 || choice < 0 ||
             click.y >= b.y + b.height - 2) return;
         if (!app->editing) {
-            choice += (int)first_choice(app->field, b.height - 5);
-            if (choice >= SETTING_COUNT) return;
-            app->field = (enum setting)choice;
+            if (choice >= b.height - 7) return;
+            choice += (int)first_choice(view.selected, b.height - 7);
+            if ((size_t)choice >= view.count) return;
+            app->field = view.fields[choice];
         }
         else if (app->editing && setting_has_modes(app->field)) {
             size_t i = first_choice(app->level, b.height - 5) + (size_t)choice;
@@ -157,7 +208,9 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
     }
     const int delta = !special ? 0 : key == KEY_UP ? -1 : key == KEY_DOWN ? 1 : 0;
     if (!app->editing) {
-        if (delta) app->field = (enum setting)(((int)app->field + delta + SETTING_COUNT) % SETTING_COUNT);
+        if (!view.count) return;
+        if (delta) app->field = view.fields[(view.selected + view.count + delta) % view.count];
+        else if (enter && key != KEY_MOUSE) app->field = view.fields[view.selected];
         if (enter) app_open_settings(app, app->field);
         return;
     }

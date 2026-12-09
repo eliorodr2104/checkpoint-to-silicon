@@ -6,8 +6,13 @@
 
 #include "core/text.h"
 
-const char *const setting_keys[SETTING_COUNT] = {"effort", "ram", "context", "output", "qsa", "kv"};
-const wchar_t *const setting_names[SETTING_COUNT] = {L"Reasoning effort", L"RAM budget", L"Context window", L"Tokens per generation", L"QSA index", L"KV cache"};
+const char *const setting_keys[SETTING_COUNT] = {
+    "effort", "ram", "context", "output", "qsa", "kv", "borrow", "scheduler", "ple", "draft"
+};
+const wchar_t *const setting_names[SETTING_COUNT] = {
+    L"Reasoning effort", L"RAM budget", L"Context window", L"Tokens per generation", L"QSA index",
+    L"KV cache", L"Expert borrowing", L"Expert scheduler", L"PLE read-ahead", L"Draft decoding"
+};
 
 static bool parse_modes(struct setting_modes *m, const char **at)
 {
@@ -45,10 +50,15 @@ bool settings_parse(struct settings *out, char *wire, size_t size)
     p += 8;
     if (!parse_count(&p, end, &cfg.output) || !cfg.output || cfg.output > cfg.native_context) return false;
     while (p < end) {
-        enum setting field;
-        if (!strncmp(p, "\nqsa ", 5)) field = QSA_INDEX, p += 5;
-        else if (!strncmp(p, "\nkv ", 4)) field = KV_CACHE, p += 4;
-        else return false;
+        if (*p++ != '\n') return false;
+        const char *separator = strchr(p, ' ');
+        if (!separator) return false;
+        const size_t length = (size_t)(separator - p);
+        enum setting field = QSA_INDEX;
+        for (; field < SETTING_COUNT; field++)
+            if (strlen(setting_keys[field]) == length && !strncmp(p, setting_keys[field], length)) break;
+        if (field == SETTING_COUNT) return false;
+        p = separator + 1;
         if (cfg.modes[field].current[0] || !parse_modes(&cfg.modes[field], &p)) return false;
     }
     *out = cfg;

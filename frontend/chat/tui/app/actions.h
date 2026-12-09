@@ -5,8 +5,9 @@
 
 struct app;
 
+enum { SETTINGS_OVERVIEW = -1, EXPERIMENTS_OVERVIEW = -2 };
 void app_open_help(struct app *app);
-// field is a setting index to edit directly, or -1 to open the sheet on its first field.
+// Edit a setting directly, or open either overview.
 void app_open_settings(struct app *app, int field);
 // Sends "SET <field> <value>" to the backend. False if the value is empty, too long or the pipe is busy.
 bool app_apply_setting(struct app *app, const char *value);

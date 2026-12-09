@@ -28,9 +28,12 @@ def send(kind, value=''):
     print(kind + '\\t' + value.encode().hex(), flush=True)
 record('open', a.binary, os.getpid())
 effort, ram, context, output = 'none', 3, 512, 4096
-qsa, kv = 'off', 'kv4'
+qsa, kv, borrow, draft = 'off', 'kv4', 'off', 'off'
 def settings():
-    send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768\\noutput {output}\\nqsa {qsa} off,on\\nkv {kv} kv4,kv5,disk5')
+    experiments = f'\\nqsa {qsa} off,on\\nkv {kv} kv4,kv5,disk5\\nborrow {borrow} off,on\\ndraft {draft} off,lookup2'
+    if a.binary == 'second':
+        experiments = ''
+    send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768\\noutput {output}{experiments}')
 send('READY', a.binary + ' · project tools')
 settings()
 for raw in sys.stdin:
@@ -45,6 +48,8 @@ for raw in sys.stdin:
         elif field == 'effort' and value in ('none','low','high'): effort = value
         elif field == 'qsa' and value in ('off','on'): qsa = value
         elif field == 'kv' and value in ('kv4','kv5','disk5'): kv = value
+        elif field == 'borrow' and value in ('off','on'): borrow = value
+        elif field == 'draft' and value in ('off','lookup2'): draft = value
         else: send('ERROR', 'Invalid local setting')
         settings()
         send('DONE')
@@ -176,6 +181,21 @@ class ChatTerminal(unittest.TestCase):
                     os.write(master, b'\x1b')
                     resize(30, 101)
                     wait_for(lambda: b'Write a message' in screen)
+                screen.clear()
+                os.write(master, b'/ex')
+                wait_for(lambda: b'/experiments' in screen)
+                os.write(master, b'\t\r')
+                wait_for(lambda: b'Decoder experiments' in screen and b'Expert borrowing' in screen)
+                os.write(master, b'\x1bOB\x1bOB\r\x1bOB\r')
+                wait_for(lambda: ['SET', 'borrow on'] in events())
+                resize(12, 42)
+                wait_for(lambda: b'Tab settings' in screen)
+                screen.clear()
+                os.write(master, b'\t')
+                wait_for(lambda: b'Local model settings' in screen)
+                resize(30, 101)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
                 os.write(master, b'/ram 30\r')
                 wait_for(lambda: b'Invalid local setting' in screen)
                 self.assertIn(['SET','ram 30'], events())
@@ -212,8 +232,11 @@ class ChatTerminal(unittest.TestCase):
                 screen.clear()
                 os.write(master, b'/help\r')
                 wait_for(lambda: b'Project folder' in screen)
+                # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
+                screen.clear()
+                resize(30, 100)
+                wait_for(lambda: str(root.parent.parent).encode() in screen)
                 self.assertIn(b'Workspace tools', screen)
-                self.assertIn(str(root.parent.parent).encode(), screen)
                 os.write(master, b'\x1bOP')  # xterm F1 closes help
                 wait_for(lambda: b'128 / 512 tokens (25.0%)' in screen)
                 screen.clear()
@@ -249,10 +272,18 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
                 wait_for(lambda: b'n/d' in screen and b'project tools' in screen)
                 self.assertNotIn(reasoning, screen)
+                # The draft survives the model switch, so remove it before the command and type it again after.
+                os.write(master, b'\x7f' * len('unsent draft'))
+                screen.clear()
+                os.write(master, b'/experiments\r')
+                wait_for(lambda: b'No experiments are available' in screen)
+                self.assertNotIn(b'Expert borrowing', screen)
+                os.write(master, b'\x1b')
+                wait_for(lambda: b'Write a message' in screen)
                 new_pid = next(e[2] for e in events() if e[:2] == ['open','second'])
                 with self.assertRaises(ProcessLookupError):
                     os.kill(old_pid, 0)
-                os.write(master, b'\r')
+                os.write(master, b'unsent draft\r')
                 wait_for(lambda: ['SEND', 'unsent draft'] in events())
                 os.write(master, b'\x04')
                 # Darwin's terminal-mode restore waits for the PTY output to drain.

@@ -28,7 +28,10 @@ void menu_list_draw(int top, int rows, size_t selected,
         if (current) attron(A_REVERSE);
         draw_label(top + i, 1, current ? L"›" : L" ");
         if (text.name) draw_label(top + i, 3, text.name);
-        if (text.description) draw_label(top + i, 12, text.description);
+        if (text.description) {
+            const int end = text.name ? 4 + wcswidth(text.name, wcslen(text.name)) : 0;
+            draw_label(top + i, end > 12 ? end : 12, text.description);
+        }
         if (current) attroff(A_REVERSE);
     }
 }
