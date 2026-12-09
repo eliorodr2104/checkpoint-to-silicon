@@ -1,0 +1,419 @@
+{
+  "schema": 1,
+  "host": "Apple M4, 16 GB",
+  "scope": "KV5 in RAM versus disk5, prompt lookup (MODEL_DRAFT=2) versus none",
+  "settings": {
+    "MODEL_THREADS": "2",
+    "MODEL_PREFILL": "neon",
+    "MODEL_DECODE": "cpu",
+    "MODEL_KV": "5",
+    "MODEL_QSA": "0",
+    "MODEL_REUSE": "0",
+    "spill_hot_limit": {
+      "Inkling": "184M",
+      "Qwen4-35B": "6M"
+    }
+  },
+  "workload": "1,040 prompt tokens (Inkling) or 1,024 (Qwen4), 16 generated tokens, greedy, one run per cell",
+  "prompts": {
+    "rep": "period-8 repeating ids, favourable to lookup",
+    "rand": "random ids, nothing for lookup to match"
+  },
+  "token_parity": "Identical generated tokens in every mode at every budget within each model and prompt",
+  "models": {
+    "Inkling-2-Mini-AOT": {
+      "4GiB": {
+        "ram-d0": {
+          "prefill_s": 29.25,
+          "decode_s": 3.73,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 4.02,
+          "rss_gb": 3.99,
+          "foot_gb": 1.85,
+          "spill_read_mb": 0.0
+        },
+        "ram-d2": {
+          "prefill_s": 28.74,
+          "decode_s": 2.56,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 5.85,
+          "rss_gb": 4.0,
+          "foot_gb": 1.85,
+          "spill_read_mb": 0.0
+        },
+        "disk5-d0": {
+          "prefill_s": 29.17,
+          "decode_s": 3.84,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 3.91,
+          "rss_gb": 4.0,
+          "foot_gb": 1.82,
+          "spill_read_mb": 309.26
+        },
+        "disk5-d2": {
+          "prefill_s": 28.94,
+          "decode_s": 2.93,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 5.12,
+          "rss_gb": 4.0,
+          "foot_gb": 1.82,
+          "spill_read_mb": 114.62
+        }
+      },
+      "6GiB": {
+        "ram-d0": {
+          "prefill_s": 30.54,
+          "decode_s": 2.12,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 7.09,
+          "rss_gb": 5.97,
+          "foot_gb": 2.89,
+          "spill_read_mb": 0.0
+        },
+        "ram-d2": {
+          "prefill_s": 28.17,
+          "decode_s": 1.42,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 10.55,
+          "rss_gb": 5.99,
+          "foot_gb": 2.89,
+          "spill_read_mb": 0.0
+        },
+        "disk5-d0": {
+          "prefill_s": 27.46,
+          "decode_s": 2.37,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 6.34,
+          "rss_gb": 6.1,
+          "foot_gb": 2.87,
+          "spill_read_mb": 309.26
+        },
+        "disk5-d2": {
+          "prefill_s": 27.3,
+          "decode_s": 1.52,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 9.86,
+          "rss_gb": 6.1,
+          "foot_gb": 2.87,
+          "spill_read_mb": 114.62
+        }
+      },
+      "8GiB": {
+        "ram-d0": {
+          "prefill_s": 32.37,
+          "decode_s": 1.82,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 8.22,
+          "rss_gb": 6.98,
+          "foot_gb": 3.82,
+          "spill_read_mb": 0.0
+        },
+        "ram-d2": {
+          "prefill_s": 29.67,
+          "decode_s": 1.2,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 12.5,
+          "rss_gb": 7.27,
+          "foot_gb": 3.82,
+          "spill_read_mb": 0.0
+        },
+        "disk5-d0": {
+          "prefill_s": 30.25,
+          "decode_s": 2.16,
+          "steps": 15,
+          "accepted": 0,
+          "tps": 6.94,
+          "rss_gb": 7.02,
+          "foot_gb": 3.79,
+          "spill_read_mb": 309.26
+        },
+        "disk5-d2": {
+          "prefill_s": 36.09,
+          "decode_s": 1.82,
+          "steps": 5,
+          "accepted": 10,
+          "tps": 8.22,
+          "rss_gb": 6.25,
+          "foot_gb": 3.79,
+          "spill_read_mb": 114.62
+        }
+      }
+    },
+    "Qwen4-35B-A3B": {
+      "4GiB": {
+        "rep": {
+          "ram-d0": {
+            "prefill_s": 20.06,
+            "decode_s": 2.97,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 5.05,
+            "rss_gb": 3.95,
+            "foot_gb": 1.07,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 19.99,
+            "decode_s": 1.79,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 8.36,
+            "rss_gb": 3.95,
+            "foot_gb": 1.07,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 20.08,
+            "decode_s": 3.27,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 4.58,
+            "rss_gb": 3.96,
+            "foot_gb": 1.05,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 20.12,
+            "decode_s": 1.93,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 7.79,
+            "rss_gb": 3.95,
+            "foot_gb": 1.05,
+            "spill_read_mb": 59.02
+          }
+        },
+        "rand": {
+          "ram-d0": {
+            "prefill_s": 23.27,
+            "decode_s": 3.01,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 4.98,
+            "rss_gb": 3.96,
+            "foot_gb": 1.07,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 20.16,
+            "decode_s": 3.01,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 4.98,
+            "rss_gb": 3.97,
+            "foot_gb": 1.07,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 20.64,
+            "decode_s": 3.29,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 4.57,
+            "rss_gb": 3.97,
+            "foot_gb": 1.05,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 20.62,
+            "decode_s": 3.34,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 4.49,
+            "rss_gb": 3.97,
+            "foot_gb": 1.05,
+            "spill_read_mb": 179.75
+          }
+        }
+      },
+      "6GiB": {
+        "rep": {
+          "ram-d0": {
+            "prefill_s": 20.2,
+            "decode_s": 1.56,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 9.63,
+            "rss_gb": 6.06,
+            "foot_gb": 2.15,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 19.94,
+            "decode_s": 0.88,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 17.1,
+            "rss_gb": 6.03,
+            "foot_gb": 2.15,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 19.96,
+            "decode_s": 1.86,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 8.08,
+            "rss_gb": 5.97,
+            "foot_gb": 2.13,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 19.96,
+            "decode_s": 0.96,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 15.58,
+            "rss_gb": 6.08,
+            "foot_gb": 2.13,
+            "spill_read_mb": 59.02
+          }
+        },
+        "rand": {
+          "ram-d0": {
+            "prefill_s": 22.13,
+            "decode_s": 2.49,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 6.02,
+            "rss_gb": 5.68,
+            "foot_gb": 2.15,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 21.07,
+            "decode_s": 2.38,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 6.3,
+            "rss_gb": 6.0,
+            "foot_gb": 2.15,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 21.42,
+            "decode_s": 2.68,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 5.6,
+            "rss_gb": 5.82,
+            "foot_gb": 2.13,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 20.85,
+            "decode_s": 2.67,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 5.61,
+            "rss_gb": 6.08,
+            "foot_gb": 2.13,
+            "spill_read_mb": 179.75
+          }
+        }
+      },
+      "8GiB": {
+        "rep": {
+          "ram-d0": {
+            "prefill_s": 24.02,
+            "decode_s": 1.3,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 11.56,
+            "rss_gb": 7.13,
+            "foot_gb": 3.22,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 21.13,
+            "decode_s": 0.73,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 20.63,
+            "rss_gb": 7.1,
+            "foot_gb": 3.22,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 21.15,
+            "decode_s": 1.53,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 9.82,
+            "rss_gb": 7.14,
+            "foot_gb": 3.2,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 21.44,
+            "decode_s": 0.9,
+            "steps": 5,
+            "accepted": 10,
+            "tps": 16.68,
+            "rss_gb": 6.77,
+            "foot_gb": 3.2,
+            "spill_read_mb": 59.02
+          }
+        },
+        "rand": {
+          "ram-d0": {
+            "prefill_s": 23.9,
+            "decode_s": 2.31,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 6.5,
+            "rss_gb": 7.0,
+            "foot_gb": 3.22,
+            "spill_read_mb": 0.0
+          },
+          "ram-d2": {
+            "prefill_s": 22.48,
+            "decode_s": 2.15,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 6.99,
+            "rss_gb": 6.89,
+            "foot_gb": 3.22,
+            "spill_read_mb": 0.0
+          },
+          "disk5-d0": {
+            "prefill_s": 24.61,
+            "decode_s": 2.54,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 5.89,
+            "rss_gb": 6.9,
+            "foot_gb": 3.2,
+            "spill_read_mb": 179.75
+          },
+          "disk5-d2": {
+            "prefill_s": 23.01,
+            "decode_s": 2.5,
+            "steps": 15,
+            "accepted": 0,
+            "tps": 6.0,
+            "rss_gb": 6.98,
+            "foot_gb": 3.2,
+            "spill_read_mb": 179.75
+          }
+        }
+      }
+    }
+  },
+  "notes": [
+    "Qwen4 8 GiB cells for RAM d0/d2 and disk5 d2 (repeating prompt) and RAM d0/d2 (random prompt) are end-of-run repeats; the first pass was disturbed by host memory pressure (3.96 and 13.84 tok/s).",
+    "Inkling 8 GiB disk5 d2 (8.22 tok/s) ran with a 36 s prefill and is likely disturbed; it was not repeated.",
+    "Qwen4 8 GiB, KV5, 4 threads, generated tokens: random prompt 9.22 tok/s at 64 prompt tokens and 7.04 at 1,024; repeating prompt with two drafts 18.16 and 26.41. Two threads were used for the grid.",
+    "The earlier teacher-forced memory-budget receipt (moe-memory-6g-8g.json, 4 threads, KV0, 64-token prompt) measured Qwen4 at 17.13 tok/s at 8 GiB without drafts, so the two workloads are not directly comparable."
+  ]
+}
