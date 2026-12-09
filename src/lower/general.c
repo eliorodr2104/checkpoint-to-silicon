@@ -909,10 +909,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                  "#define OPERAND_BYTES %zu\n",
             c->width, hidden, heads, kv_heads, head, heads * head, kv_heads * head, c->layers, c->readout, context,
             norm_eps, 1 / sqrt((double)head), p.position);
-    fprintf(out, "#define MODEL_KV_LAYERS %u\n#define MODEL_RING_STATES %u\n#define MODEL_RING_SLOTS %u\n"
+    fprintf(out, "#define MODEL_KV_LAYERS %u\n#define MODEL_POSITIONAL_KV_STATES %u\n#define MODEL_RING_STATES %u\n#define MODEL_RING_SLOTS %u\n"
                  "#define MODEL_CONV_RING_SLOTS %u\n#define MODEL_CONV_FLOATS %zu\n"
                  "#define MODEL_RELATIVE_MAX %u\n#define MODEL_DYNAMIC_MAX %u\n",
-            positional ? positional : 1, rings, slots, conv_slots, conv * conv_slots + 1, relative, dynamic);
+            positional ? positional : 1, positional, rings, slots, conv_slots, conv * conv_slots + 1, relative, dynamic);
     if (recurrent)
         fprintf(out, "#define MODEL_DELTANET_STATES %u\n#define MODEL_DELTANET_ROW_FLOATS %zu\n"
                      "#define MODEL_DELTANET_MAX_DK %u\n#define MODEL_DELTANET_MAX_DV %u\n",

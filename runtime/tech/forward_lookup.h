@@ -1,13 +1,31 @@
-// Included after the generated forward and prefill. Positional FP16 K/V and complete QSA groups are
-// append-only. Save just the mutable DeltaNet carries/rings, PLE history and incomplete QSA group sums.
-struct forward_lookup_stats { unsigned trials, rejected, replays, declined; };
+// Included after the generated forward and prefill. Save the mutable DeltaNet carries/rings, PLE
+// history and incomplete QSA group sums. Positional K/V is recovered by the causal prefix.
+struct forward_lookup_stats { unsigned trials, rejected, replays, declined, compact_crossings; };
+
+// A KV5 trial may span two groups. It cannot replace the half of the FP16 ring holding the
+// current group's committed prefix. An older half it replaces already has complete INT8 keys.
+_Static_assert(DRAFT_MAX + 1 <= KIVI_GROUP, "compact drafts must fit the current and next group");
+
+static unsigned forward_lookup_formats(void)
+{
+#ifdef MODEL_EXPERTS
+    for (unsigned c = 0; c < MODEL_EXPERT_COLLECTIONS; ++c) {
+        const struct expert_collection *collection = model_collections + c;
+        for (size_t e = 0, n = (size_t)collection->layers * collection->count; e < n; ++e)
+            if (collection->table[e].bits & WEIGHT_TABLE) return 0;
+    }
+#endif
+    for (unsigned p = 0; p < MODEL_PLAN; ++p)
+        for (unsigned k = 0; k < model_plan[p].count; ++k)
+            if (model_plan[p].weight[k].bits & WEIGHT_TABLE) return 0;
+    return head.bits & WEIGHT_TABLE ? 0 : ACTIVE_KV_FORMATS & ((1u << KV_FP16) | (1u << KV_COMPACT));
+}
 
 static unsigned forward_lookup_depth(const struct compiled_model *model, const struct sampler *sampler, unsigned wanted)
 {
     const char *cpu = SETTING("PREFILL"), *decode = SETTING("DECODE");
-    if (!memory.bounded || model->format != KV_FP16 || sampler->temperature > 0 || !cpu || strcmp(cpu, "neon") ||
-        (decode && strcmp(decode, "cpu")) || generated_q4 || (head.bits & WEIGHT_TABLE) ||
-        delta_direct_tokens < 2)
+    if (!memory.bounded || sampler->temperature > 0 || !cpu || strcmp(cpu, "neon") ||
+        (decode && strcmp(decode, "cpu")) || generated_q4 || delta_direct_tokens < 2)
         return 0;
 #ifdef MODEL_YARN_ORIGINAL
     if (yarn_on) return 0;
@@ -20,15 +38,8 @@ static unsigned forward_lookup_depth(const struct compiled_model *model, const s
 #endif
 #ifdef MODEL_EXPERTS
     if (tier.skip > 0) return 0;
-    for (unsigned c = 0; c < MODEL_EXPERT_COLLECTIONS; ++c) {
-        const struct expert_collection *collection = model_collections + c;
-        for (size_t e = 0, n = (size_t)collection->layers * collection->count; e < n; ++e)
-            if (collection->table[e].bits & WEIGHT_TABLE) return 0;
-    }
 #endif
-    for (unsigned p = 0; p < MODEL_PLAN; ++p)
-        for (unsigned k = 0; k < model_plan[p].count; ++k)
-            if (model_plan[p].weight[k].bits & WEIGHT_TABLE) return 0;
+    if (!(forward_lookup_formats() & (1u << model->format))) return 0;
     return wanted < delta_direct_tokens ? wanted : delta_direct_tokens - 1;
 }
 
@@ -146,21 +157,32 @@ static void forward_lookup_state(unsigned char *copy, unsigned position, bool re
 #endif
 }
 
-static bool forward_lookup_fits(const struct compiled_model *model, unsigned end, unsigned T, size_t bytes)
+static bool forward_lookup_fits(const struct compiled_model *model, unsigned position, unsigned T, size_t bytes)
 {
+    const unsigned end = position + T;
     const unsigned pressure = atomic_load_explicit(&memory.level, memory_order_relaxed);
     if (bytes > (128u << 20) || (pressure & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) ||
         (memory.simulate_at && kv_round_end(model, end) >= memory.simulate_at))
         return false;
-    const size_t room = memory_room(), kv = kv_resident_bytes(model, kv_round_end(model, end));
+    const size_t room = memory_room();
+    size_t growth = 0;
+    if (kv_spill_enabled) {
+        // All positional states have stored the prefix. A new group may also touch the first staging page.
+        const unsigned prior_groups = (position + KIVI_GROUP - 1) / KIVI_GROUP;
+        const size_t new_groups = (end + KIVI_GROUP - 1) / KIVI_GROUP - prior_groups;
+        growth = kv_spill_append_growth(&kv_spill, new_groups * MODEL_KV_LAYERS);
+    } else {
+        const size_t kv = kv_resident_bytes(model, kv_round_end(model, end));
+        if (kv > memory.kv) growth = kv - memory.kv;
+    }
+    if (growth > room) return false;
     size_t minimum = forward_lookup_growth(end, T) + bytes;
     if (!history) minimum += page_bytes((size_t)MODEL_CONTEXT * sizeof(*history));
-    if (kv > memory.kv) minimum += kv - memory.kv;
 #ifdef MODEL_EXPERTS
     // A speculative block may borrow spare slots, but cannot shrink the mapped prefix or the slot floor.
     minimum += tier.prefix_bytes + (tier.count ? (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES : 0);
 #endif
-    return minimum <= room;
+    return minimum <= room - growth;
 }
 
 static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, unsigned position, unsigned k,
@@ -170,7 +192,7 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
     const size_t state_bytes = forward_lookup_state_bytes(position), logit_bytes = (size_t)T * MODEL_READOUT * sizeof(float);
     const size_t logit_offset = (state_bytes + sizeof(float) - 1) & ~(sizeof(float) - 1);
     const size_t bytes = page_bytes(logit_offset + logit_bytes);
-    if (!state_bytes || !forward_lookup_fits(model, position + T, T, bytes)) {
+    if (!state_bytes || !forward_lookup_fits(model, position, T, bytes)) {
         ++stats->declined;
         return false;
     }
@@ -183,6 +205,7 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
         return false;
     }
     ++stats->trials;
+    if (model->format == KV_COMPACT && position % KIVI_GROUP + T > KIVI_GROUP) ++stats->compact_crossings;
     forward_lookup_state(copy, position, false);
     const unsigned prior_kv = kv_valid;
     const size_t prior_charge = memory.kv;
@@ -207,7 +230,10 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
     const unsigned committed = n + !terminal;
     if (committed != T) {
         forward_lookup_state(copy, position, true);
-        if (kv_valid > prior_kv) {
+        // KV5 keeps written capacity charged, including tentative disk records. On replay each row
+        // uses only its causal values and the partial group's FP16 keys. Its INT8 keys are repacked
+        // from the real rows on closure. Any tentative future group is overwritten before it is read.
+        if (model->format == KV_FP16 && kv_valid > prior_kv) {
             kv_advise(model, prior_kv, kv_valid, MADV_FREE_REUSABLE);
             if (kv_valid > kv_released) kv_released = kv_valid;
             kv_valid = prior_kv;

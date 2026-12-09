@@ -328,11 +328,9 @@ static inline size_t kv_bytes(unsigned type)
 #endif
 _Static_assert(ACTIVE_KV_FORMATS >> KV_FORMAT & 1, "KV_FORMAT: not a format this model's attention keeps (ACTIVE_KV_FORMATS)");
 #include "tech/kv_spill.h"
-#if MODEL_QSA
 static struct kv_spill kv_spill;
 static bool kv_spill_enabled;
 static size_t kv_spill_hot_limit;
-#endif
 struct compiled_workspace {
     float logits[MODEL_READOUT], frequency[MODEL_HEAD_WIDTH / 2];
     void *cache;
@@ -361,6 +359,7 @@ static size_t kivi_bytes(unsigned format, unsigned context)
 #define COMPACT_BLOCK ((size_t)KIVI_GROUP * COMPACT_ROW + (MODEL_HEAD_WIDTH + KIVI_GROUP) * sizeof(float))
 #define COMPACT_GROUP ((size_t)MODEL_KV_LAYERS * MODEL_KV_HEADS * COMPACT_BLOCK)
 #define COMPACT_RING ((size_t)MODEL_KV_LAYERS * 2 * KIVI_GROUP * MODEL_KV * sizeof(kv_t))
+#define RING_BYTES ((size_t)MODEL_RING_STATES * 2 * MODEL_RING_SLOTS * MODEL_KV * sizeof(kv_t))
 
 static size_t kv_cache_bytes(unsigned format, unsigned context)
 {
@@ -687,23 +686,23 @@ static void kv_rewind(const struct compiled_model *model, unsigned keep)
 #if MODEL_QSA
     check(!keep, "QSA: this cache supports a full request reset only");
     qsa_cache_reset();
+#endif
     if (kv_spill_enabled) {
+        check(!keep, "MODEL_KV_SPILL: this cache supports a full request reset only");
         check(kv_spill_reset(&kv_spill), "MODEL_KV_SPILL: cannot reset the KV session");
         memset(compact_ring, 0, sizeof(compact_ring));
         memory.kv = page_bytes(COMPACT_RING) + kv_spill_memory_bytes(&kv_spill);
+        if (rope_scale) rope_rotate(model, 0, 0);
     }
-#endif
 #ifdef MODEL_EXPERTS
     forget_expert_forecasts();  // do not learn across requests or from rolled-back draft tokens
 #endif
     if (keep >= kv_valid) return;
     scratch_release_all();
-#if MODEL_QSA
     if (kv_spill_enabled) {
         kv_released = kv_valid = 0;
         return;
     }
-#endif
     if (rope_scale && keep <= YARN_FROM) rope_rotate(model, keep, 0);  // the kept keys back to plain RoPE
     kv_advise(model, keep, kv_valid, MADV_FREE_REUSABLE);
     kv_released = kv_released > kv_valid ? kv_released : kv_valid, kv_valid = keep;
@@ -723,17 +722,11 @@ static void kv_grow(const struct compiled_model *model, unsigned end)
     if (end <= kv_valid) return;
     check(end <= model->context, "KV: position past the reservation");
     end = kv_round_end(model, end);
-#if MODEL_QSA
-    if (!kv_spill_enabled)
-#endif
-        memory.kv = kv_resident_bytes(model, end);
+    if (!kv_spill_enabled) memory.kv = kv_resident_bytes(model, end);
     if (memory.simulate_at && end >= memory.simulate_at) memory.level = memory.simulate_level, memory.simulate_at = 0;
     memory_adapt();
     memory_fit();
-#if MODEL_QSA
-    if (!kv_spill_enabled)
-#endif
-        if (kv_valid < kv_released) kv_advise(model, kv_valid, end, MADV_FREE_REUSE);
+    if (!kv_spill_enabled && kv_valid < kv_released) kv_advise(model, kv_valid, end, MADV_FREE_REUSE);
     kv_valid = end;
 }
 
@@ -849,7 +842,6 @@ static void compact_store(const struct kv_layer *l, unsigned layer, unsigned pos
     }
 }
 
-#if MODEL_QSA
 #define KV_SPILL_COMPACT_BLOCK_BYTES ((size_t)MODEL_KV_HEADS * COMPACT_BLOCK)
 
 static void kv_spill_finish(void)
@@ -886,7 +878,6 @@ static void kv_spill_store_compact(const struct kv_layer *l, unsigned state, uns
         first += rows;
     }
 }
-#endif
 
 // Compact: positions below this are read as codes by every token of a pass that stored [position, position + T),
 // since the ring holds only its last two groups; each token reads codes for its own complete groups too.
@@ -930,6 +921,25 @@ static void kivi_fill(const struct kv_layer *l, unsigned layer, unsigned end)
         for (unsigned c = 0; c < MODEL_KV; c += 8) kivi_pack(k + c, code + c, MODEL_KV, scale + c);
         kivi_done[layer] = (g + 1) * KIVI_GROUP;
     }
+}
+
+// Fill one positional visit. Sliding attention owns a separate FP16 ring and never enters here.
+static struct kv_layer attention_store(const struct compiled_model *model, unsigned state, unsigned position, unsigned T,
+                                       const float *keys, const float *values)
+{
+    const unsigned format = model->format;
+    struct kv_layer kv;
+    if (kv_spill_enabled) {
+        check(format == KV_COMPACT && state < MODEL_KV_LAYERS, "MODEL_KV_SPILL: unsupported positional KV state");
+        kv = compact_key_ring(model->work->cache, state);
+        kv_spill_store_compact(&kv, state, position, T, keys, values);
+    } else {
+        kv = kv_layer(model->work->cache, model->context, format, state);
+        kv_store(&kv, format, state, position, T, keys, values);
+        kivi_fill(&kv, state, position + T);
+    }
+    kv.quantized = format == KV_COMPACT ? compact_closed(position, T) : position >= kivi_from ? kivi_done[state] : 0;
+    return kv;
 }
 
 extern const unsigned char weight_start[] __asm("section$start$__MODEL$__weights");
@@ -1412,9 +1422,11 @@ struct phase {
     unsigned position, chunks;
 #if MODEL_QSA
     const uint16_t *qsa_mask;  // [query row][positional tile], one bit per retained key/value pair
-    unsigned qsa_stride, kv_spill_state;  // positional state plus one when using the paged store
-    bool qsa_partials, kv_spill_hot_only;
+    unsigned qsa_stride;
+    bool qsa_partials;
 #endif
+    unsigned kv_spill_state;  // positional state plus one when using the paged store
+    bool kv_spill_hot_only;
 #ifdef MODEL_DENSE_PAGE_SELECTION
     const uint8_t *attention_pages;  // optional [positional page][KV head] read mask for one token
 #endif
@@ -2895,12 +2907,11 @@ static void open_experts(const struct compiled_model *model, bool borrow)
         memory_charge(tables);
         const size_t room = memory_room();
         size_t kv = kv_resident_bytes(model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096);
-#if MODEL_QSA
         if (kv_spill_enabled) {
-            if (kv > kv_spill_hot_limit) kv = kv_spill_hot_limit;
+            const size_t hot = kv_spill_hot_limit - page_bytes(RING_BYTES);
+            if (kv > hot) kv = hot;
             kv -= page_bytes(COMPACT_RING);  // the fixed key ring and store metadata are already charged
         } else
-#endif
             kv -= memory.kv;
         if (room >= floor) budget = room - (kv < room - floor ? kv : room - floor);
         else {
@@ -3575,13 +3586,22 @@ static void rerope_task(const struct phase *p, unsigned u)
     for (unsigned n = n0; n < n1; ++n)
         rerope_angles(n, rerope.from, c0[n - n0], s0[n - n0]), rerope_angles(n, rerope.to, c1[n - n0], s1[n - n0]);
     float key[MODEL_KV];
-    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
-        const struct kv_layer l = kv_layer(model->work->cache, model->context, format, layer);
+    for (unsigned layer = 0; layer < MODEL_KV_LAYERS; ++layer) {
+        const struct kv_layer l = kv_spill_enabled ? compact_key_ring(model->work->cache, layer)
+                                                  : kv_layer(model->work->cache, model->context, format, layer);
         if (format == KV_COMPACT) {
             // A complete group's codes: dequantized, rotated, packed again from FP16 as at its close (kivi_pack).
-            if (n1 - n0 == KIVI_GROUP)
+            if (n1 - n0 == KIVI_GROUP) {
+                struct kv_spill_lease lease = {0};
+                if (kv_spill_enabled) {
+                    check(u < kv_spill.ends[layer], "MODEL_KV_SPILL: missing KV group during YaRN rerotation");
+                    if (!kv_spill_write_acquire(&kv_spill, layer, u, &lease)) {
+                        fprintf(stderr, "MODEL_KV_SPILL: KV rerotation failed: %s\n", strerror(errno));
+                        exit(EXIT_FAILURE);
+                    }
+                }
                 for (unsigned h = 0; h < MODEL_KV_HEADS; ++h) {
-                    int8_t *block = compact_block(&l, u, h);
+                    int8_t *block = lease.data ? (int8_t *)lease.data + (size_t)h * COMPACT_BLOCK : compact_block(&l, u, h);
                     const float *scale = compact_key_scales(block);
                     static __thread kv_t group[KIVI_GROUP][MODEL_KV];  // one head's channels, at kivi_pack's stride
                     for (unsigned n = 0; n < KIVI_GROUP; ++n) {
@@ -3593,6 +3613,8 @@ static void rerope_task(const struct phase *p, unsigned u)
                     }
                     for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 8) kivi_pack(group[0] + j, block + j, COMPACT_ROW, (float *)scale + j);
                 }
+                if (lease.data) kv_spill_release(&kv_spill, &lease);
+            }
             // The ring's FP16 rows of this group, if it still holds them.
             if (l.ring[u % 2] == u)
                 for (unsigned n = n0; n < n1; ++n) {
@@ -3640,8 +3662,12 @@ static void rope_rotate(const struct compiled_model *model, unsigned positions, 
     float from[MODEL_HEAD_WIDTH / 2];
     memcpy(from, model->work->frequency, sizeof(from));
     rerope = (typeof(rerope)){model, positions, from, to, rope_gain, to_gain};
-    if (positions) tasks(rerope_task, (positions + KIVI_GROUP - 1) / KIVI_GROUP);
-    for (unsigned l = 0; l < MODEL_LAYERS && model->format == KV_KIVI; ++l) kivi_rewrite(l, 0);  // refilled from FP16
+    const unsigned groups = (positions + KIVI_GROUP - 1) / KIVI_GROUP;
+    if (kv_spill_enabled) {
+        // This rare pass visits each cold group once and keeps only one writable lease pinned.
+        for (unsigned g = 0; g < groups; ++g) rerope_task(NULL, g);
+    } else if (groups) tasks(rerope_task, groups);
+    for (unsigned l = 0; l < MODEL_KV_LAYERS && model->format == KV_KIVI; ++l) kivi_rewrite(l, 0);  // refilled from FP16
     memcpy(model->work->frequency, to, sizeof(from));
     rope_gain = to_gain, rope_scale = scale;
 #if GPU_PREFILL
@@ -3758,18 +3784,17 @@ static size_t cache_bytes(unsigned context, unsigned format)
 }
 
 // The positional states, then the rings (pages as written; never released: bounded and rewritten).
-#define RING_BYTES ((size_t)MODEL_RING_STATES * 2 * MODEL_RING_SLOTS * MODEL_KV * sizeof(kv_t))
 static void kv_open(struct compiled_model *model)
 {
     model->context = KV_POSITIONS;
-    memory.fixed += page_bytes(RING_BYTES);
-#if MODEL_QSA
+    const size_t sliding = page_bytes(RING_BYTES);
+    memory.fixed += sliding;
     if (kv_spill_enabled) {
         const size_t ring = page_bytes(COMPACT_RING);
         const unsigned groups = (model->context + KIVI_GROUP - 1) / KIVI_GROUP;
-        check(model->format == KV_COMPACT && !MODEL_RING_STATES && kv_spill_hot_limit > ring,
-              "MODEL_KV_SPILL: the hot budget must fit the FP16 key ring and a compact group");
-        const size_t hot = kv_spill_hot_limit - ring;
+        check(model->format == KV_COMPACT && kv_spill_hot_limit > sliding && kv_spill_hot_limit - sliding > ring,
+              "MODEL_KV_SPILL: the hot budget must fit the FP16 rings and a compact group");
+        const size_t hot = kv_spill_hot_limit - sliding - ring;
         const size_t metadata = kv_spill_open_bytes(MODEL_KV_LAYERS, groups, KV_SPILL_COMPACT_BLOCK_BYTES, hot);
         if (metadata == SIZE_MAX || metadata > SIZE_MAX - ring) {
             fprintf(stderr, "MODEL_KV_SPILL: invalid hot budget or geometry: %s\n", strerror(errno));
@@ -3784,13 +3809,12 @@ static void kv_open(struct compiled_model *model)
         check(!atexit(kv_spill_finish), "MODEL_KV_SPILL: cannot register store cleanup");
         check(kv_spill_memory_bytes(&kv_spill) == metadata, "MODEL_KV_SPILL: store metadata exceeded its reservation");
         model->work->cache = kv_reserve(ring);
-        return;
+    } else {
+        memory.kv = kv_resident_bytes(model, 0);
+        memory_fit();
+        model->work->cache = kv_reserve(cache_bytes(model->context, model->format));
     }
-#endif
-    memory.kv = kv_resident_bytes(model, 0);
-    memory_fit();
-    model->work->cache = kv_reserve(cache_bytes(model->context, model->format));
-    if (MODEL_RING_STATES) ring_base = kv_reserve(RING_BYTES);
+    if (MODEL_RING_STATES) ring_base = kv_reserve(sliding);
 }
 
 static size_t kv_resident_bytes(const struct compiled_model *model, unsigned positions)
@@ -3874,6 +3898,8 @@ static float uniform(struct sampler *s)
 // The sampling distribution: top-k, then top-p, at the given temperature. Fills the kept ids with their weights and
 // returns the kept mass.
 enum { SAMPLE_LIMIT = 64, DRAFT_MAX = 7 };
+enum { DISK_REWIND_DRAFT_MAX = MODEL_FORWARD_ONLY ? 0 :
+       (MODEL_RESTART_MARGIN < DRAFT_MAX ? MODEL_RESTART_MARGIN : DRAFT_MAX) };
 static float distribution(const float *logits, const struct sampler *s, unsigned *ids, float *weights, unsigned *keep)
 {
     unsigned k = s->top_k && s->top_k < SAMPLE_LIMIT ? s->top_k : SAMPLE_LIMIT, n = 0;
@@ -4919,7 +4945,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #endif
     }
     const char *reuse = SETTING("REUSE");
-    const bool may_reuse = !MODEL_FORWARD_ONLY && !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
+    const bool may_reuse = !MODEL_FORWARD_ONLY && !kv_spill_enabled && !bench && !using_mtp && (!reuse || strcmp(reuse, "0"));
     const bool exact_block = reuse && !strcmp(reuse, "exact-block");
     const bool exact_only = exact_block || (reuse && !strcmp(reuse, "exact"));
     const bool exact = may_reuse && exact_prompt_replay(drafts, sampler);
@@ -4952,6 +4978,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     kv_rewind(model, reused);
     cached = 0;
     unsigned steps = 0, drafted = 0;
+    unsigned disk_lookup_depth = 0, disk_lookup_trials = 0, disk_lookup_rejections = 0, disk_lookup_crossings = 0;
 #if MODEL_DSPARK
     unsigned mtp_proposed = 0;
     double mtp_proposal_ms = 0, mtp_verify_ms = 0;
@@ -5037,8 +5064,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         // Speculative decoding with prompt lookup: when the last tokens occurred before, the tokens that followed are
         // verified in one pass of draft + 1 tokens (~1.4x a token at 4 drafts). Their number is chosen per step
         // (choose_depth); MODEL_DRAFT=N takes N whenever the lookup finds them, 0: off.
-        unsigned most = MODEL_FORWARD_ONLY ? 0 : !drafts ? DRAFT_MAX
+        unsigned most = MODEL_FORWARD_ONLY || (kv_spill_enabled && !drafts) ? 0 : !drafts ? DRAFT_MAX
                         : !strcmp(drafts, "0") ? 0 : number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7");
+        if (kv_spill_enabled && most) {
+            const char *prefill_on = SETTING("PREFILL");
+            if (!prefill_on || strcmp(prefill_on, "neon") || generated_q4 || sampler->temperature > 0) {
+                fputs("MODEL_DRAFT: disk lookup on the rewinding driver requires greedy NEON and generic kernels\n", stderr);
+                most = 0;
+            } else if (most > DISK_REWIND_DRAFT_MAX) most = DISK_REWIND_DRAFT_MAX;
+            disk_lookup_depth = most;
+        }
 #if GPU_PREFILL
         if (gpu_decode) most = 0;
 #endif
@@ -5120,6 +5155,10 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                 continue;
             }
             memcpy(ids + at + 1, draft, k * sizeof(*ids));
+            if (disk_lookup_depth) {
+                ++disk_lookup_trials;
+                if (at % KIVI_GROUP + k + 1 > KIVI_GROUP) ++disk_lookup_crossings;
+            }
 #if MODEL_DSPARK
             if (using_mtp) mtp.trial = true;
 #endif
@@ -5137,6 +5176,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                 drafted += 1;
                 done = end_token(next) || ++produced == limit;
             }
+            if (disk_lookup_depth && j < k && !done) ++disk_lookup_rejections;
             fflush(stdout);
             if (j == k && !done) next = next_token(rows + (size_t)k * MODEL_READOUT, sampler);
 #if MODEL_DSPARK
@@ -5205,30 +5245,32 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         printf(",\"forward_lookup_depth\":%u", forward_depth);
 #if FORWARD_LOOKUP_AVAILABLE
         printf(",\"forward_lookup_trials\":%u,\"forward_lookup_rejections\":%u,"
-               "\"forward_lookup_replays\":%u,\"forward_lookup_declined\":%u",
-               forward_stats.trials, forward_stats.rejected, forward_stats.replays, forward_stats.declined);
+               "\"forward_lookup_replays\":%u,\"forward_lookup_declined\":%u,\"forward_lookup_kv_crossings\":%u",
+               forward_stats.trials, forward_stats.rejected, forward_stats.replays, forward_stats.declined,
+               forward_stats.compact_crossings);
 #endif
     }
+    if (kv_spill_enabled && !MODEL_FORWARD_ONLY && drafts)
+        printf(",\"disk_lookup_depth\":%u,\"disk_lookup_trials\":%u,\"disk_lookup_rejections\":%u,\"disk_lookup_kv_crossings\":%u",
+               disk_lookup_depth, disk_lookup_trials, disk_lookup_rejections, disk_lookup_crossings);
     if (check_bench) printf(",\"bench_checksum\":\"%016llx\"", (unsigned long long)bench_checksum);
     printf(",\"qsa\":%s", qsa_enabled ? "true" : "false");
 #if MODEL_QSA
     printf(",\"qsa_index_bytes\":%zu", qsa_cache_bytes());
 #endif
-#if MODEL_QSA
     if (kv_spill_enabled) {
         const struct kv_spill_stats *m = &kv_spill.stats;
         printf(",\"kv_spill\":{\"hot_limit_bytes\":%zu,\"hot_bytes\":%zu,\"ring_bytes\":%zu,"
-               "\"resident_bytes\":%zu,\"block_bytes\":%zu,\"file_open\":%s,"
+               "\"sliding_ring_bytes\":%zu,\"resident_bytes\":%zu,\"block_bytes\":%zu,\"file_open\":%s,"
                "\"read_ops\":%llu,\"read_bytes\":%llu,\"read_ms\":%.6f,"
                "\"write_ops\":%llu,\"write_bytes\":%llu,\"write_ms\":%.6f,"
                "\"hot_hits_after_spill\":%llu,\"misses\":%llu,\"evictions\":%llu}",
-               kv_spill_hot_limit, kv_spill_hot_bytes(&kv_spill), page_bytes(COMPACT_RING),
-               page_bytes(COMPACT_RING) + kv_spill_memory_bytes(&kv_spill), KV_SPILL_COMPACT_BLOCK_BYTES,
+               kv_spill_hot_limit, kv_spill_hot_bytes(&kv_spill), page_bytes(COMPACT_RING), page_bytes(RING_BYTES),
+               page_bytes(COMPACT_RING) + page_bytes(RING_BYTES) + kv_spill_memory_bytes(&kv_spill), KV_SPILL_COMPACT_BLOCK_BYTES,
                kv_spill.fd >= 0 ? "true" : "false", (unsigned long long)m->read_ops, (unsigned long long)m->read_bytes,
                m->read_ticks / 1e6, (unsigned long long)m->write_ops, (unsigned long long)m->write_bytes, m->write_ticks / 1e6,
                (unsigned long long)m->hot_hits, (unsigned long long)m->misses, (unsigned long long)m->evictions);
     }
-#endif
 #if GPU_PREFILL
     if (adaptive_prefill_enabled) {
         static const char *const reasons[] = {"tuned-shape", "tuned-backend", "memory-pressure", "memory-budget", "recovery"};
@@ -5345,11 +5387,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     puts("}");
 }
 
-#if MODEL_QSA && defined(MODEL_RUN) && MODEL_KV_LAYERS && !MODEL_RING_STATES && (ACTIVE_KV_FORMATS & 0x20)
-#define KV_SPILL_AVAILABLE 1
+#ifndef MODEL_POSITIONAL_KV_STATES
+// Old general schedules reserved one state even without global attention. Dense and indexed drivers have
+// positional states by construction. A legacy general count above one supplies an unambiguous positive count.
+#if !defined(MODEL_RUN) || MODEL_QSA || MODEL_KV_LAYERS > 1
+#define MODEL_POSITIONAL_KV_STATES MODEL_KV_LAYERS
 #else
-#define KV_SPILL_AVAILABLE 0
+#define MODEL_POSITIONAL_KV_STATES 0
 #endif
+#endif
+#define KV_SPILL_AVAILABLE (MODEL_POSITIONAL_KV_STATES && (ACTIVE_KV_FORMATS & 0x20))
 int main(int argc, char **argv)
 {
     const char *workspace = SETTING("REUSE_WORKSPACE");
@@ -5396,8 +5443,8 @@ int main(int argc, char **argv)
              "(5: KIVI's int8 keys without the FP16 copy and int8 values, about half of FP16; Metal prefill runs on a\n"
              "transient FP16 copy of the pass's context, decode stays on the CPU).\n"
              "MODEL_QSA=1 enables sparse indexed attention on supported builds. Default 0 keeps full attention.\n"
-             "MODEL_KV_SPILL=/directory independently enables the compact KV5 store on supported indexed builds.\n"
-             "Hot pages and the FP16 key ring have a 1 GiB budget; the backing file opens on eviction.\n"
+             "MODEL_KV_SPILL=/directory enables the compact KV5 store for supported positional CPU attention.\n"
+             "Hot pages and FP16 rings share a 1 GiB budget; the backing file opens on eviction.\n"
              "MODEL_KV_SPILL_RAM overrides the hot budget. MODEL_MEMORY still governs total runtime memory.\n"
              "Where it runs: MODEL_PREFILL=auto|cpu|neon|gpu. cpu: the SME matrix unit from MODEL_SME_TOKENS prompt\n"
              "tokens where present (M4), else NEON; neon: NEON only; gpu: Metal. auto: cpu with SME (~40% less energy than\n"
@@ -5440,8 +5487,9 @@ int main(int argc, char **argv)
              "pass as the lookup finds up to this number; unset: chosen per step from their acceptance and the measured cost\n"
              "of a pass (info's verify); 0: off.\n"
              "On the rewinding driver: exact for greedy and sampling.\n"
+             "With disk KV5, explicitly request a depth and use greedy NEON and generic kernels.\n"
              "Forward-only DeltaNet/hyper: off if unset. Explicit greedy lookup needs bounded memory, NEON/CPU,\n"
-             "FP16 RAM KV (MODEL_KV=0), affine NEON kernels, and direct DeltaNet for the verification width.\n"
+             "FP16 RAM KV or compact KV5 in RAM or on disk, affine NEON kernels, and direct DeltaNet.\n"
              "Use MODEL_DELTANET_DIRECT_TOKENS=N+1 for N drafts. Other arithmetic paths take ordinary steps.\n"
              "MODEL_MTP_DIR=DIR uses DSpark on compatible builds (info's dspark). DIR contains config.json,\n"
              "mtp.safetensors, and the original BF16 model readout. Requires MODEL_KV=0. Requests start with a new\n"
@@ -5475,6 +5523,21 @@ int main(int argc, char **argv)
                MODEL_HAS_WORKSPACE_PLAN ? "true" : "false", KV_SPILL_AVAILABLE ? "true" : "false", KV_SPILL_DEFAULT_HOT);
 #if KV_SPILL_AVAILABLE
         printf("\"kv_spill_format\":%u,", KV_COMPACT);
+#endif
+        unsigned lookup_formats = 0;
+#if FORWARD_LOOKUP_AVAILABLE
+        lookup_formats = forward_lookup_formats();
+#endif
+        printf("\"forward_lookup_available\":%s,\"forward_lookup_kv_formats\":%u,\"forward_lookup_disk5_available\":%s,",
+               lookup_formats ? "true" : "false", lookup_formats,
+               KV_SPILL_AVAILABLE && (lookup_formats & (1u << KV_COMPACT)) ? "true" : "false");
+        printf("\"legacy_lookup_disk5_available\":%s,",
+               KV_SPILL_AVAILABLE && DISK_REWIND_DRAFT_MAX >= 2 ? "true" : "false");
+        printf("\"ple_prefetch_available\":%s,", MODEL_PLE_FORMAT ? "true" : "false");
+#ifdef MODEL_EXPERTS
+        fputs("\"expert_borrow_available\":true,", stdout);
+#else
+        fputs("\"expert_borrow_available\":false,", stdout);
 #endif
 #if MODEL_PLE_FORMAT
         printf("\"ple_file_bytes\":%zu,\"ple_layers\":%u,\"ple_index_sha256\":\"%s\",",
@@ -5561,8 +5624,7 @@ int main(int argc, char **argv)
     const char *spill_path = SETTING("KV_SPILL"), *spill_ram = SETTING("KV_SPILL_RAM");
     check(!spill_ram || spill_path, "MODEL_KV_SPILL_RAM: requires MODEL_KV_SPILL");
     if (spill_path) {
-        check(KV_SPILL_AVAILABLE && !attn_trace, "MODEL_KV_SPILL: requires the positional CPU QSA driver with compact KV");
-#if MODEL_QSA
+        check(KV_SPILL_AVAILABLE && !attn_trace, "MODEL_KV_SPILL: requires a positional CPU attention state with compact KV");
         const char *prefill = SETTING("PREFILL"), *decode = SETTING("DECODE"), *kv = SETTING("KV");
         const char *reuse = SETTING("REUSE"), *skip = SETTING("SKIP");
         check(*spill_path && (!prefill || !strcmp(prefill, "auto") || !strcmp(prefill, "cpu") || !strcmp(prefill, "neon")) &&
@@ -5573,7 +5635,6 @@ int main(int argc, char **argv)
               "MODEL_KV_SPILL: reuse, skip, MTP, score variants and demand trace must be off");
         kv_spill_hot_limit = spill_ram ? size_setting("MODEL_KV_SPILL_RAM", spill_ram, 1) : KV_SPILL_DEFAULT_HOT;
         kv_spill_enabled = true;
-#endif
     }
     if (SETTING("BENCH_DEMAND_TRACE")) {
 #ifdef MODEL_EXPERTS
@@ -5690,7 +5751,7 @@ int main(int argc, char **argv)
           || !strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(prefill_on, "hybrid"),
           "MODEL_PREFILL: auto, cpu, neon, gpu, split or hybrid");
     const bool hybrid_requested = !strcmp(prefill_on, "hybrid");
-    bool on_cpu = !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon") || hybrid_requested;
+    bool on_cpu = kv_spill_enabled || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon") || hybrid_requested;
     const char *prefer = SETTING("PREFER") ? SETTING("PREFER") : TUNE_PREFER ? "speed" : "eco";
     check(!strcmp(prefer, "eco") || !strcmp(prefer, "speed"), "MODEL_PREFER: eco or speed");
     const bool speed = !strcmp(prefer, "speed");

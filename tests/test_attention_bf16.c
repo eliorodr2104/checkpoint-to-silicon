@@ -1,5 +1,6 @@
 // Check exact NEON BF16 products and the SME relative-bias lane bounds without a checkpoint.
 #define TEST_GATED_GQA
+#define TEST_KV_SPILL_YARN
 #define main runtime_main
 #include "../runtime/native.c"
 #undef main
@@ -152,6 +153,112 @@ static void check_gated_gqa(void)
     kv_rewind(&model, 0);
     assert(!munmap(work.cache, bytes));
     puts("test_attention_bf16: packed gated GQA matches half-split prefix, normalized heads and incremental FP16 KV");
+}
+
+enum { SPILL_ROWS = 276, SPILL_VISITS = 3 };
+
+// Two positional states with a wrapped window ring, or dense states crossing a dynamic YaRN boundary.
+static void check_spill_pass(struct compiled_model *model, row_t input[SPILL_ROWS], row_t out[SPILL_VISITS][SPILL_ROWS],
+                             bool yarn)
+{
+    static row_t normalized[BLOCK], residual[BLOCK];
+    static float query[BLOCK][MODEL_Q], mixed[BLOCK][MODEL_Q], key[BLOCK][MODEL_KV], value[BLOCK][MODEL_KV];
+    static float cosine[BLOCK][MODEL_HEAD_WIDTH / 2], sine[BLOCK][MODEL_HEAD_WIDTH / 2];
+    const struct attention_w weights = {.q = gated_matrix(0, MODEL_Q), .k = gated_matrix(1, MODEL_KV),
+                                       .v = gated_matrix(2, MODEL_KV), .o = gated_matrix(3, MODEL_WIDTH),
+                                       .bias_q = SIZE_MAX, .bias_k = SIZE_MAX, .bias_v = SIZE_MAX,
+                                       .q_norm = SIZE_MAX, .k_norm = SIZE_MAX};
+    struct attention_c shape = {.heads = MODEL_HEADS, .kv_heads = MODEL_KV_HEADS,
+                                .head_width = MODEL_HEAD_WIDTH, .eps = MODEL_NORM_EPS};
+    const unsigned counts[] = {127, 1, 128, 4, 15, 1};
+    unsigned position = 0;
+    step.normalized = normalized, step.residual = residual, step.query = query, step.mixed = mixed;
+    step.key = key, step.value = value, step.cosine = cosine, step.sine = sine;
+    step.format = KV_COMPACT;
+    yarn_on = yarn;
+    rope_end = SPILL_ROWS;
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(*counts); ++i) {
+        const unsigned n = counts[i];
+        assert(rope_pass(model, position, n) == n);
+        state_wrote(position, n);
+        memcpy(step.normalized, input + position, (size_t)n * sizeof(row_t));
+        for (unsigned t = 0; t < n; ++t)
+            for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
+                const float angle = (position + t) * model->work->frequency[j];
+                step.cosine[t][j] = cosf(angle) * rope_gain, step.sine[t][j] = sinf(angle) * rope_gain;
+            }
+        attention_layer(&shape, &weights, model, 0, n, position, 0);
+        memcpy(out[0] + position, step.residual, (size_t)n * sizeof(row_t));
+        if (yarn) {
+            memset(out[1] + position, 0, (size_t)n * sizeof(row_t));
+            memcpy(step.normalized, out[0] + position, (size_t)n * sizeof(row_t));
+            attention_layer(&shape, &weights, model, 1, n, position, 0);
+            memcpy(out[2] + position, step.residual, (size_t)n * sizeof(row_t));
+        } else {
+            shape.window = 33;
+            attention_block(&shape, &weights, model, 0, NULL, NULL, out[0] + position, out[0] + position, out[0] + position,
+                            n, position, out[1] + position, 0);
+            shape.window = 0;
+            attention_block(&shape, &weights, model, 1, NULL, NULL, out[1] + position, out[1] + position, out[1] + position,
+                            n, position, out[2] + position, 0);
+        }
+        position += n;
+    }
+    assert(position == SPILL_ROWS && position > MODEL_RING_SLOTS && rope_scale == (unsigned)yarn);
+}
+
+static void check_spill(const char *scratch)
+{
+    char directory[PATH_MAX];
+    const int written = snprintf(directory, sizeof(directory), "%s/kv-spill-mixed-XXXXXX", scratch);
+    assert(written > 0 && (size_t)written < sizeof(directory) && mkdtemp(directory));
+    assert(!setenv("MODEL_KV_SPILL", directory, 1));
+    static row_t input[2][SPILL_ROWS], expected[2][SPILL_VISITS][SPILL_ROWS], actual[SPILL_VISITS][SPILL_ROWS];
+    for (unsigned v = 0; v < 2; ++v)
+        for (unsigned t = 0; t < SPILL_ROWS; ++t)
+            for (unsigned j = 0; j < MODEL_WIDTH; ++j)
+                input[v][t][j] = ((int)((13 * j + 23 * t + 47 * v) % 97) - 48) * .015625f;
+    memory.bounded = true;
+    memory.total = 32 << 20;
+    struct compiled_workspace ws = {0};
+    memcpy(ws.frequency, model_frequency, sizeof(ws.frequency));
+    struct compiled_model model = {.work = &ws, .format = KV_COMPACT};
+    static unsigned char group0[2][KV_SPILL_COMPACT_BLOCK_BYTES];
+    kv_open(&model);
+    for (unsigned v = 0; v < 2; ++v) {
+        check_spill_pass(&model, input[v], expected[v], v == 1);
+        assert(isfinite(expected[v][2][SPILL_ROWS - 1][0]) && expected[v][2][SPILL_ROWS - 1][0] != 0);
+        const struct kv_layer state = kv_layer(ws.cache, model.context, KV_COMPACT, 0);
+        memcpy(group0[v], compact_block(&state, 0, 0), sizeof(group0[v]));
+        kv_rewind(&model, 0);
+    }
+    assert(memcmp(expected[0], expected[1], sizeof(expected[0])));
+    assert(!munmap(ws.cache, cache_bytes(model.context, model.format)) && !munmap(ring_base, page_bytes(RING_BYTES)));
+    memory.fixed -= page_bytes(RING_BYTES);
+
+    kv_spill_enabled = true;
+    const size_t hot_rings = page_bytes(COMPACT_RING) + page_bytes(RING_BYTES);
+    kv_spill_hot_limit = hot_rings + 3 * KV_SPILL_COMPACT_BLOCK_BYTES;
+    kv_open(&model);
+    for (unsigned replay = 0; replay < 3; ++replay) {
+        const unsigned v = replay % 2;
+        check_spill_pass(&model, input[v], actual, v == 1);
+        assert(!memcmp(expected[replay % 2], actual, sizeof(actual)));
+        assert(kv_spill_hot_bytes(&kv_spill) + hot_rings <= kv_spill_hot_limit);
+        assert(kv_spill.ends[0] == 3 && kv_spill.ends[1] == 3);
+        assert(kv_spill.stats.read_bytes && kv_spill.stats.write_bytes && kv_spill.stats.evictions);
+        struct kv_spill_lease lease;
+        assert(kv_spill_acquire(&kv_spill, 0, 0, &lease));
+        assert(!memcmp(lease.data, group0[v], sizeof(group0[v])));
+        kv_spill_release(&kv_spill, &lease);
+        kv_rewind(&model, 0);
+        assert(kv_spill.fd < 0 && !kv_spill_hot_bytes(&kv_spill) && !kv_spill.stats.evictions);
+        assert(!rope_scale && rope_gain == 1 && !memcmp(ws.frequency, model_frequency, sizeof(ws.frequency)));
+    }
+    kv_spill_finish();
+    assert(!munmap(ws.cache, page_bytes(COMPACT_RING)) && !munmap(ring_base, page_bytes(RING_BYTES)));
+    assert(!rmdir(directory));
+    puts("KV5 spill: mixed visits, FP16 window wrap, dynamic YaRN, cold codes and scales match resident KV5 byte for byte");
 }
 
 static float fixture_value(void)
@@ -449,8 +556,13 @@ static void check_relative(void)
 }
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
+    assert(argc == 1 || argc == 2);
+    if (argc == 2) {
+        check_spill(argv[1]);
+        return 0;
+    }
     check_kv_rotation();
     check_gated_gqa();
     check_bf16();

@@ -65,6 +65,13 @@ static const float model_frequency[MODEL_HEAD_WIDTH / 2] = {1, .125f, .015625f, 
 #else
 static const float model_frequency[MODEL_HEAD_WIDTH / 2];
 #endif
+#ifdef TEST_KV_SPILL_YARN
+#define MODEL_YARN_ORIGINAL 260
+#define MODEL_YARN_SCALES 1
+static const float model_yarn_scale[] = {2};
+static const float model_yarn_gain[] = {1.125f};
+static const float model_yarn_frequency[][MODEL_HEAD_WIDTH / 2] = {{.6875f, .09375f, .0078125f, .0009765625f}};
+#endif
 static const unsigned model_stop_ids[] = {0};
 static const struct weight embedding, head;
 static const size_t output_norm = SIZE_MAX;

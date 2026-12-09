@@ -209,17 +209,17 @@ static void attend_group(const struct phase *p, unsigned task)
     uint64_t stage[4] = {0};
     mark = mark ? mach_absolute_time() : 0;
 #if SME_PREFILL
+    if (!p->kv_spill_state
 #if MODEL_QSA
-    if (!p->qsa_partials && !p->kv_spill_state)
+        && !p->qsa_partials
 #endif
-    sme_end = sme_decode_scores(p, (const float (*)[MODEL_HEAD_WIDTH])query, group, begin, end, closed, sme_weight);
+    )
+        sme_end = sme_decode_scores(p, (const float (*)[MODEL_HEAD_WIDTH])query, group, begin, end, closed, sme_weight);
 #endif
     unsigned row = p->slots ? begin % p->slots : begin;
-#if MODEL_QSA
     _Static_assert(KIVI_GROUP % ATTENTION_TILE == 0, "attention tiles cannot straddle compact KV groups");
     struct kv_spill_lease spill = {0};
     unsigned spill_group = UINT_MAX;
-#endif
     for (unsigned tile = begin; tile < end; tile += ATTENTION_TILE) {
 #ifdef MODEL_DENSE_PAGE_SELECTION
         if (p->attention_pages && !p->attention_pages[(size_t)(tile / ATTENTION_TILE) * MODEL_KV_HEADS + group]) {
@@ -248,7 +248,6 @@ static void attend_group(const struct phase *p, unsigned task)
         if (compact) {
             const unsigned g = tile / KIVI_GROUP;
             const int8_t *block;
-#if MODEL_QSA
             if (__builtin_expect(p->kv_spill_state != 0, 0)) {
                 if (spill_group != g) {
                     if (spill.slot) kv_spill_release(&kv_spill, &spill);
@@ -264,7 +263,6 @@ static void attend_group(const struct phase *p, unsigned task)
                 }
                 block = (const int8_t *)spill.data + (size_t)group * COMPACT_BLOCK;
             } else
-#endif
                 block = compact_block(&p->kv, g, group);
             key16 = keys16 + (size_t)(tile % (2 * KIVI_GROUP)) * MODEL_KV + group * MODEL_HEAD_WIDTH;
             keys8 = block + tile % KIVI_GROUP * COMPACT_ROW, values = keys8 + MODEL_HEAD_WIDTH;
@@ -417,9 +415,7 @@ static void attend_group(const struct phase *p, unsigned task)
         if (row == p->slots) row = 0;
         mark = detail_lap(mark, &stage[3]);
     }
-#if MODEL_QSA
     if (spill.slot) kv_spill_release(&kv_spill, &spill);
-#endif
     if (mark)
         for (unsigned i = 0; i < 4; ++i)
             atomic_fetch_add_explicit(&detail_ticks[DETAIL_ATTENTION_QK + i], stage[i], memory_order_relaxed);
@@ -1107,7 +1103,6 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     if (attention_page_prefetch.pending) attention_page_prefetch.pending = NULL;
 #endif
     static struct scratch partial_scratch;
-    struct compiled_workspace *work = model->work;
     float (*query)[MODEL_Q] = step.query, (*mixed)[MODEL_Q] = step.mixed;
     step.attention = w;
     struct weight qkv[3] = {w->q, w->k, w->v};
@@ -1117,7 +1112,6 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     quant_multiply_many(3, qkv, qkv_out, qkv_rows, step.normalized[0], MODEL_WIDTH, T, false, INPUT_QKV);
     per_token(step_qkv, T);
     // The whole block's keys and values go in first; causality comes from each task's last position.
-    struct kv_layer kv = kv_layer(work->cache, model->context, model->format, layer);
     kv_grow(model, position + T);  // the reservation's pages for the block's positions
     kivi_rewrite(layer, position);
 #if GPU_PREFILL
@@ -1128,11 +1122,9 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         if (shadow && position == shadow_from + shadow_tokens) shadow_pack(model, layer);
     }
 #endif
-    kv_store(&kv, model->format, layer, position, T, step.key[0], step.value[0]);
-    kivi_fill(&kv, layer, position + T);  // after a split pass's GPU keys of this layer
-    kv.quantized = model->format == KV_COMPACT ? compact_closed(position, T) : position >= kivi_from ? kivi_done[layer] : 0;
+    const struct kv_layer kv = attention_store(model, layer, position, T, step.key[0], step.value[0]);
 #if SME_PREFILL
-    if (use_sme && T >= sme_tokens) {
+    if (!kv_spill_enabled && use_sme && T >= sme_tokens) {
         if (position + T >= sme8_from) sme8_attention(query[0], &kv, model->format, T, position, mixed[0]);
         else sme_attention(query[0], &kv, model->format, T, position, mixed[0], NULL);
     } else
@@ -1150,6 +1142,10 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         struct phase *attention = next_phase();
         *attention = (struct phase){.task = attend_group, .first = {tasks}, .kv = kv, .kv_format = model->format,
                                     .query = query[0], .partials = partials, .position = position, .chunks = chunks};
+        if (kv_spill_enabled) {
+            attention->kv_spill_state = layer + 1;
+            attention->kv_spill_hot_only = !kv_spill.spilled;
+        }
 #ifdef MODEL_DENSE_PAGE_SELECTION
         if (attention_pages.enabled) attention->attention_pages = attention_page_mask(c, model, &kv, layer, T, position, query[0]);
 #endif
@@ -1446,27 +1442,17 @@ static void attention_run_block(const struct attention_c *c, const struct attent
 #endif
     struct kv_layer kv;
     kv_t *ring_keys = NULL, *ring_values = NULL;
-#if MODEL_QSA
-    if (kv_spill_enabled) {
-        check(index && !ring && format == KV_COMPACT, "MODEL_KV_SPILL: encountered unsupported attention state");
-        kv = compact_key_ring(model->work->cache, state);
-        kv_grow(model, position + T);
-        kv_spill_store_compact(&kv, state, position, T, att.wide_key[0], att.wide_value[0]);
-        kv.quantized = compact_closed(position, T);
-        options.kv_spill_state = state + 1;
-        options.kv_spill_hot_only = !kv_spill.spilled;
-    } else
-#endif
     if (ring) {
         ring_keys = ring_base + (size_t)state * 2 * MODEL_RING_SLOTS * MODEL_KV, ring_values = ring_keys + (size_t)MODEL_RING_SLOTS * MODEL_KV;
         kv = (struct kv_layer){.keys = ring_keys, .values = ring_values};
     } else {
-        kv = kv_layer(model->work->cache, model->context, format, state);
         kv_grow(model, position + T);
         kivi_rewrite(state, position);
-        kv_store(&kv, format, state, position, T, att.wide_key[0], att.wide_value[0]);
-        kivi_fill(&kv, state, position + T);
-        kv.quantized = format == KV_COMPACT ? compact_closed(position, T) : position >= kivi_from ? kivi_done[state] : 0;
+        kv = attention_store(model, state, position, T, att.wide_key[0], att.wide_value[0]);
+        if (kv_spill_enabled) {
+            options.kv_spill_state = state + 1;
+            options.kv_spill_hot_only = !kv_spill.spilled;
+        }
     }
 #if MODEL_GPU_HYBRID_ATTENTION
     if (!index && hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION_FULL) && T > 1) {
@@ -1493,7 +1479,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
     }
 #endif
 #if SME_PREFILL
-    if (!index && use_sme && T >= sme_tokens) {
+    if (!index && !options.kv_spill_state && use_sme && T >= sme_tokens) {
 #if MODEL_GPU_HYBRID_ATTENTION
         if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && T > 1) ++hybrid_attention_fallbacks;
 #endif

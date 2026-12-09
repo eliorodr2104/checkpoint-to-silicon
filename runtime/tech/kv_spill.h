@@ -71,17 +71,22 @@ static inline size_t kv_spill_memory_bytes(const struct kv_spill *s)
            + (s->staging_live ? kv_spill_round(s, s->record_bytes) : 0);
 }
 
+// Bound the charge for new records across all states, before any write can open the staging page.
+static inline size_t kv_spill_append_growth(const struct kv_spill *s, size_t records)
+{
+    if (!s->arena) return errno = EINVAL, SIZE_MAX;
+    const unsigned available = s->slots - s->occupied;
+    const size_t added = records < available ? records : available;
+    return kv_spill_round(s, (s->occupied + added) * s->record_bytes) - kv_spill_round(s, kv_spill_hot_bytes(s))
+           + (records > available && !s->staging_live ? kv_spill_round(s, s->record_bytes) : 0);
+}
+
 // A single controller checks growth before opening a writable lease between attention passes.
-// Include staging once an append can force the first eviction; readers never grow the arena.
 static inline size_t kv_spill_write_growth(const struct kv_spill *s, unsigned state, unsigned page)
 {
     if (!s->arena || state >= s->states || page >= s->pages_per_state || page > s->ends[state])
         return errno = EINVAL, SIZE_MAX;
-    if (page < s->ends[state]) return 0;
-    if (s->occupied == s->slots)
-        return s->staging_live ? 0 : kv_spill_round(s, s->record_bytes);
-    return kv_spill_round(s, (size_t)(s->occupied + 1) * s->record_bytes)
-           - kv_spill_round(s, kv_spill_hot_bytes(s));
+    return kv_spill_append_growth(s, page == s->ends[state]);
 }
 
 static inline void *kv_spill_arena(size_t reserve)

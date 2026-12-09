@@ -87,9 +87,14 @@ static void check_small(const char *dir)
 {
     struct kv_spill s = {0};
     assert(kv_spill_open(&s, dir, STATES, PAGES, PAGE_BYTES, 2 * PAGE_BYTES));
+    const size_t initial = kv_spill_memory_bytes(&s);
+    assert(!kv_spill_append_growth(&s, 0));
+    assert(kv_spill_append_growth(&s, 2) == 2 * PAGE_BYTES);
+    assert(kv_spill_append_growth(&s, 3) == 3 * PAGE_BYTES);
     fill(2);
     write_layer(&s, 0);
     write_layer(&s, 1);
+    assert(kv_spill_memory_bytes(&s) == initial + 3 * PAGE_BYTES && !kv_spill_append_growth(&s, 4));
     struct kv_spill_lease held;
     assert(kv_spill_acquire(&s, 0, 0, &held));
     read_page(&s, 1, 1);

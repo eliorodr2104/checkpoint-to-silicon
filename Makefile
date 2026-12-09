@@ -213,6 +213,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
+	build/test_attention_bf16 build
 	build/test_deltanet_native
 	build/test_hyper_native
 	build/test_attention_pages
