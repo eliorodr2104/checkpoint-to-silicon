@@ -4,7 +4,7 @@
 
 [Consultar por estado](../../roadmap/status.md) · [Resultados de las mediciones](../measurements/results.md) · [Todos los IDs de la revisión original, de P0 a P3](../../roadmap/README.md#architectural-review)
 
-C2Si compiló por etapas el ejecutable de texto de Qwen4-35B-A3B y verificó una respuesta en la interfaz de terminal. Quedan pendientes la evaluación independiente de calidad y las mediciones de velocidad. [Prueba funcional del 35B](../../measurements/qwen4-standalone.json)
+C2Si compiló por etapas el ejecutable de texto de Qwen4-35B-A3B y verificó una respuesta en la interfaz de terminal. Las mediciones nativas cortas cubren solicitudes de 64 y 256 tokens. Queda pendiente la evaluación independiente con la referencia BF16. [Prueba funcional del 35B](../../measurements/qwen4-standalone.json) · [Mediciones nativas](../../measurements/qwen4-native-3g.json)
 
 Volver a medir Qwen3-30B-A3B requeriría recuperar su checkpoint y compilar de nuevo el ejecutable.
 

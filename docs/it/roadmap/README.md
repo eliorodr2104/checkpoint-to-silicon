@@ -4,7 +4,7 @@
 
 [Sfoglia per stato](../../roadmap/status.md) · [Risultati delle misure](../measurements/results.md) · [Tutti gli ID del documento originale, da P0 a P3](../../roadmap/README.md#architectural-review)
 
-C2Si ha compilato per stadi l’eseguibile testuale di Qwen4-35B-A3B e ha verificato una risposta nella TUI. Restano da fare il gate di qualità indipendente e le misure di velocità. [Verifica funzionale del 35B](../../measurements/qwen4-standalone.json)
+C2Si ha compilato per stadi l’eseguibile testuale di Qwen4-35B-A3B e ha verificato una risposta nella TUI. Le misure native brevi coprono prompt da 64 e 256 token. Resta da eseguire il gate indipendente rispetto al riferimento BF16. [Verifica funzionale del 35B](../../measurements/qwen4-standalone.json) · [Misure native](../../measurements/qwen4-native-3g.json)
 
 Misurare di nuovo Qwen3-30B-A3B richiederebbe ripristinare il checkpoint e ricostruire l’eseguibile.
 

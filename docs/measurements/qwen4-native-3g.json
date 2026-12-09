@@ -1,0 +1,291 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "date": "2026-12-09",
+  "package_sha256": {
+    "binary": "e6d089f5753f7d759ceb041635616cc54b8828084668f8a655723a0e3244f228",
+    "experts": "5358de6c52a16adb680e9ce6e8fcbf9ec25f4d626034aec1a9d7b88610dd05eb",
+    "ple": "0be23a8b9ea6afc43a489318ceaa7664c361c64bbed2d6552317cf1fea7f1c34"
+  },
+  "source_receipts_sha256": {
+    "benchmark_64": "dd83f5a2a19ad7f4ad89998e7014cb0b74b68e8e74f3b2b67b6f00cf6b45a220",
+    "benchmark_256": "05dfa9bb20b528e6da0e0c663023e9c4386d5a5d7e554ce175f700aa9ee7866b",
+    "held_out_score": "7ef631e87ac03196dc67298f0047eb1e047a9208819524c88119295e53d80212",
+    "greedy_chat": "bfc1d7f21c631bb7db5299121bfdf5d0039caedf2ea05508639805ddbaf1deb9"
+  },
+  "runtime": {
+    "target": "apple-m4",
+    "settings": {
+      "MODEL_THREADS": "4",
+      "MODEL_PREFILL": "neon",
+      "MODEL_DECODE": "cpu",
+      "MODEL_KV": "0",
+      "MODEL_DRAFT": "0",
+      "MODEL_LOCK": "0",
+      "MODEL_REUSE": "0",
+      "MODEL_SKIP": "0",
+      "VECLIB_MAXIMUM_THREADS": "1",
+      "MODEL_MEMORY": "3G"
+    },
+    "kv_format": "FP16",
+    "model_memory_budget_bytes": 3221225472,
+    "process_group_cap_bytes": 4294967296,
+    "process_group_guard_stop_bytes": 4194304000,
+    "admission_estimate_bytes": 3758096384,
+    "host_reserve_bytes": 2147483648,
+    "process_group_sampled_peaks": {
+      "benchmark_64": {
+        "samples": 169,
+        "peak_rss_bytes": 3099082752,
+        "peak_footprint_bytes": 464129528
+      },
+      "benchmark_256": {
+        "samples": 71,
+        "peak_rss_bytes": 3121594368,
+        "peak_footprint_bytes": 487378400
+      },
+      "held_out_score": {
+        "samples": 117,
+        "peak_rss_bytes": 2828599296,
+        "peak_footprint_bytes": 461786592
+      },
+      "greedy_chat": {
+        "samples": 227,
+        "peak_rss_bytes": 3095527424,
+        "peak_footprint_bytes": 461245872
+      }
+    },
+    "peak_group_rss_bytes": 3121594368
+  },
+  "teacher_forced_benchmark": {
+    "protocol": "Two token windows from the English Wiki test split. A warmup and two timed requests at 64 tokens, one timed request at 256 tokens.",
+    "contexts": {
+      "64": {
+        "input_tokens": 64,
+        "teacher_forced_tokens": 16,
+        "generated_tokens": 0,
+        "cohort_file_sha256": "59f9d45e01a63a58f0e710f7d07f20c7df33084bc5a95cad03190d4809d921a7",
+        "cohort_token_offset": 0,
+        "samples": [
+          {
+            "warmup": true,
+            "prefill_ms": 2471.244792,
+            "decode_ms": 2567.998084,
+            "prefill_tokens_per_s": 25.897879565465566,
+            "decode_tokens_per_s": 6.230534243654055
+          },
+          {
+            "warmup": false,
+            "prefill_ms": 2469.509,
+            "decode_ms": 2563.273333,
+            "prefill_tokens_per_s": 25.916082913648015,
+            "decode_tokens_per_s": 6.242018669649227
+          },
+          {
+            "warmup": false,
+            "prefill_ms": 2466.857125,
+            "decode_ms": 2564.698208,
+            "prefill_tokens_per_s": 25.943942740502248,
+            "decode_tokens_per_s": 6.238550777667172
+          }
+        ],
+        "timed_means": {
+          "prefill_ms": 2468.1830625000002,
+          "decode_ms": 2563.9857705,
+          "prefill_tokens_per_s": 25.93001282707513,
+          "decode_tokens_per_s": 6.240284723658199
+        }
+      },
+      "256": {
+        "input_tokens": 256,
+        "teacher_forced_tokens": 16,
+        "generated_tokens": 0,
+        "cohort_file_sha256": "80f71dd89a8e96f2266ed242f287cb371e8f56b6a3be7519e076be9a6a0cb723",
+        "cohort_token_offset": 768,
+        "samples": [
+          {
+            "warmup": false,
+            "prefill_ms": 4720.592,
+            "decode_ms": 2775.568917,
+            "prefill_tokens_per_s": 54.23048634578036,
+            "decode_tokens_per_s": 5.764583938810553
+          }
+        ],
+        "timed_means": {
+          "prefill_ms": 4720.592,
+          "decode_ms": 2775.568917,
+          "prefill_tokens_per_s": 54.23048634578036,
+          "decode_tokens_per_s": 5.764583938810553
+        }
+      }
+    }
+  },
+  "held_out_score": {
+    "protocol": "Native next-token scores on the first 65 token IDs of the first frozen independent gate row per domain.",
+    "domains": {
+      "en": {
+        "source_file_sha256": "25ae11385fe6567778edbd46536f361a1bd0b8d81fbd037ac0388f3099fe5370",
+        "targets": 64,
+        "nll": 3.295757701777031,
+        "perplexity": 26.997862650464885,
+        "top1_hits": 25,
+        "top1_accuracy": 0.390625
+      },
+      "it": {
+        "source_file_sha256": "153665e5db69c19722abdfffef08e5bdc7180b7b75b4a71876f2e189541966b3",
+        "targets": 64,
+        "nll": 3.777939905385328,
+        "perplexity": 43.72586945756128,
+        "top1_hits": 22,
+        "top1_accuracy": 0.34375
+      },
+      "code": {
+        "source_file_sha256": "4c38c90f3f58e918e5a07e4eb1a58158bfc703b32c72759c1991a439b2d3db12",
+        "targets": 64,
+        "nll": 4.46882690816889,
+        "perplexity": 87.25430563951888,
+        "top1_hits": 19,
+        "top1_accuracy": 0.296875
+      },
+      "math": {
+        "source_file_sha256": "6f14315e538c04a2e2acfe1d9510cf82e6a1a3b00fc772cb8ce03c0180e4bd13",
+        "targets": 64,
+        "nll": 1.3398849862829845,
+        "perplexity": 3.818604288235821,
+        "top1_hits": 41,
+        "top1_accuracy": 0.640625
+      },
+      "reasoning": {
+        "source_file_sha256": "b7c0aa8d0c8743414b3bdfe5c5faf44e58de4266c9d290874463edb5ff44639c",
+        "targets": 64,
+        "nll": 3.3337347583340624,
+        "perplexity": 28.042879748408584,
+        "top1_hits": 32,
+        "top1_accuracy": 0.5
+      }
+    },
+    "overall": {
+      "targets": 320,
+      "nll": 3.2432288519896595,
+      "perplexity": 25.616299599707478,
+      "top1_hits": 139,
+      "top1_accuracy": 0.434375
+    }
+  },
+  "greedy_chat": {
+    "effort": "off",
+    "counts_include_eos": true,
+    "decode_steps_exclude_first_token": true,
+    "exact_answer": {
+      "criterion": "Compare the entire visible response after Python strip(), casefold() and rstrip('.!') to the expected string.",
+      "sample": "Five newly authored prompts. Overlap with upstream training material is unknown.",
+      "correct": 4,
+      "total": 5,
+      "questions": [
+        {
+          "domain": "en",
+          "expected": "yellow",
+          "normalized": "yellow",
+          "correct": true,
+          "prompt": "Ava put a green book next to a yellow lamp. What color is the lamp? Answer with the color only.",
+          "visible_text": "Yellow",
+          "generation_limit": 12,
+          "stop": "eos",
+          "prompt_tokens": 47,
+          "generated_tokens": 2,
+          "decode_steps": 1,
+          "prefill_ms": 2263.4445,
+          "decode_ms": 201.23375,
+          "prefill_tokens_per_s": 20.76481221430435,
+          "decode_tokens_per_s": 4.96934535086684
+        },
+        {
+          "domain": "it",
+          "expected": "rossa",
+          "normalized": "rossa",
+          "correct": true,
+          "prompt": "Elena scrive su un foglio bianco con una penna rossa. Di che colore è la penna? Rispondi con una sola parola.",
+          "visible_text": "RossA",
+          "generation_limit": 12,
+          "stop": "eos",
+          "prompt_tokens": 53,
+          "generated_tokens": 3,
+          "decode_steps": 2,
+          "prefill_ms": 2263.585625,
+          "decode_ms": 343.736625,
+          "prefill_tokens_per_s": 23.414179439313234,
+          "decode_tokens_per_s": 5.818408207155697
+        },
+        {
+          "domain": "code",
+          "expected": "6",
+          "normalized": "**8**\n\n`range(2, 8,",
+          "correct": false,
+          "prompt": "What does Python print for print(list(range(2, 8, 2))[-1])? Answer with the number only.",
+          "visible_text": "**8**\n\n`range(2, 8,",
+          "generation_limit": 12,
+          "stop": "length",
+          "prompt_tokens": 50,
+          "generated_tokens": 12,
+          "decode_steps": 11,
+          "prefill_ms": 2433.495166,
+          "decode_ms": 2117.917667,
+          "prefill_tokens_per_s": 20.546578722893585,
+          "decode_tokens_per_s": 5.193780745774382
+        },
+        {
+          "domain": "math",
+          "expected": "89",
+          "normalized": "89",
+          "correct": true,
+          "prompt": "What is 27 times 4 minus 19? Answer with only the final integer.",
+          "visible_text": "89",
+          "generation_limit": 12,
+          "stop": "eos",
+          "prompt_tokens": 43,
+          "generated_tokens": 3,
+          "decode_steps": 2,
+          "prefill_ms": 2074.242708,
+          "decode_ms": 381.612709,
+          "prefill_tokens_per_s": 20.730457353980967,
+          "decode_tokens_per_s": 5.240915600638448
+        },
+        {
+          "domain": "reasoning",
+          "expected": "remy",
+          "normalized": "remy",
+          "correct": true,
+          "prompt": "Pia arrived before Noor. Noor arrived before Remy. Who arrived last? Answer with their name only.",
+          "visible_text": "Remy",
+          "generation_limit": 12,
+          "stop": "eos",
+          "prompt_tokens": 47,
+          "generated_tokens": 3,
+          "decode_steps": 2,
+          "prefill_ms": 2207.757292,
+          "decode_ms": 380.755583,
+          "prefill_tokens_per_s": 21.288571968625618,
+          "decode_tokens_per_s": 5.252713523572942
+        }
+      ]
+    },
+    "free_turn": {
+      "prompt": "Spiega in italiano come funziona una cache, usando un esempio quotidiano. Scrivi due brevi paragrafi.",
+      "visible_text": "Immagina di lavorare in un ufficio e di avere una scrivania accanto a una cartella in fondo al corridoio. Ogni volta che ti serve un documento, potresti alzarti, camminare fino alla cartella, cercarlo",
+      "generation_limit": 48,
+      "stop": "length",
+      "prompt_tokens": 44,
+      "generated_tokens": 48,
+      "decode_steps": 47,
+      "prefill_ms": 2101.041208,
+      "decode_ms": 7679.454458,
+      "prefill_tokens_per_s": 20.941997630729002,
+      "decode_tokens_per_s": 6.120226411530859
+    }
+  },
+  "scope": {
+    "bf16_teacher_available": false,
+    "full_gate": "not_run",
+    "qualified": false,
+    "quality_caveat": "Scores describe this quantized build on a small sample. No BF16 quality delta or quality-gate verdict was measured."
+  }
+}
