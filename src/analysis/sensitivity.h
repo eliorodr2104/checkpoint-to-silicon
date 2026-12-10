@@ -52,6 +52,9 @@ struct moe_sensitivity {
     const struct model *model;
     unsigned layers, experts;
     double *errors;    // layers x experts x EXPERT_WIDTHS (widths 0-4: pruned, ternary, 2, 3, 4 bits)
+    // layers x experts x EXPERT_PAIRS: error with gate and up at a bits, down at b (expert_pair_index), NAN if not measured.
+    // NULL: no mixed projection is offered (MODELC_MOE_PROJECTION=0, or a model without them).
+    double *pairs;
     uint32_t *uses;    // layers x experts: FP routing counts on the calibration rows
     double *residual;  // layers: mean square of the layer's output per token
     double *kappa;     // layers
@@ -76,6 +79,12 @@ void moe_domain_profile(struct moe_sensitivity *s, const struct reference *refer
 void moe_domain_uses(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts);
 // Local error contributions on the same tokens as errors, split as layer x expert x width x domain.
 void moe_domain_errors(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors);
+// The same with the pair table's local errors (layers x experts x EXPERT_PAIRS x domain; NULL: none); a pair is offered
+// only with them.
+void moe_domain_errors_pairs(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors,
+                             const double *pairs);
+// Whether pairs are measured and offered for a model: it takes projection widths and MODELC_MOE_PROJECTION is not 0.
+bool moe_pairs_enabled(const struct model *model);
 // Per expert (layers x experts) its rank in its layer by FP uses, 0 the most used (ties: the lower id). malloc'd.
 unsigned *moe_ranks(const struct moe_sensitivity *t);
 // Mean KL per held-out token of the mapped reference with some matrices from codes (packed: matrix_count pointers,
@@ -100,8 +109,9 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
                               struct rows calibration, struct rows heldout, unsigned weighting, double prior, bool anchor4,
                               const uint8_t *language, bool recover_domains, bool require_pooled,
                               struct sensitivity *s, float **targets);
-enum { MOE_VERSION = 3 };
-// The bytes of a unit at a width (experts: their 16 KB extents in the expert file).
+// 4: the pair table (mixed gate/up and down widths) next to the errors.
+enum { MOE_VERSION = 4 };
+// The bytes of a unit at a width (experts: their 16 KB extents in the expert file; a projection descriptor works too).
 double moe_unit_bytes(const struct model *model, size_t unit, unsigned bits);
 double moe_predicted(const struct sensitivity *s, const unsigned *widths);
 // The units' bytes at their narrowest and widest options.
@@ -120,6 +130,9 @@ struct moe_projection_candidate {
 size_t moe_projection_candidates(const struct sensitivity *s, const unsigned *baseline, double room,
                                   struct moe_projection_candidate *out, size_t *aligned_expert_bytes);
 double moe_min_bytes(const struct sensitivity *s);  // the smallest bytes the offered options reach (fixed bytes not counted)
+// ",\n \"projection_choices\": [...]": per mixed expert its widths, bytes, error against the scalar widths and worst domain.
+// Nothing when there is none.
+void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned *widths);
 // ",\n \"moe_sensitivity\": {...}": the predicted KL of widths, per layer its factor, the head's and the embedding's KL, the probes.
 void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths);
 // The bytes outside the units: the FP16 vectors and routers, alignment.

@@ -138,7 +138,21 @@ void quantize_bound_experts(struct quantized_model *quantized, unsigned layer, s
 // their outputs on MERGE_SAMPLE tokens, through a random projection), that cosine squared, the output error of serving
 // its tokens with that expert instead (as errors), and the weight residual |W_e - P W_c|^2 / |W_e|^2 after matching
 // c's hidden units to e's (greedy, by the cosine of their gate | up rows and down columns).
+// pair_errors (layers x experts x EXPERT_PAIRS, or NULL): the error with gate and up at a bits and down at b, from the
+// matrices quantized for the scalar widths a and b, where widths 2, 3 and 4 are measured; NAN elsewhere.
 enum { EXPERT_WIDTHS = 5, EXPERT_MIN_BITS = 0, MERGE_ANALYSIS = 1u << 7, MERGE_FIELDS = 4, MERGE_SAMPLE = 2048 };
+// Mixed projection widths (gate and up at a, down at b, a != b in 2..4), in the order (2,3) (2,4) (3,2) (3,4) (4,2) (4,3).
+enum { EXPERT_PAIRS = 6, EXPERT_PAIR_MIN = 2, EXPERT_PAIR_MAX = 4 };
+static inline unsigned expert_pair_index(unsigned gate, unsigned down)
+{
+    return (gate - EXPERT_PAIR_MIN) * 2 + (down < gate ? down - EXPERT_PAIR_MIN : down - EXPERT_PAIR_MIN - 1);
+}
+static inline unsigned expert_pair_gate(unsigned pair) { return EXPERT_PAIR_MIN + pair / 2; }
+static inline unsigned expert_pair_down(unsigned pair)
+{
+    const unsigned gate = expert_pair_gate(pair), skip = pair % 2;
+    return EXPERT_PAIR_MIN + skip + (EXPERT_PAIR_MIN + skip >= gate);
+}
 struct expert_measure_resume {
     const bool *restored;           // authenticated results, one per stored layer
     void (*save)(void *, unsigned);  // called after a new layer's measurements finish
@@ -148,6 +162,7 @@ struct expert_domains {
     const uint8_t *language;  // domain of each calibration row, repeated across applications
     uint64_t *counts;         // domain x stored layer x expert, or NULL
     double *errors;           // stored layer x expert x width x domain, same denominator as pooled, or NULL
+    double *pair_errors;      // stored layer x expert x pair x domain for the pair table (NULL: not kept)
     const struct expert_measure_resume *resume;  // domain recovery only, no codes, head or targets
 };
 // The same on the in-memory reference (a looped composition): per stored layer, after its last application, over the
@@ -156,9 +171,9 @@ struct expert_domains {
 // wanted: the per-layer widths measured (bit b: width b; NULL measures all). The anchor sweep also measures
 // all widths when an expert saw fewer than one group of routes. Pruned: fall through to the next expert by biased score.
 void measure_applied_experts(const struct reference *reference, struct rows calibration, const unsigned *wanted, double *errors,
-                             uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets,
+                             double *pair_errors, uint32_t *uses, const unsigned *keep, uint8_t **kept, double *residual, double *head, float *targets,
                              const struct expert_domains *domains);
 void applied_router_targets(const struct reference *reference, struct rows calibration, float *targets);
 void measure_routed_experts(const struct reference *reference, struct rows calibration, const struct expert_options *options,
-                            double *errors, float *targets, uint32_t *uses, const unsigned *keep, uint8_t **kept,
+                            double *errors, double *pair_errors, float *targets, uint32_t *uses, const unsigned *keep, uint8_t **kept,
                             double *residual, double *head, const struct expert_domains *domains, double *merges);

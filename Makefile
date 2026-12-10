@@ -243,6 +243,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-projection-bits.json
 	$(with_model) build/test_moe_small "$(TINY_MOE)"
+	$(with_model) --check "$(TINY_INKLING)"; s=$$?; if [ $$s -eq 0 ]; then build/test_moe_small measurement-storage "$(TINY_INKLING)"; elif [ $$s -ne 77 ]; then exit $$s; fi
 	$(with_model) build/test_inkling "$(TINY_INKLING)"
 	$(with_model) build/test_inkling_native "$(TINY_INKLING)"
 	$(with_model) tests/link.sh "$(TINY)"

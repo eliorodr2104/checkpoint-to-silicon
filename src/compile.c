@@ -238,10 +238,12 @@ unsigned *allocate_widths(const struct sensitivity *s, double room)
     return allocate_options(s, room, table_offered() ? FORMAT_OPTIONS : QUANT_WIDTHS);  // MODELC_TABLE=1: table widths too
 }
 
-static bool unmeasured_moe_format(const unsigned *widths, size_t count)
+// Whether a plan holds a format the table has no error for: the table widths, and mixed projections without a pair table.
+static bool unmeasured_moe_format(const struct sensitivity *s, const unsigned *widths)
 {
-    for (size_t i = 0; i < count; ++i)
-        if (widths[i] & (QUANT_TABLE | EXPERT_PROJECTION_FORMAT_V1)) return true;
+    const bool pairs = s->moe && s->moe->pairs;
+    for (size_t i = 0; i < s->count; ++i)
+        if (widths[i] & QUANT_TABLE || (widths[i] & EXPERT_PROJECTION_FORMAT_V1 && !pairs)) return true;
     return false;
 }
 
@@ -277,7 +279,7 @@ void apply_folds(struct reference *r, const bool *folds)
 
 double predicted_kl(const struct sensitivity *s, const unsigned *widths)
 {
-    if (s->moe) return unmeasured_moe_format(widths, s->count) ? NAN : moe_predicted(s, widths);
+    if (s->moe) return unmeasured_moe_format(s, widths) ? NAN : moe_predicted(s, widths);
     double sum = 0;
     for (size_t i = 0; i < s->count; ++i) sum += width_kl(s, i, widths[i]);
     return sum;
@@ -525,7 +527,7 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
             fputc(']', out);
         }
         fputc(']', out);
-        if (s && s->moe && !unmeasured_moe_format(widths, s->count)) moe_json(out, s, widths);
+        if (s && s->moe && !unmeasured_moe_format(s, widths)) moe_projection_json(out, s, widths), moe_json(out, s, widths);
         return;
     }
     if (!s) return;

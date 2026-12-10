@@ -71,17 +71,27 @@ struct moe_domains {
     size_t measured_widths, measured_by_domain[LANGUAGES];
     bool per_width;
     uint8_t *evidence;  // one domain mask per measured expert/width, requiring at least the prior's route count
+    // With pair errors: domain x unit x pair values, shrunk like the widths', and per unit and pair an evidence mask
+    // plus PAIR_OFFERED when every domain routing to the expert measured the pair.
+    double *pair_values;
+    uint8_t *pair_evidence;
     double values[];  // domain x layer x expert: exposure scales, or a full row of local errors per width
 };
+enum { PAIR_OFFERED = 1u << 7 };
 
-static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *parts)
+static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *parts,
+                           const double *pair_parts)
 {
     const size_t units = (size_t)s->layers * s->experts;
     const unsigned widths = parts ? EXPERT_WIDTHS : 1;
+    const bool with_pairs = parts && pair_parts && s->pairs;
     const size_t value_count = LANGUAGES * units * widths, evidence_bytes = parts ? units * widths : 0;
-    struct moe_domains *d = checked_malloc(sizeof(*d) + value_count * sizeof(double) + evidence_bytes);
-    d->evidence = parts ? (uint8_t *)(d->values + value_count) : NULL;
-    if (parts) memset(d->evidence, 0, evidence_bytes);
+    const size_t pair_count = with_pairs ? LANGUAGES * units * EXPERT_PAIRS : 0, pair_bytes = with_pairs ? units * EXPERT_PAIRS : 0;
+    struct moe_domains *d = checked_malloc(sizeof(*d) + (value_count + pair_count) * sizeof(double) + evidence_bytes + pair_bytes);
+    d->evidence = parts ? (uint8_t *)(d->values + value_count + pair_count) : NULL;
+    d->pair_values = with_pairs ? d->values + value_count : NULL;
+    d->pair_evidence = with_pairs ? d->evidence + evidence_bytes : NULL;
+    if (parts) memset(d->evidence, 0, evidence_bytes + pair_bytes);
     d->per_width = parts != NULL, d->measured_widths = 0;
     memset(d->measured_by_domain, 0, sizeof(d->measured_by_domain));
     size_t total_rows = 0;
@@ -119,6 +129,25 @@ static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const 
                 }
             }
         }
+        for (unsigned w = 0; with_pairs && w < EXPERT_PAIRS; ++w) {
+            const size_t option = e * EXPERT_PAIRS + w;
+            bool offered = isfinite(s->pairs[option]);
+            for (unsigned g = 0; g < LANGUAGES; ++g) {
+                const double uses = (double)counts[g * units + e];
+                const double balanced = uses * (double)total_rows / (double)rows[g];
+                const double exposure = (balanced + DOMAIN_PRIOR_ROUTES) / (total + DOMAIN_PRIOR_ROUTES);
+                const double evidence = uses / (uses + DOMAIN_PRIOR_ROUTES);
+                const double part = pair_parts[option * LANGUAGES + g], prior = s->pairs[option] * exposure;
+                double *value = d->pair_values + (g * units + e) * EXPERT_PAIRS + w;
+                *value = prior;
+                if (uses && !isfinite(part)) offered = false;  // a domain that routes here has no measurement of the pair
+                if (uses && isfinite(part)) {
+                    *value = evidence * (part * (double)total_rows / (double)rows[g]) + (1 - evidence) * prior;
+                    if (uses >= DOMAIN_PRIOR_ROUTES) d->pair_evidence[option] |= (uint8_t)(1u << g);
+                }
+            }
+            if (offered) d->pair_evidence[option] |= PAIR_OFFERED;
+        }
     }
     free(s->domains);
     s->domains = d;
@@ -126,12 +155,24 @@ static void attach_domains(struct moe_sensitivity *s, const size_t *rows, const 
 
 void moe_domain_uses(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts)
 {
-    attach_domains(s, rows, counts, NULL);
+    attach_domains(s, rows, counts, NULL, NULL);
 }
 
 void moe_domain_errors(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors)
 {
-    attach_domains(s, rows, counts, errors);
+    attach_domains(s, rows, counts, errors, NULL);
+}
+
+void moe_domain_errors_pairs(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors,
+                             const double *pairs)
+{
+    attach_domains(s, rows, counts, errors, pairs);
+}
+
+bool moe_pairs_enabled(const struct model *m)
+{
+    const char *v = getenv("MODELC_MOE_PROJECTION");
+    return (!v || !*v || atoi(v)) && moe_projection_supported(m);
 }
 
 static void domain_rows(struct rows c, const uint8_t *language, size_t *rows)
@@ -468,7 +509,38 @@ double moe_fixed_bytes(const struct model *m)
     return bytes + 2.0 * m->layers * m->experts * m->width + 64.0 * m->tensor_count;  // routers in FP16, alignment
 }
 
-// Per unit its options (widths 0-4): cost (KL) and bytes, INFINITY where a unit has no such width. Experts take 2-4,
+// Allocation options per unit: the widths 0-4, then (with the pair table) the six mixed pairs.
+enum { MOE_OPTIONS = EXPERT_WIDTHS + EXPERT_PAIRS };
+static unsigned option_count(const struct moe_sensitivity *t)
+{
+    return t->pairs ? MOE_OPTIONS : EXPERT_WIDTHS;
+}
+
+// A width of a plan (a number, or a projection descriptor) as an option index; MOE_OPTIONS for one outside the table.
+static unsigned option_of(const struct moe_sensitivity *t, unsigned width)
+{
+    if (!(width & EXPERT_PROJECTION_FORMAT_V1)) return width < EXPERT_MIN_BITS + EXPERT_WIDTHS ? width - EXPERT_MIN_BITS : MOE_OPTIONS;
+    const unsigned gate = expert_gate_width(width), down = expert_down_width(width);
+    const bool known = gate >= EXPERT_PAIR_MIN && gate <= EXPERT_PAIR_MAX && down >= EXPERT_PAIR_MIN && down <= EXPERT_PAIR_MAX
+                       && gate != down && width == expert_projection_v1(gate, down);
+    return known && t->pairs ? EXPERT_WIDTHS + expert_pair_index(gate, down) : MOE_OPTIONS;
+}
+
+static unsigned width_of(unsigned option)
+{
+    return option < EXPERT_WIDTHS ? option + EXPERT_MIN_BITS
+                                  : expert_projection_v1(expert_pair_gate(option - EXPERT_WIDTHS), expert_pair_down(option - EXPERT_WIDTHS));
+}
+
+// The option index of each unit's width; false when a unit's width is not in the table (a plan this table cannot cost).
+static bool options_of(const struct sensitivity *s, const unsigned *widths, unsigned *option)
+{
+    for (size_t u = 0; u < s->count; ++u)
+        if ((option[u] = option_of(s->moe, widths[u])) >= option_count(s->moe)) return false;
+    return true;
+}
+
+// Per unit its options (widths 0-4, then the pairs): cost (KL) and bytes, INFINITY where a unit has no such option. Experts take 2-4,
 // and the widths of offered (bit b: width b) of 0 (pruned) and 1 (ternary; then only past the first `streamed` ranks
 // of their layer by FP uses, the experts the expected budget's mapped prefix holds: T1 is unpacked on the read path).
 // A width not measured (NAN) is not offered.
@@ -479,36 +551,46 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
     const struct moe_sensitivity *t = s->moe;
     const struct model *m = t->model;
     const size_t C = matrix_count(m);
+    const unsigned stride = option_count(t);
     for (size_t u = 0; u < s->count; ++u)
-        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o) {
-            const unsigned b = EXPERT_MIN_BITS + o;
+        for (unsigned o = 0; o < stride; ++o) {
+            const unsigned b = o < EXPERT_WIDTHS ? EXPERT_MIN_BITS + o : 0;
             double c = INFINITY, n = INFINITY;
-            if (u >= C) {
+            if (u >= C && o >= EXPERT_WIDTHS) {  // a pair needs its error, and with domains attached its domain errors
+                const size_t l = (u - C) / t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
+                const struct moe_domains *d = t->domains;
+                const bool measured = !d || (d->pair_values && d->pair_evidence[pair] & PAIR_OFFERED);
+                c = t->kappa[l] * t->pairs[pair], n = moe_unit_bytes(m, u, width_of(o));
+                if (!measured || isnan(c)) c = n = INFINITY;
+            } else if (u >= C) {
                 const size_t l = (u - C) / t->experts;
                 // a layer keeps its top-k most used experts unpruned, so every token still finds k experts to route to
                 const bool low_ok = b >= 2 || (offered >> b & 1 && (b == WIDTH_PRUNED ? rank[u - C] >= m->experts_per_token
                                                                                         : rank[u - C] >= t->streamed));
                 c = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + o], n = moe_unit_bytes(m, u, b);
                 if (!low_ok || isnan(c)) c = n = INFINITY;
+            } else if (o >= EXPERT_WIDTHS) {
+                // the head, the embedding and the attention matrices have no mixed pair
             } else if (u == 0 || u == C - 1) {
                 if (b >= 3) c = (u ? t->embedding_kl : t->head_kl)[b - 3], n = moe_unit_bytes(m, u, b);
             } else if (b == 4) {
                 c = 0, n = moe_unit_bytes(m, u, b);
             }
-            cost[u * EXPERT_WIDTHS + o] = c, bytes[u * EXPERT_WIDTHS + o] = n;
+            cost[u * stride + o] = c, bytes[u * stride + o] = n;
         }
     free(rank);
 }
 
 void moe_range(const struct sensitivity *s, double *lo, double *hi)
 {
-    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    const unsigned stride = option_count(s->moe);
+    double *cost = checked_malloc(s->count * stride * sizeof(double)), *bytes = checked_malloc(s->count * stride * sizeof(double));
     unit_options(s, cost, bytes);
     *lo = *hi = 0;
     for (size_t u = 0; u < s->count; ++u) {
         double a = INFINITY, b = 0;
-        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
-            if (isfinite(bytes[u * EXPERT_WIDTHS + o])) a = fmin(a, bytes[u * EXPERT_WIDTHS + o]), b = fmax(b, bytes[u * EXPERT_WIDTHS + o]);
+        for (unsigned o = 0; o < stride; ++o)
+            if (isfinite(bytes[u * stride + o])) a = fmin(a, bytes[u * stride + o]), b = fmax(b, bytes[u * stride + o]);
         *lo += a, *hi += b;
     }
     free(cost), free(bytes);
@@ -516,12 +598,14 @@ void moe_range(const struct sensitivity *s, double *lo, double *hi)
 
 double moe_predicted(const struct sensitivity *s, const unsigned *widths)
 {
-    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    const unsigned stride = option_count(s->moe);
+    double *cost = checked_malloc(s->count * stride * sizeof(double)), *bytes = checked_malloc(s->count * stride * sizeof(double));
+    unsigned *option = checked_malloc(s->count * sizeof(unsigned));
     unit_options(s, cost, bytes);
-    double sum = 0;
-    for (size_t u = 0; u < s->count; ++u)  // (gate, up and down slots: their experts are the units)
-        if (bytes[u * EXPERT_WIDTHS + 4 - EXPERT_MIN_BITS] > 0) sum += cost[u * EXPERT_WIDTHS + widths[u] - EXPERT_MIN_BITS];
-    free(cost), free(bytes);
+    double sum = options_of(s, widths, option) ? 0 : NAN;
+    for (size_t u = 0; u < s->count && !isnan(sum); ++u)  // (gate, up and down slots: their experts are the units)
+        if (bytes[u * stride + 4 - EXPERT_MIN_BITS] > 0) sum += cost[u * stride + option[u]];
+    free(cost), free(bytes), free(option);
     return sum;
 }
 
@@ -529,53 +613,58 @@ static double domain_cost(const struct sensitivity *s, const double *cost, size_
 {
     const struct moe_sensitivity *t = s->moe;
     const size_t C = matrix_count(t->model);
-    const double value = cost[u * EXPERT_WIDTHS + o];
+    const unsigned stride = option_count(t);
+    const double value = cost[u * stride + o];
     if (u < C || !isfinite(value)) return value;
     const size_t index = g * (s->count - C) + u - C;
+    if (o >= EXPERT_WIDTHS) return t->kappa[(u - C) / t->experts] * t->domains->pair_values[index * EXPERT_PAIRS + o - EXPERT_WIDTHS];
     if (!t->domains->per_width) return value * t->domains->values[index];
     return t->kappa[(u - C) / t->experts] * t->domains->values[index * EXPERT_WIDTHS + o];
 }
 
-static double domain_scores(const struct sensitivity *s, const double *cost, const unsigned *bits, unsigned first,
-                            double scores[LANGUAGES])
+// The summed domain cost of each domain for a choice (an option per unit), and the worst of them.
+static double domain_scores(const struct sensitivity *s, const double *cost, const unsigned *choice, double scores[LANGUAGES])
 {
     double worst = -INFINITY;
     for (unsigned g = 0; g < LANGUAGES; ++g) {
         double sum = 0;
-        for (size_t u = 0; u < s->count; ++u) sum += domain_cost(s, cost, u, bits[u] - first, g);
+        for (size_t u = 0; u < s->count; ++u) sum += domain_cost(s, cost, u, choice[u], g);
         scores[g] = sum, worst = fmax(worst, sum);
     }
     return worst;
 }
 
-static double choice_bytes(const struct sensitivity *s, const double *bytes, const unsigned *bits, unsigned first)
+static double choice_bytes(const struct sensitivity *s, const double *bytes, const unsigned *choice)
 {
+    const unsigned stride = option_count(s->moe);
     double total = 0;
-    for (size_t u = 0; u < s->count; ++u) total += bytes[u * EXPERT_WIDTHS + bits[u] - first];
+    for (size_t u = 0; u < s->count; ++u) total += bytes[u * stride + choice[u]];
     return total;
 }
 
 static void allocate_domains(const struct sensitivity *s, const double *cost, double *bytes, unsigned *choice, unsigned *plans)
 {
     struct moe_domains *d = s->moe->domains;
-    const size_t C = matrix_count(s->moe->model), options = s->count * EXPERT_WIDTHS;
-    double worst = domain_scores(s, cost, choice, 0, d->baseline);
-    d->baseline_bytes = choice_bytes(s, bytes, choice, 0);
+    const size_t C = matrix_count(s->moe->model);
+    const unsigned stride = option_count(s->moe);
+    const size_t options = s->count * stride;
+    double worst = domain_scores(s, cost, choice, d->baseline);
+    d->baseline_bytes = choice_bytes(s, bytes, choice);
     double *target = checked_malloc(options * sizeof(*target));
     unsigned *candidate = checked_malloc(s->count * sizeof(*candidate));
     if (plans) memcpy(plans, choice, s->count * sizeof(*plans));
     // Keep the baseline's core and matrix byte cap fixed while trying one choice per training domain.
     for (size_t u = 0; u < C; ++u)
-        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
-            if (o != choice[u]) bytes[u * EXPERT_WIDTHS + o] = INFINITY;
+        for (unsigned o = 0; o < stride; ++o)
+            if (o != choice[u]) bytes[u * stride + o] = INFINITY;
     for (unsigned g = 0; g < LANGUAGES; ++g) {
         for (size_t u = 0; u < s->count; ++u)
-            for (unsigned o = 0; o < EXPERT_WIDTHS; ++o)
-                target[u * EXPERT_WIDTHS + o] = domain_cost(s, cost, u, o, g);
-        allocate(target, bytes, s->count, EXPERT_WIDTHS, d->baseline_bytes, candidate);
+            for (unsigned o = 0; o < stride; ++o)
+                target[u * stride + o] = domain_cost(s, cost, u, o, g);
+        allocate(target, bytes, s->count, stride, d->baseline_bytes, candidate);
         if (plans) memcpy(plans + (1 + g) * s->count, candidate, s->count * sizeof(*plans));
         double scores[LANGUAGES];
-        const double candidate_worst = domain_scores(s, cost, candidate, 0, scores);
+        const double candidate_worst = domain_scores(s, cost, candidate, scores);
         if (candidate_worst < worst) {
             memcpy(choice, candidate, s->count * sizeof(*choice));
             worst = candidate_worst;
@@ -587,13 +676,14 @@ static void allocate_domains(const struct sensitivity *s, const double *cost, do
 unsigned *moe_allocate_candidates(const struct sensitivity *s, double room, unsigned *plans)
 {
     check(!plans || s->moe->domains, "candidate plans require domain routes");
-    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    const unsigned stride = option_count(s->moe);
+    double *cost = checked_malloc(s->count * stride * sizeof(double)), *bytes = checked_malloc(s->count * stride * sizeof(double));
     unit_options(s, cost, bytes);
     unsigned *widths = checked_malloc(s->count * sizeof(unsigned));
-    allocate(cost, bytes, s->count, EXPERT_WIDTHS, room, widths);
+    allocate(cost, bytes, s->count, stride, room, widths);
     if (s->moe->domains) allocate_domains(s, cost, bytes, widths, plans);
-    if (plans) for (size_t u = 0; u < (1 + LANGUAGES) * s->count; ++u) plans[u] += EXPERT_MIN_BITS;
-    for (size_t u = 0; u < s->count; ++u) widths[u] += EXPERT_MIN_BITS;
+    if (plans) for (size_t u = 0; u < (1 + LANGUAGES) * s->count; ++u) plans[u] = width_of(plans[u]);
+    for (size_t u = 0; u < s->count; ++u) widths[u] = width_of(widths[u]);
     free(cost), free(bytes);
     return widths;
 }
@@ -605,16 +695,64 @@ unsigned *moe_allocate(const struct sensitivity *s, double room)
 
 double moe_min_bytes(const struct sensitivity *s)
 {
-    double *cost = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double)), *bytes = checked_malloc(s->count * EXPERT_WIDTHS * sizeof(double));
+    const unsigned stride = option_count(s->moe);
+    double *cost = checked_malloc(s->count * stride * sizeof(double)), *bytes = checked_malloc(s->count * stride * sizeof(double));
     unit_options(s, cost, bytes);
     double total = 0;
     for (size_t u = 0; u < s->count; ++u) {
         double least = INFINITY;
-        for (unsigned o = 0; o < EXPERT_WIDTHS; ++o) least = fmin(least, bytes[u * EXPERT_WIDTHS + o]);
+        for (unsigned o = 0; o < stride; ++o) least = fmin(least, bytes[u * stride + o]);
         total += least;
     }
     free(cost), free(bytes);
     return total;
+}
+
+// The record of each mixed expert: bytes and error, the narrowest scalar width no worse in error (bytes saved), the
+// widest one no larger in bytes (error ratio) and the domain where its local error is worst.
+void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
+{
+    const struct moe_sensitivity *t = s->moe;
+    const struct model *m = t->model;
+    if (!t->pairs) return;
+    const size_t C = matrix_count(m), units = (size_t)t->layers * t->experts;
+    bool first = true;
+    for (size_t u = C; u < s->count; ++u) {
+        const unsigned o = option_of(t, widths[u]);
+        if (!(widths[u] & EXPERT_PROJECTION_FORMAT_V1) || o >= MOE_OPTIONS) continue;
+        const size_t l = (u - C) / t->experts, e = (u - C) % t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
+        const double bytes = moe_unit_bytes(m, u, widths[u]), error = t->kappa[l] * t->pairs[pair];
+        int equal_error = -1, equal_bytes = -1;
+        for (unsigned w = EXPERT_PAIR_MIN; w <= EXPERT_PAIR_MAX; ++w) {
+            const double scalar_error = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + w - EXPERT_MIN_BITS];
+            const double scalar_bytes = moe_unit_bytes(m, u, w);
+            if (scalar_error <= error && (equal_error < 0 || scalar_bytes < moe_unit_bytes(m, u, (unsigned)equal_error))) equal_error = (int)w;
+            if (scalar_bytes <= bytes) equal_bytes = (int)w;  // widths ascend, so the last one fitting is the widest
+        }
+        fprintf(out, "%s\n  {\"layer\": %zu, \"expert\": %zu, \"gate_up\": %u, \"down\": %u, \"bytes\": %.0f, \"error\": %.6g, ",
+                first ? ",\n \"projection_choices\": [" : ",", l, e, expert_gate_width(widths[u]), expert_down_width(widths[u]), bytes, error);
+        first = false;
+        if (equal_error >= 0)
+            fprintf(out, "\"scalar_at_equal_error\": {\"width\": %d, \"bytes\": %.0f, \"bytes_saved\": %.0f}, ", equal_error,
+                    moe_unit_bytes(m, u, (unsigned)equal_error), moe_unit_bytes(m, u, (unsigned)equal_error) - bytes);
+        else fputs("\"scalar_at_equal_error\": null, ", out);
+        if (equal_bytes >= 0) {
+            const double scalar_error = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + equal_bytes - EXPERT_MIN_BITS];
+            fprintf(out, "\"scalar_at_equal_bytes\": {\"width\": %d, \"error\": %.6g, \"error_ratio\": %.6g}", equal_bytes, scalar_error,
+                    scalar_error > 0 ? error / scalar_error : 0.0);
+        } else fputs("\"scalar_at_equal_bytes\": null", out);
+        const struct moe_domains *d = t->domains;
+        if (d && d->pair_values) {
+            unsigned worst = 0;
+            const double *v = d->pair_values + (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
+            for (unsigned g = 1; g < LANGUAGES; ++g)
+                if (v[g * units * EXPERT_PAIRS] > v[worst * units * EXPERT_PAIRS]) worst = g;
+            fprintf(out, ", \"worst_domain\": {\"name\": \"%s\", \"error\": %.6g}", language_names[worst],
+                    t->kappa[l] * v[worst * units * EXPERT_PAIRS]);
+        }
+        fputc('}', out);
+    }
+    if (!first) fputs("]", out);
 }
 
 void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
@@ -632,11 +770,14 @@ void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
     if (t->anchor4) fputs(", \"anchor_bits\": 4", out);
     if (t->domains) {
         const struct moe_domains *d = t->domains;
-        const size_t options = s->count * EXPERT_WIDTHS;
+        const size_t options = s->count * option_count(t);
         double *cost = checked_malloc(options * sizeof(*cost)), *bytes = checked_malloc(options * sizeof(*bytes));
+        unsigned *choice = checked_malloc(s->count * sizeof(*choice));
         unit_options(s, cost, bytes);
         double scores[LANGUAGES];
-        domain_scores(s, cost, widths, EXPERT_MIN_BITS, scores);
+        const bool known = options_of(s, widths, choice);
+        if (known) domain_scores(s, cost, choice, scores);
+        else for (unsigned g = 0; g < LANGUAGES; ++g) scores[g] = NAN;
         const size_t expert_widths = (size_t)t->layers * t->experts * EXPERT_WIDTHS;
         const char *proxy = !d->per_width ? "routing-frequency-scaled-local-error"
                             : d->measured_widths != expert_widths ? "domain-measured-local-error-with-routing-fallback"
@@ -645,13 +786,13 @@ void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
                      " \"measured_expert_widths\": %zu, \"total_expert_widths\": %zu,"
                      " \"baseline_matrix_bytes\": %.0f, \"selected_matrix_bytes\": %.0f, \"domains\": {",
                 proxy, DOMAIN_PRIOR_ROUTES, d->measured_widths, expert_widths, d->baseline_bytes,
-                choice_bytes(s, bytes, widths, EXPERT_MIN_BITS));
+                known ? choice_bytes(s, bytes, choice) : NAN);
         for (unsigned g = 0; g < LANGUAGES; ++g)
             fprintf(out, "%s\"%s\": {\"training_rows\": %zu, \"measured_expert_widths\": %zu,"
                          " \"baseline_proxy\": %.9g, \"selected_proxy\": %.9g}",
                     g ? ", " : "", language_names[g], d->rows[g], d->measured_by_domain[g], d->baseline[g], scores[g]);
         fputs("}}", out);
-        free(bytes), free(cost);
+        free(choice), free(bytes), free(cost);
     }
     fputc('}', out);
 }
@@ -699,6 +840,10 @@ static void moe_allocate_table(const struct model *m, struct sensitivity *s)
     struct moe_sensitivity *t = s->moe;
     t->model = m, t->layers = m->layers, t->experts = m->experts;
     t->errors = checked_malloc(L * E * EXPERT_WIDTHS * sizeof(double));
+    if (moe_pairs_enabled(m)) {
+        t->pairs = checked_malloc(L * E * EXPERT_PAIRS * sizeof(double));
+        for (size_t i = 0; i < L * E * EXPERT_PAIRS; ++i) t->pairs[i] = NAN;
+    }
     t->uses = calloc(L * E, sizeof(uint32_t));
     t->residual = checked_malloc(L * sizeof(double)), t->kappa = checked_malloc(L * sizeof(double));
     check(t->uses != NULL, "out of memory");
@@ -815,10 +960,10 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         enum source *source = t->anchor4 ? checked_malloc(L * sizeof(*source)) : NULL;
         unsigned *wanted = t->anchor4 ? checked_malloc(L * sizeof(*wanted)) : NULL;
         if (wanted) anchor_widths(m->composition, check_layer, source, wanted);
-        measure_applied_experts(r, c, wanted, t->errors, t->uses, keep, kept, t->residual, head, targets, domains);
+        measure_applied_experts(r, c, wanted, t->errors, t->pairs, t->uses, keep, kept, t->residual, head, targets, domains);
         if (source) anchor_errors(t, source, true);
         free(wanted), free(source);
-    } else measure_routed_experts(r, c, &options, t->errors, targets, t->uses, keep, kept, t->residual, head, domains, NULL);
+    } else measure_routed_experts(r, c, &options, t->errors, t->pairs, targets, t->uses, keep, kept, t->residual, head, domains, NULL);
 
     uint8_t **packed = calloc(C, sizeof(uint8_t *));
     unsigned *bits = checked_malloc(C * sizeof(unsigned)), *expert_bits = checked_malloc(L * E * sizeof(unsigned));
@@ -983,7 +1128,13 @@ static void moe_save(const char *file, const char *key, const struct moe_sensiti
         for (unsigned e = 0; e < t->experts; ++e) fprintf(out, "%s%u", e ? ", " : "", t->uses[l * t->experts + e]);
         fputs("], \"errors\": [", out);
         for (unsigned i = 0; i < t->experts * EXPERT_WIDTHS; ++i) fputs(i ? ", " : "", out), put(out, t->errors[(size_t)l * t->experts * EXPERT_WIDTHS + i]);
-        fputs("]}", out);
+        fputc(']', out);
+        if (t->pairs) {
+            fputs(", \"pairs\": [", out);
+            for (unsigned i = 0; i < t->experts * EXPERT_PAIRS; ++i) fputs(i ? ", " : "", out), put(out, t->pairs[(size_t)l * t->experts * EXPERT_PAIRS + i]);
+            fputc(']', out);
+        }
+        fputc('}', out);
     }
     fputs("]}\n", out);
     bool ok = !ferror(out) && fflush(out) == 0 && fsync(fd) == 0;
@@ -1001,8 +1152,11 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
     const char *error = NULL;
     struct json *root = json_parse(text, &error);
     check(root, "%s: %s", file, error);
+    // A table written without the pair table cannot serve a run that wants it: it is measured again.
+    const struct json *first_layers = json_get(root, "layers");
+    const bool paired = !t->pairs || (first_layers && first_layers->count && json_get(first_layers->items, "pairs"));
     const bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
-                       && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0);
+                       && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0) && paired;
     if (fresh) {
         const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
         check(layers && layers->count == t->layers && probes, "%s: not a table of this model", file);
@@ -1020,6 +1174,9 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
             check(uses && uses->count == t->experts && errors && errors->count == t->experts * EXPERT_WIDTHS, "%s: layer %u", file, l);
             for (unsigned e = 0; e < t->experts; ++e) t->uses[l * t->experts + e] = (uint32_t)uses->items[e].number;
             for (unsigned i = 0; i < t->experts * EXPERT_WIDTHS; ++i) t->errors[(size_t)l * t->experts * EXPERT_WIDTHS + i] = get(errors->items + i);
+            const struct json *pairs = t->pairs ? json_get(y, "pairs") : NULL;
+            check(!t->pairs || (pairs && pairs->count == t->experts * EXPERT_PAIRS), "%s: layer %u pairs", file, l);
+            for (unsigned i = 0; t->pairs && i < t->experts * EXPERT_PAIRS; ++i) t->pairs[(size_t)l * t->experts * EXPERT_PAIRS + i] = get(pairs->items + i);
         }
         fprintf(stderr, "sensitivity: read from %s\n", file);
     }
@@ -1031,10 +1188,11 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
 static void domain_errors_key(const struct moe_sensitivity *t, struct rows c, const uint8_t *language,
                               const char (*checkpoint)[65], const char table_key[65], const char reference_id[65], char key[65])
 {
-    char rows_key[65], pooled_key[65], identity[3 * 65 + 24];
+    char rows_key[65], pooled_key[65], pair_key[65] = "no-pairs", identity[4 * 65 + 24];
     domain_key(t->model, c, language, checkpoint, reference_id, rows_key);
     sha256_bytes((const uint8_t *)t->errors, (size_t)t->layers * t->experts * EXPERT_WIDTHS * sizeof(double), pooled_key);
-    snprintf(identity, sizeof(identity), "domain-errors-v1:%s:%s:%s", table_key, rows_key, pooled_key);
+    if (t->pairs) sha256_bytes((const uint8_t *)t->pairs, (size_t)t->layers * t->experts * EXPERT_PAIRS * sizeof(double), pair_key);
+    snprintf(identity, sizeof(identity), "domain-errors-v2:%s:%s:%s:%s", table_key, rows_key, pooled_key, pair_key);
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
 }
 
@@ -1063,6 +1221,19 @@ static bool matching_domain_range(const struct moe_sensitivity *t, const struct 
             }
             if (missing == LANGUAGES && t->anchor4 && w >= WIDTH_TERNARY && w < 4) continue;
             if (missing || !isfinite(pooled) || fabs(sum - pooled) > 1e-8 * fmax(pooled, 1e-14)) return false;
+        }
+        for (unsigned w = 0; t->pairs && domains->pair_errors && w < EXPERT_PAIRS; ++w) {
+            const size_t option = e * EXPERT_PAIRS + w;
+            const double pooled = t->pairs[option];
+            const double *parts = domains->pair_errors + option * LANGUAGES;
+            unsigned missing = 0;
+            double sum = 0;
+            for (unsigned g = 0; g < LANGUAGES; ++g) {
+                if (isnan(parts[g])) ++missing;
+                else if (isfinite(parts[g]) && parts[g] >= 0 && (domains->counts[g * units + e] || !parts[g])) sum += parts[g];
+                else return false;
+            }
+            if (isnan(pooled) ? missing != LANGUAGES : missing || fabs(sum - pooled) > 1e-8 * fmax(pooled, 1e-14)) return false;
         }
     }
     return true;
@@ -1100,6 +1271,10 @@ static void domain_layer_payload(struct domain_recovery *r, unsigned layer, bool
         checkpoint_field(&record, r->domains->counts + g * units + first, E * sizeof(uint64_t), load);
     checkpoint_field(&record, r->domains->errors + first * EXPERT_WIDTHS * LANGUAGES,
                      E * EXPERT_WIDTHS * LANGUAGES * sizeof(double), load);
+    if (!r->pooled->pairs) return;
+    checkpoint_field(&record, r->observed->pairs + first * EXPERT_PAIRS, E * EXPERT_PAIRS * sizeof(double), load);
+    checkpoint_field(&record, r->domains->pair_errors + first * EXPERT_PAIRS * LANGUAGES,
+                     E * EXPERT_PAIRS * LANGUAGES * sizeof(double), load);
 }
 
 static bool matching_domain_layer(const struct domain_recovery *r, unsigned layer)
@@ -1107,23 +1282,33 @@ static bool matching_domain_layer(const struct domain_recovery *r, unsigned laye
     const size_t E = r->pooled->experts, first = layer * E;
     if (memcmp(r->observed->uses + first, r->pooled->uses + first, E * sizeof(uint32_t)) ||
         !matching_domain_range(r->pooled, r->domains, first, first + E)) return false;
-    for (size_t e = first; e < first + E; ++e)
+    for (size_t e = first; e < first + E; ++e) {
+        bool affine = true;  // widths 2, 3 and 4 measured: the pairs are
         for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
             const size_t index = e * EXPERT_WIDTHS + w;
             const bool measured = !r->wanted || (r->wanted[layer] >> w & 1u) ||
                                   (r->observed->uses[e] < QUANT_GROUP && w != WIDTH_PRUNED);
+            if (w >= EXPERT_PAIR_MIN && w <= EXPERT_PAIR_MAX) affine &= measured;
             if (measured) {
                 if (memcmp(r->observed->errors + index, r->pooled->errors + index, sizeof(double)) ||
                     isnan(r->domains->errors[index * LANGUAGES])) return false;
             } else if (!isnan(r->observed->errors[index]) || !isnan(r->domains->errors[index * LANGUAGES])) return false;
         }
+        for (unsigned w = 0; r->pooled->pairs && w < EXPERT_PAIRS; ++w) {
+            const size_t index = e * EXPERT_PAIRS + w;
+            if (affine) {
+                if (memcmp(r->observed->pairs + index, r->pooled->pairs + index, sizeof(double)) ||
+                    isnan(r->domains->pair_errors[index * LANGUAGES])) return false;
+            } else if (!isnan(r->observed->pairs[index]) || !isnan(r->domains->pair_errors[index * LANGUAGES])) return false;
+        }
+    }
     return true;
 }
 
 static char *domain_layer_file(const struct domain_recovery *r, unsigned layer, char key[65])
 {
     char identity[96];
-    snprintf(identity, sizeof(identity), "domain-layer-v1:%s:%u", r->key, layer);
+    snprintf(identity, sizeof(identity), "domain-layer-v2:%s:%u", r->key, layer);
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
     char *file = checked_malloc(strlen(r->file) + 96);
     sprintf(file, "%s.partial-%s-%u", r->file, r->key, layer);
@@ -1163,8 +1348,10 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
 {
     const size_t units = (size_t)t->layers * t->experts;
     const size_t errors = units * EXPERT_WIDTHS * sizeof(double), uses = units * sizeof(uint32_t);
+    const size_t pairs = t->pairs ? units * EXPERT_PAIRS * sizeof(double) : 0;
     struct moe_sensitivity observed = {.layers = t->layers, .experts = t->experts,
-                                      .errors = checked_malloc(errors), .uses = calloc(units, sizeof(uint32_t))};
+                                      .errors = checked_malloc(errors), .pairs = pairs ? checked_malloc(pairs) : NULL,
+                                      .uses = calloc(units, sizeof(uint32_t))};
     check(observed.uses, "out of memory");
     double *residual = checked_malloc(t->layers * sizeof(*residual));
     bool complete = true;
@@ -1176,15 +1363,16 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     }
     struct domain_recovery recovery = {.pooled = t, .observed = &observed, .domains = domains, .wanted = wanted, .file = file,
                                         .bytes = t->experts * (sizeof(uint32_t) + EXPERT_WIDTHS * sizeof(double) +
-                                                LANGUAGES * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double)))};
+                                                LANGUAGES * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double))
+                                                + (t->pairs ? (1 + LANGUAGES) * EXPERT_PAIRS * sizeof(double) : 0))};
     char uses_id[65], identity[160];
     sha256_bytes((const uint8_t *)t->uses, uses, uses_id);
-    snprintf(identity, sizeof(identity), "domain-recovery-v1:%s:%s", domain_id, uses_id);
+    snprintf(identity, sizeof(identity), "domain-recovery-v2:%s:%s", domain_id, uses_id);
     sha256_bytes((const uint8_t *)identity, strlen(identity), recovery.key);
     recovery.payload = checked_malloc(recovery.bytes);
     struct domain_recovery prior = recovery;
     if (prior_domain_id) {
-        snprintf(identity, sizeof(identity), "domain-recovery-v1:%s:%s", prior_domain_id, uses_id);
+        snprintf(identity, sizeof(identity), "domain-recovery-v2:%s:%s", prior_domain_id, uses_id);
         sha256_bytes((const uint8_t *)identity, strlen(identity), prior.key);
     }
     bool *restored = checked_malloc(t->layers * sizeof(*restored));
@@ -1204,16 +1392,16 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     struct expert_domains local = *domains;
     local.resume = &resume;
     if (r->inkling) {
-        measure_applied_experts(r, c, wanted, observed.errors, observed.uses, NULL, NULL, residual, NULL, NULL, &local);
+        measure_applied_experts(r, c, wanted, observed.errors, observed.pairs, observed.uses, NULL, NULL, residual, NULL, NULL, &local);
         if (source) complete = anchor_errors(&observed, source, false);
     } else {
         const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1};
-        measure_routed_experts(r, c, &options, observed.errors, NULL, observed.uses, NULL, NULL, residual, NULL, &local, NULL);
+        measure_routed_experts(r, c, &options, observed.errors, observed.pairs, NULL, observed.uses, NULL, NULL, residual, NULL, &local, NULL);
     }
     const bool match = complete && !memcmp(observed.uses, t->uses, uses) && !memcmp(observed.errors, t->errors, errors)
-                       && matching_domain_errors(t, domains);
+                       && (!pairs || !memcmp(observed.pairs, t->pairs, pairs)) && matching_domain_errors(t, domains);
     free(restored), free(recovery.payload), free(wanted), free(source);
-    free(residual), free(observed.uses), free(observed.errors);
+    free(residual), free(observed.uses), free(observed.errors), free(observed.pairs);
     return match;
 }
 
@@ -1313,10 +1501,13 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     }
     const bool measure = !table || (!r->inkling && targets && !fresh);
     const size_t count = (size_t)m->layers * m->experts * LANGUAGES;
-    const size_t domain_bytes = count * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double));
+    const size_t pair_domain_count = s->moe->pairs ? count * EXPERT_PAIRS : 0;
+    const size_t domain_bytes = count * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double)) + pair_domain_count * sizeof(double);
     uint64_t *data = language && (measure || domains_file) ? calloc(1, domain_bytes) : NULL;
     check(data || !language || (!measure && !domains_file), "out of memory");
-    const struct expert_domains domains = {.language = language, .counts = data, .errors = data ? (double *)(data + count) : NULL};
+    double *domain_errors = data ? (double *)(data + count) : NULL;
+    const struct expert_domains domains = {.language = language, .counts = data, .errors = domain_errors,
+                                           .pair_errors = pair_domain_count && data ? domain_errors + count * EXPERT_WIDTHS : NULL};
     size_t rows[LANGUAGES] = {0};
     if (language) domain_rows(c, language, rows);
     if (measure) {
@@ -1339,10 +1530,10 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         if (measure) {
             check(matching_domain_errors(s->moe, &domains), "experts: domain samples disagree with pooled sensitivity");
             if (domains_file) domain_save(domains_file, domain_id, data, domain_bytes);
-            moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
+            moe_domain_errors_pairs(s->moe, rows, domains.counts, domains.errors, domains.pair_errors);
             fprintf(stderr, "experts: accumulated local errors by domain in the sensitivity pass\n");
         } else if (restored) {
-            moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
+            moe_domain_errors_pairs(s->moe, rows, domains.counts, domains.errors, domains.pair_errors);
             fprintf(stderr, "experts: reused measured domain errors from %s\n", domains_file);
         } else if (repair) {
             fprintf(stderr, "experts: recovering local domain errors without quality probes\n");
@@ -1356,7 +1547,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
             }
             if (recover_domain_errors(r, c, s->moe, &domains, domains_file, domain_id, producer ? old_domain_id : NULL)) {
                 domain_save(domains_file, domain_id, data, domain_bytes);
-                moe_domain_errors(s->moe, rows, domains.counts, domains.errors);
+                moe_domain_errors_pairs(s->moe, rows, domains.counts, domains.errors, domains.pair_errors);
                 fprintf(stderr, "experts: recovered and verified measured domain errors\n");
             } else fprintf(stderr, "experts: recovered samples disagree with pooled errors or route counts\n");
         }

@@ -56,6 +56,11 @@ int main(int argc, char **argv)
     assert(!memcmp(measured.moe->head_kl, bounded.moe->head_kl, sizeof(measured.moe->head_kl)));
     assert(measured.moe->probes > 4 && measured.count == matrix_count(&m) + count);
     assert(!memcmp(measured.moe->errors, reused.moe->errors, count * EXPERT_WIDTHS * sizeof(double)));
+    // The pair table: measured with the scalar widths, read back from the cache, and the same under a memory budget.
+    assert(measured.moe->pairs && reused.moe->pairs && bounded.moe->pairs);
+    assert(!memcmp(measured.moe->pairs, reused.moe->pairs, count * EXPERT_PAIRS * sizeof(double)));
+    assert(!memcmp(measured.moe->pairs, bounded.moe->pairs, count * EXPERT_PAIRS * sizeof(double)));
+    for (size_t j = 0; j < count * EXPERT_PAIRS; ++j) assert(isfinite(measured.moe->pairs[j]) && measured.moe->pairs[j] >= 0);
     assert(!memcmp(measured.moe->uses, reused.moe->uses, count * sizeof(*measured.moe->uses)));
     size_t routes = 0;
     for (size_t j = 0; j < count; ++j) {
@@ -72,6 +77,8 @@ int main(int argc, char **argv)
     unsigned *widths = moe_allocate_candidates(&measured, hi, plans);
     unsigned *warm_widths = moe_allocate_candidates(&reused, hi, warm_plans);
     assert(isfinite(moe_predicted(&measured, widths)));
+    for (unsigned g = 0; g < 6; ++g)  // every option the plans hold is one the table prices
+        assert(isfinite(moe_predicted(&measured, plans + g * measured.count)));
     assert(!memcmp(widths, warm_widths, measured.count * sizeof(*widths)));
     assert(!memcmp(plans, warm_plans, 6 * measured.count * sizeof(*plans)));
     free(plans), free(warm_plans), free(warm_widths);

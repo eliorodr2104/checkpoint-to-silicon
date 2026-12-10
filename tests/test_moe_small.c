@@ -95,6 +95,30 @@ static int tiny(const char *directory)
     assert(kl > kl4 && (kl - kl4) / (predicted - predicted4) > 0.5 && (kl - kl4) / (predicted - predicted4) < 2);
     for (size_t i = 0; i < L * E; ++i) assert((widths[C + i] == WIDTH_PRUNED) == (q.expert_uses[i] == 0));
 
+    // The pair table: measured, ordered along each matrix, and its prediction for a mixed plan against the C model's
+    // KL, as for the scalar widths above.
+    assert(moe_projection_supported(&m) && t->pairs);
+    double pair_sum[EXPERT_PAIRS] = {0}, scalar_sum[EXPERT_WIDTHS] = {0}, mixed_predicted = 0;
+    for (size_t i = 0; i < L * E; ++i) {
+        for (unsigned p = 0; p < EXPERT_PAIRS; ++p) assert(isfinite(t->pairs[i * EXPERT_PAIRS + p]) && t->pairs[i * EXPERT_PAIRS + p] > 0);
+        for (unsigned p = 0; p < EXPERT_PAIRS; ++p) pair_sum[p] += t->pairs[i * EXPERT_PAIRS + p];
+        for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) scalar_sum[w] += t->errors[i * EXPERT_WIDTHS + w];
+        mixed_predicted += t->kappa[i / E] * (t->pairs[i * EXPERT_PAIRS + expert_pair_index(3, 4)] - t->errors[i * EXPERT_WIDTHS + 4]);
+    }
+    const double *sum = pair_sum;
+    assert(sum[expert_pair_index(4, 2)] > sum[expert_pair_index(4, 3)] && sum[expert_pair_index(4, 3)] > scalar_sum[4]);
+    assert(sum[expert_pair_index(2, 4)] > sum[expert_pair_index(3, 4)] && sum[expert_pair_index(3, 4)] > scalar_sum[4]);
+    assert(sum[expert_pair_index(2, 3)] < scalar_sum[2] && sum[expert_pair_index(3, 2)] < scalar_sum[2]);
+    unsigned *mixed = checked_malloc(widths_count(&m) * sizeof(unsigned));
+    memcpy(mixed, uniform, widths_count(&m) * sizeof(unsigned));
+    for (size_t i = 0; i < L * E; ++i) mixed[C + i] = expert_projection_v1(3, 4);
+    struct quantized_model qm;
+    const double klm = model_kl(&m, &moe, mixed, &qm, &panels);
+    quantized_model_free(&qm);
+    printf("test_moe_small: mixed gate/up 3 and down 4 bits: KL +%.4g against +%.4g predicted\n", klm - kl4, mixed_predicted);
+    assert(klm > kl4 && (klm - kl4) / mixed_predicted > 0.4 && (klm - kl4) / mixed_predicted < 2.5);
+    free(mixed);
+
     // Lower: the expected T1 extents first (lower frees the codes it writes).
     uint8_t **expected = calloc(L * E, sizeof(uint8_t *));
     const size_t extent = expert_file_bytes(&m, WIDTH_TERNARY);
@@ -214,7 +238,7 @@ static int measure(const char *directory, const char *out_path)
     fprintf(stderr, "measure: reference scored, footprint %.2f GB\n", memory_footprint() / 1e9);
     const double start = seconds();
     const struct expert_domains domains = {.language = language, .errors = by_language};
-    measure_routed_experts(&r, c, &o, errors, NULL, uses, keep, kept, residual, NULL, &domains, merges);
+    measure_routed_experts(&r, c, &o, errors, NULL, NULL, uses, keep, kept, residual, NULL, &domains, merges);
     fprintf(stderr, "measure: %.0f s, footprint after %.2f GB\n", seconds() - start, memory_footprint() / 1e9);
     reference_close(&r);
 
@@ -630,21 +654,32 @@ static int measurement_storage(const char *directory)
     const struct rows c = {ids, ROWS, TOKENS};
     const size_t units = (size_t)m.layers * m.experts;
     unsigned *wanted = checked_malloc(m.layers * sizeof(*wanted));
-    for (unsigned l = 0; l < m.layers; ++l) wanted[l] = 1u << WIDTH_PRUNED | 1u << 3;
+    for (unsigned l = 0; l < m.layers; ++l) wanted[l] = 1u << WIDTH_PRUNED | 1u << 2 | 1u << 3 | 1u << 4;
     uint32_t *uses[2];
-    double *errors[2], *residual[2];
+    double *errors[2], *pairs[2], *residual[2];
     for (unsigned turn = 0; turn < 2; ++turn) {
         memory_budget = turn ? 512u << 10 : 0;
         uses[turn] = calloc(units, sizeof(*uses[turn]));
         assert(uses[turn]);
         errors[turn] = checked_malloc(units * EXPERT_WIDTHS * sizeof(*errors[turn]));
+        pairs[turn] = checked_malloc(units * EXPERT_PAIRS * sizeof(*pairs[turn]));
         residual[turn] = checked_malloc(m.layers * sizeof(*residual[turn]));
-        measure_applied_experts(&r, c, wanted, errors[turn], uses[turn], NULL, NULL, residual[turn], NULL, NULL, NULL);
+        measure_applied_experts(&r, c, wanted, errors[turn], pairs[turn], uses[turn], NULL, NULL, residual[turn], NULL, NULL, NULL);
     }
     assert(!memcmp(uses[0], uses[1], units * sizeof(*uses[0])));
     assert(!memcmp(errors[0], errors[1], units * EXPERT_WIDTHS * sizeof(*errors[0])));
     assert(!memcmp(residual[0], residual[1], m.layers * sizeof(*residual[0])));
-    for (unsigned i = 0; i < 2; ++i) free(uses[i]), free(errors[i]), free(residual[i]);
+    assert(!memcmp(pairs[0], pairs[1], units * EXPERT_PAIRS * sizeof(*pairs[0])));
+    // The pairs lie between the scalar widths along each matrix, summed over the experts.
+    double pair_sum[EXPERT_PAIRS] = {0}, scalar_sum[EXPERT_WIDTHS] = {0};
+    for (size_t i = 0; i < units; ++i) {
+        for (unsigned p = 0; p < EXPERT_PAIRS; ++p) assert(isfinite(pairs[0][i * EXPERT_PAIRS + p]) && pairs[0][i * EXPERT_PAIRS + p] >= 0);
+        for (unsigned p = 0; p < EXPERT_PAIRS; ++p) pair_sum[p] += pairs[0][i * EXPERT_PAIRS + p];
+        for (unsigned w = 2; w <= 4; ++w) scalar_sum[w] += errors[0][i * EXPERT_WIDTHS + w];
+    }
+    assert(pair_sum[expert_pair_index(4, 2)] > scalar_sum[4] && pair_sum[expert_pair_index(2, 4)] > scalar_sum[4]);
+    assert(pair_sum[expert_pair_index(4, 2)] < scalar_sum[2] + scalar_sum[4] && pair_sum[expert_pair_index(2, 4)] < scalar_sum[2] + scalar_sum[4]);
+    for (unsigned i = 0; i < 2; ++i) free(uses[i]), free(errors[i]), free(pairs[i]), free(residual[i]);
     free(wanted);
     reference_close(&r);
     model_close(&m);

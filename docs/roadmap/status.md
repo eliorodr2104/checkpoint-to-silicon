@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (20)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (21)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -18,6 +18,7 @@
 - [CMP-MEMORY-PLAN](compiler.md#cmp-memory-plan) · P2 · Reuse scratch across disjoint buffer lifetimes
 - [CMP-PARETO](compiler.md#cmp-pareto) · P1 · Keep comparable non-dominated build candidates
 - [CMP-PASS-PIPELINE](compiler.md#cmp-pass-pipeline) · P2 · Make graph rewrites explicit and test their legality
+- [CMP-PROJECTION-PRECISION](compiler.md#cmp-projection-precision) · P0 · Choose precision per expert projection from routed activations
 - [CMP-REFERENCE](compiler.md#cmp-reference) · P1 · Reuse weights during cold teacher forward
 - [CTX-PREFETCH](models.md#ctx-prefetch) · P3 · KV prefetch one layer ahead
 - [CTX-SPILL](models.md#ctx-spill) · P0 · Stream cold KV pages alongside MoE experts
@@ -50,12 +51,11 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (11)
+## Planned · In programma · Previsto (10)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
 - [CMP-ERROR-PROPAGATION](compiler.md#cmp-error-propagation) · P2 · Estimate interactions between quantization errors
-- [CMP-PROJECTION-PRECISION](compiler.md#cmp-projection-precision) · P0 · Choose precision per expert projection from routed activations
 - [CMP-ROBUST-ALLOC](compiler.md#cmp-robust-alloc) · P1 · Account for sampling uncertainty when allocating bits
 - [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) · P0 · Fit ternary thresholds, rotations and sparse residuals
 - [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations

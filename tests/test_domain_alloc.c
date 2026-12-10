@@ -126,9 +126,135 @@ static void check_projection_candidates(void)
     free(moe.domains);
 }
 
+// Mixed gate/up and down widths: pair bytes, an allocation that takes a pair when down is the sensitive matrix, the
+// domain evidence it needs, and the unchanged scalar path without the table.
+static unsigned *pair_allocation(struct sensitivity *s, double budget, unsigned *plans)
+{
+    unsigned *widths = moe_allocate_candidates(s, budget, plans);
+    assert(widths);
+    return widths;
+}
+
+static void check_pairs(void)
+{
+    enum { CORE = 2, EXPERTS = 2, UNITS = CORE + EXPERTS };
+    struct composition composition = {.matrix_count = CORE};
+    struct model model = {.layers = 1, .experts = EXPERTS, .experts_per_token = 1, .expert_hidden = 512,
+                          .width = 512, .vocab = 256, .composition = &composition};
+    const unsigned mixed = expert_projection_v1(2, 3);
+    const double two = moe_unit_bytes(&model, CORE, 2), three = moe_unit_bytes(&model, CORE, 3);
+    const double pair = moe_unit_bytes(&model, CORE, mixed), raised = moe_unit_bytes(&model, CORE, expert_projection_v1(2, 4));
+    // Two gate/up matrices at 2 bits and one down at 3: whole 16 KiB extents, between the scalars and below their mean.
+    assert(pair == (double)((expert_file_bytes(&model, mixed) + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN));
+    assert(two < pair && pair < three && pair < raised && 2 * pair < two + three);
+    assert(moe_unit_bytes(&model, CORE, expert_projection_v1(3, 2)) < moe_unit_bytes(&model, CORE, expert_projection_v1(4, 2)));
+    for (unsigned i = 0; i < EXPERT_PAIRS; ++i)
+        assert(expert_pair_index(expert_pair_gate(i), expert_pair_down(i)) == i && expert_pair_gate(i) != expert_pair_down(i));
+
+    // Per expert: scalar 2, 3, 4 and the six pairs. Down carries the error: raising only down from 2 to 3 bits recovers
+    // most of what 3 bits everywhere does, raising only gate and up little.
+    double kappa = 1;
+    double errors[EXPERTS * EXPERT_WIDTHS] = {NAN, NAN, 1.0, 0.30, 0.28, NAN, NAN, 1.0, 0.30, 0.28};
+    double pairs[EXPERTS * EXPERT_PAIRS], none[EXPERTS * EXPERT_PAIRS];
+    const double one[EXPERT_PAIRS] = {0.34, 0.31, 0.90, 0.29, 0.80, 0.285};
+    for (size_t i = 0; i < EXPERTS * EXPERT_PAIRS; ++i) pairs[i] = one[i % EXPERT_PAIRS], none[i] = NAN;
+    uint32_t uses[EXPERTS] = {1000, 1000};
+    struct moe_sensitivity moe = {.model = &model, .layers = 1, .experts = EXPERTS, .errors = errors, .uses = uses,
+                                  .kappa = &kappa};
+    struct sensitivity sensitivity = {.count = UNITS, .moe = &moe};
+    const double core = moe_unit_bytes(&model, 0, 3) + moe_unit_bytes(&model, 1, 3);
+    const double budget = core + 2 * pair;
+
+    unsigned *scalar = moe_allocate(&sensitivity, budget);
+    const unsigned expected_scalar[UNITS] = {3, 3, 2, 2};
+    assert(!memcmp(scalar, expected_scalar, sizeof(expected_scalar)));
+    const double scalar_kl = moe_predicted(&sensitivity, scalar);
+    assert(scalar_kl == 2.0);
+
+    // An unmeasured table, or none, leaves the scalar result exactly as it was.
+    moe.pairs = none;
+    unsigned *unmeasured = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(unmeasured, scalar, sizeof(expected_scalar)) && moe_predicted(&sensitivity, unmeasured) == scalar_kl);
+    double lo, hi, lo_none, hi_none;
+    moe_range(&sensitivity, &lo, &hi);
+    moe.pairs = NULL;
+    moe_range(&sensitivity, &lo_none, &hi_none);
+    assert(lo == lo_none && hi == hi_none);
+
+    // Measured pairs: both experts take (2,3), at fewer bytes and less predicted KL, and the KL is the pairs' errors.
+    moe.pairs = pairs;
+    unsigned *picked = pair_allocation(&sensitivity, budget, NULL);
+    const unsigned expected_pairs[UNITS] = {3, 3, mixed, mixed};
+    assert(!memcmp(picked, expected_pairs, sizeof(expected_pairs)));
+    double bytes = 0;
+    for (unsigned u = 0; u < UNITS; ++u) bytes += moe_unit_bytes(&model, u, picked[u]);
+    assert(bytes <= budget && moe_predicted(&sensitivity, picked) == 2 * one[0] && 2 * one[0] < scalar_kl);
+    assert(moe_min_bytes(&sensitivity) <= core + 2 * two);
+
+    // What the plan says about the choice: no scalar width reaches that error in fewer bytes.
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    assert(out);
+    moe_projection_json(out, &sensitivity, picked);
+    assert(!fclose(out) && size);
+    assert(strstr(text, "\"projection_choices\"") && strstr(text, "\"gate_up\": 2, \"down\": 3"));
+    assert(strstr(text, "\"scalar_at_equal_error\": {\"width\": 3,") && strstr(text, "\"scalar_at_equal_bytes\": {\"width\": 2,"));
+    free(text);
+    out = open_memstream(&text, &size);
+    assert(out);
+    moe_projection_json(out, &sensitivity, scalar);  // a scalar plan explains nothing
+    assert(!fclose(out) && !size);
+    free(text);
+
+    // Domains that measured only scalar widths give no evidence for a pair: it is not offered.
+    const size_t rows[LANGUAGES] = {2, 2, 2, 2, 2};
+    uint64_t counts[LANGUAGES * EXPERTS];
+    double parts[EXPERTS * EXPERT_WIDTHS * LANGUAGES], pair_parts[EXPERTS * EXPERT_PAIRS * LANGUAGES];
+    for (unsigned g = 0; g < LANGUAGES; ++g)
+        for (size_t e = 0; e < EXPERTS; ++e) counts[g * EXPERTS + e] = 200;
+    for (size_t o = 0; o < EXPERTS * EXPERT_WIDTHS; ++o)
+        for (unsigned g = 0; g < LANGUAGES; ++g) parts[o * LANGUAGES + g] = isnan(errors[o]) ? NAN : errors[o] / LANGUAGES;
+    for (size_t o = 0; o < EXPERTS * EXPERT_PAIRS; ++o)
+        for (unsigned g = 0; g < LANGUAGES; ++g) pair_parts[o * LANGUAGES + g] = pairs[o] / LANGUAGES;
+    moe_domain_errors(&moe, rows, counts, parts);
+    unsigned *no_evidence = pair_allocation(&sensitivity, budget, NULL);
+    assert(!memcmp(no_evidence, scalar, sizeof(expected_scalar)));
+
+    // With the domains' pair errors the pair is offered; it spreads evenly here, so the worst domain does not object.
+    moe_domain_errors_pairs(&moe, rows, counts, parts, pair_parts);
+    unsigned plans[(1 + LANGUAGES) * UNITS];
+    unsigned *even = pair_allocation(&sensitivity, budget, plans);
+    assert(!memcmp(even, expected_pairs, sizeof(expected_pairs)) && !memcmp(plans, expected_pairs, sizeof(expected_pairs)));
+    out = open_memstream(&text, &size);
+    assert(out);
+    moe_projection_json(out, &sensitivity, even);
+    assert(!fclose(out) && strstr(text, "\"worst_domain\"") && strstr(text, "\"name\": \"en\""));
+    free(text);
+
+    // Same pooled error, but code carries it: the pooled baseline is mixed, and the plan that serves the worst domain
+    // better is the one kept.
+    for (size_t o = 0; o < EXPERTS * EXPERT_PAIRS; ++o)
+        for (unsigned g = 0; g < LANGUAGES; ++g) pair_parts[o * LANGUAGES + g] = pairs[o] * (g == 2 ? 0.96 : 0.01);
+    moe_domain_errors_pairs(&moe, rows, counts, parts, pair_parts);
+    unsigned *protected_plan = pair_allocation(&sensitivity, budget, plans);
+    assert(!memcmp(plans, expected_pairs, sizeof(expected_pairs)));  // the pooled baseline
+    assert(!memcmp(protected_plan, expected_scalar, sizeof(expected_scalar)));
+
+    // A domain that routes to an expert with no measurement of a pair takes that pair away from the expert.
+    for (unsigned g = 0; g < LANGUAGES; ++g) pair_parts[g] = NAN;  // expert 0, pair (2,3)
+    moe_domain_errors_pairs(&moe, rows, counts, parts, pair_parts);
+    unsigned *partial = pair_allocation(&sensitivity, budget, NULL);
+    assert(partial[CORE] != mixed);
+
+    free(moe.domains), moe.domains = NULL;
+    free(scalar), free(unmeasured), free(picked), free(no_evidence), free(even), free(protected_plan), free(partial);
+}
+
 int main(void)
 {
     check_projection_candidates();
+    check_pairs();
     enum { CORE = 2, EXPERTS = 3, UNITS = CORE + EXPERTS };
     struct composition composition = {.matrix_count = CORE};
     struct model model = {.layers = 1, .experts = EXPERTS, .experts_per_token = 1, .expert_hidden = 512,

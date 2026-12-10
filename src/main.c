@@ -138,6 +138,8 @@ static int usage(bool help)
           "bits: the sensitivity table and the widths (compile's first stages); JSON on stdout.\n"
           "A plan with expert_projection_version 1 can specify {\"gate\":3,\"up\":3,\"down\":4} per expert in a\n"
           "supported stacked or split expert collection. Gate and up share a width. Mixed experts use NEON.\n"
+          "On such models `bits` also chooses mixed experts itself from measured pair errors, and lists them in\n"
+          "\"projection_choices\"; MODELC_MOE_PROJECTION=0 turns that off.\n"
           "quantize: sequential GPTQ with the widths of a `bits` result and perplexity on the test panels; JSON on stdout.\n"
           "probe: measure this Mac (CPU features, SME and NEON peaks, memory bandwidth, GPU cores): its target profile,\n"
           "for compile --target on another machine. Then the SSD, for expert streaming (pread, mapped faults, small\n"
