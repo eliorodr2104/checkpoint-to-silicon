@@ -381,6 +381,117 @@ static void check_budget_prefetch(void)
     memory.total = memory.scratch = memory.kv = 0;
 }
 
+// One decode pair on the fixture: layer 0 (input 1: expert 0), whose router probe predicts expert 1 for its next
+// application, then that application with input x. x = -1 routes expert 1 (the prediction holds), x = 1 expert 0.
+static void speculation_pair(float x, row_t *first, row_t *second)
+{
+    static row_t input[2];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    input[0][0] = 1, input[1][0] = x;
+    reset_slots(2, 0);
+    kv_rewind(NULL, 0);
+    moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, first, hidden, up, 0);
+    moe_block(&moe_fixture, &router, NULL, 0, 0, input + 1, 1, second, hidden, up, 0);
+    expert_wait(ready), expert_wait(ready + 1);
+}
+
+static uint64_t speculation_rounds(float x, unsigned rounds, const row_t *expected)
+{
+    static row_t first[1], second[1];
+    const uint64_t before = adaptive_experts.metrics.spec_issued;
+    for (unsigned i = 0; i < rounds; ++i) {
+        speculation_pair(x, first, second);
+        assert(!memcmp(expected[0], first[0], sizeof(row_t)) && !memcmp(expected[x < 0 ? 1 : 0], second[0], sizeof(row_t)));
+    }
+    return adaptive_experts.metrics.spec_issued - before;
+}
+
+static void check_speculation(void)
+{
+    // The estimator: fresh Beta(1,1), then moves with its observations, and equal inputs give equal bytes.
+    static struct expert_speculation a, b, s;
+    assert(expert_speculation_precision(&a, 3, 0) == .5);
+    uint32_t seed = 1;
+    for (unsigned i = 0; i < 500; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const unsigned layer = seed >> 28, rank = (seed >> 24) & 7;
+        const bool used = (seed >> 8) % 10 < (rank < 2 ? 9u : 1u);
+        expert_speculation_observe(&a, layer, rank, used), expert_speculation_observe(&b, layer, rank, used);
+        if (!(seed & 7)) expert_speculation_displace(&a), expert_speculation_displace(&b);
+        expert_speculation_busy(&a, .5), expert_speculation_busy(&b, .5);
+    }
+    assert(!memcmp(&a, &b, sizeof(a)));
+    assert(expert_speculation_precision(&a, 4, 0) > .75 && expert_speculation_precision(&a, 4, 5) < .25);
+    assert(a.contention > .49 && a.contention <= .5);
+    // At a busy device a rank read 10% of the time is denied and one read 90% of the time is kept; an idle one reads
+    // anything above the floor, never a read that is almost never used.
+    s.contention = .5;
+    for (unsigned i = 0; i < 100; ++i)
+        for (unsigned rank = 0; rank < 4; ++rank) expert_speculation_observe(&s, 0, rank, rank < 2 ? i % 10 != 0 : i % 10 == 0);
+    assert(expert_speculation_gain(&s, 0, 0, false) > 0 && expert_speculation_gain(&s, 0, 3, false) < 0);
+    assert(expert_speculation_gain(&s, 0, 0, true) > 0 && expert_speculation_displacement(&s) == .125);
+    s.contention = 0;
+    assert(expert_speculation_gain(&s, 0, 3, false) < 0);
+
+    // The runtime on the fixture: the speculative reads fall to zero when the prediction is wrong, come back when it
+    // holds, and the output equals the prefetch-off output either way.
+    static row_t expected[2], first[1];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    static row_t input[2];
+    input[0][0] = 1, input[1][0] = -1;
+    reset_slots(0, sizeof(packed));
+    for (unsigned t = 0; t < 2; ++t) moe_block(&moe_fixture, &router, NULL, 0, 0, input + t, 1, expected + t, hidden, up, 0);
+    const bool history = forecast.history;
+    forecast.history = false;
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    adaptive_experts.enabled = true;
+    assert(speculation_rounds(1, 40, expected) <= 5);  // wrong every time: a few reads while it learns, then none
+    assert(speculation_rounds(1, 30, expected) == 0);
+    assert(adaptive_experts.metrics.spec_denied_value >= 60 && !adaptive_experts.metrics.spec_used);
+    assert(speculation_rounds(-1, 60, expected) >= 30);  // right every time: it reads ahead again
+    const uint64_t used = adaptive_experts.metrics.spec_used;
+    assert(speculation_rounds(-1, 20, expected) == 20 && adaptive_experts.metrics.spec_used == used + 20);
+
+    // An explicit depth keeps reading whatever the precision was: a fixed ceiling, as before.
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    adaptive_experts.enabled = adaptive_experts.explicit_depth = true;
+    const uint64_t reads = expert_stats.prefetches;
+    speculation_rounds(1, 40, expected);
+    assert(expert_stats.prefetches - reads == 40 && !adaptive_experts.metrics.spec_issued);
+
+    // Two reads in flight already: no speculative read, whatever the precision.
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    adaptive_experts.enabled = true;
+    tier.inflight = SPEC_DEMAND_INFLIGHT;
+    assert(speculation_rounds(-1, 5, expected) == 0 && adaptive_experts.metrics.spec_denied_demand == 5);
+    tier.inflight = 0;
+
+    // A speculative read leaves a slot holding an expert used more than the candidate, and takes a less used one.
+    const double decay = tier.decay, gain = tier.gain;
+    tier.decay = .95, tier.gain = 1;
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    adaptive_experts.enabled = true;
+    for (unsigned lower = 0; lower < 2; ++lower) {
+        reset_slots(2, 0);
+        kv_rewind(NULL, 0);
+        owner[1] = 3, tier.slot_of[3] = 1;  // slot 1 holds the other layer's expert 1
+        memset(tier.score, 0, sizeof(tier.score));
+        tier.score[3] = lower ? 1 : 10, tier.score[1] = 5;
+        input[0][0] = 1;
+        moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, first, hidden, up, 0);
+        expert_wait(ready), expert_wait(ready + 1);
+        assert(!memcmp(expected[0], first[0], sizeof(row_t)));
+        assert(adaptive_experts.metrics.spec_denied_protected == 1 && (tier.slot_of[1] >= 0) == (lower != 0));
+        tier.slot_of[3] = -1;
+    }
+    tier.decay = decay, tier.gain = gain;
+    memset(tier.score, 0, sizeof(tier.score));
+    memset(&adaptive_experts, 0, sizeof(adaptive_experts));
+    forecast.history = history;
+    reset_slots(2, 0);
+    kv_rewind(NULL, 0);
+}
+
 static void check_scheduler(void)
 {
     static row_t input[1], expected[2], actual[1];
@@ -566,6 +677,7 @@ int main(int argc, char **argv)
     check_adaptive_timeline();
     check_adaptive_moe();
     check_budget_prefetch();
+    check_speculation();
     check_scheduler();
     check_decode_borrow();
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));

@@ -351,6 +351,7 @@ static void forget_expert_forecasts(void)
     if (expert_scheduler.enabled) expert_scheduler_reset();
 #endif
     forecast.pending = NULL;
+    adaptive_experts.predicted.count = 0;
     if (forecast.rows) memset(forecast.rows, 0, MODEL_PLAN * sizeof(*forecast.rows));
 }
 
@@ -639,6 +640,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     trace_refit_routes(layer, T, x[0], routes, c->top_k);
 #endif
     observe_successor(c, w, layer, T, routes);
+    speculation_resolve(experts, layer, T == 1 ? routes[0].expert : NULL, c->top_k);
 #ifdef MODEL_EXPERT_SCHEDULE_V1
     const bool scheduled = expert_scheduler_begin(c, w, layer, plan, T, routes);
 #else

@@ -2559,6 +2559,7 @@ static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned c
 
 #ifdef MODEL_EXPERTS
 #include "tech/adaptive_expert_prefetch.h"
+#include "tech/expert_speculation.h"
 // The expert-tier service reads each expert into a slot on demand or maps it in place. It knows extents and widths only; the router and
 // the expert FFN are the MoE technology's (tech/moe.c). Expert e of a collection's layer is one extent at its table
 // entry: gate, up (hidden rows each), down (MODEL_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
@@ -2738,8 +2739,19 @@ static struct {
     enum expert_prefetch_basis basis;
     size_t effective_bytes;
     unsigned depth;
+    // Speculative admission (adaptive default, tech/expert_speculation.h); predicted: probe candidates awaiting their layer's routes.
+    // displaced: per entry, evicted by a speculative read and not loaded since; busy_ticks, clock: the last busy sample.
+    struct expert_speculation spec;
+    struct {
+        const struct expert_collection *c;
+        unsigned layer, count, expert[MOE_K];
+        bool cold[MOE_K];
+    } predicted;
+    bool displaced[MODEL_EXPERT_ENTRIES];
+    uint64_t busy_ticks, clock;
     struct {
         uint64_t mode[EXPERT_PREFETCH_MODES], pressure, useful, waste, tuned, unmeasured;
+        uint64_t spec_considered, spec_issued, spec_denied_demand, spec_denied_value, spec_denied_protected, spec_scored, spec_used;
     } metrics;
 } adaptive_experts;
 
@@ -3221,6 +3233,7 @@ static void assign_slot(unsigned s, const struct expert_collection *c, unsigned 
     evict_slot(s);
     tier.owner[s] = (long)expert_entry(c, layer, e), tier.slot_of[tier.owner[s]] = (int)s;
     tier.used[s] = tier.stamp, tier.fetched[s] = false;
+    adaptive_experts.displaced[tier.owner[s]] = false;
 }
 
 // The active slots for the budget and the pressure now (see memory above), at the start of a batch, when no kernel uses
@@ -3375,6 +3388,10 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
                 expert_wait(tier.ready + s);
             }
             const uint64_t ghost = tier.ghost[expert_entry(c, layer, e)];  // a miss GHOST_BYTES more slots would have saved
+            // Evicted by a speculative read and demanded again within one cache turnover: that read cost this miss.
+            if (adaptive_experts.displaced[expert_entry(c, layer, e)] && ghost &&
+                tier.evicted + 1 - ghost <= (uint64_t)tier.active * MODEL_EXPERT_SLOT_BYTES)
+                expert_speculation_regret(&adaptive_experts.spec);
             if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
                 memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
             assign_slot((unsigned)s, c, layer, e);
@@ -3406,16 +3423,83 @@ static unsigned load_experts(const struct expert_collection *c, unsigned layer, 
     return taken;
 }
 
+static unsigned speculation_layer(const struct expert_collection *c, unsigned layer)
+{
+    return (unsigned)(expert_entry(c, layer, 0) / c->count);
+}
+
+// The predicted layer's next application has its routes: score each cold candidate by rank, read or denied.
+// actual: its experts (NULL for a block of tokens); unmatched candidates are dropped.
+static void speculation_resolve(const struct expert_collection *c, unsigned layer, const unsigned *actual, unsigned n)
+{
+    const typeof(adaptive_experts.predicted) *p = &adaptive_experts.predicted;
+    if (actual && p->count && p->c == c && p->layer == layer)
+        for (unsigned k = 0; k < p->count; ++k) {
+            if (!p->cold[k]) continue;
+            bool used = false;
+            for (unsigned i = 0; i < n; ++i) used |= actual[i] == p->expert[k];
+            expert_speculation_observe(&adaptive_experts.spec, speculation_layer(c, layer), k, used);
+            ++adaptive_experts.metrics.spec_scored, adaptive_experts.metrics.spec_used += used;
+        }
+    adaptive_experts.predicted.count = 0;
+}
+
+// Share of the time since the last call with a read in flight (tier.busy_ticks counts completed intervals).
+static void speculation_sample_busy(void)
+{
+    const uint64_t now = mach_absolute_time(), busy = atomic_load_explicit(&tier.busy_ticks, memory_order_relaxed);
+    if (adaptive_experts.clock && now > adaptive_experts.clock)
+        expert_speculation_busy(&adaptive_experts.spec, (double)(busy - adaptive_experts.busy_ticks) / (double)(now - adaptive_experts.clock));
+    adaptive_experts.clock = now, adaptive_experts.busy_ticks = busy;
+}
+
 // Reads the cold ones of the predicted experts list[0..n) of a collection's layer into free slots now, behind the
 // reads already issued (next-layer prefetch: tech/moe.c predicts them), so that they overlap the current layer's
 // experts and the next layer's attention. Stops when no slot is free.
+// Adaptive default: a candidate is read only if its gain is positive, with fewer than SPEC_DEMAND_INFLIGHT reads in
+// flight, into a slot holding nothing more used than it. An explicit depth keeps every cold candidate up to it.
 static void prefetch_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n)
 {
+    const bool gated = adaptive_experts.enabled && !adaptive_experts.explicit_depth;
+    unsigned inflight = 0;
+    if (gated) {
+        typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
+        typeof(adaptive_experts.predicted) *p = &adaptive_experts.predicted;
+        speculation_sample_busy();
+        pthread_mutex_lock(&tier.lock);
+        inflight = tier.inflight;
+        pthread_mutex_unlock(&tier.lock);
+        p->c = c, p->layer = layer, p->count = n < MOE_K ? n : MOE_K;
+        for (unsigned k = 0; k < p->count; ++k) {
+            p->expert[k] = list[k];
+            p->cold[k] = !expert_resident(c, layer, list[k]);
+            m->spec_considered += p->cold[k];
+        }
+    }
     for (unsigned k = 0; k < n; ++k) {
         const unsigned e = list[k];
         if (expert_resident(c, layer, e)) continue;
         const int s = victim_slot(c, true, false);
         if (s < 0) return;
+        bool displaces = false;
+        if (gated) {
+            typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
+            displaces = tier.owner[s] >= 0 && !tier.fetched[s];
+            if (inflight >= SPEC_DEMAND_INFLIGHT) { ++m->spec_denied_demand; continue; }
+            if (expert_speculation_gain(&adaptive_experts.spec, speculation_layer(c, layer), k, displaces) <= 0) {
+                ++m->spec_denied_value;
+                continue;
+            }
+            if (displaces && tier.decay && tier.score[tier.owner[s]] >= tier.score[expert_entry(c, layer, e)]) {
+                ++m->spec_denied_protected;
+                continue;
+            }
+            ++m->spec_issued;
+        }
+        if (displaces) {
+            adaptive_experts.displaced[tier.owner[s]] = true;
+            expert_speculation_displace(&adaptive_experts.spec);
+        }
         assign_slot((unsigned)s, c, layer, e);
         tier.fetched[s] = true;
         read_slot((unsigned)s, c, expert_extent(c, layer, e), false, NULL);
@@ -5389,12 +5473,19 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         const typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
         printf(",\"adaptive_expert_prefetch\":{\"normal\":%llu,\"reduced\":%llu,\"off\":%llu,"
                "\"pressure_or_recovery\":%llu,\"ready_used\":%llu,\"unused_evictions\":%llu,"
-               "\"tuned\":%llu,\"unmeasured\":%llu,\"explicit_depth\":%s,\"last_depth\":%u,\"last_effective_bytes\":%zu}",
+               "\"tuned\":%llu,\"unmeasured\":%llu,\"explicit_depth\":%s,\"last_depth\":%u,\"last_effective_bytes\":%zu,"
+               "\"spec_considered\":%llu,\"spec_issued\":%llu,\"spec_denied_demand\":%llu,\"spec_denied_value\":%llu,"
+               "\"spec_denied_protected\":%llu,\"spec_scored\":%llu,\"spec_used\":%llu,"
+               "\"spec_contention\":%.3f,\"spec_displacement\":%.3f}",
                (unsigned long long)m->mode[EXPERT_PREFETCH_FULL], (unsigned long long)m->mode[EXPERT_PREFETCH_REDUCED],
                (unsigned long long)m->mode[EXPERT_PREFETCH_OFF], (unsigned long long)m->pressure,
                (unsigned long long)m->useful, (unsigned long long)m->waste, (unsigned long long)m->tuned,
                (unsigned long long)m->unmeasured, adaptive_experts.explicit_depth ? "true" : "false",
-               adaptive_experts.depth, adaptive_experts.effective_bytes);
+               adaptive_experts.depth, adaptive_experts.effective_bytes, (unsigned long long)m->spec_considered,
+               (unsigned long long)m->spec_issued, (unsigned long long)m->spec_denied_demand,
+               (unsigned long long)m->spec_denied_value, (unsigned long long)m->spec_denied_protected,
+               (unsigned long long)m->spec_scored, (unsigned long long)m->spec_used, adaptive_experts.spec.contention,
+               expert_speculation_displacement(&adaptive_experts.spec));
         memset(&adaptive_experts.metrics, 0, sizeof(adaptive_experts.metrics));
         adaptive_experts.depth = 0;
         adaptive_experts.effective_bytes = 0;
