@@ -1,0 +1,186 @@
+{
+ "schema": "c2si-qwen4-decode-expert-wait-v1",
+ "host": "Apple M4 base, 16 GB, other applications open",
+ "date": "2026-12-10",
+ "binary": "Qwen4-QSA-KV (Q4 mixed, 8 agents ternary), serve, MODEL_MEMORY=8G, MODEL_DRAFT=0, all cores, KV default",
+ "workload": "one serve process per row set, three new English prompts of 25-29 tokens, 96 generated tokens each, greedy. Request 0 starts cold (expert prefix loading); requests 1 and 2 are the warm ones. One run per setting; runs vary by 15-20%.",
+ "settings": {
+  "adaptive": "MODEL_PREFETCH unset",
+  "0": "MODEL_PREFETCH=0",
+  "1": "MODEL_PREFETCH=1",
+  "4": "MODEL_PREFETCH=4"
+ },
+ "runs": {
+  "adaptive": [
+   {
+    "request": 0,
+    "decode_tok_s": 14.1,
+    "exposed_wait_pct": 36,
+    "misses": 2252,
+    "slot_hits": 22157,
+    "prefix_hits": 5991,
+    "prefetches": 7048,
+    "prefetch_hits": 1436,
+    "read_gb": 15.69,
+    "prefill_tok_s": 20,
+    "memory_pressure": 0
+   },
+   {
+    "request": 1,
+    "decode_tok_s": 17.1,
+    "exposed_wait_pct": 30,
+    "misses": 1684,
+    "slot_hits": 14596,
+    "prefix_hits": 14120,
+    "prefetches": 5138,
+    "prefetch_hits": 1036,
+    "read_gb": 11.51,
+    "prefill_tok_s": 29,
+    "memory_pressure": 0
+   },
+   {
+    "request": 2,
+    "decode_tok_s": 16.4,
+    "exposed_wait_pct": 25,
+    "misses": 1598,
+    "slot_hits": 19661,
+    "prefix_hits": 9141,
+    "prefetches": 4736,
+    "prefetch_hits": 920,
+    "read_gb": 10.69,
+    "prefill_tok_s": 27,
+    "memory_pressure": 0
+   }
+  ],
+  "0": [
+   {
+    "request": 0,
+    "decode_tok_s": 14.7,
+    "exposed_wait_pct": 35,
+    "misses": 3668,
+    "slot_hits": 20741,
+    "prefix_hits": 5991,
+    "prefetches": 0,
+    "prefetch_hits": 0,
+    "read_gb": 6.19,
+    "prefill_tok_s": 15,
+    "memory_pressure": 0
+   },
+   {
+    "request": 1,
+    "decode_tok_s": 17.5,
+    "exposed_wait_pct": 31,
+    "misses": 2714,
+    "slot_hits": 13566,
+    "prefix_hits": 14120,
+    "prefetches": 0,
+    "prefetch_hits": 0,
+    "read_gb": 4.58,
+    "prefill_tok_s": 29,
+    "memory_pressure": 0
+   },
+   {
+    "request": 2,
+    "decode_tok_s": 17.2,
+    "exposed_wait_pct": 28,
+    "misses": 2512,
+    "slot_hits": 18747,
+    "prefix_hits": 9141,
+    "prefetches": 0,
+    "prefetch_hits": 0,
+    "read_gb": 4.24,
+    "prefill_tok_s": 24,
+    "memory_pressure": 0
+   }
+  ],
+  "1": [
+   {
+    "request": 0,
+    "decode_tok_s": 14.9,
+    "exposed_wait_pct": 33,
+    "misses": 3512,
+    "slot_hits": 20897,
+    "prefix_hits": 5991,
+    "prefetches": 429,
+    "prefetch_hits": 156,
+    "read_gb": 6.65,
+    "prefill_tok_s": 18,
+    "memory_pressure": 0
+   },
+   {
+    "request": 1,
+    "decode_tok_s": 15.6,
+    "exposed_wait_pct": 25,
+    "misses": 2629,
+    "slot_hits": 13651,
+    "prefix_hits": 14120,
+    "prefetches": 348,
+    "prefetch_hits": 86,
+    "read_gb": 5.02,
+    "prefill_tok_s": 29,
+    "memory_pressure": 0
+   },
+   {
+    "request": 2,
+    "decode_tok_s": 14.8,
+    "exposed_wait_pct": 25,
+    "misses": 2414,
+    "slot_hits": 18845,
+    "prefix_hits": 9141,
+    "prefetches": 243,
+    "prefetch_hits": 99,
+    "read_gb": 4.48,
+    "prefill_tok_s": 29,
+    "memory_pressure": 0
+   }
+  ],
+  "4": [
+   {
+    "request": 0,
+    "decode_tok_s": 15.4,
+    "exposed_wait_pct": 33,
+    "misses": 2967,
+    "slot_hits": 21442,
+    "prefix_hits": 5991,
+    "prefetches": 2476,
+    "prefetch_hits": 708,
+    "read_gb": 9.18,
+    "prefill_tok_s": 21,
+    "memory_pressure": 0
+   },
+   {
+    "request": 1,
+    "decode_tok_s": 16.1,
+    "exposed_wait_pct": 26,
+    "misses": 2227,
+    "slot_hits": 14053,
+    "prefix_hits": 14120,
+    "prefetches": 1766,
+    "prefetch_hits": 489,
+    "read_gb": 6.74,
+    "prefill_tok_s": 28,
+    "memory_pressure": 0
+   },
+   {
+    "request": 2,
+    "decode_tok_s": 14.1,
+    "exposed_wait_pct": 21,
+    "misses": 2061,
+    "slot_hits": 19198,
+    "prefix_hits": 9141,
+    "prefetches": 1491,
+    "prefetch_hits": 455,
+    "read_gb": 5.99,
+    "prefill_tok_s": 27,
+    "memory_pressure": 0
+   }
+  ]
+ },
+ "runtime_budget": {
+  "expert_budget_bytes": 6033670144,
+  "expert_prefix_bytes": 3018014720,
+  "expert_slots": 1787,
+  "expert_size_bytes": 1687552
+ },
+ "faults": "Warm requests: 2,586 and 6,443 page faults and 3 pageins per 96 tokens; the cold request took 842,475 faults and 139,164 pageins loading the prefix. memory_pressure 0 throughout."
+}
