@@ -1,0 +1,81 @@
+{
+ "schema": "c2si-ssd-expert-reads-v1",
+ "host": "Apple M4 base, 16 GB, internal SSD, APFS",
+ "date": "2026-12-10",
+ "method": "bench/diskbench.c: F_NOCACHE preads of random 16 KiB-aligned extents of 1,687,552 bytes (one Q4 Qwen4 expert) or two adjacent extents in one pread, from N threads at once, over the 17.27 GB expert file; 1,200 reads per cell (600 for pairs), best of 2 rounds. Read-only. The user's other applications were running.",
+ "gb_per_s_and_ms_per_read": {
+  "extent": {
+   "1": {
+    "gb_per_s": 2.38,
+    "ms_per_read": 0.71
+   },
+   "2": {
+    "gb_per_s": 3.48,
+    "ms_per_read": 0.97
+   },
+   "3": {
+    "gb_per_s": 3.49,
+    "ms_per_read": 1.45
+   },
+   "4": {
+    "gb_per_s": 3.45,
+    "ms_per_read": 1.95
+   },
+   "6": {
+    "gb_per_s": 3.45,
+    "ms_per_read": 2.93
+   },
+   "8": {
+    "gb_per_s": 3.46,
+    "ms_per_read": 3.88
+   },
+   "12": {
+    "gb_per_s": 3.44,
+    "ms_per_read": 5.86
+   },
+   "16": {
+    "gb_per_s": 3.37,
+    "ms_per_read": 7.99
+   }
+  },
+  "pair": {
+   "1": {
+    "gb_per_s": 2.9,
+    "ms_per_read": 1.16
+   },
+   "2": {
+    "gb_per_s": 3.5,
+    "ms_per_read": 1.93
+   },
+   "3": {
+    "gb_per_s": 3.49,
+    "ms_per_read": 2.9
+   },
+   "4": {
+    "gb_per_s": 3.49,
+    "ms_per_read": 3.85
+   },
+   "6": {
+    "gb_per_s": 3.49,
+    "ms_per_read": 5.78
+   },
+   "8": {
+    "gb_per_s": 3.46,
+    "ms_per_read": 7.77
+   },
+   "12": {
+    "gb_per_s": 3.41,
+    "ms_per_read": 11.79
+   },
+   "16": {
+    "gb_per_s": 3.42,
+    "ms_per_read": 15.68
+   }
+  }
+ },
+ "notes": [
+  "Throughput saturates at about 3.4-3.5 GB/s from two concurrent reads; more depth only adds latency.",
+  "One read in flight reaches 2.38 GB/s for an extent and 2.90 GB/s for an adjacent pair: a co-activation layout helps only when reads are not already issued in parallel.",
+  "No page-cache hits are expected (F_NOCACHE), and no rate approached the 6 GB/s plausibility limit."
+ ]
+}
