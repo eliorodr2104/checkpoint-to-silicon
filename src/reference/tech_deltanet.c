@@ -95,6 +95,39 @@ struct scan_job {
     float *state, *out;
 };
 
+// Lanes of the value axis held in registers per block. Every lane j is independent of the others, so a block runs the
+// token's whole recurrence for its lanes with the same additions, in the same ascending-i order, as one lane at a time.
+#define SCAN_LANES 32
+
+// n lanes starting at column c0 of S[dk][dv]: decay, memory, delta, update and output of one token.
+static inline __attribute__((always_inline)) void scan_lanes(float *restrict S, const float *restrict q,
+                                                             const float *restrict k, const float *restrict v,
+                                                             float *restrict o, unsigned dk, unsigned dv, unsigned c0,
+                                                             unsigned n, float decay, float b)
+{
+    float memory[SCAN_LANES] = {0}, delta[SCAN_LANES], sum[SCAN_LANES] = {0};
+    for (unsigned i = 0; i < dk; ++i) {
+        float *row = S + (size_t)i * dv + c0;
+        const float ki = k[i];
+        for (unsigned c = 0; c < n; ++c) {
+            const float x = row[c] * decay;  // rounded to float before use, as in the separate decay pass
+            row[c] = x;
+            memory[c] += x * ki;
+        }
+    }
+    for (unsigned c = 0; c < n; ++c) delta[c] = (v[c0 + c] - memory[c]) * b;
+    for (unsigned i = 0; i < dk; ++i) {
+        float *row = S + (size_t)i * dv + c0;
+        const float ki = k[i], qi = q[i];
+        for (unsigned c = 0; c < n; ++c) {
+            const float x = row[c] + ki * delta[c];
+            row[c] = x;
+            sum[c] += x * qi;
+        }
+    }
+    for (unsigned c = 0; c < n; ++c) o[c0 + c] = sum[c];
+}
+
 // One value head over all tokens: it owns its slice of state and out, so heads run side by side with the same
 // per-head operation order.
 static void scan_head(void *context, size_t head)
@@ -103,28 +136,16 @@ static void scan_head(void *context, size_t head)
     const struct deltanet_shape *s = j->s;
     const unsigned C = deltanet_channels(s), K = s->qk_heads * s->dk, ratio = s->v_heads / s->qk_heads;
     const unsigned dk = s->dk, dv = s->dv, h = (unsigned)head;
-    float *delta = malloc(dv * sizeof(float));
     float *S = j->state + (size_t)h * dk * dv;
     for (unsigned t = 0; t < j->T; ++t) {
         const float *q = j->qkv + (size_t)t * C + (h / ratio) * dk, *k = q + K;
         const float *v = j->qkv + (size_t)t * C + 2 * K + h * dv;
         const float decay = expf(j->g[(size_t)t * s->v_heads + h]), b = j->beta[(size_t)t * s->v_heads + h];
         float *o = j->out + ((size_t)t * s->v_heads + h) * dv;
-        for (unsigned i = 0; i < dk * dv; ++i) S[i] *= decay;
-        for (unsigned c = 0; c < dv; ++c) {
-            float memory = 0;
-            for (unsigned i = 0; i < dk; ++i) memory += S[i * dv + c] * k[i];
-            delta[c] = (v[c] - memory) * b;
-        }
-        for (unsigned i = 0; i < dk; ++i)
-            for (unsigned c = 0; c < dv; ++c) S[i * dv + c] += k[i] * delta[c];
-        for (unsigned c = 0; c < dv; ++c) {
-            float sum = 0;
-            for (unsigned i = 0; i < dk; ++i) sum += S[i * dv + c] * q[i];
-            o[c] = sum;
-        }
+        unsigned c0 = 0;
+        for (; c0 + SCAN_LANES <= dv; c0 += SCAN_LANES) scan_lanes(S, q, k, v, o, dk, dv, c0, SCAN_LANES, decay, b);
+        if (c0 < dv) scan_lanes(S, q, k, v, o, dk, dv, c0, dv - c0, decay, b);
     }
-    free(delta);
 }
 
 void reference_deltanet_scan(const struct deltanet_shape *s, const float *qkv, const float *g, const float *beta,

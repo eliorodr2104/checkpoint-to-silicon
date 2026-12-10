@@ -108,6 +108,50 @@ static void test_deltanet(void)
     same("deltanet block conv ring, parallel against serial order", ring[0], ring[1], (size_t)back * C * 4);
 }
 
+// Randomized shapes and magnitudes against the frozen token-major scan: output and final state, bit for bit.
+static void test_scan_random(void)
+{
+    // dk, dv, qk_heads, v_heads, T, qk scale, v scale, state scale, g scale (decay exp(-|x| * g scale)), g offset
+    const struct { unsigned dk, dv, qk, vh, T; float qs, vs, ss, gs, go; } cases[] = {
+        {16, 16, 1, 2, 1, 0.3f, 1, 1, 1, 0}, {16, 16, 2, 4, 37, 0.3f, 1, 1, 1, 0}, {64, 64, 2, 4, 200, 0.1f, 1, 1, 1e-6f, 0},
+        {128, 128, 2, 4, 300, 0.1f, 1, 1, 1e-6f, 0}, {128, 128, 1, 2, 64, 0.1f, 1, 1, 50, 0},
+        {5, 7, 1, 3, 40, 0.5f, 1, 1, 1, 0}, {13, 31, 1, 2, 90, 0.2f, 1, 1, 1, 0}, {33, 65, 3, 6, 120, 0.2f, 1, 1, 1, 0},
+        {17, 129, 1, 2, 50, 0.2f, 1, 1, 0.01f, 0}, {128, 130, 1, 1, 33, 0.1f, 1, 1, 0.01f, 0},
+        {64, 100, 2, 2, 150, 0.1f, 1e-30f, 1e-35f, 1, 0},   // denormal-ish values and state
+        {64, 100, 2, 2, 150, 0.1f, 1e-30f, 1e-35f, 1, 80},  // decays that underflow to denormals and zero
+        {128, 128, 1, 2, 200, 0.05f, 1e15f, 1e15f, 0.01f, 0}, {37, 41, 1, 2, 100, 0.1f, 1e18f, 1e18f, 1, 0},
+        {20, 20, 1, 1, 300, 1, 1, 1, 1e-8f, 0},  // unnormalized k, unstable recurrence
+    };
+    unsigned total = 0;
+    size_t nonfinite = 0;
+    for (size_t n = 0; n < sizeof cases / sizeof *cases; ++n) {
+        const struct deltanet_shape s = {16, cases[n].qk, cases[n].vh, cases[n].dk, cases[n].dv, 4, 1e-6f, true};
+        const unsigned T = cases[n].T, C = deltanet_channels(&s), V = s.v_heads * s.dv, K = s.qk_heads * s.dk;
+        float *qkv = randoms((size_t)T * C, 1), *g = randoms((size_t)T * s.v_heads, 2), *beta = randoms((size_t)T * s.v_heads, 2);
+        for (size_t t = 0; t < T; ++t) {
+            for (unsigned i = 0; i < 2 * K; ++i) qkv[t * C + i] *= cases[n].qs;
+            for (unsigned i = 0; i < s.v_heads * s.dv; ++i) qkv[t * C + 2 * K + i] *= cases[n].vs;
+        }
+        for (size_t i = 0; i < (size_t)T * s.v_heads; ++i)
+            g[i] = -fabsf(g[i]) * cases[n].gs - cases[n].go * (float)(next() % 2), beta[i] = fabsf(beta[i]);
+        const size_t SN = (size_t)s.v_heads * s.dk * s.dv;
+        float *S0 = randoms(SN, 2 * cases[n].ss), *S1 = malloc(SN * 4), *S2 = malloc(SN * 4);
+        float *o1 = malloc((size_t)T * V * 4), *o2 = malloc((size_t)T * V * 4);
+        memcpy(S1, S0, SN * 4), memcpy(S2, S0, SN * 4);
+        scan_serial(&s, qkv, g, beta, T, S1, o1);
+        reference_deltanet_scan(&s, qkv, g, beta, T, S2, o2);
+        if (memcmp(o1, o2, (size_t)T * V * 4) || memcmp(S1, S2, SN * 4)) {
+            fprintf(stderr, "test_reference_parallel: random scan case %zu (dk %u dv %u T %u) differs\n", n, s.dk, s.dv, T);
+            exit(1);
+        }
+        total += T;
+        for (size_t i = 0; i < (size_t)T * V; ++i) nonfinite += !isfinite(o1[i]);
+        free(qkv), free(g), free(beta), free(S0), free(S1), free(S2), free(o1), free(o2);
+    }
+    printf("test_reference_parallel: %zu random scan cases, %u tokens, output and state identical (%zu non-finite outputs)\n",
+           sizeof cases / sizeof *cases, total, nonfinite);
+}
+
 static struct tensor part(uint64_t rows, uint64_t columns, const uint16_t *data)
 {
     return (struct tensor){.name = "part", .dtype = DTYPE_BF16, .rank = 2, .shape = {rows, columns},
@@ -147,10 +191,10 @@ static void test_gather(void)
     free(content), free(want), free(expected), free(got);
 }
 
-static void bench(void)
+static void bench(unsigned T)
 {
     const struct deltanet_shape s = {128, 16, 32, 128, 128, 4, 1e-6f, true};
-    const unsigned T = 4096, C = deltanet_channels(&s), V = s.v_heads * s.dv;
+    const unsigned C = deltanet_channels(&s), V = s.v_heads * s.dv;
     float *qkv = randoms((size_t)T * C, 1), *g = randoms((size_t)T * s.v_heads, 1), *beta = randoms((size_t)T * s.v_heads, 1);
     for (size_t i = 0; i < (size_t)T * s.v_heads; ++i) g[i] = -fabsf(g[i]), beta[i] = fabsf(beta[i]);
     float *S = calloc((size_t)s.v_heads * s.dk * s.dv, 4), *o = malloc((size_t)T * V * 4);
@@ -167,8 +211,9 @@ static void bench(void)
 int main(int argc, char **argv)
 {
     test_deltanet();
+    test_scan_random();
     test_gather();
-    if (argc > 1 && !strcmp(argv[1], "--bench")) bench();
+    if (argc > 1 && !strcmp(argv[1], "--bench")) bench(argc > 2 ? (unsigned)atoi(argv[2]) : 4096);
     puts("test_reference_parallel: ok");
     return 0;
 }
