@@ -1,0 +1,736 @@
+{
+ "schema": "c2si-qwen4-decode-prefetch-threads-v1",
+ "host": "Apple M4 base, 16 GB, user applications open (load rose during the last two runs)",
+ "date": "2026-12-10",
+ "binary": "Qwen4-QSA-KV serve, MODEL_MEMORY=8G, MODEL_DRAFT=0, 128 generated tokens per request, greedy",
+ "workload": "each run is one fresh serve process with four requests: prompt A cold, prompt A again, prompt B, prompt C (three new English prompts of 14-18 tokens)",
+ "run_order": [
+  "adaptive",
+  "pf0",
+  "pf0",
+  "adaptive",
+  "adaptive",
+  "pf0",
+  "pf0",
+  "adaptive",
+  "threads10",
+  "threads6",
+  "threads4",
+  "threads4",
+  "threads6",
+  "threads10"
+ ],
+ "runs": [
+  {
+   "label": "adaptive",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 13.9,
+     "wait": 42,
+     "misses": 3544,
+     "pf": 9751,
+     "pf_used": 2359,
+     "read_gb": 22.4,
+     "prefill_ms": 1184
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 14.1,
+     "wait": 43,
+     "misses": 3472,
+     "pf": 9743,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 1081
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 14.9,
+     "wait": 28,
+     "misses": 2305,
+     "pf": 7394,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 852
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 19.4,
+     "wait": 25,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 569
+    }
+   ]
+  },
+  {
+   "label": "pf0",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 14.8,
+     "wait": 40,
+     "misses": 5871,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.9,
+     "prefill_ms": 1412
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 13.8,
+     "wait": 36,
+     "misses": 5754,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.7,
+     "prefill_ms": 938
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 18.2,
+     "wait": 33,
+     "misses": 3747,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 6.3,
+     "prefill_ms": 871
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 16.9,
+     "wait": 24,
+     "misses": 2832,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 4.8,
+     "prefill_ms": 563
+    }
+   ]
+  },
+  {
+   "label": "pf0",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 15.5,
+     "wait": 43,
+     "misses": 5871,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.9,
+     "prefill_ms": 1314
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 15.8,
+     "wait": 43,
+     "misses": 5754,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.7,
+     "prefill_ms": 918
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 18.4,
+     "wait": 34,
+     "misses": 3747,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 6.3,
+     "prefill_ms": 846
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 20.9,
+     "wait": 30,
+     "misses": 2832,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 4.8,
+     "prefill_ms": 573
+    }
+   ]
+  },
+  {
+   "label": "adaptive",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 14.3,
+     "wait": 44,
+     "misses": 3543,
+     "pf": 9752,
+     "pf_used": 2359,
+     "read_gb": 22.4,
+     "prefill_ms": 1210
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 13.7,
+     "wait": 41,
+     "misses": 3473,
+     "pf": 9743,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 899
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 16.8,
+     "wait": 33,
+     "misses": 2306,
+     "pf": 7396,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 850
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 20.2,
+     "wait": 26,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 548
+    }
+   ]
+  },
+  {
+   "label": "adaptive",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 13.7,
+     "wait": 42,
+     "misses": 3545,
+     "pf": 9752,
+     "pf_used": 2359,
+     "read_gb": 22.4,
+     "prefill_ms": 1210
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 13.4,
+     "wait": 40,
+     "misses": 3471,
+     "pf": 9743,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 921
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 16.9,
+     "wait": 33,
+     "misses": 2305,
+     "pf": 7396,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 976
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 17.0,
+     "wait": 21,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 554
+    }
+   ]
+  },
+  {
+   "label": "pf0",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 15.2,
+     "wait": 41,
+     "misses": 5871,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.9,
+     "prefill_ms": 1249
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 15.6,
+     "wait": 43,
+     "misses": 5754,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.7,
+     "prefill_ms": 961
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 18.2,
+     "wait": 34,
+     "misses": 3747,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 6.3,
+     "prefill_ms": 851
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 20.9,
+     "wait": 31,
+     "misses": 2832,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 4.8,
+     "prefill_ms": 555
+    }
+   ]
+  },
+  {
+   "label": "pf0",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 16.1,
+     "wait": 44,
+     "misses": 5871,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.9,
+     "prefill_ms": 1215
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 16.0,
+     "wait": 45,
+     "misses": 5754,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 9.7,
+     "prefill_ms": 897
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 18.7,
+     "wait": 35,
+     "misses": 3747,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 6.3,
+     "prefill_ms": 855
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 21.3,
+     "wait": 29,
+     "misses": 2832,
+     "pf": 0,
+     "pf_used": 0,
+     "read_gb": 4.8,
+     "prefill_ms": 545
+    }
+   ]
+  },
+  {
+   "label": "adaptive",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 14.3,
+     "wait": 43,
+     "misses": 3542,
+     "pf": 9753,
+     "pf_used": 2360,
+     "read_gb": 22.4,
+     "prefill_ms": 1247
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 14.5,
+     "wait": 43,
+     "misses": 3473,
+     "pf": 9745,
+     "pf_used": 2298,
+     "read_gb": 22.3,
+     "prefill_ms": 891
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 16.6,
+     "wait": 31,
+     "misses": 2305,
+     "pf": 7393,
+     "pf_used": 1456,
+     "read_gb": 16.4,
+     "prefill_ms": 846
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 16.4,
+     "wait": 20,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 569
+    }
+   ]
+  },
+  {
+   "label": "threads10",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 14.1,
+     "wait": 44,
+     "misses": 3545,
+     "pf": 9753,
+     "pf_used": 2360,
+     "read_gb": 22.4,
+     "prefill_ms": 1247
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 14.1,
+     "wait": 44,
+     "misses": 3473,
+     "pf": 9744,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 900
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 16.9,
+     "wait": 34,
+     "misses": 2306,
+     "pf": 7395,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 901
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 19.6,
+     "wait": 25,
+     "misses": 1677,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 566
+    }
+   ]
+  },
+  {
+   "label": "threads6",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 12.1,
+     "wait": 35,
+     "misses": 3543,
+     "pf": 9751,
+     "pf_used": 2358,
+     "read_gb": 22.4,
+     "prefill_ms": 1403
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 13.5,
+     "wait": 40,
+     "misses": 3473,
+     "pf": 9744,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 983
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 14.8,
+     "wait": 25,
+     "misses": 2305,
+     "pf": 7395,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 995
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 17.1,
+     "wait": 21,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 615
+    }
+   ]
+  },
+  {
+   "label": "threads4",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 12.6,
+     "wait": 36,
+     "misses": 3542,
+     "pf": 9751,
+     "pf_used": 2359,
+     "read_gb": 22.4,
+     "prefill_ms": 1322
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 11.1,
+     "wait": 30,
+     "misses": 3472,
+     "pf": 9743,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 1021
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 12.4,
+     "wait": 23,
+     "misses": 2304,
+     "pf": 7395,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 1081
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 16.1,
+     "wait": 20,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 635
+    }
+   ]
+  },
+  {
+   "label": "threads4",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 11.0,
+     "wait": 27,
+     "misses": 3544,
+     "pf": 9750,
+     "pf_used": 2359,
+     "read_gb": 22.4,
+     "prefill_ms": 1809
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 11.8,
+     "wait": 32,
+     "misses": 3471,
+     "pf": 9744,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 1205
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 14.2,
+     "wait": 24,
+     "misses": 2305,
+     "pf": 7394,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 1038
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 16.5,
+     "wait": 20,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 623
+    }
+   ]
+  },
+  {
+   "label": "threads6",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 11.3,
+     "wait": 48,
+     "misses": 3543,
+     "pf": 9753,
+     "pf_used": 2360,
+     "read_gb": 22.4,
+     "prefill_ms": 1300
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 13.7,
+     "wait": 40,
+     "misses": 3472,
+     "pf": 9744,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 1256
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 10.8,
+     "wait": 20,
+     "misses": 2305,
+     "pf": 7394,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 887
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 10.3,
+     "wait": 12,
+     "misses": 1678,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 675
+    }
+   ]
+  },
+  {
+   "label": "threads10",
+   "rows": [
+    {
+     "req": 0,
+     "prompt": 0,
+     "tok_s": 11.1,
+     "wait": 33,
+     "misses": 3545,
+     "pf": 9752,
+     "pf_used": 2360,
+     "read_gb": 22.4,
+     "prefill_ms": 1493
+    },
+    {
+     "req": 1,
+     "prompt": 0,
+     "tok_s": 12.1,
+     "wait": 34,
+     "misses": 3473,
+     "pf": 9743,
+     "pf_used": 2297,
+     "read_gb": 22.3,
+     "prefill_ms": 1248
+    },
+    {
+     "req": 2,
+     "prompt": 1,
+     "tok_s": 12.3,
+     "wait": 23,
+     "misses": 2306,
+     "pf": 7396,
+     "pf_used": 1457,
+     "read_gb": 16.4,
+     "prefill_ms": 938
+    },
+    {
+     "req": 3,
+     "prompt": 2,
+     "tok_s": 11.6,
+     "wait": 14,
+     "misses": 1677,
+     "pf": 5486,
+     "pf_used": 1158,
+     "read_gb": 12.1,
+     "prefill_ms": 591
+    }
+   ]
+  }
+ ],
+ "summary": {
+  "prefetch_adaptive_warm_mean_tok_s": 16.2,
+  "prefetch_off_warm_mean_tok_s": 17.9,
+  "adaptive_cold_read_gb": 22.4,
+  "off_cold_read_gb": 9.9,
+  "adaptive_prefetch_precision_cold": "2,359 of 9,751 (24%)",
+  "threads_first_pass_mean_tok_s": {
+   "10": 16.2,
+   "6": 14.4,
+   "4": 13.1
+  },
+  "note_threads": "The second pass of 6 and 10 threads ran under rising background load (11-12 tok/s) and is not used."
+ },
+ "profile_detail": {
+  "token_us": 82984,
+  "phases_us": 47053,
+  "serial_us": 35931,
+  "weights_mb_per_token": 2551.5,
+  "gb_s_over_token": 30.7,
+  "gb_s_inside_phases": 54.2,
+  "expert_wait_us": 29742,
+  "router_select_us": 609,
+  "quant_prepare_us": 415,
+  "expert_issue_us": 310
+ }
+}
