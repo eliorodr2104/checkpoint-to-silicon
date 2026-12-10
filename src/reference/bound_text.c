@@ -10,6 +10,7 @@
 #include "tech_hyper.h"
 #include "tech_ngram.h"
 #include "../quant/sequential.h"
+#include "../common/util.h"
 
 const struct tensor *bound_text_head(const struct model *m)
 {
@@ -31,6 +32,53 @@ static struct matrix read_weight(const struct tensor *t, float **owned)
     return (struct matrix){view, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
 }
 
+struct gather_job {
+    const uint16_t *const *source;
+    const size_t *order;
+    size_t columns;
+    float *out;
+};
+
+static int by_address(void *context, const void *a, const void *b)
+{
+    const uint16_t *const *source = context;
+    const size_t i = *(const size_t *)a, j = *(const size_t *)b;
+    return source[i] < source[j] ? -1 : source[i] > source[j] ? 1 : i < j ? -1 : i > j;
+}
+
+static void gather_range(const void *context, size_t begin, size_t end)
+{
+    const struct gather_job *j = context;
+    for (size_t i = begin; i < end; ++i) {
+        const size_t r = j->order[i];
+        float *out = j->out + r * j->columns;
+        for (size_t c = 0; c < j->columns; ++c) {
+            const uint32_t bits = (uint32_t)j->source[r][c] << 16;
+            memcpy(out + c, &bits, sizeof(bits));
+        }
+    }
+}
+
+// Row rows[i] of the concatenated BF16 table parts, widened to out + i * columns. The rows are read in address order
+// from every thread, so the page faults of the mapping overlap; each output row is written once, whatever the repeats.
+void bound_text_gather_rows(const struct tensor *const *table, unsigned parts, const uint64_t *rows, size_t count, float *out)
+{
+    check(parts && table[0]->dtype == DTYPE_BF16 && table[0]->rank == 2, "reference: PLE table is not a BF16 matrix");
+    const size_t columns = table[0]->shape[1];
+    const uint16_t **source = checked_malloc(count * sizeof(*source));
+    size_t *order = checked_malloc(count * sizeof(*order));
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t at = rows[i];
+        unsigned piece = 0;
+        while (piece < parts && at >= table[piece]->shape[0]) at -= table[piece++]->shape[0];
+        check(piece < parts, "reference: PLE row %llu is outside its table", (unsigned long long)rows[i]);
+        source[i] = (const uint16_t *)table[piece]->data + at * columns, order[i] = i;
+    }
+    qsort_r(order, count, sizeof(*order), source, by_address);
+    parallel_for(count, 32, &(struct gather_job){source, order, columns, out}, gather_range);
+    free(order), free(source);
+}
+
 float *bound_text_ple_inputs(const struct model *m, unsigned layer, const uint32_t *ids, unsigned tokens)
 {
     const struct ple_manifest *manifest = m->ple;
@@ -50,20 +98,16 @@ float *bound_text_ple_inputs(const struct model *m, unsigned layer, const uint32
     memcpy(hash.offset, persisted.offset, sizeof(hash.offset));
     const unsigned heads = (hash.order - 1) * hash.heads_per, columns = manifest->row_bytes / 2;
     float *features = checked_malloc((size_t)tokens * heads * columns * sizeof(float));
+    uint64_t *rows = checked_malloc((size_t)tokens * heads * sizeof(*rows));
     uint32_t context[NGRAM_MAX_ORDER - 1];
     ngram_context_start(&hash, context);
     for (unsigned t = 0; t < tokens; ++t) {
         uint64_t row[NGRAM_MAX_HEADS];
         ngram_rows(&hash, context, ids[t], row);
-        for (unsigned h = 0; h < heads; ++h) {
-            uint64_t at = row[h];
-            unsigned piece = 0;
-            while (piece < parts && at >= table[piece]->shape[0]) at -= table[piece++]->shape[0];
-            check(piece < parts, "reference: PLE row %llu is outside its table", (unsigned long long)row[h]);
-            reference_widen(table[piece], at * columns, columns, features + ((size_t)t * heads + h) * columns);
-        }
+        memcpy(rows + (size_t)t * heads, row, heads * sizeof(*rows));
     }
-    free(table);
+    bound_text_gather_rows(table, parts, rows, (size_t)tokens * heads, features);
+    free(rows), free(table);
     return features;
 }
 

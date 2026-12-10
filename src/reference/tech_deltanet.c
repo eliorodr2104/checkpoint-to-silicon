@@ -2,6 +2,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include "tech_deltanet.h"
 #include "interpret.h"
+#include "../common/util.h"
 
 #include <Accelerate/Accelerate.h>
 #include <math.h>
@@ -17,6 +18,24 @@ static void linear(const float *x, unsigned T, unsigned in, const float *w, unsi
 static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
 static float softplus(float x) { return x > 20 ? x : log1pf(expf(x)); }  // torch's threshold 20
 
+struct conv_job {
+    const struct deltanet_shape *s;
+    const float *conv, *history;
+    float *out;
+};
+
+static void conv_rows(const void *context, size_t begin, size_t end)
+{
+    const struct conv_job *j = context;
+    const unsigned C = deltanet_channels(j->s);
+    for (size_t t = begin; t < end; ++t)
+        for (unsigned c = 0; c < C; ++c) {
+            float acc = 0;
+            for (unsigned k = 0; k < j->s->taps; ++k) acc += j->conv[c * j->s->taps + k] * j->history[(t + k) * C + c];
+            j->out[t * C + c] = acc * sigmoid(acc);
+        }
+}
+
 void reference_deltanet_conv(const struct deltanet_shape *s, const float *conv, const float *in, unsigned T, float *ring,
                              float *out)
 {
@@ -24,12 +43,7 @@ void reference_deltanet_conv(const struct deltanet_shape *s, const float *conv, 
     float *history = calloc((size_t)(back + T) * C, sizeof(float));  // [back + T][C]: ring, then the inputs
     if (ring) memcpy(history, ring, (size_t)back * C * sizeof(float));
     memcpy(history + (size_t)back * C, in, (size_t)T * C * sizeof(float));
-    for (unsigned t = 0; t < T; ++t)
-        for (unsigned c = 0; c < C; ++c) {
-            float acc = 0;
-            for (unsigned j = 0; j < s->taps; ++j) acc += conv[c * s->taps + j] * history[(size_t)(t + j) * C + c];
-            out[(size_t)t * C + c] = acc * sigmoid(acc);
-        }
+    parallel_for(T, 16, &(struct conv_job){s, conv, history, out}, conv_rows);  // tokens are independent
     if (ring) memcpy(ring, history + (size_t)T * C, (size_t)back * C * sizeof(float));
     free(history);
 }
@@ -42,51 +56,104 @@ static void l2(float *x, unsigned n, float scale)
     for (unsigned i = 0; i < n; ++i) x[i] *= inverse;
 }
 
-void reference_deltanet_inputs(const struct deltanet_shape *s, const struct deltanet_weights *w, float *qkv, const float *a,
-                               const float *b, unsigned T, float *g, float *beta)
+struct inputs_job {
+    const struct deltanet_shape *s;
+    const struct deltanet_weights *w;
+    float *qkv, *g, *beta;
+    const float *a, *b;
+};
+
+static void inputs_rows(const void *context, size_t begin, size_t end)
 {
+    const struct inputs_job *j = context;
+    const struct deltanet_shape *s = j->s;
     const unsigned C = deltanet_channels(s), K = s->qk_heads * s->dk;
-    for (unsigned t = 0; t < T; ++t) {
-        float *row = qkv + (size_t)t * C;
+    for (size_t t = begin; t < end; ++t) {
+        float *row = j->qkv + t * C;
         for (unsigned h = 0; h < s->qk_heads; ++h) {
             l2(row + h * s->dk, s->dk, 1 / sqrtf((float)s->dk));
             l2(row + K + h * s->dk, s->dk, 1);
         }
         for (unsigned h = 0; h < s->v_heads; ++h) {
-            const size_t i = (size_t)t * s->v_heads + h;
-            beta[i] = sigmoid(b[i]);
-            g[i] = -expf(w->a_log[h]) * softplus(a[i] + w->dt_bias[h]);
+            const size_t i = t * s->v_heads + h;
+            j->beta[i] = sigmoid(j->b[i]);
+            j->g[i] = -expf(j->w->a_log[h]) * softplus(j->a[i] + j->w->dt_bias[h]);
         }
     }
+}
+
+void reference_deltanet_inputs(const struct deltanet_shape *s, const struct deltanet_weights *w, float *qkv, const float *a,
+                               const float *b, unsigned T, float *g, float *beta)
+{
+    parallel_for(T, 16, &(struct inputs_job){s, w, qkv, g, beta, a, b}, inputs_rows);
+}
+
+struct scan_job {
+    const struct deltanet_shape *s;
+    const float *qkv, *g, *beta;
+    unsigned T;
+    float *state, *out;
+};
+
+// One value head over all tokens: it owns its slice of state and out, so heads run side by side with the same
+// per-head operation order.
+static void scan_head(void *context, size_t head)
+{
+    const struct scan_job *j = context;
+    const struct deltanet_shape *s = j->s;
+    const unsigned C = deltanet_channels(s), K = s->qk_heads * s->dk, ratio = s->v_heads / s->qk_heads;
+    const unsigned dk = s->dk, dv = s->dv, h = (unsigned)head;
+    float *delta = malloc(dv * sizeof(float));
+    float *S = j->state + (size_t)h * dk * dv;
+    for (unsigned t = 0; t < j->T; ++t) {
+        const float *q = j->qkv + (size_t)t * C + (h / ratio) * dk, *k = q + K;
+        const float *v = j->qkv + (size_t)t * C + 2 * K + h * dv;
+        const float decay = expf(j->g[(size_t)t * s->v_heads + h]), b = j->beta[(size_t)t * s->v_heads + h];
+        float *o = j->out + ((size_t)t * s->v_heads + h) * dv;
+        for (unsigned i = 0; i < dk * dv; ++i) S[i] *= decay;
+        for (unsigned c = 0; c < dv; ++c) {
+            float memory = 0;
+            for (unsigned i = 0; i < dk; ++i) memory += S[i * dv + c] * k[i];
+            delta[c] = (v[c] - memory) * b;
+        }
+        for (unsigned i = 0; i < dk; ++i)
+            for (unsigned c = 0; c < dv; ++c) S[i * dv + c] += k[i] * delta[c];
+        for (unsigned c = 0; c < dv; ++c) {
+            float sum = 0;
+            for (unsigned i = 0; i < dk; ++i) sum += S[i * dv + c] * q[i];
+            o[c] = sum;
+        }
+    }
+    free(delta);
 }
 
 void reference_deltanet_scan(const struct deltanet_shape *s, const float *qkv, const float *g, const float *beta,
                              unsigned T, float *state, float *out)
 {
-    const unsigned C = deltanet_channels(s), K = s->qk_heads * s->dk, ratio = s->v_heads / s->qk_heads;
-    const unsigned dk = s->dk, dv = s->dv;
-    float *delta = malloc(dv * sizeof(float));
-    for (unsigned t = 0; t < T; ++t)
-        for (unsigned h = 0; h < s->v_heads; ++h) {
-            const float *q = qkv + (size_t)t * C + (h / ratio) * dk, *k = q + K;
-            const float *v = qkv + (size_t)t * C + 2 * K + h * dv;
-            const float decay = expf(g[(size_t)t * s->v_heads + h]), b = beta[(size_t)t * s->v_heads + h];
-            float *S = state + (size_t)h * dk * dv, *o = out + ((size_t)t * s->v_heads + h) * dv;
-            for (unsigned i = 0; i < dk * dv; ++i) S[i] *= decay;
-            for (unsigned j = 0; j < dv; ++j) {
-                float memory = 0;
-                for (unsigned i = 0; i < dk; ++i) memory += S[i * dv + j] * k[i];
-                delta[j] = (v[j] - memory) * b;
-            }
-            for (unsigned i = 0; i < dk; ++i)
-                for (unsigned j = 0; j < dv; ++j) S[i * dv + j] += k[i] * delta[j];
-            for (unsigned j = 0; j < dv; ++j) {
-                float sum = 0;
-                for (unsigned i = 0; i < dk; ++i) sum += S[i * dv + j] * q[i];
-                o[j] = sum;
-            }
-        }
-    free(delta);
+    struct scan_job job = {s, qkv, g, beta, T, state, out};
+    apply(s->v_heads, &job, scan_head);
+}
+
+struct norm_job {
+    const struct deltanet_shape *s;
+    const struct deltanet_weights *w;
+    float *o;
+    const float *z;
+};
+
+static void norm_rows(const void *context, size_t begin, size_t end)
+{
+    const struct norm_job *j = context;
+    const struct deltanet_shape *s = j->s;
+    for (size_t r = begin; r < end; ++r) {
+        float *h = j->o + r * s->dv;
+        const float *gate = j->z + r * s->dv;
+        float sum = 0;
+        for (unsigned c = 0; c < s->dv; ++c) sum += h[c] * h[c];
+        const float inverse = 1 / sqrtf(sum / s->dv + s->eps);
+        for (unsigned c = 0; c < s->dv; ++c)
+            h[c] = h[c] * inverse * j->w->norm[c] * (s->sigmoid_gate ? sigmoid(gate[c]) : gate[c] * sigmoid(gate[c]));
+    }
 }
 
 void reference_deltanet_tapped(const struct deltanet_shape *s, const struct deltanet_weights *w, const float *x, unsigned T,
@@ -105,15 +172,7 @@ void reference_deltanet_tapped(const struct deltanet_shape *s, const struct delt
     reference_deltanet_conv(s, w->conv, mixed, T, ring, qkv);
     reference_deltanet_inputs(s, w, qkv, a, b, T, g, beta);
     reference_deltanet_scan(s, qkv, g, beta, T, S, o);
-    for (size_t r = 0; r < (size_t)T * s->v_heads; ++r) {  // gated RMSNorm per value head
-        float *h = o + r * s->dv;
-        const float *gate = z + r * s->dv;
-        float sum = 0;
-        for (unsigned j = 0; j < s->dv; ++j) sum += h[j] * h[j];
-        const float inverse = 1 / sqrtf(sum / s->dv + s->eps);
-        for (unsigned j = 0; j < s->dv; ++j)
-            h[j] = h[j] * inverse * w->norm[j] * (s->sigmoid_gate ? sigmoid(gate[j]) : gate[j] * sigmoid(gate[j]));
-    }
+    parallel_for((size_t)T * s->v_heads, 64, &(struct norm_job){s, w, o, z}, norm_rows);  // gated RMSNorm per value head
     if (taps && taps->tap) taps->tap(taps->context, TAP_O, o, T, V);
     linear(o, T, V, w->out, W, y);
     if (!state) free(S);

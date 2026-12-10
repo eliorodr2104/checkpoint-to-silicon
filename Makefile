@@ -84,6 +84,9 @@ build/fixtures/expert_schedule.h: build/test_expert_schedule Makefile
 	$< --emit-runtime > $@.tmp
 	mv $@.tmp $@
 
+build/test_reference_parallel: tests/test_reference_parallel.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OBJECTS) $(LDLIBS) -o $@
+
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
@@ -159,7 +162,7 @@ build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
 build/test_expert_io: build/fixtures/expert_schedule.h
 
 build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_deltanet.c src/reference/tech_deltanet.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
-	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c -framework Accelerate -o $@
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c src/common/util.c -framework Accelerate -o $@
 
 build/test_hyper_native: tests/test_hyper_native.c src/reference/tech_hyper.c src/reference/tech_hyper.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_hyper.c -framework Accelerate -o $@
@@ -186,7 +189,7 @@ build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers build/test_sme_expert
+test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers build/test_sme_expert build/test_reference_parallel
 	build/test_moe_cache build
 	build/test_expert_order build
 	build/test_expert_schedule
@@ -197,6 +200,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 	build/test_text_config
 	MODEL_THREADS=1 build/test_sme_outliers
 	build/test_sme_expert
+	build/test_reference_parallel
 	python3 -B tests/test_pareto.py
 	python3 -B tests/test_routing_locality.py
 	python3 -B tests/test_expert_cost.py

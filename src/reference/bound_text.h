@@ -23,6 +23,8 @@ void bound_text_reference_forward(const struct reference *reference, const uint3
 void bound_text_embed(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry, float *row);
 // PLE's actual fetched features, before its projected key/value, for a single row.
 float *bound_text_ple_inputs(const struct model *model, unsigned layer, const uint32_t *ids, unsigned tokens);
+// The table rows (BF16, split across parts in order) widened to out [count][columns], on all threads.
+void bound_text_gather_rows(const struct tensor *const *table, unsigned parts, const uint64_t *rows, size_t count, float *out);
 void bound_text_merge(const struct model *model, unsigned tokens, const float *carry, float *merged);
 struct bound_text_layer *bound_text_layer_open(const struct reference *reference, const struct application *application);
 // Borrow a reader for this application's PLE. NULL uses the original table fragments.
