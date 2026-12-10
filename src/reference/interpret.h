@@ -36,6 +36,7 @@ struct layer_weights {
     const void *context;
     const unsigned *widths;  // MoE: per expert its width; a WIDTH_PRUNED expert is never chosen (NULL: none pruned)
     const float *ngram_embeddings;  // PLE: prepared rows of shape T x E, required on configured layers only
+    const float *moe_out;           // MoE: its T x width output already computed (tech_moe_rows), or NULL
 };
 
 // Read flattened hyper streams using one plus the stored norm, including the final merge without injection.
@@ -99,6 +100,10 @@ void moe_expert_capped(const struct moe_p *p, const struct matrix *gate_up, cons
                        size_t n, float *hidden, float *act, float *down, bool vendor, bool nvfp4);
 void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
               bool nvfp4, const float *x, size_t T, float *out, const struct interpret_taps *taps);
+// tech_moe on T / L rows of L tokens, each row's products as one tech_moe of L tokens computes them (so the same bits),
+// every expert's weights fetched once for all rows. taps: route sees all T tokens; routed_term needs L == T.
+void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
+                   bool nvfp4, const float *x, size_t T, size_t L, float *out, const struct interpret_taps *taps);
 void moe_quantize_input(float *x, size_t rows, size_t columns, bool nvfp4);
 void tech_short_convolution(float *x, size_t T, size_t L, size_t C, const float *w, unsigned taps);
 void tech_dynamic_convolution(float *x, const float *input, size_t T, size_t L, unsigned heads, unsigned D,

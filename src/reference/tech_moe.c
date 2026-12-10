@@ -52,12 +52,14 @@ struct moe_job {
     const struct layer_weights *weights;
     const float *h, *weight;
     const size_t *first, *routes;
-    size_t W, K, F;
+    size_t W, K, F, L;
     float *out;
     struct moe_work *work;
     const struct interpret_taps *taps;
 };
 
+// The expert's tokens row by row (L tokens each): every row's products start at the buffers' heads as in a call of
+// its own, only the down rows go on after the previous row's.
 static void moe_expert(void *context, unsigned worker, size_t item)
 {
     const struct moe_job *j = context;
@@ -66,17 +68,20 @@ static void moe_expert(void *context, unsigned worker, size_t item)
     const uint32_t e = (uint32_t)item;
     const size_t first = j->first[e], n = j->first[e + 1] - first;
     if (!n) return;
-    for (size_t i = 0; i < n; ++i) {
-        const size_t token = j->routes[first + i] / K;
-        memcpy(w->in + i * W, j->h + token * W, W * sizeof(float));
-    }
     const struct matrix gate_w = j->weights->expert(j->weights->context, e, 0, w->matrices);
     const struct matrix up_w = j->weights->expert(j->weights->context, e, 1, w->matrices + F * W);
     const struct matrix down_w = j->weights->expert(j->weights->context, e, 2, w->matrices + 2 * F * W);
-    tech_linear(w->in, n, &gate_w, NULL, w->gate);
-    tech_linear(w->in, n, &up_w, NULL, w->up);
-    tech_silu(w->gate, w->up, n * F);
-    tech_linear(w->gate, n, &down_w, NULL, w->down);
+    for (size_t a = 0, b; a < n; a = b) {
+        const size_t row = j->routes[first + a] / K / j->L;
+        for (b = a; b < n && j->routes[first + b] / K / j->L == row; ++b) {
+            const size_t token = j->routes[first + b] / K;
+            memcpy(w->in + (b - a) * W, j->h + token * W, W * sizeof(float));
+        }
+        tech_linear(w->in, b - a, &gate_w, NULL, w->gate);
+        tech_linear(w->in, b - a, &up_w, NULL, w->up);
+        tech_silu(w->gate, w->up, (b - a) * F);
+        tech_linear(w->gate, b - a, &down_w, NULL, w->down + a * W);
+    }
 }
 
 static void moe_add(void *context, unsigned worker, size_t item)
@@ -104,11 +109,11 @@ static void moe_add_observed(void *context, unsigned worker, size_t item)
 // Softmax router: the top-k weights renormalized to sum 1 if renormalize. Within the memory budget (--memory) several
 // experts run at once, their sums still in id order; one at a time in the block scratch otherwise.
 static void moe_softmax(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, const float *h,
-                        size_t T, float *out, uint32_t *chosen, const struct interpret_taps *taps)
+                        size_t T, size_t L, float *out, uint32_t *chosen, const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
     float *score = tech_scratch(SCRATCH_ROUTER, T * E), *weight = checked_malloc(T * K * sizeof(float));
-    tech_linear(h, T, M(ROUTER), NULL, score);
+    for (size_t r = 0; r < T; r += L) tech_linear(h + r * W, L, M(ROUTER), NULL, score + r * E);
     moe_route_softmax(score, T, E, K, p->renormalize, weights->widths, chosen, weight);
     memset(out, 0, T * W * sizeof(float));
     size_t *first = calloc(E + 1, sizeof(*first)), *routes = checked_malloc(T * K * sizeof(*routes));
@@ -137,7 +142,7 @@ static void moe_softmax(const struct moe_p *p, const struct matrix *w, const str
                                         checked_malloc(most * F * sizeof(float)), checked_malloc(most * W * sizeof(float)),
                                         checked_malloc(3 * F * W * sizeof(float))};
     }
-    struct moe_job job = {weights, h, weight, first, routes, W, K, F, out, work, taps};
+    struct moe_job job = {weights, h, weight, first, routes, W, K, F, L, out, work, taps};
     ordered_for(E, workers, &job, moe_expert, taps && taps->routed_term ? moe_add_observed : moe_add);
     if (workers > 1)
         for (unsigned i = 0; i < workers; ++i)
@@ -265,16 +270,16 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
     free(rows), free(quantized);
 }
 
-static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, float *out)
+static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, size_t L, float *out)
 {
     const size_t W = M(ROUTER)->columns;
     const struct matrix shared[] = {*M(SHARED_GATE), *M(SHARED_UP), *M(SHARED_DOWN)};
     float *result = tech_scratch(SCRATCH_EXPERT, T * W);
-    tech_ffn(&(struct ffn_p){.hidden = p->shared_hidden}, shared, x, T, result, NULL);
+    for (size_t r = 0; r < T; r += L) tech_ffn(&(struct ffn_p){.hidden = p->shared_hidden}, shared, x + r * W, L, result + r * W, NULL);
     float *scale = NULL;
     if (M(SHARED_EXPERT_GATE)->data) {
         scale = tech_scratch(SCRATCH_ROUTER, T);
-        tech_linear(x, T, M(SHARED_EXPERT_GATE), NULL, scale);
+        for (size_t r = 0; r < T; r += L) tech_linear(x + r * W, L, M(SHARED_EXPERT_GATE), NULL, scale + r);
     }
     for (size_t t = 0; t < T; ++t) {
         const float factor = scale ? sigmoid(scale[t]) : 1;
@@ -285,6 +290,13 @@ static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const 
 void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
               bool nvfp4, const float *x, size_t T, float *out, const struct interpret_taps *taps)
 {
+    tech_moe_rows(p, w, weights, vendor, nvfp4, x, T, T, out, taps);
+}
+
+void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
+                   bool nvfp4, const float *x, size_t T, size_t L, float *out, const struct interpret_taps *taps)
+{
+    check(!T || (L && T % L == 0 && (L == T || !(taps && taps->routed_term))), "reference: invalid MoE rows");
     const size_t W = M(ROUTER)->columns, F = p->shared_hidden;
     const struct matrix *sg = M(SHARED_GATE), *su = M(SHARED_UP), *sd = M(SHARED_DOWN), *mix = M(SHARED_EXPERT_GATE);
     if (F) {
@@ -300,13 +312,14 @@ void tech_moe(const struct moe_p *p, const struct matrix *w, const struct layer_
     if (p->score == SCORE_SIGMOID) {
         check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
               "reference: sigmoid routing is implemented with renormalized weights, a selection bias and softcaps");
-        moe_sigmoid(p, w, weights, vendor, nvfp4, x, T, out, chosen);
+        for (size_t r = 0; r < T; r += L)
+            moe_sigmoid(p, w, weights, vendor, nvfp4, x + r * W, L, out + r * W, chosen + r * p->top_k);
     } else {
         check(!p->gate_cap && !M(ROUTER_BIAS)->data && p->scale == 1, "reference: softmax routing with caps or bias");
-        moe_softmax(p, w, weights, x, T, out, chosen, taps);
+        moe_softmax(p, w, weights, x, T, L, out, chosen, taps);
     }
     // The vendor adds the shared output after the ordered sum of routed experts.
-    if (F) moe_add_shared(p, w, x, T, out);
+    if (F) moe_add_shared(p, w, x, T, L, out);
     if (taps && taps->route) taps->route(taps->context, chosen, T);
     free(chosen);
 }

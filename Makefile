@@ -165,7 +165,7 @@ build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_delt
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c src/common/util.c -framework Accelerate -o $@
 
 build/test_hyper_native: tests/test_hyper_native.c src/reference/tech_hyper.c src/reference/tech_hyper.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
-	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_hyper.c -framework Accelerate -o $@
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_hyper.c src/common/util.c -framework Accelerate -o $@
 
 build/test_pool_wait: tests/test_pool_wait.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@

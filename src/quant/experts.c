@@ -844,28 +844,13 @@ static void count_measured_routes(const struct model *m, struct rows c, size_t N
     }
 }
 
-struct measure_bound_input { float *out; size_t length, width; bool seen; };
-
-static void measure_bound_tap(void *context, int slot, const float *x, size_t tokens, size_t columns)
-{
-    if (slot != TAP_MLP) return;
-    struct measure_bound_input *tap = context;
-    check(!tap->seen && tokens == tap->length && columns == tap->width, "experts: bad bound input shape");
-    memcpy(tap->out, x, tokens * columns * sizeof(float));
-    tap->seen = true;
-}
-
 static void measure_bound_inputs(const struct bound_text_layer *layer, const struct stream *stream, struct rows c,
                                   float *carry, float *x, size_t width)
 {
     const size_t L = c.length;
-    struct measure_bound_input tap = {.length = L, .width = width};
-    const struct interpret_taps taps = {.tap = measure_bound_tap, .context = &tap};
     for (size_t k = 0; k < c.count; ++k) {
         stream_read(stream, k, 1, carry);
-        tap.seen = false, tap.out = x + k * L * width;
-        bound_text_apply(layer, c.ids + k * L, (unsigned)L, carry, &taps, true);
-        check(tap.seen, "experts: missing bound MoE input");
+        bound_text_moe_input(layer, c.ids + k * L, (unsigned)L, carry, x + k * L * width);
     }
 }
 
@@ -1011,12 +996,17 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             scratch_drop(down_moments);
             scratch_unmap_reclaimable(fall_out);
         } else free(fall_out);
-        // The layer's output into the stream; its mean square per token.
+        // The layer's output into the stream; its mean square per token. Bound: the MoE of every row first from the
+        // inputs in x, a batch of rows at a time, into out (free again).
+        for (size_t k = 0; bound && k < c.count; k += bound_moe_rows(L)) {
+            const size_t n = c.count - k < bound_moe_rows(L) ? c.count - k : bound_moe_rows(L);
+            bound_text_moe(layer, x + k * L * W, n * L, (unsigned)L, out + k * L * W, NULL);
+        }
         double square = 0;
         for (size_t k = 0; k < c.count; ++k) {
             stream_read(&stream, k, 1, row);
             if (bound) {
-                bound_text_apply(layer, c.ids + k * L, (unsigned)L, row, NULL, false);
+                bound_text_apply_moe(layer, c.ids + k * L, (unsigned)L, row, out + k * L * W);
                 for (size_t i = 0; i < L * carry_width; ++i) square += (double)row[i] * row[i];
             } else for (size_t i = 0; i < L * W; ++i) row[i] += out[k * L * W + i], square += (double)row[i] * row[i];
             stream_write(&stream, k, 1, row);

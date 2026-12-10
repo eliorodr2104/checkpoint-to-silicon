@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../common/util.h"
+
 #define GAMMA 0x9E3779B97F4A7C15ULL
 
 static uint64_t splitmix64(uint64_t v)
@@ -70,18 +72,24 @@ static void group_norm(const float *x, unsigned groups, unsigned n, const float 
     }
 }
 
-void reference_ngram(const struct ngram_shape *s, const struct ngram_weights *w, float *H, const float *e, unsigned T,
-                     float *ring)
+struct ngram_job {
+    const struct ngram_shape *s;
+    const struct ngram_weights *w;
+    float *H, *u, *history;
+    const float *key, *value;
+};
+
+// Tokens [begin, end): the gate and the normed convolution input. Every token reads and writes rows of its own only.
+static void ngram_gate(const void *context, size_t begin, size_t end)
 {
-    const unsigned n = s->streams, W = s->width, N = n * W, E = s->embed, back = (s->taps - 1) * s->dilation;
-    float *key = malloc((size_t)T * N * sizeof(float)), *value = malloc((size_t)T * W * sizeof(float));
-    float *kn = malloc(N * sizeof(float)), *qn = malloc(N * sizeof(float)), *u = malloc((size_t)T * N * sizeof(float));
-    float *history = calloc((size_t)(back + T) * N, sizeof(float));  // [back + T][N]: ring, then RMSNorm(u)
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)N, (int)E, 1, e, (int)E, w->key, (int)E, 0, key, (int)N);
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)W, (int)E, 1, e, (int)E, w->value, (int)E, 0, value,
-                (int)W);
-    if (ring) memcpy(history, ring, (size_t)back * N * sizeof(float));
-    for (unsigned t = 0; t < T; ++t) {
+    const struct ngram_job *j = context;
+    const struct ngram_shape *s = j->s;
+    const struct ngram_weights *w = j->w;
+    const unsigned n = s->streams, W = s->width, N = n * W, back = (s->taps - 1) * s->dilation;
+    const float *key = j->key, *value = j->value;
+    float *H = j->H, *u = j->u, *history = j->history;
+    float *kn = malloc(N * sizeof(float)), *qn = malloc(N * sizeof(float));
+    for (size_t t = begin; t < end; ++t) {
         group_norm(key + (size_t)t * N, n, W, w->key_norm, s->eps, kn);
         group_norm(H + (size_t)t * N, n, W, w->query_norm, s->eps, qn);
         for (unsigned k = 0; k < n; ++k) {
@@ -93,12 +101,38 @@ void reference_ngram(const struct ngram_shape *s, const struct ngram_weights *w,
         }
         group_norm(u + (size_t)t * N, n, W, w->conv_norm, s->eps, history + (size_t)(back + t) * N);
     }
-    for (unsigned t = 0; t < T; ++t)
+    free(kn), free(qn);
+}
+
+// Tokens [begin, end) of the causal convolution, once every token's history row is written.
+static void ngram_conv(const void *context, size_t begin, size_t end)
+{
+    const struct ngram_job *j = context;
+    const struct ngram_shape *s = j->s;
+    const unsigned N = s->streams * s->width;
+    for (size_t t = begin; t < end; ++t)
         for (unsigned c = 0; c < N; ++c) {
             float acc = 0;
-            for (unsigned j = 0; j < s->taps; ++j) acc += w->conv[c * s->taps + j] * history[(size_t)(t + j * s->dilation) * N + c];
-            H[(size_t)t * N + c] += u[(size_t)t * N + c] + acc * sigmoid(acc);
+            for (unsigned k = 0; k < s->taps; ++k)
+                acc += j->w->conv[c * s->taps + k] * j->history[(t + k * s->dilation) * N + c];
+            j->H[t * N + c] += j->u[t * N + c] + acc * sigmoid(acc);
         }
+}
+
+void reference_ngram(const struct ngram_shape *s, const struct ngram_weights *w, float *H, const float *e, unsigned T,
+                     float *ring)
+{
+    const unsigned n = s->streams, W = s->width, N = n * W, E = s->embed, back = (s->taps - 1) * s->dilation;
+    float *key = malloc((size_t)T * N * sizeof(float)), *value = malloc((size_t)T * W * sizeof(float));
+    float *u = malloc((size_t)T * N * sizeof(float));
+    float *history = calloc((size_t)(back + T) * N, sizeof(float));  // [back + T][N]: ring, then RMSNorm(u)
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)N, (int)E, 1, e, (int)E, w->key, (int)E, 0, key, (int)N);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)W, (int)E, 1, e, (int)E, w->value, (int)E, 0, value,
+                (int)W);
+    if (ring) memcpy(history, ring, (size_t)back * N * sizeof(float));
+    const struct ngram_job job = {s, w, H, u, history, key, value};
+    parallel_for(T, 16, &job, ngram_gate);  // chunks of 16 tokens, whatever the threads
+    parallel_for(T, 16, &job, ngram_conv);
     if (ring) memcpy(ring, history + (size_t)T * N, (size_t)back * N * sizeof(float));
-    free(key), free(value), free(kn), free(qn), free(u), free(history);
+    free(key), free(value), free(u), free(history);
 }

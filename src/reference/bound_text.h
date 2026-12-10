@@ -31,6 +31,22 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *reference
 void bound_text_layer_set_ple(struct bound_text_layer *layer, struct ple_bundle_reader *reader);
 void bound_text_apply(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
                       const struct interpret_taps *taps, bool inputs_only);
+// The application's MoE op, or NULL.
+struct op;
+const struct op *bound_text_moe_op(const struct bound_text_layer *layer);
+// x: the row's MoE input (tokens x width), as bound_text_apply would feed the MoE; the row's carry stops there.
+void bound_text_moe_input(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x);
+// The MoE's output on tokens / length rows of MoE inputs, each row's bits as bound_text_apply computes them, the experts'
+// weights fetched once. Then bound_text_apply_moe runs a whole row with its slice of out in place of the MoE.
+void bound_text_moe(const struct bound_text_layer *layer, const float *x, size_t tokens, unsigned length, float *out,
+                    const struct interpret_taps *taps);
+void bound_text_apply_moe(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row,
+                          const float *moe_out);
+// Rows of `length` tokens per bound_text_moe call: a fixed token count, so the batches never depend on the threads.
+static inline size_t bound_moe_rows(size_t length)
+{
+    return length < 16384 ? 16384 / length : 1;
+}
 // Forward independent rows with one weight load per layer. With groups, add route counts to [group, layer, expert].
 struct stream bound_text_sweep(const struct reference *reference, struct rows rows, size_t stride,
                                 const uint8_t *groups, uint64_t *counts);

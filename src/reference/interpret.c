@@ -201,6 +201,7 @@ static void interpret_block(const struct composition *c, const struct applicatio
         case TECH_MOE: {
             if (tap) tap(taps->context, TAP_MLP, in, T, W);
             if (stop_at_moe) { i = b->count; break; }
+            if (w->moe_out) { memcpy(out, w->moe_out, T * W * sizeof(float)); break; }
             const bool nvfp4 = op_binding(c, o, a->layer, SLOT_EXPERT_GATE_UP)->source == SRC_NVFP4;
             tech_moe(&o->p.moe, x, w, vendor, nvfp4, in, T, out, taps);
             break;
