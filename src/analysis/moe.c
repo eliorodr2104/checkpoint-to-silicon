@@ -1,5 +1,7 @@
 // MoE sensitivity: per-expert output errors at 2-4 bits, a per-layer KL
 // factor from anchor layers, the head and embedding by measured KL; and the width choice over all of them.
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -298,21 +300,36 @@ static bool domain_load(const char *file, const char key[65], void *data, size_t
     return !memcmp(digest, computed, sizeof(digest));
 }
 
-static void domain_save(const char *file, const char key[65], const void *data, size_t bytes)
+// A file written whole or not at all: head then data into a temporary name, synced, then renamed over file.
+static bool atomic_write(const char *file, const void *head, size_t head_bytes, const void *data, size_t bytes)
 {
-    char digest[65], *temp = checked_malloc(strlen(file) + sizeof(".XXXXXX"));
-    sha256_bytes(data, bytes, digest);
+    char *temp = checked_malloc(strlen(file) + sizeof(".XXXXXX"));
     sprintf(temp, "%s.XXXXXX", file);
     const int fd = mkstemp(temp);
     FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
-    bool ok = out && fwrite(key, 1, 65, out) == 65 && fwrite(digest, 1, 65, out) == 65 && fwrite(data, 1, bytes, out) == bytes;
+    bool ok = out && fwrite(head, 1, head_bytes, out) == head_bytes && fwrite(data, 1, bytes, out) == bytes;
     if (ok) ok = fflush(out) == 0 && fsync(fd) == 0;
     if (out) ok = fclose(out) == 0 && ok;
     else if (fd >= 0) close(fd);
     if (ok) ok = rename(temp, file) == 0;
-    if (!ok) unlink(temp);
+    if (!ok && fd >= 0) unlink(temp);
     free(temp);
-    check(ok, "experts: could not write domain cache %s", file);
+    return ok;
+}
+
+static void domain_save(const char *file, const char key[65], const void *data, size_t bytes)
+{
+    char head[130];
+    memcpy(head, key, 65);
+    sha256_bytes(data, bytes, head + 65);
+    check(atomic_write(file, head, sizeof(head), data, bytes), "experts: could not write domain cache %s", file);
+}
+
+static void checkpoint_field(uint8_t **record, void *data, size_t bytes, bool load)
+{
+    if (load) memcpy(data, *record, bytes);
+    else memcpy(*record, data, bytes);
+    *record += bytes;
 }
 
 void moe_domain_profile(struct moe_sensitivity *s, const struct reference *r, struct rows c, const uint8_t *language,
@@ -943,8 +960,192 @@ static unsigned moe_probe_widths(const struct moe_sensitivity *t, unsigned *widt
     return check_layer;
 }
 
+// ---- Partial results: a measurement that stops resumes at its finished layers ----
+
+// One layer's results (uses, errors, pairs, domain tables and the codes kept for the probes) are written when the layer
+// ends, under CACHE.partial/, each file keyed by the cache key and the run's settings. A layer's measurement reads only
+// the FP carry (replayed, not stored) and its own inputs, so a restored layer gives the bytes an uninterrupted run would.
+struct moe_partial {
+    char *dir, key[65];
+    struct moe_sensitivity *t;
+    const struct expert_domains *domains;
+    bool *restored;
+    uint8_t *payload;
+    size_t bytes;
+    struct expert_measure_resume resume;
+};
+
+static char *partial_file(const struct moe_partial *p, const char *name, unsigned layer, int width, char key[65])
+{
+    char identity[160];
+    snprintf(identity, sizeof(identity), "moe-partial-v1:%s:%s:%u:%d", p->key, name, layer, width);
+    sha256_bytes((const uint8_t *)identity, strlen(identity), key);
+    char *file = checked_malloc(strlen(p->dir) + strlen(name) + 48);
+    if (width < 0) sprintf(file, "%s/%s-%u", p->dir, name, layer);
+    else sprintf(file, "%s/%s-%u.w%d", p->dir, name, layer, width);
+    return file;
+}
+
+static const char *env_or_dash(const char *name)
+{
+    const char *v = getenv(name);
+    return v ? v : "-";
+}
+
+// The layer's fixed-size record: what the arrays hold for it, then the digests of its kept codes (see partial_save).
+static void partial_payload(struct moe_partial *p, unsigned layer, bool load)
+{
+    const struct moe_sensitivity *t = p->t;
+    const struct expert_domains *d = p->domains;
+    const size_t E = t->experts, units = (size_t)t->layers * E, first = layer * E;
+    uint8_t *record = p->payload;
+    checkpoint_field(&record, t->uses + first, E * sizeof(uint32_t), load);
+    checkpoint_field(&record, t->errors + first * EXPERT_WIDTHS, E * EXPERT_WIDTHS * sizeof(double), load);
+    if (t->pairs) checkpoint_field(&record, t->pairs + first * EXPERT_PAIRS, E * EXPERT_PAIRS * sizeof(double), load);
+    if (!d) return;
+    for (unsigned g = 0; g < LANGUAGES; ++g) checkpoint_field(&record, d->counts + g * units + first, E * sizeof(uint64_t), load);
+    checkpoint_field(&record, d->errors + first * EXPERT_WIDTHS * LANGUAGES, E * EXPERT_WIDTHS * LANGUAGES * sizeof(double), load);
+    if (d->pair_errors)
+        checkpoint_field(&record, d->pair_errors + first * EXPERT_PAIRS * LANGUAGES, E * EXPERT_PAIRS * LANGUAGES * sizeof(double), load);
+}
+
+// Every file of the directory (other keys' leftovers and temporaries too), then the directory.
+static void partial_remove(struct moe_partial *p)
+{
+    DIR *dir = opendir(p->dir);
+    if (!dir) return;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        char *file = checked_malloc(strlen(p->dir) + strlen(entry->d_name) + 2);
+        sprintf(file, "%s/%s", p->dir, entry->d_name);
+        if (entry->d_name[0] != '.') unlink(file);
+        free(file);
+    }
+    closedir(dir);
+    rmdir(p->dir);
+}
+
+static void partial_save(void *context, unsigned layer, uint8_t *const *codes)
+{
+    struct moe_partial *p = context;
+    char key[65], (*digest)[65] = (char (*)[65])(p->payload + p->bytes - EXPERT_WIDTHS * 65);
+    bool ok = true;
+    memset(digest, 0, EXPERT_WIDTHS * 65);
+    for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
+        if (!codes[w]) continue;
+        char *file = partial_file(p, "codes", layer, (int)w, key);
+        const size_t bytes = layer_expert_bytes(p->t->model, NULL, w + EXPERT_MIN_BITS);
+        sha256_bytes(codes[w], bytes, digest[w]);
+        ok = atomic_write(file, NULL, 0, codes[w], bytes) && ok;
+        free(file);
+    }
+    partial_payload(p, layer, false);
+    char *file = partial_file(p, "layer", layer, -1, key), head[130];
+    memcpy(head, key, 65);
+    sha256_bytes(p->payload, p->bytes, head + 65);
+    ok = atomic_write(file, head, sizeof(head), p->payload, p->bytes) && ok;
+    free(file);
+    if (!ok) fprintf(stderr, "experts: could not save layer %u under %s; a resume measures it again\n", layer, p->dir);
+    // Test hook: end the process right after this layer's record, as a crash would.
+    const char *stop = getenv("MODELC_TEST_STOP_AFTER_LAYER");
+    if (ok && stop && (unsigned)atoi(stop) == layer) fflush(stderr), _exit(75);
+}
+
+static void partial_load(void *context, unsigned layer, uint8_t *const *codes)
+{
+    struct moe_partial *p = context;
+    for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
+        if (!codes[w]) continue;
+        char key[65], *file = partial_file(p, "codes", layer, (int)w, key);
+        const size_t bytes = layer_expert_bytes(p->t->model, NULL, w + EXPERT_MIN_BITS);
+        FILE *in = fopen(file, "rb");
+        check(in && fread(codes[w], 1, bytes, in) == bytes, "experts: %s changed while resuming", file);
+        fclose(in);
+        free(file);
+    }
+}
+
+// Binds the files to the run: the cache key (checkpoint, rows, weighting, prior) and the settings that change what a
+// layer's numbers are.
+static void partial_open(struct moe_partial *p, const char *table_file, const char *table_key, struct moe_sensitivity *t,
+                         const struct expert_domains *domains, const uint8_t *language, size_t rows)
+{
+    memset(p, 0, sizeof(*p));
+    char languages[65] = "-", identity[512];
+    p->domains = domains && domains->counts ? domains : NULL;
+    if (p->domains) sha256_bytes(language, rows, languages);
+    snprintf(identity, sizeof(identity), "moe-partial-run-v1:%s:%d:%d:%s:%s:%s:%s:%s:%s", table_key, t->anchor4, t->pairs != NULL,
+             languages, env_or_dash("MODELC_MOE_REFIT"), env_or_dash("MODELC_MOE_LOW"), env_or_dash("MODELC_MOE_PROJECTION"),
+             env_or_dash("MODELC_MOE_OLD"), env_or_dash("MODELC_MOE_ANCHOR"));
+    sha256_bytes((const uint8_t *)identity, strlen(identity), p->key);
+    p->dir = checked_malloc(strlen(table_file) + sizeof(".partial"));
+    sprintf(p->dir, "%s.partial", table_file);
+    p->t = t;
+    const size_t E = t->experts;
+    p->bytes = E * (sizeof(uint32_t) + EXPERT_WIDTHS * sizeof(double) + (t->pairs ? EXPERT_PAIRS * sizeof(double) : 0));
+    if (p->domains)
+        p->bytes += E * LANGUAGES * (sizeof(uint64_t) + EXPERT_WIDTHS * sizeof(double)
+                                     + (p->domains->pair_errors ? EXPERT_PAIRS * sizeof(double) : 0));
+    p->bytes += EXPERT_WIDTHS * 65;
+    p->payload = checked_malloc(p->bytes);
+    p->restored = calloc(t->layers, sizeof(bool));
+    check(p->restored != NULL, "out of memory");
+    p->resume = (struct expert_measure_resume){.restored = p->restored, .save = partial_save, .load = partial_load, .context = p};
+    check(!mkdir(p->dir, 0777) || errno == EEXIST, "experts: cannot create %s", p->dir);
+}
+
+static void partial_close(struct moe_partial *p)
+{
+    free(p->dir), free(p->payload), free(p->restored);
+}
+
+// A layer is restored when its record and the kept codes keep asks for (digest in the record) all check out.
+static void partial_restore(struct moe_partial *p, const unsigned *keep)
+{
+    unsigned count = 0;
+    for (unsigned l = 0; l < p->t->layers; ++l) {
+        char key[65], *file = partial_file(p, "layer", l, -1, key);
+        bool ok = domain_load(file, key, p->payload, p->bytes);
+        free(file);
+        const char (*digest)[65] = (const char (*)[65])(p->payload + p->bytes - EXPERT_WIDTHS * 65);
+        for (unsigned w = 0; ok && w < EXPERT_WIDTHS; ++w) {
+            if (!(keep[l] >> (w + EXPERT_MIN_BITS) & 1) || w + EXPERT_MIN_BITS == WIDTH_PRUNED) continue;
+            char got[65];
+            file = partial_file(p, "codes", l, (int)w, key);
+            ok = file_exists(file) && (sha256_file(file, got), !memcmp(got, digest[w], 65));
+            free(file);
+        }
+        if (!ok) continue;
+        partial_payload(p, l, true);
+        p->restored[l] = true;
+        ++count;
+    }
+    fprintf(stderr, "experts: %u/%u layers restored from %s\n", count, p->t->layers, p->dir);
+}
+
+// The teacher's top tokens on the held-out rows, kept beside the layers: the reference pass is a whole forward.
+static bool partial_teacher(struct moe_partial *p, uint32_t *top, float *logp, size_t n, bool load)
+{
+    char key[65], *file = partial_file(p, "teacher", 0, -1, key);
+    const size_t bytes = n * (sizeof(uint32_t) + sizeof(float));
+    uint8_t *both = checked_malloc(bytes);
+    bool ok;
+    if (load) {
+        ok = domain_load(file, key, both, bytes);
+        if (ok) memcpy(top, both, n * sizeof(uint32_t)), memcpy(logp, both + n * sizeof(uint32_t), n * sizeof(float));
+    } else {
+        char head[130];
+        memcpy(both, top, n * sizeof(uint32_t)), memcpy(both + n * sizeof(uint32_t), logp, n * sizeof(float));
+        memcpy(head, key, 65);
+        sha256_bytes(both, bytes, head + 65);
+        ok = atomic_write(file, head, sizeof(head), both, bytes);
+    }
+    free(both), free(file);
+    return ok;
+}
+
 static void moe_measure(const struct reference *r, struct rows c, struct rows held, unsigned weighting, double prior,
-                        struct sensitivity *s, float *targets, const struct expert_domains *domains)
+                        struct sensitivity *s, float *targets, const struct expert_domains *domains,
+                        struct moe_partial *partial)
 {
     const struct model *m = r->model;
     struct moe_sensitivity *t = s->moe;
@@ -953,14 +1154,26 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     // The teacher: the FP reference's top tokens on the held-out rows.
     uint32_t *top = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(uint32_t));
     float *logp = checked_malloc(held.count * T * REFERENCE_TOP * sizeof(float));
-    struct score *scores = checked_malloc(held.count * sizeof(struct score));
-    reference_score_rows(r, held.ids, held.count, held.length, scores, top, logp);
-    free(scores);
+    const size_t top_count = held.count * T * REFERENCE_TOP;
+    const double phase = seconds();
+    if (partial && partial_teacher(partial, top, logp, top_count, true)) {
+        fprintf(stderr, "experts: reference pass restored from %s\n", partial->dir);
+    } else {
+        fprintf(stderr, "experts: reference pass on %zu held-out rows\n", held.count);
+        struct score *scores = checked_malloc(held.count * sizeof(struct score));
+        reference_score_rows(r, held.ids, held.count, held.length, scores, top, logp);
+        free(scores);
+        if (partial) partial_teacher(partial, top, logp, top_count, false);
+        fprintf(stderr, "experts: reference pass done (%.0f s)\n", seconds() - phase);
+    }
     // The experts; anchors keep their 3-bit codes, the second anchor its 2-bit codes too (the probes).
     unsigned *keep = calloc(L, sizeof(unsigned));
     uint8_t **kept = calloc(L * EXPERT_WIDTHS, sizeof(uint8_t *));
     check(keep && kept, "out of memory");
     const unsigned check_layer = moe_probe_widths(t, keep);
+    if (partial) partial_restore(partial, keep);
+    fprintf(stderr, "experts: measuring %zu layers of %zu experts\n", L, E);
+    const double layers_start = seconds();
     double *head = checked_malloc(W * W * sizeof(double));
     const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1};
     if (r->inkling) {
@@ -971,6 +1184,8 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         if (source) anchor_errors(t, source, true);
         free(wanted), free(source);
     } else measure_routed_experts(r, c, &options, t->errors, t->pairs, targets, t->uses, keep, kept, t->residual, head, domains, NULL);
+    fprintf(stderr, "experts: layers done (%.0f s); quality probes follow\n", seconds() - layers_start);
+    const double probes_start = seconds();
 
     uint8_t **packed = calloc(C, sizeof(uint8_t *));
     unsigned *bits = checked_malloc(C * sizeof(unsigned)), *expert_bits = checked_malloc(L * E * sizeof(unsigned));
@@ -1059,6 +1274,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         if (spill) scratch_unmap_reclaimable(kept[i]);
         else scratch_unmap(kept[i], layer_expert_bytes(m, NULL, i % EXPERT_WIDTHS + EXPERT_MIN_BITS));
     free(kept), free(keep), free(packed), free(bits), free(expert_bits), free(head), free(top), free(logp);
+    fprintf(stderr, "experts: probes done (%.0f s)\n", seconds() - probes_start);
 }
 
 // ---- The cache: a JSON table and the targets file beside it ----
@@ -1261,13 +1477,6 @@ struct domain_recovery {
     size_t bytes;
 };
 
-static void checkpoint_field(uint8_t **record, void *data, size_t bytes, bool load)
-{
-    if (load) memcpy(data, *record, bytes);
-    else memcpy(*record, data, bytes);
-    *record += bytes;
-}
-
 static void domain_layer_payload(struct domain_recovery *r, unsigned layer, bool load)
 {
     const size_t E = r->pooled->experts, units = (size_t)r->pooled->layers * E, first = layer * E;
@@ -1339,8 +1548,9 @@ static bool domain_layer_restore(struct domain_recovery *r, unsigned layer)
     return false;
 }
 
-static void domain_layer_save(void *context, unsigned layer)
+static void domain_layer_save(void *context, unsigned layer, uint8_t *const *codes)
 {
+    (void)codes;
     struct domain_recovery *r = context;
     if (!matching_domain_layer(r, layer)) return;
     char key[65], *file = domain_layer_file(r, layer, key);
@@ -1388,7 +1598,7 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     for (unsigned layer = 0; layer < t->layers; ++layer) {
         restored[layer] = domain_layer_restore(&recovery, layer);
         if (!restored[layer] && prior_domain_id && strcmp(prior.key, recovery.key) && domain_layer_restore(&prior, layer)) {
-            domain_layer_save(&recovery, layer);
+            domain_layer_save(&recovery, layer, NULL);
             restored[layer] = true;
             ++imported;
         }
@@ -1396,7 +1606,7 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     }
     fprintf(stderr, "experts: restored %u/%u local domain layer checkpoints\n", layers, t->layers);
     fprintf(stderr, "experts: domain layer checkpoint key %s (%u from a pinned producer)\n", recovery.key, imported);
-    const struct expert_measure_resume resume = {restored, domain_layer_save, &recovery};
+    const struct expert_measure_resume resume = {.restored = restored, .save = domain_layer_save, .context = &recovery};
     struct expert_domains local = *domains;
     local.resume = &resume;
     if (r->inkling) {
@@ -1411,6 +1621,31 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     free(restored), free(recovery.payload), free(wanted), free(source);
     free(residual), free(observed.uses), free(observed.errors), free(observed.pairs);
     return match;
+}
+
+// A stopped run leaves its temporary targets file (PATH.XXXXXX) next to its partial results; a resuming run replaces it.
+static void drop_stale_targets(const char *path, const char *table_file)
+{
+    char *partial = checked_malloc(strlen(table_file) + sizeof(".partial"));
+    sprintf(partial, "%s.partial", table_file);
+    const bool resuming = access(partial, F_OK) == 0;
+    free(partial);
+    if (!resuming) return;
+    const char *slash = strrchr(path, '/'), *base = slash ? slash + 1 : path;
+    char *directory = strdup(slash ? path : ".");
+    check(directory != NULL, "out of memory");
+    if (slash) directory[slash == path ? 1 : slash - path] = 0;
+    DIR *dir = opendir(directory);
+    const size_t n = strlen(base);
+    for (struct dirent *entry; dir && (entry = readdir(dir));) {
+        if (strncmp(entry->d_name, base, n) || entry->d_name[n] != '.' || strlen(entry->d_name) != n + sizeof(".XXXXXX") - 1) continue;
+        char *stale = checked_malloc(strlen(directory) + strlen(entry->d_name) + 2);
+        sprintf(stale, "%s/%s", directory, entry->d_name);
+        unlink(stale);
+        free(stale);
+    }
+    if (dir) closedir(dir);
+    free(directory);
 }
 
 size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *r, struct rows c,
@@ -1497,6 +1732,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         check(fresh || !calibrate_cache_only, "cache-only: missing or incompatible router targets %s", path);
         if (!fresh) {
             if (path) {
+                if (table_file) drop_stale_targets(path, table_file);
                 temp = checked_malloc(strlen(path) + sizeof(".XXXXXX"));
                 sprintf(temp, "%s.XXXXXX", path);
                 fd = mkstemp(temp);
@@ -1518,8 +1754,15 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
                                            .pair_errors = pair_domain_count && data ? domain_errors + count * EXPERT_WIDTHS : NULL};
     size_t rows[LANGUAGES] = {0};
     if (language) domain_rows(c, language, rows);
+    // Per-layer results kept beside the table until it is written; looped compositions measure whole (no partial).
+    struct moe_partial partial_state, *partial = NULL;
+    struct expert_domains drive = data ? domains : (struct expert_domains){0};
+    if (measure && table_file && !r->inkling) {
+        partial_open(&partial_state, table_file, table_key, s->moe, data ? &domains : NULL, language, c.count);
+        partial = &partial_state, drive.resume = &partial->resume;
+    }
     if (measure) {
-        moe_measure(r, c, held, weighting, prior, s, targets && !fresh ? *targets : NULL, data ? &domains : NULL);
+        moe_measure(r, c, held, weighting, prior, s, targets && !fresh ? *targets : NULL, data || partial ? &drive : NULL, partial);
     } else if (targets && !fresh) {
         fprintf(stderr, "sensitivity: extracting router targets for %zu teacher applications\n", applications);
         applied_router_targets(r, c, *targets);
@@ -1562,6 +1805,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     }
     if (language && !s->moe->domains)
         fprintf(stderr, "experts: no matching domain error samples; using routing exposure and pooled local errors\n");
+    if (partial) partial_remove(partial), partial_close(partial);
     free(data), free(domains_file);
     free(temp), free(path), free(anchor_file), free(experimental);
     return targets ? bytes : 0;

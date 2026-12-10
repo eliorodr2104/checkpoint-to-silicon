@@ -419,6 +419,7 @@ static void moe_bits(const struct compile_options *o, struct model *m, bool cand
     moe_setup_measure(&moe, o->sensitivity, (const char (*)[65])hash, &r, &s);
     if (o->domain_alloc)
         moe_domain_profile(s.moe, &r, moe.calibration, moe.language, o->sensitivity, (const char (*)[65])hash);
+    fprintf(stderr, "bits: allocating widths for %zu units\n", s.count);
     unsigned *plans = candidates ? checked_malloc((LANGUAGES + 1) * s.count * sizeof(*plans)) : NULL;
     unsigned *widths = moe_allocate_candidates(&s, room, plans);
     if (plans) write_moe_candidates(o, m, budget, room, &s, plans, widths, projections);

@@ -877,9 +877,10 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const size_t W = m->width, F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
     const size_t L = c.length;
     const struct expert_measure_resume *resume = domains ? domains->resume : NULL;
-    check(!resume || (!targets && !keep && !kept && !head && !merges), "experts: resuming local errors only");
+    const bool whole = resume && resume->load;  // the whole measurement resumes, so the last layers replay too
+    check(!resume || (!merges && (whole || (!targets && !keep && !kept && !head))), "experts: resuming local errors only");
     unsigned end = m->layers;
-    while (resume && end && resume->restored[end - 1]) --end;
+    while (resume && !whole && end && resume->restored[end - 1]) --end;
     if (!end) return;
     const struct composition *com = m->composition;
     const bool bound = com->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
@@ -905,7 +906,12 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     float *out = spill ? scratch_map_reclaimable(input_bytes) : checked_malloc(input_bytes);
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     const unsigned wanted = o->widths ? o->widths & all : all;
-    check(!domains || domains->language, "experts: errors by domain need the rows' domains");
+    check(!domains || domains->language || !(domains->counts || domains->errors || domains->pair_errors),
+          "experts: errors by domain need the rows' domains");
+    unsigned pending = 0, finished = 0;  // layers left to measure and measured here, for the progress line
+    double spent = 0;
+    for (unsigned l = 0; l < end; ++l) pending += !(resume && resume->restored[l]);
+    const double begin = seconds();
     for (unsigned l = 0; l < end; ++l) {
         const double start = seconds();
         const bool restored = resume && resume->restored[l];
@@ -964,6 +970,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
                 codes[b - EXPERT_MIN_BITS] = kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS]
                                             = spill ? scratch_map_reclaimable(bytes) : scratch_map(bytes);
             }
+        if (restored && whole) resume->load(resume->context, l, codes);
         size_t most = most_routed(chosen, N, K, E);
         if (keep && keep[l] & MERGE_ANALYSIS && most < MERGE_SAMPLE) most = MERGE_SAMPLE;
         const size_t each = work_bytes(most, W, F, true, pair_errors != NULL);
@@ -991,7 +998,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
                 scratch_drop(down_moments);
             }
             ordered_for(E, workers, &job, measure_widths, NULL);
-            if (resume) resume->save(resume->context, l);
+            if (resume) resume->save(resume->context, l, codes);
         }
         if (merges && keep && keep[l] & MERGE_ANALYSIS) job.merges = merges, measure_merges(&job, workers);
         for (unsigned i = 0; i < workers; ++i) work_close(work + i);
@@ -1020,8 +1027,13 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             free(bound_weights.router.data);
             model_drop_pages(m);
         } else reference_release(r, l);
-        fprintf(stderr, "experts: layer %u %s (%.0f s", l, restored ? "replayed" : "measured", seconds() - start);
-        fprintf(stderr, workers > 1 ? ", %u workers)\n" : ")\n", workers);
+        const double now = seconds();
+        if (!restored) ++finished, --pending, spent += now - start;
+        fprintf(stderr, "experts: layer %u %s (%.0f s", l, restored ? "replayed" : "measured", now - start);
+        fprintf(stderr, workers > 1 ? ", %u workers)" : ")", workers);
+        fprintf(stderr, ", %u/%u layers, elapsed %.0f s, ETA ", l + 1, end, now - begin);
+        if (finished) fprintf(stderr, "%.0f s\n", spent / finished * pending);
+        else fputs("unknown\n", stderr);
     }
     if (head) {  // the head's input moment: the final norm of the last layer's output
         memset(head, 0, W * W * sizeof(double));
@@ -1414,7 +1426,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
             if (memory_budget) scratch_drop(out), scratch_drop(fall_out);
         }
         ordered_for(E, workers, &job, applied_widths, NULL);
-        if (resume) resume->save(resume->context, l);
+        if (resume) resume->save(resume->context, l, NULL);
         for (unsigned i = 0; i < workers; ++i) applied_close(work + i);
         free(work), free(score), free(weight), free(chosen), free(fall);
         if (out) {

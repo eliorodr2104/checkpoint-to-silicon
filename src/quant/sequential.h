@@ -165,9 +165,12 @@ static inline unsigned expert_pair_down(unsigned pair)
     return EXPERT_PAIR_MIN + skip + (EXPERT_PAIR_MIN + skip >= gate);
 }
 static inline bool expert_pair_ternary(unsigned pair) { return pair >= EXPERT_AFFINE_PAIRS; }
+// A restored layer is replayed (the FP carry advances) but not measured. Domain recovery has no load: it resumes local
+// errors only. With load (measure_routed_experts), the whole measurement resumes: head, targets and kept codes too.
 struct expert_measure_resume {
-    const bool *restored;           // authenticated results, one per stored layer
-    void (*save)(void *, unsigned);  // called after a new layer's measurements finish
+    const bool *restored;                              // authenticated results, one per stored layer
+    void (*save)(void *, unsigned, uint8_t *const *);  // after a new layer's measurements, with its kept codes per width
+    void (*load)(void *, unsigned, uint8_t *const *);  // fills the kept codes of a restored layer
     void *context;
 };
 struct expert_domains {
