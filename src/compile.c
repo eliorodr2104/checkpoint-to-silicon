@@ -798,7 +798,7 @@ int compile_model(const struct compile_options *o)
     for (size_t i = matrix_count(&m); widths && i < widths_count(&m); ++i)
         projected_experts |= (widths[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
     if (projected_experts)
-        fputs("compile: mixed expert projections use NEON; their sensitivity is unmeasured\n", stderr);
+        fputs("compile: mixed expert projections run on NEON or SME, not Metal; their sensitivity is unmeasured\n", stderr);
     if (o->keep_build)
         check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
               o->keep_build, strerror(errno));

@@ -145,7 +145,7 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
 
 build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
@@ -179,7 +179,7 @@ build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers
+test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers build/test_sme_expert
 	build/test_moe_cache build
 	build/test_expert_order build
 	build/test_expert_schedule
@@ -189,6 +189,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 	build/test_expert_widen
 	build/test_text_config
 	MODEL_THREADS=1 build/test_sme_outliers
+	build/test_sme_expert
 	python3 -B tests/test_pareto.py
 	python3 -B tests/test_routing_locality.py
 	python3 -B tests/test_expert_cost.py
@@ -244,6 +245,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-projection-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-ternary-projection-bits.json
+	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-sme-projection-bits.json
 	$(with_model) build/test_moe_small "$(TINY_MOE)"
 	$(with_model) --check "$(TINY_INKLING)"; s=$$?; if [ $$s -eq 0 ]; then build/test_moe_small measurement-storage "$(TINY_INKLING)"; elif [ $$s -ne 77 ]; then exit $$s; fi
 	$(with_model) build/test_inkling "$(TINY_INKLING)"
@@ -254,6 +256,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 
 features: build/modelc build/test_inkling_native build/test_table_native
 	tests/features.sh data/models/tiny-qwen3 "$(TINY_MOE)" "$(TINY_INKLING)"
+	$(with_model) build/test_table_native "$(TINY_INKLING)" tests/fixtures/tiny-inkling2-projection.json 8 48 --synthetic
 	$(with_model) build/test_table_native "$(TINY)" tests/fixtures/tiny-qwen2-table.json
 	$(with_model) build/test_table_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-table.json
 	$(with_model) build/test_table_native "$(TINY_INKLING)" tests/fixtures/tiny-inkling2-table.json 8 48 --synthetic

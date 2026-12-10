@@ -136,6 +136,7 @@ int main(int argc, char **argv)
             gap_neon += neon[row] - c[row], gap_sme += sme[row] - c[row], worst = fmax(worst, fabs(neon[row] - c[row]));
         const double tokens = (double)rows * (length - 1);
         if (projected && !b) assert(fabs(gap_neon / tokens) <= NATIVE_NLL_TOLERANCE);
+        if (projected) assert(fabs(gap_sme / tokens) <= NATIVE_NLL_TOLERANCE);  // SME runs the mixed experts as well
         if (getenv("VERBOSE"))
             for (unsigned row = 0; row < rows; ++row)
                 printf("test_table_native: row %u NEON %+.6f SME %+.6f\n", row, (neon[row] - c[row]) / (length - 1), (sme[row] - c[row]) / (length - 1));

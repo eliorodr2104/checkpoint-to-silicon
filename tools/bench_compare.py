@@ -113,6 +113,8 @@ def native_sample(tokens, metrics, mode, decode, stop_ids, tokenizer):
             'output_tokens': len(tokens) if greedy else None, 'decode_tokens': max(0, len(tokens) - 1) if greedy else decode,
             'decode_steps': metrics.get('decode_steps'), 'accepted_drafts': metrics.get('accepted_drafts'),
             'stop': stop, 'output_text_sha256': sha_text(tokenizer.decode(tokens)) if greedy else None,
+            'sme_expert_batches': metrics.get('sme_expert_batches'),  # experts that ran on SME, and mixed ones among them
+            'sme_mixed_expert_batches': metrics.get('sme_mixed_expert_batches'),
             'prefill_ms': phase_ms(metrics, 'prefill_ms'), 'decode_ms': phase_ms(metrics, 'decode_ms'),
             'memory': {key: metrics[key] for key in ('peak_rss_bytes', 'footprint_bytes', 'memory_bytes', 'memory_budget_bytes',
                                                     'kv_capacity_bytes', 'expert_prefix_bytes') if key in metrics}}

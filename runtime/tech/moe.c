@@ -161,6 +161,22 @@ static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights,
 }
 #endif
 
+#if SME_PREFILL
+// One expert's n tokens on SME: gate and up (the expert's gate/up width), then down (its own width); expert_matrix
+// gives each matrix its descriptor, so a projection expert needs no other case. hidden: n x F, up: n x F, down: n x MODEL_WIDTH.
+static void moe_sme_expert(const struct moe_c *c, struct weight where, const float *x, unsigned n, float *hidden, float *up,
+                           float *down)
+{
+    const struct expert_collection *experts = c->experts;
+    const struct weight gate_up[2] = {expert_matrix(experts, where, 0), expert_matrix(experts, where, 1)};
+    const struct weight own = expert_matrix(experts, where, 2);
+    float *gate_up_out[2] = {hidden, up};
+    unsigned width = MODEL_WIDTH;
+    moe_sme_gate_up(c, gate_up, gate_up_out, experts->hidden, x, n);
+    quant_multiply_many(1, &own, &down, &width, hidden, experts->hidden, n, false, INPUT_DOWN);
+}
+#endif
+
 // acc += weight x down: the C model's sum, expert by expert in id order.
 static void expert_add(float *acc, const float *down, float weight)
 {
@@ -664,7 +680,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
     if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
         for (unsigned i = 0; i < count; ++i)
-            if (tokens[used[i]] >= sme_tokens && !projected_expert(expert_extent(experts, layer, used[i]).bits)) {
+            if (tokens[used[i]] >= sme_tokens) {
                 sme_panel_reserve(2 * F, MODEL_WIDTH, sme_input_spans(MODEL_WIDTH));
                 sme_panel_reserve(MODEL_WIDTH, F, sme_input_spans(F));
                 break;
@@ -690,11 +706,11 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                 detail_end(DETAIL_QUANT, mark);
             }
         }
-        // A mixed descriptor stays on NEON, also when a ternary matrix makes its slot layout a scalar 2-bit one.
+        // A mixed descriptor (also one whose ternary matrix makes the slot layout a scalar 2-bit one) is off the GPU path.
         const bool mixed = projected_expert(expert_extent(experts, layer, e).bits);
         (void)mixed;
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= sme_tokens && !mixed;
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif
@@ -719,19 +735,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #endif
 #if SME_PREFILL
         if (expert_sme) {
+            ++sme_expert_batches, sme_mixed_expert_batches += mixed;
             group_flush(plan, out, false);
             unsigned n = 0;
             for (unsigned t = 0; t < T; ++t)
                 for (unsigned k = 0; k < K; ++k)
                     if (routes[t].expert[k] == e) token[n] = t, weight[n] = routes[t].weight[k], memcpy(gathered[n++], x[t], sizeof(x[t]));
             expert_wait(pending[i]);
-            const struct weight gate = where[i];
-            struct weight gate_up[2] = {expert_matrix(experts, gate, 0), expert_matrix(experts, gate, 1)};
-            struct weight own = expert_matrix(experts, gate, 2);
-            float *gate_up_out[2] = {hidden[0], up[0]}, *down_out = down[0];
-            unsigned width = MODEL_WIDTH;
-            moe_sme_gate_up(c, gate_up, gate_up_out, F, gathered[0], n);
-            quant_multiply_many(1, &own, &down_out, &width, hidden[0], F, n, false, INPUT_DOWN);
+            moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
             for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
             continue;
         }

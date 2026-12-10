@@ -1920,6 +1920,7 @@ static bool use_sme, sme_outliers;
 #ifdef MODEL_EXPERTS
 static bool sme_capped_epilogue;
 static uint64_t sme_capped_batches;
+static uint64_t sme_expert_batches, sme_mixed_expert_batches;  // experts run on SME, and those of them with a projection descriptor
 #endif
 static unsigned sme_tokens = TUNE_SME_TOKENS;  // MODEL_SME_TOKENS overrides it
 struct sme_input {
@@ -5369,6 +5370,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #if SME_PREFILL
     if (sme_capped_epilogue) printf(",\"sme_capped_batches\":%llu", (unsigned long long)sme_capped_batches);
     sme_capped_batches = 0;
+    printf(",\"sme_expert_batches\":%llu,\"sme_mixed_expert_batches\":%llu", (unsigned long long)sme_expert_batches,
+           (unsigned long long)sme_mixed_expert_batches);
+    sme_expert_batches = sme_mixed_expert_batches = 0;
 #endif
     for (unsigned i = 0; i < 2; ++i)
         printf(",\"%s_experts\":{\"hits\":%llu,\"slot_hits\":%llu,\"misses\":%llu,\"rounds\":%llu,\"read_bytes\":%llu,"
@@ -5572,9 +5576,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
 #ifdef MODEL_EXPERT_PROJECTION_V2
-        fputs("\"expert_projection_version\":2,\"mixed_expert_backend\":\"neon\",", stdout);
+        fputs("\"expert_projection_version\":2,\"mixed_expert_backend\":\"neon_sme\",", stdout);
 #else
-        fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
+        fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon_sme\",", stdout);
 #endif
 #endif
         // The mask encoding matches search_cohort_hash in eval.c: LE32 version and vocabulary, then one byte per ID.
@@ -5810,7 +5814,7 @@ int main(int argc, char **argv)
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
-    if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON; other operations keep their backend\n", stderr);
+    if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);
 #endif
     if (hybrid_requested) {
 #if MODEL_GPU_HYBRID

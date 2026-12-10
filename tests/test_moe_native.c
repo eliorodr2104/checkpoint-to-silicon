@@ -33,6 +33,30 @@ static char *score(const char *binary, const char *input, const char *prefill, c
     return line;
 }
 
+// MODEL_SME_TOKENS=1 sends every expert with a token to SME, on the fused path or (fused "0") the panel path.
+static char *sme_score(const char *binary, const char *input, const char *fused)
+{
+    setenv("MODEL_SME_TOKENS", "1", 1), setenv("MODEL_SME_FUSED", fused, 1);
+    char *line = score(binary, input, "cpu", NULL);
+    unsetenv("MODEL_SME_TOKENS"), unsetenv("MODEL_SME_FUSED");
+    return line;
+}
+
+// A counter of the METRICS line of a generate run: SME is a request, not a guarantee, so the test reads what ran.
+static unsigned long long run_counter(const char *binary, const char *input, const char *prefill, const char *name)
+{
+    setenv("MODEL_PREFILL", prefill, 1), setenv("MODEL_SME_TOKENS", "1", 1);
+    unsetenv("MODEL_SCORE_STEP");
+    char *output;
+    run_program((const char *const[]){binary, "generate", "1", NULL}, input, &output);
+    unsetenv("MODEL_SME_TOKENS");
+    char key[48];
+    snprintf(key, sizeof(key), "\"%s\":", name);
+    char *metrics = strstr(output, "METRICS"), *at = metrics ? strstr(metrics, key) : NULL;
+    assert(at);
+    return strtoull(at + strlen(key), NULL, 10);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 4) { fputs("usage: test_moe_native MODEL_DIR BITS.json [LAYERS]\n", stderr); return 2; }
@@ -116,6 +140,21 @@ int main(int argc, char **argv)
         assert((size_t)file.st_size == expected);
         printf("test_moe_native: projection version %u sidecar %zu aligned bytes\n", ternary_projected ? 2u : 1u, expected);
     }
+    // SME experts, each matrix at its own width: the SME rows stay near NEON's, both SME paths agree bit for bit, and
+    // the counters show the experts ran on SME (mixed ones included) rather than fell back to NEON.
+    char *sme_fused = strdup(sme_score(binary, work, "1"));
+    assert(!strcmp(sme_score(binary, work, "0"), sme_fused));
+    double neon_nll, sme_nll;
+    unsigned scored, hits;
+    assert(sscanf(prefill, "SCORE %lf %u %u", &neon_nll, &scored, &hits) == 3);
+    assert(sscanf(sme_fused, "SCORE %lf %u %u", &sme_nll, &scored, &hits) == 3);
+    const unsigned long long on_sme = run_counter(binary, work, "cpu", "sme_expert_batches");
+    const unsigned long long mixed_on_sme = run_counter(binary, work, "cpu", "sme_mixed_expert_batches");
+    assert(on_sme && (mixed_on_sme != 0) == projected && mixed_on_sme <= on_sme);
+    assert(!run_counter(binary, work, "neon", "sme_expert_batches"));
+    printf("test_moe_native: SME experts %llu batches (%llu mixed), SME %+.6f nat/token from NEON over %u tokens\n",
+           on_sme, mixed_on_sme, sme_nll - neon_nll, scored);
+    assert(fabs(sme_nll - neon_nll) <= NATIVE_NLL_TOLERANCE);
     snprintf(half, sizeof(half), "%lld", (long long)file.st_size / 2);
     const char *budgets[3] = {outer, "1", half};  // resident, or the caller's budget (15.5 GB > RAM)
     char *sme = strdup(score(binary, work, "cpu", NULL));
@@ -125,6 +164,8 @@ int main(int argc, char **argv)
         if (b) {
             assert(!strcmp(score(binary, work, "neon", NULL), prefill) && !strcmp(score(binary, work, "neon", "1"), prefill));
             assert(!strcmp(score(binary, work, "cpu", NULL), sme));
+            // The panel path reserves its panels while a bounded layer holds no experts: no SME row may change.
+            assert(!strcmp(sme_score(binary, work, "1"), sme_fused) && !strcmp(sme_score(binary, work, "0"), sme_fused));
         }
         char *output;
         unsetenv("MODEL_SCORE_STEP");
