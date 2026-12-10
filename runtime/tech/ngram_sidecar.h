@@ -19,6 +19,9 @@
 #define NGRAM_PLE_INT8 2
 #define NGRAM_PLE_INT4 3
 #define NGRAM_PLE_INT6 4
+// A mixed extent stores a width map, then groups of rows. Every group is INT4, INT6 or INT8 and fills whole blocks.
+#define NGRAM_PLE_MIXED 5
+#define NGRAM_MIXED_HEADER_BYTES 12
 #define NGRAM_COMPACT_MAX_WIDTH 128
 #define NGRAM_COMPACT_TAG_BYTES 4
 
@@ -50,6 +53,37 @@ static inline unsigned ngram_record_bytes(unsigned format, unsigned row_bytes)
     if (!bits || !row_bytes || row_bytes > NGRAM_COMPACT_MAX_WIDTH * sizeof(uint16_t) ||
         row_bytes % (4 * sizeof(uint16_t))) return 0;
     return 2 + (row_bytes / sizeof(uint16_t)) * bits / 8;
+}
+
+// Mixed extent: block 0 starts with "PLMX", the group row count and the group count (LE32 each), then one format byte
+// per group, spilling into later blocks that each end with the compact tag. Group g then starts at block first[g].
+static inline uint64_t ngram_mixed_header_blocks(uint64_t groups)
+{
+    const uint64_t room = NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES;
+    return (NGRAM_MIXED_HEADER_BYTES + groups + room - 1) / room;
+}
+
+static inline bool ngram_mixed_format_ok(unsigned format)
+{
+    return format == NGRAM_PLE_INT4 || format == NGRAM_PLE_INT6 || format == NGRAM_PLE_INT8;
+}
+
+// Returns the extent's block count, or 0 for an invalid width map, geometry or a count beyond 32 bits.
+// first (optional) receives each group's first block, header included.
+static inline uint64_t ngram_mixed_layout(const unsigned char *formats, uint64_t groups, uint64_t rows,
+                                          unsigned group_rows, unsigned row_bytes, uint32_t *first)
+{
+    if (!groups || !group_rows || groups != rows / group_rows + (rows % group_rows != 0)) return 0;
+    uint64_t blocks = ngram_mixed_header_blocks(groups);
+    for (uint64_t g = 0; g < groups; ++g) {
+        const unsigned record = ngram_mixed_format_ok(formats[g]) ? ngram_record_bytes(formats[g], row_bytes) : 0;
+        if (!record || blocks > UINT32_MAX) return 0;
+        const uint64_t slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / record;
+        const uint64_t n = g + 1 == groups && rows % group_rows ? rows % group_rows : group_rows;
+        if (first) first[g] = (uint32_t)blocks;
+        blocks += (n + slots - 1) / slots;
+    }
+    return blocks <= UINT32_MAX ? blocks : 0;
 }
 
 static inline uint64_t ngram_extent_bytes(unsigned format, uint64_t rows, unsigned row_bytes)

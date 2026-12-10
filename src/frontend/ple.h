@@ -52,6 +52,30 @@ struct ple_bundle export_ple_bundle(const struct model *model, const char *path,
 // Re-encode an already authenticated canonical BF16 sidecar on the supplied descriptor.
 struct ple_bundle compact_ple_bundle(const struct ple_bundle *source, int fd, const char *output,
                                      unsigned bits, char file_sha256[65]);
+// Per-group widths of a mixed compact table. Layer l's group g holds rows [g * group_rows, (g + 1) * group_rows)
+// in the INT4, INT6 or INT8 sidecar format. A plan is deterministic in the table, the touch counts and the budget.
+enum { PLE_MIXED_GROUP_ROWS = 4096, PLE_MIXED_GROUP_ROWS_MAX = 65536 };
+struct ple_mixed_plan {
+    unsigned group_rows, layer_count;
+    struct ple_mixed_layer { uint64_t rows, groups; unsigned char *format; } *layers;
+    double budget_bits, prior;
+    uint64_t touches, groups_by_format[3];     // INT4, INT6, INT8
+    double error_int4, error_plan, error_int8;  // importance-weighted mean squared relative reconstruction error
+};
+// Sorted layer-relative rows that calibration touches in a layer, one entry per touch. The planner frees the result.
+typedef uint64_t *(*ple_touch_fn)(void *context, const struct ple_bundle_layer *layer, size_t *count);
+// Choose each group's width from the sealed BF16 bundle on fd. The budget is the mean stored bits per value of the
+// finished extents (scales, group padding and width maps included). A NULL touch weights every row equally.
+void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *source, int fd, double budget_bits,
+                         unsigned group_rows, ple_touch_fn touch, void *context);
+void ple_mixed_plan_free(struct ple_mixed_plan *plan);
+// Calibration token rows (COUNT ID... per row, equal counts) pinned by SHA-256; the caller frees ids.
+struct ple_ids { uint32_t *ids; size_t count, length; };
+struct ple_ids ple_ids_read(const char *path, const char *sha256, unsigned vocab, const char *rows_sha256);
+// Re-encode a sealed BF16 sidecar with a mixed plan. The caller owns the returned layers array.
+struct ple_bundle compact_ple_bundle_mixed(const struct ple_bundle *source, int fd, const char *output,
+                                           const struct ple_mixed_plan *plan, char file_sha256[65]);
+
 // Source root NULL lists the table shards. Optionally keep durable state and resume from a pinned checkpoint or "-".
 void export_ple_progressive(const char *layout, const char *pin, const char *source, const char *output,
                             const char *state, const char *from);

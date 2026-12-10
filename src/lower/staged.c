@@ -35,8 +35,9 @@ static void discard_lower(void)
     free(pending_lower), pending_lower = NULL;
 }
 
-static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *request, const char *path, char digest[65],
-                                           struct ple_bundle *compact)
+static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *request, const struct stage_cohort *cohort,
+                                           const char *path, char digest[65], struct ple_bundle *compact,
+                                           struct ple_mixed_plan *mixed)
 {
     const struct pinned_layer_options *o = request->options;
     if (!o->published_ple) return NULL;
@@ -47,7 +48,25 @@ static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *re
     memcpy(digest, stage_digest(receipt, "file_sha256"), 65);
     stage_file_open(&source, source.path, digest, stage_size(receipt, "file_bytes"));
     struct ple_bundle_reader *reader;
-    if (o->ple_bits) {
+    if (o->ple_mixed > 0) {
+        reader = ple_bundle_reader_open(request->model->ple, o->ple_bundle, o->ple_receipt, o->ple_receipt_pin, request->manifest);
+        struct ple_ids ids = {0};
+        if (o->ple_ids) {
+            char pin[65];
+            const char *file = stage_pin_path(o->ple_ids, pin);
+            ids = ple_ids_read(file, pin, request->model->vocab, cohort->ids);
+            check(ids.count == cohort->rows && ids.length == cohort->tokens,
+                  "lower-stages: --ple-ids geometry differs from the calibration cohort");
+        }
+        const struct ple_touch_source touch = {request->model, &ids};
+        const struct ple_bundle *layout = ple_bundle_reader_layout(reader);
+        ple_mixed_plan_make(mixed, layout, source.file.fd, o->ple_mixed, o->ple_mixed_group ? o->ple_mixed_group : PLE_MIXED_GROUP_ROWS,
+                            o->ple_ids ? ple_model_touches : NULL, (void *)&touch);
+        *compact = compact_ple_bundle_mixed(layout, source.file.fd, path, mixed, digest);
+        free(ids.ids);
+        ple_bundle_reader_close(reader);
+        reader = NULL;
+    } else if (o->ple_bits) {
         reader = ple_bundle_reader_open(request->model->ple, o->ple_bundle, o->ple_receipt, o->ple_receipt_pin, request->manifest);
         *compact = compact_ple_bundle(ple_bundle_reader_layout(reader), source.file.fd, path, o->ple_bits, digest);
         ple_bundle_reader_close(reader);
@@ -64,7 +83,8 @@ static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *re
 }
 
 static void publish_lower(const struct staged_lower_request *r, const struct stage_cohort *cohort,
-                          const struct stage_file *stages, size_t count, const char *ple_digest)
+                          const struct stage_file *stages, size_t count, const char *ple_digest,
+                          const struct ple_mixed_plan *mixed)
 {
     char *text = NULL;
     size_t length;
@@ -97,6 +117,15 @@ static void publish_lower(const struct staged_lower_request *r, const struct sta
     if (r->options->ple_bits)
         fprintf(record, ",\"ple_bits\":%u,\"bf16_ple_receipt_sha256\":\"%s\"",
                 r->options->ple_bits, r->options->ple_receipt_pin);
+    if (mixed->layer_count)
+        fprintf(record, ",\"ple_mixed\":{\"budget_bits\":%.17g,\"group_rows\":%u,\"prior_touches\":%.17g,"
+                        "\"importance\":\"%s\",\"touches\":%llu,\"groups\":{\"int4\":%llu,\"int6\":%llu,\"int8\":%llu},"
+                        "\"weighted_mean_squared_relative_error\":{\"int4\":%.17g,\"plan\":%.17g,\"int8\":%.17g}},"
+                        "\"bf16_ple_receipt_sha256\":\"%s\"",
+                mixed->budget_bits, mixed->group_rows, mixed->prior, r->options->ple_ids ? "calibration-touches" : "uniform",
+                (unsigned long long)mixed->touches, (unsigned long long)mixed->groups_by_format[0],
+                (unsigned long long)mixed->groups_by_format[1], (unsigned long long)mixed->groups_by_format[2],
+                mixed->error_int4, mixed->error_plan, mixed->error_int8, r->options->ple_receipt_pin);
     fputs("}\n", record);
     check(!ferror(record) && !fclose(record), "lower-stages: cannot finish receipt");
     char *path = path_join(pending_lower, "receipt.json");
@@ -151,7 +180,8 @@ void write_staged_lower(const struct staged_lower_request *r)
     char *ple_path = path_join(pending_lower, "weights.bin.ple");
     char ple_digest[65] = {0};
     struct ple_bundle compact = {0};
-    struct ple_bundle_reader *ple = stage_ple(r, ple_path, ple_digest, &compact);
+    struct ple_mixed_plan mixed = {0};
+    struct ple_bundle_reader *ple = stage_ple(r, &reader.cohort, ple_path, ple_digest, &compact, &mixed);
     lower_staged_payload(q, schedule, weights, compact.format ? &compact : ple_bundle_reader_layout(ple));
     free(compact.layers);
     ple_bundle_reader_close(ple);
@@ -161,6 +191,7 @@ void write_staged_lower(const struct staged_lower_request *r)
         char digest[65];
         check(sha256_file_cached(r->fragments[3 * i + 2], digest, r->proofs[i]), "lower-stages: original fragment changed during output");
     }
-    publish_lower(r, &reader.cohort, stages, count, ple_digest);
+    publish_lower(r, &reader.cohort, stages, count, ple_digest, &mixed);
+    ple_mixed_plan_free(&mixed);
     free(stages), free(schedule), free(weights), free(ple_path);
 }

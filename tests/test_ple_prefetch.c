@@ -26,16 +26,33 @@ static const struct ple_w weights = {OFFSET(key), OFFSET(value), OFFSET(key_norm
 #undef OFFSET
 static const struct ngram_p shape = {1, W, 2, 1, 2, 1e-6f};
 
+// A mixed layer is a width-map block followed by one INT4 group holding every row.
+#if MODEL_PLE_FORMAT == NGRAM_PLE_MIXED
+#define ROW_FORMAT NGRAM_PLE_INT4
+#define FIRST_DATA_BLOCK 1
+#else
+#define ROW_FORMAT MODEL_PLE_FORMAT
+#define FIRST_DATA_BLOCK 0
+#endif
+
 static void fixture_table(const char *path, int fd)
 {
-    const unsigned record = ngram_record_bytes(MODEL_PLE_FORMAT, MODEL_PLE_ROW_BYTES);
+    const unsigned record = ngram_record_bytes(ROW_FORMAT, MODEL_PLE_ROW_BYTES);
     const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / record;
-    unsigned char block[NGRAM_FILE_BLOCK], digest[NGRAM_DIGEST_BYTES], index[4 * NGRAM_DIGEST_BYTES];
+    unsigned char block[NGRAM_FILE_BLOCK], digest[NGRAM_DIGEST_BYTES], index[MODEL_PLE_PAYLOAD_BYTES / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES];
     struct ngram_part parts[MODEL_PLE_LAYERS];
     for (unsigned l = 0; l < MODEL_PLE_LAYERS; ++l) {
         const struct ple_layer_desc *d = &model_ple_layers[l];
         parts[l] = (struct ngram_part){path, (off_t)d->offset, d->rows};
         ple_state[l].first = l ? ple_state[l - 1].first + model_ple_layers[l - 1].rows : 0;
+#if MODEL_PLE_FORMAT == NGRAM_PLE_MIXED
+        memset(block, 0, sizeof(block));
+        memcpy(block, "PLMX", 4);
+        block[4] = (unsigned char)d->rows, block[5] = (unsigned char)(d->rows >> 8), block[8] = 1, block[NGRAM_MIXED_HEADER_BYTES] = NGRAM_PLE_INT4;
+        ngram_compact_block_tag(NGRAM_PLE_MIXED, E, block + sizeof(block) - NGRAM_COMPACT_TAG_BYTES);
+        assert(pwrite(fd, block, sizeof(block), (off_t)d->offset) == (ssize_t)sizeof(block));
+        CC_SHA256(block, sizeof(block), index + d->offset / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES);
+#endif
         for (unsigned row = 0; row < d->rows; row += slots) {
             memset(block, 0, sizeof(block));
             for (unsigned j = 0; j < slots && row + j < d->rows; ++j) {
@@ -46,10 +63,10 @@ static void fixture_table(const char *path, int fd)
                     memcpy(&bits, &x, sizeof(bits));
                     source[c] = (uint16_t)(bits >> 16);
                 }
-                assert(ngram_pack_row(source, MODEL_PLE_FORMAT, E, block + j * record));
+                assert(ngram_pack_row(source, ROW_FORMAT, E, block + j * record));
             }
-            ngram_compact_block_tag(MODEL_PLE_FORMAT, E, block + sizeof(block) - NGRAM_COMPACT_TAG_BYTES);
-            const off_t off = (off_t)(d->offset + row / slots * NGRAM_FILE_BLOCK);
+            ngram_compact_block_tag(ROW_FORMAT, E, block + sizeof(block) - NGRAM_COMPACT_TAG_BYTES);
+            const off_t off = (off_t)(d->offset + (FIRST_DATA_BLOCK + row / slots) * NGRAM_FILE_BLOCK);
             assert(pwrite(fd, block, sizeof(block), off) == (ssize_t)sizeof(block));
             CC_SHA256(block, sizeof(block), index + off / NGRAM_FILE_BLOCK * NGRAM_DIGEST_BYTES);
         }
@@ -138,7 +155,7 @@ int main(int argc, char **argv)
 
     // Flip a byte after admission. The worker must fail the same authenticated read as demand.
     const unsigned char changed = 0xff;  // First byte of this block is a finite FP16 scale.
-    assert(pwrite(fd, &changed, 1, model_ple_layers[1].offset) == 1);
+    assert(pwrite(fd, &changed, 1, model_ple_layers[1].offset + FIRST_DATA_BLOCK * NGRAM_FILE_BLOCK) == 1);
     ple_prefetch_begin(0, 0);  // EOS reset with token 0 hashes to the first block.
     assert(!ple_prefetch_take(1, 0, 0, ple_prefetch.rows, ple_prefetch.count) && ple_prefetch.stats.failed == 1);
     ple_prefetch_close();

@@ -87,8 +87,12 @@ build/fixtures/expert_schedule.h: build/test_expert_schedule Makefile
 build/test_tech: tests/test_tech.c $(wildcard runtime/tech/*) $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -mcpu=native -fblocks -ffp-contract=off $< $(OBJECTS) $(LDLIBS) -o $@
 
-build/test_ple_compact: CFLAGS += -fblocks
-build/test_ple_compact: $(wildcard runtime/tech/ngram*)
+build/test_ple_compact build/test_ple_mixed: CFLAGS += -fblocks
+build/test_ple_compact build/test_ple_mixed: $(wildcard runtime/tech/ngram*)
+
+.PHONY: test-ple-mixed
+test-ple-mixed: build/test_ple_mixed
+	$< build
 
 .PHONY: test-ple-codec
 build/test_ple_codec: tests/test_ple_codec.c build/obj/reference/ple_codec.o build/obj/common/util.o build/obj/common/json.o | build
@@ -147,6 +151,9 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
 build/test_sme_ring build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
+
+build/test_ple_prefetch_mixed: tests/test_ple_prefetch.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -DTEST_PLE_MIXED -Itests/fixtures/runtime $< -o $@
 
 build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
 build/test_expert_io: build/fixtures/expert_schedule.h
@@ -210,7 +217,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -227,6 +234,8 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	build/test_expert_io build
 	build/test_expert_unpack build
 	build/test_ple_prefetch build
+	build/test_ple_prefetch_mixed build
+	build/test_ple_mixed build
 	MODEL_THREADS=5 build/test_message_schedule
 	build/test_gate
 	build/test_dspark_block

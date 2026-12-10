@@ -47,7 +47,8 @@ static int usage(bool help)
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-uniform 2|3|4\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-reuse SHA256:/OLD_PLAN SHA256:/NEW_PLAN\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
-          "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8]] [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
+          "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8|mixed:BITS[:GROUP_ROWS] [--ple-ids SHA256:/IDS]]]\n"
+          "                         [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--calibration-domains COHORT_SHA256:/LABELS]\n"
           "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
@@ -682,6 +683,21 @@ static unsigned parse_ple_bits(const char *text)
     return (unsigned)(*text - '0');
 }
 
+// mixed:BITS[:GROUP_ROWS], BITS being the mean stored bits per table value the finished sidecar may use.
+static void parse_ple_mixed(const char *text, struct pinned_layer_options *options)
+{
+    char *end;
+    const double bits = strtod(text, &end);
+    unsigned group = 0;
+    if (*end == ':') {
+        const unsigned long rows = strtoul(end + 1, &end, 10);
+        check(rows >= 1 && rows <= PLE_MIXED_GROUP_ROWS_MAX, "--ple-bits mixed: GROUP_ROWS must be 1 to %d", PLE_MIXED_GROUP_ROWS_MAX);
+        group = (unsigned)rows;
+    }
+    check(end != text && !*end && isfinite(bits) && bits > 0 && bits <= 16, "--ple-bits: expected 4, 6, 8 or mixed:BITS[:GROUP_ROWS]");
+    options->ple_mixed = bits, options->ple_mixed_group = group;
+}
+
 static unsigned parse_loop_passes(const char *text)
 {
     check(text[0] >= '2' && text[0] <= '4' && !text[1], "--loop-passes: expected 2, 3 or 4");
@@ -755,8 +771,14 @@ int main(int argc, char **argv)
         }
         if (fragments < argc && !strcmp(argv[fragments], "--ple-bits")) {
             check(options.published_ple && argc - fragments >= 2, "lower-stages: --ple-bits requires a sealed --ple-bundle");
-            options.ple_bits = parse_ple_bits(argv[fragments + 1]);
+            if (!strncmp(argv[fragments + 1], "mixed:", 6)) parse_ple_mixed(argv[fragments + 1] + 6, &options);
+            else options.ple_bits = parse_ple_bits(argv[fragments + 1]);
             fragments += 2;
+            if (options.ple_mixed && fragments < argc && !strcmp(argv[fragments], "--ple-ids")) {
+                check(argc - fragments >= 2, "lower-stages: --ple-ids expects SHA256:/IDS");
+                options.ple_ids = argv[fragments + 1];
+                fragments += 2;
+            }
         }
         if (argc - fragments < 3 || (argc - fragments) % 3) return usage(false);
         run_lower_stages(argv[2], argv[3], argv[5], argv[6], argv + fragments,

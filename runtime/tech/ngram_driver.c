@@ -179,6 +179,13 @@ static void ple_open(void)
         fprintf(stderr, "PLE: missing, truncated or unauthenticated sidecar %s\n", path);
         exit(EXIT_FAILURE);
     }
+#if MODEL_PLE_FORMAT == NGRAM_PLE_MIXED
+    for (unsigned l = 0; l < MODEL_PLE_LAYERS; ++l) {  // the width map and group block table kept by the open table
+        const struct ngram_extent *e = ple_table.extents + l;
+        const uint64_t rows = e->end - e->first;
+        memory_charge((size_t)(rows / e->group_rows + (rows % e->group_rows != 0)) * (1 + sizeof(*e->group_block)));
+    }
+#endif
 }
 
 static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned layer, const unsigned *ids,

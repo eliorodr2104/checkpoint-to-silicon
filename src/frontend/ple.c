@@ -411,7 +411,10 @@ static bool export_ple_pages(int output, struct ple_bundle *bundle, ple_page_sou
     bool ok = true;
     for (unsigned l = 0; l < bundle->layer_count && ok; ++l) {
         const struct ple_bundle_layer *layer = bundle->layers + l;
-        const size_t bytes = (size_t)ngram_extent_bytes(bundle->format, layer->rows, bundle->row_bytes);
+        // Mixed extents have no closed-form size: they tile the payload, so a layer ends where the next begins.
+        const size_t bytes = bundle->format == NGRAM_PLE_MIXED
+            ? (size_t)((l + 1 < bundle->layer_count ? layer[1].offset : bundle->payload) - layer->offset)
+            : (size_t)ngram_extent_bytes(bundle->format, layer->rows, bundle->row_bytes);
         for (size_t at = 0; at < bytes && ok;) {
             const size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
             const uint64_t pos = layer->offset + at;
@@ -556,6 +559,101 @@ struct ple_bundle compact_ple_bundle(const struct ple_bundle *source, int fd, co
     free(pages.rows);
     const int closed = close(out);
     check(ok && !closed, "PLE: cannot encode compact table %s (unreadable source, write failure or value outside the codec range)", output);
+    return target;
+}
+
+struct mixed_ple_pages {
+    const struct ple_bundle *source, *target;
+    const struct ple_mixed_plan *plan;
+    uint32_t **first;  // per layer: the first block of each group
+    unsigned layer;
+    int fd;
+    uint16_t *rows;
+};
+
+static void write_mixed_header(const struct ple_mixed_layer *layer, unsigned group_rows, uint64_t block, unsigned char *out)
+{
+    const uint64_t room = NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES;
+    for (uint64_t i = 0; i < room; ++i) {
+        const uint64_t at = block * room + i;
+        if (at < NGRAM_MIXED_HEADER_BYTES) {
+            const uint32_t meta[3] = {0x584d4c50u /* "PLMX" */, group_rows, (uint32_t)layer->groups};
+            out[i] = (unsigned char)(meta[at / 4] >> (8 * (at % 4)));
+        } else if (at - NGRAM_MIXED_HEADER_BYTES < layer->groups) out[i] = layer->format[at - NGRAM_MIXED_HEADER_BYTES];
+    }
+}
+
+static bool read_mixed_ple_page(void *context, unsigned char *buffer, size_t bytes, uint64_t offset)
+{
+    struct mixed_ple_pages *p = context;
+    const struct ple_bundle *target = p->target;
+    const unsigned width = target->row_bytes / sizeof(*p->rows), group_rows = p->plan->group_rows;
+    memset(buffer, 0, bytes);
+    for (size_t at = 0; at < bytes; at += NGRAM_FILE_BLOCK) {
+        while (p->layer + 1 < target->layer_count && offset + at >= target->layers[p->layer + 1].offset) ++p->layer;
+        const unsigned l = p->layer;
+        const struct ple_mixed_layer *layer = p->plan->layers + l;
+        const uint64_t block = (offset + at - target->layers[l].offset) / NGRAM_FILE_BLOCK;
+        unsigned char *out = buffer + at;
+        if (block < ngram_mixed_header_blocks(layer->groups)) {
+            write_mixed_header(layer, group_rows, block, out);
+            ngram_compact_block_tag(NGRAM_PLE_MIXED, width, out + NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES);
+            continue;
+        }
+        const uint32_t *first = p->first[l];
+        uint64_t lo = 0, hi = layer->groups - 1;  // the last group that starts at or before this block
+        while (lo < hi) {
+            const uint64_t mid = (lo + hi + 1) / 2;
+            if (first[mid] <= block) lo = mid;
+            else hi = mid - 1;
+        }
+        const unsigned format = layer->format[lo], record = ngram_record_bytes(format, target->row_bytes);
+        const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / record;
+        const uint64_t row = lo * group_rows + (block - first[lo]) * slots, end = (lo + 1) * group_rows;
+        const uint64_t last = end < layer->rows ? end : layer->rows;
+        const unsigned n = last - row < slots ? (unsigned)(last - row) : slots;
+        if (!ngram_read_all(p->fd, p->rows, (size_t)n * target->row_bytes,
+                            (off_t)(p->source->layers[l].offset + row * target->row_bytes))) return false;
+        for (unsigned i = 0; i < n; ++i)
+            if (!ngram_pack_row(p->rows + (size_t)i * width, format, width, out + (size_t)i * record)) return false;
+        ngram_compact_block_tag(format, width, out + NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES);
+    }
+    return true;
+}
+
+struct ple_bundle compact_ple_bundle_mixed(const struct ple_bundle *source, int fd, const char *output,
+                                           const struct ple_mixed_plan *plan, char file_sha256[65])
+{
+    check(source->format == NGRAM_PLE_BF16 && source->layer_count == plan->layer_count && plan->group_rows &&
+          ngram_record_bytes(NGRAM_PLE_INT4, source->row_bytes) &&
+          ngram_file_size(fd, source->payload, ngram_index_bytes(source->payload)),
+          "PLE: mixed export requires a sealed BF16 source, rows of 4 to 128 values in groups of four and a plan for its layers");
+    struct ple_bundle target = {.row_bytes = source->row_bytes, .layer_count = source->layer_count, .format = NGRAM_PLE_MIXED,
+        .layers = checked_malloc((size_t)source->layer_count * sizeof(*target.layers))};
+    uint32_t **first = checked_malloc((size_t)source->layer_count * sizeof(*first));
+    for (unsigned l = 0; l < target.layer_count; ++l) {
+        const struct ple_bundle_layer *src = &source->layers[l];
+        const struct ple_mixed_layer *layer = &plan->layers[l];
+        first[l] = checked_malloc(layer->groups * sizeof(**first));
+        check(layer->rows == src->rows, "PLE: mixed plan rows differ from layer %u", src->layer);
+        const uint64_t blocks = ngram_mixed_layout(layer->format, layer->groups, layer->rows, plan->group_rows,
+                                                   target.row_bytes, first[l]);
+        check(blocks && blocks <= (uint64_t)(INT64_MAX - target.payload) / NGRAM_FILE_BLOCK, "PLE: invalid mixed plan for layer %u",
+              src->layer);
+        target.layers[l] = (struct ple_bundle_layer){src->layer, target.payload, src->rows};
+        target.payload += blocks * NGRAM_FILE_BLOCK;
+    }
+    target.bytes = ple_file_bytes(target.payload);
+    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / ngram_record_bytes(NGRAM_PLE_INT4, source->row_bytes);
+    struct mixed_ple_pages pages = {source, &target, plan, first, 0, fd, checked_malloc((size_t)slots * target.row_bytes)};
+    const int out = open(output, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    check(out >= 0, "PLE: cannot stage mixed table %s: %s", output, strerror(errno));
+    const bool ok = !ftruncate(out, (off_t)target.bytes) &&
+                    export_ple_pages(out, &target, read_mixed_ple_page, &pages, true, true, file_sha256) && !fsync(out);
+    for (unsigned l = 0; l < target.layer_count; ++l) free(first[l]);
+    free(first), free(pages.rows);
+    const int closed = close(out);
+    check(ok && !closed, "PLE: cannot encode mixed table %s (unreadable source, write failure or value outside the codec range)", output);
     return target;
 }
 

@@ -105,7 +105,7 @@ static bool qsa_enabled;
 #ifndef MODEL_PLE_FORMAT
 #define MODEL_PLE_FORMAT 0
 #endif
-#if MODEL_PLE_FORMAT < 0 || MODEL_PLE_FORMAT > 4
+#if MODEL_PLE_FORMAT < 0 || MODEL_PLE_FORMAT > 5
 #error Unsupported PLE sidecar format
 #endif
 
@@ -5572,6 +5572,9 @@ int main(int argc, char **argv)
                (size_t)MODEL_PLE_FILE_BYTES, (unsigned)MODEL_PLE_LAYERS, MODEL_PLE_INDEX_SHA256);
 #if MODEL_PLE_FORMAT != 1
         printf("\"ple_bits\":%u,", ngram_packed_bits(MODEL_PLE_FORMAT));
+#if MODEL_PLE_FORMAT == NGRAM_PLE_MIXED
+        fputs("\"ple_mixed\":true,", stdout);
+#endif
 #endif
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1

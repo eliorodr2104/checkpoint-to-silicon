@@ -90,6 +90,19 @@ static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS
 #endif
 
 #ifdef TEST_PLE_PREFETCH
+#ifdef TEST_PLE_MIXED
+// One header block and two INT4 blocks per layer.
+#define MODEL_PLE_FORMAT 5
+#define MODEL_PLE_LAYERS 2
+#define MODEL_PLE_ROW_BYTES 256
+#define MODEL_PLE_PAYLOAD_BYTES (6 * 16384)
+#define MODEL_PLE_FILE_BYTES (MODEL_PLE_PAYLOAD_BYTES + 6 * 32)
+#define MODEL_PLE_INDEX_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
+static const struct ple_layer_desc model_ple_layers[] = {
+    {0, 0, 300, {2, 1, 0, {3, 5}, {300}, {0}}},
+    {1, 3 * 16384, 300, {2, 1, 0, {7, 11}, {300}, {0}}},
+};
+#else
 #define MODEL_PLE_FORMAT 3
 #define MODEL_PLE_LAYERS 2
 #define MODEL_PLE_ROW_BYTES 256
@@ -100,4 +113,5 @@ static const struct ple_layer_desc model_ple_layers[] = {
     {0, 0, 300, {2, 1, 0, {3, 5}, {300}, {0}}},
     {1, 2 * 16384, 300, {2, 1, 0, {7, 11}, {300}, {0}}},
 };
+#endif
 #endif

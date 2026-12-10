@@ -22,14 +22,22 @@ static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, con
 #define NGRAM_ROUND 4096
 struct ngram_part { const char *path; off_t offset; uint64_t rows; };
 struct ngram_table {
-    struct ngram_extent { int fd; bool owns_fd; off_t offset; uint64_t first, end; } *extents;
+    struct ngram_extent {
+        int fd;
+        bool owns_fd;
+        off_t offset;
+        uint64_t first, end;
+        unsigned group_rows;                 // mixed tables only: rows per group, each group's format and first block
+        unsigned char *group_format;
+        uint32_t *group_block;
+    } *extents;
     unsigned extent_count;
     uint64_t rows;
     unsigned row_bytes, align, round, format;
     unsigned char *digests;                  // authenticated block index, only for published tables
     unsigned char *blocks;                   // round blocks of align bytes
-    struct ngram_entry { uint64_t row; uint32_t index, slot, offset; } *entries;
-    struct ngram_read { int fd; off_t offset; unsigned bytes; } *reads;
+    struct ngram_entry { uint64_t row; uint32_t index, slot, offset; unsigned format; } *entries;
+    struct ngram_read { int fd; off_t offset; unsigned bytes, format; } *reads;
     ssize_t *got;                            // per slot: the bytes read
     dispatch_group_t group;                  // ngram_fetch_async
     uint64_t *pending;                       // its copy of the row ids
