@@ -20,11 +20,17 @@ size_t expert_bytes(const struct model *m, unsigned bits)
     return 2 * pack_bytes(F, m->width, expert_gate_width(bits)) + pack_bytes(m->width, F, expert_down_width(bits));
 }
 
+// A matrix in the expert file: ternary base-3 (T1), the others as pack_bytes.
+size_t matrix_file_bytes(size_t rows, size_t columns, unsigned bits)
+{
+    return bits == WIDTH_TERNARY ? t1_bytes(rows, columns) : pack_bytes(rows, columns, bits);
+}
+
 size_t expert_file_bytes(const struct model *m, unsigned bits)
 {
-    if (bits != WIDTH_TERNARY) return expert_bytes(m, bits);
+    if (bits == WIDTH_PRUNED) return 0;
     const size_t hidden = (m->expert_hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
-    return 2 * t1_bytes(hidden, m->width) + t1_bytes(m->width, hidden);
+    return 2 * matrix_file_bytes(hidden, m->width, expert_gate_width(bits)) + matrix_file_bytes(m->width, hidden, expert_down_width(bits));
 }
 
 size_t layer_expert_bytes(const struct model *m, const unsigned *bits, unsigned uniform)
@@ -182,7 +188,7 @@ struct expert_work {
     size_t *index, n, chunks, capacity;  // capacity: the rows the buffers hold
     float *gate, *xe, *scratch, *d, *ye, *yf, *wg, *wu, *wd, *vg, *vu, *vd, *g;
     double *h, *hd;
-    float *pq[3], *pv[3];  // measure with pairs: per width 2, 3, 4 the down inputs and the quantized down matrix
+    float *pq[EXPERT_PAIR_WIDTHS], *pv[EXPERT_PAIR_WIDTHS];  // measure with pairs: per width 1 to 4 the down inputs and the quantized down matrix
 };
 enum { MOMENT_ROWS = 4096 };  // rows per moment product
 
@@ -198,14 +204,14 @@ static size_t most_routed(const uint32_t *chosen, size_t N, size_t K, size_t E)
 }
 
 // Bytes of one worker: its buffers and what GPTQ allocates on the way. measure: yf, and two prepared inputs at once.
-// pairs: the down inputs and down matrices kept for widths 2, 3 and 4.
+// pairs: the down inputs and down matrices kept for widths 1 (ternary), 2, 3 and 4.
 static size_t work_bytes(size_t most, size_t W, size_t F, bool measure, bool pairs)
 {
     const size_t chunks = (most + MOMENT_ROWS - 1) / MOMENT_ROWS, a = quantize_prepared_bytes(F, W), b = quantize_prepared_bytes(W, F);
     return most * (sizeof(size_t) + sizeof(float) + (2 * W + (W > F ? W : F) + F + (measure ? W : 0)) * sizeof(float))
            + 6 * F * W * sizeof(float) + (W * W + F * F) * sizeof(double) + chunks * F * F * sizeof(float)
            + quant_prepare_bytes(W) + (measure ? quant_prepare_bytes(F) : 0) + (a > b ? a : b)
-           + (pairs ? 3 * (most * F + W * F) * sizeof(float) : 0);
+           + (pairs ? EXPERT_PAIR_WIDTHS * (most * F + W * F) * sizeof(float) : 0);
 }
 
 static void work_open(struct expert_work *w, size_t most, size_t W, size_t F, bool measure, bool pairs)
@@ -218,7 +224,7 @@ static void work_open(struct expert_work *w, size_t most, size_t W, size_t F, bo
     w->vg = checked_malloc(F * W * sizeof(float)), w->vu = checked_malloc(F * W * sizeof(float)), w->vd = checked_malloc(W * F * sizeof(float));
     w->g = checked_malloc((most + MOMENT_ROWS - 1) / MOMENT_ROWS * F * F * sizeof(float));
     w->h = moment_new(W), w->hd = moment_new(F);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) {
         w->pq[i] = pairs ? checked_malloc(most * F * sizeof(float)) : NULL;
         w->pv[i] = pairs ? checked_malloc(W * F * sizeof(float)) : NULL;
     }
@@ -229,7 +235,7 @@ static void work_close(struct expert_work *w)
 {
     free(w->index), free(w->gate), free(w->xe), free(w->scratch), free(w->d), free(w->ye), free(w->yf), free(w->wg);
     free(w->wu), free(w->wd), free(w->vg), free(w->vu), free(w->vd), free(w->g), free(w->h), free(w->hd);
-    for (int i = 0; i < 3; ++i) free(w->pq[i]), free(w->pv[i]);
+    for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) free(w->pq[i]), free(w->pv[i]);
 }
 
 // Expert e's tokens gathered into w->xe; returns how many.
@@ -487,7 +493,7 @@ void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c
     for (unsigned e = 0; e < m->experts; ++e) {
         const unsigned k = width[e];
         const unsigned gate = expert_gate_width(k), down = expert_down_width(k);
-        const bool projected = gate >= 2 && gate <= 4 && down >= 2 && down <= 4 && k == expert_projection_v1(gate, down);
+        const bool projected = gate >= 1 && gate <= 4 && down >= 1 && down <= 4 && k == expert_projection_v1(gate, down);
         check(k <= 6 || k == 8 || projected, "calibrate: unsupported bound expert width %u", k);
         active += k != WIDTH_PRUNED;
     }
@@ -629,8 +635,7 @@ static double replay_error(const struct experts_job *j, const struct expert_work
 }
 
 // Measure, pass 2: the expert at each width, its output error on its tokens, squared gate weights (its share of the
-// layer's output error). With pair_errors and widths 2, 3, 4 measured, the six mixed pairs too, from the kept down
-// inputs and down matrices: six more down products of n x F x W, no new quantization.
+// layer's output error). With pair_errors also the mixed pairs (ternary ones where width 1 is measured), from kept inputs.
 static void measure_widths(void *context, unsigned worker, size_t item)
 {
     struct experts_job *j = context;
@@ -651,6 +656,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     prepare_moment(w->hd, F, &pd);
     const unsigned affine = (1u << EXPERT_PAIR_MIN | 1u << 3 | 1u << EXPERT_PAIR_MAX);
     const bool pairs = j->pair_errors && (j->measured & affine) == affine;
+    const bool ternary_pairs = pairs && (j->measured >> EXPERT_PAIR_TERNARY & 1);
     for (unsigned b = EXPERT_MIN_BITS; b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b) {
         const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS;
         double *language = j->by_language ? j->by_language + at_error * CORPUS_LANGUAGES : NULL;
@@ -675,9 +681,9 @@ static void measure_widths(void *context, unsigned worker, size_t item)
                 product(w->d, n, w->vd, W, F, w->ye);
                 error = replay_error(j, w, n, language);
             }
-            if (pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX) {
-                memcpy(w->pq[b - EXPERT_PAIR_MIN], w->d, n * F * sizeof(float));
-                memcpy(w->pv[b - EXPERT_PAIR_MIN], w->vd, W * F * sizeof(float));
+            if ((b == EXPERT_PAIR_TERNARY ? ternary_pairs : pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX)) {
+                memcpy(w->pq[b - EXPERT_PAIR_TERNARY], w->d, n * F * sizeof(float));
+                memcpy(w->pv[b - EXPERT_PAIR_TERNARY], w->vd, W * F * sizeof(float));
             }
         }
         j->errors[at_error] = error / j->N;
@@ -686,14 +692,15 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     for (unsigned i = 0; j->pair_errors && i < EXPERT_PAIRS; ++i) {
         const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_PAIRS + i;
         double *language = j->pair_language ? j->pair_language + at_error * CORPUS_LANGUAGES : NULL;
-        for (int k = 0; language && k < CORPUS_LANGUAGES; ++k) language[k] = pairs ? 0 : NAN;
-        double error = pairs ? 0 : NAN;
-        if (pairs && n) {
-            product(w->pq[expert_pair_gate(i) - EXPERT_PAIR_MIN], n, w->pv[expert_pair_down(i) - EXPERT_PAIR_MIN], W, F, w->ye);
+        const bool measured = expert_pair_ternary(i) ? ternary_pairs : pairs;
+        for (int k = 0; language && k < CORPUS_LANGUAGES; ++k) language[k] = measured ? 0 : NAN;
+        double error = measured ? 0 : NAN;
+        if (measured && n) {
+            product(w->pq[expert_pair_gate(i) - EXPERT_PAIR_TERNARY], n, w->pv[expert_pair_down(i) - EXPERT_PAIR_TERNARY], W, F, w->ye);
             error = replay_error(j, w, n, language);
         }
-        j->pair_errors[at_error] = pairs ? error / j->N : NAN;
-        for (int k = 0; pairs && language && k < CORPUS_LANGUAGES; ++k) language[k] /= j->N;
+        j->pair_errors[at_error] = measured ? error / j->N : NAN;
+        for (int k = 0; measured && language && k < CORPUS_LANGUAGES; ++k) language[k] /= j->N;
     }
     quant_prepared_free(&p), quant_prepared_free(&pd);
 }
@@ -1053,13 +1060,13 @@ struct applied_job {
 struct applied_work {
     size_t *index, n;
     float *gate, *xe, *hidden, *act, *yf, *ye, *gu, *down, *work, *values, *qgu, *qd;
-    float *pgu[3], *pdn[3];  // with pairs: the quantized gate | up and down matrices of widths 2, 3, 4
+    float *pgu[EXPERT_PAIR_WIDTHS], *pdn[EXPERT_PAIR_WIDTHS];  // with pairs: the quantized gate | up and down matrices of widths 1 to 4
 };
 
 static size_t applied_bytes(size_t most, size_t W, size_t F, size_t Fp, bool pairs)
 {
     return most * (2 * sizeof(size_t) + sizeof(float) + (3 * W + 3 * F) * sizeof(float)) + (6 * F * W + 2 * Fp * W) * sizeof(float)
-           + quantize_prepared_bytes(Fp, W) + (pairs ? 9 * F * W * sizeof(float) : 0);
+           + quantize_prepared_bytes(Fp, W) + (pairs ? 3 * EXPERT_PAIR_WIDTHS * F * W * sizeof(float) : 0);
 }
 
 static void applied_open(struct applied_work *w, size_t most, size_t W, size_t F, size_t Fp, bool pairs)
@@ -1071,7 +1078,7 @@ static void applied_open(struct applied_work *w, size_t most, size_t W, size_t F
     w->down = checked_malloc(W * F * sizeof(float)), w->work = checked_malloc(Fp * W * sizeof(float));
     w->values = checked_malloc(Fp * W * sizeof(float)), w->qgu = checked_malloc(2 * F * W * sizeof(float));
     w->qd = checked_malloc(W * F * sizeof(float));
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) {
         w->pgu[i] = pairs ? checked_malloc(2 * F * W * sizeof(float)) : NULL;
         w->pdn[i] = pairs ? checked_malloc(W * F * sizeof(float)) : NULL;
     }
@@ -1081,7 +1088,7 @@ static void applied_close(struct applied_work *w)
 {
     free(w->index), free(w->gate), free(w->xe), free(w->hidden), free(w->act), free(w->yf), free(w->ye), free(w->gu);
     free(w->down), free(w->work), free(w->values), free(w->qgu), free(w->qd);
-    for (int i = 0; i < 3; ++i) free(w->pgu[i]), free(w->pdn[i]);
+    for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) free(w->pgu[i]), free(w->pdn[i]);
 }
 
 static void applied_expert(const struct applied_job *j, struct applied_work *w, const float *gu, const float *down, size_t n,
@@ -1162,6 +1169,7 @@ static void applied_widths(void *context, unsigned worker, size_t item)
     if (n) applied_expert(j, w, w->gu, w->down, n, w->yf);
     bool pairs = j->pair_errors != NULL;  // widths 2, 3 and 4 all measured, as the scalar rule below reads it
     for (unsigned b = EXPERT_PAIR_MIN; b <= EXPERT_PAIR_MAX; ++b) pairs &= (j->measured >> b & 1) || n < QUANT_GROUP;
+    const bool ternary_pairs = pairs && ((j->measured >> EXPERT_PAIR_TERNARY & 1) || n < QUANT_GROUP);
     for (unsigned b = EXPERT_MIN_BITS; b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b) {
         const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS;
         double *language = j->domains && j->domains->errors ? j->domains->errors + at_error * CORPUS_LANGUAGES : NULL;
@@ -1200,9 +1208,9 @@ static void applied_widths(void *context, unsigned worker, size_t item)
             for (size_t r = 0; r < W; ++r) memcpy(w->qd + r * F, w->values + r * Fp, F * sizeof(float));
             if (n) applied_expert(j, w, w->qgu, w->qd, n, w->ye);
             sum = applied_error(j, w, n, language);
-            if (pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX) {
-                memcpy(w->pgu[b - EXPERT_PAIR_MIN], w->qgu, 2 * F * W * sizeof(float));
-                memcpy(w->pdn[b - EXPERT_PAIR_MIN], w->qd, W * F * sizeof(float));
+            if ((b == EXPERT_PAIR_TERNARY ? ternary_pairs : pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX)) {
+                memcpy(w->pgu[b - EXPERT_PAIR_TERNARY], w->qgu, 2 * F * W * sizeof(float));
+                memcpy(w->pdn[b - EXPERT_PAIR_TERNARY], w->qd, W * F * sizeof(float));
             }
         }
         j->errors[at_error] = sum / j->T;
@@ -1211,15 +1219,16 @@ static void applied_widths(void *context, unsigned worker, size_t item)
     for (unsigned i = 0; j->pair_errors && i < EXPERT_PAIRS; ++i) {
         const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_PAIRS + i;
         double *language = j->domains && j->domains->pair_errors ? j->domains->pair_errors + at_error * CORPUS_LANGUAGES : NULL;
-        for (unsigned g = 0; language && g < CORPUS_LANGUAGES; ++g) language[g] = pairs ? 0 : NAN;
-        double sum = pairs ? 0 : NAN;
-        if (pairs && n) {
-            applied_expert(j, w, w->pgu[expert_pair_gate(i) - EXPERT_PAIR_MIN], w->pdn[expert_pair_down(i) - EXPERT_PAIR_MIN], n,
+        const bool measured = expert_pair_ternary(i) ? ternary_pairs : pairs;
+        for (unsigned g = 0; language && g < CORPUS_LANGUAGES; ++g) language[g] = measured ? 0 : NAN;
+        double sum = measured ? 0 : NAN;
+        if (measured && n) {
+            applied_expert(j, w, w->pgu[expert_pair_gate(i) - EXPERT_PAIR_TERNARY], w->pdn[expert_pair_down(i) - EXPERT_PAIR_TERNARY], n,
                            w->ye);
             sum = applied_error(j, w, n, language);
         }
-        j->pair_errors[at_error] = pairs ? sum / j->T : NAN;
-        for (unsigned g = 0; pairs && language && g < CORPUS_LANGUAGES; ++g) language[g] /= j->T;
+        j->pair_errors[at_error] = measured ? sum / j->T : NAN;
+        for (unsigned g = 0; measured && language && g < CORPUS_LANGUAGES; ++g) language[g] /= j->T;
     }
 }
 

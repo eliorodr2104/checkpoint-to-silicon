@@ -32,6 +32,89 @@ static double plan_bytes(const struct model *m, const unsigned *widths)
     return bytes;
 }
 
+#include <sys/wait.h>
+
+// The plan JSON of widths, in a string (the "bits" object is not needed here: a model with no matrices but the units).
+static char *plan_text(const struct model *m, const unsigned *plan)
+{
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    assert(out);
+    fputc('{', out);
+    widths_json(out, m, plan, NULL);
+    fputc('}', out);
+    assert(!fclose(out));
+    return text;
+}
+
+static char *write_plan(const char *text, char *path)
+{
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+    return path;
+}
+
+static unsigned *read_text_widths(const struct model *m, const char *text)
+{
+    char path[] = "build/projection-plan.XXXXXX";
+    unsigned *loaded = read_widths(m, write_plan(text, path));
+    assert(!unlink(path));
+    return loaded;
+}
+
+// Whether a plan text is refused (parse_widths fails and exits): in a child, with its message hidden.
+static bool refused(const struct model *m, const char *text)
+{
+    char path[] = "build/projection-plan.XXXXXX";
+    write_plan(text, path);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(freopen("/dev/null", "w", stderr));
+        free(read_widths(m, path));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && !unlink(path));
+    return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+// Plan versions: an affine projection keeps version 1 and its counts; a ternary matrix in either position needs 2.
+static void check_plan_versions(const struct model *m, const unsigned *baseline, size_t units, size_t core)
+{
+    unsigned plan[8];
+    assert(units <= 8);
+    memcpy(plan, baseline, units * sizeof(*plan));
+    plan[core] = expert_projection_v1(2, 3), plan[core + 1] = expert_projection_v1(4, 2);
+    char *affine = plan_text(m, plan);
+    assert(strstr(affine, "\"expert_projection_version\": 1,") && strstr(affine, "\"projection_v1\": 2,"));
+    assert(!strstr(affine, "projection_v2") && !strstr(affine, "\"expert_projection_version\": 2"));
+    unsigned *back = read_text_widths(m, affine);
+    assert(!memcmp(back, plan, units * sizeof(*plan)));
+    free(back), free(affine);
+
+    plan[core] = expert_projection_v1(WIDTH_TERNARY, 3), plan[core + 1] = expert_projection_v1(3, WIDTH_TERNARY);
+    plan[core + 2] = expert_projection_v1(2, 3);
+    char *ternary = plan_text(m, plan);
+    assert(strstr(ternary, "\"expert_projection_version\": 2,") && strstr(ternary, "\"projection_v2\": 2, ")
+           && strstr(ternary, "\"projection_v1\": 1, "));
+    assert(strstr(ternary, "{\"gate\": 1, \"up\": 1, \"down\": 3}") && strstr(ternary, "{\"gate\": 3, \"up\": 3, \"down\": 1}"));
+    back = read_text_widths(m, ternary);
+    assert(!memcmp(back, plan, units * sizeof(*plan)));
+    free(back);
+    // The same plan under version 1 is refused, and so is a ternary pair with unequal gate and up.
+    char *old = strdup(ternary), *at = strstr(old, "\"expert_projection_version\": 2");
+    assert(at);
+    at[strlen("\"expert_projection_version\": ")] = '1';
+    assert(refused(m, old));
+    char *unequal = strdup(ternary), *up = strstr(unequal, "\"up\": 1");
+    assert(up);
+    up[strlen("\"up\": ")] = '2';
+    assert(refused(m, unequal));
+    free(old), free(unequal), free(ternary);
+}
+
 static void check_projection_candidates(void)
 {
     enum { CORE = 3, E = 4, UNITS = CORE + E };
@@ -95,6 +178,7 @@ static void check_projection_candidates(void)
         free(loaded);
         assert(!unlink(path));
     }
+    check_plan_versions(&m, baseline, UNITS, CORE);
 
     m.width = 64, m.expert_hidden = moe_op.p.moe.hidden = 32;
     assert(moe_projection_candidates(&s, baseline, plan_bytes(&m, baseline), proposals, &expert_bytes) == 2);
@@ -156,7 +240,7 @@ static void check_pairs(void)
     double kappa = 1;
     double errors[EXPERTS * EXPERT_WIDTHS] = {NAN, NAN, 1.0, 0.30, 0.28, NAN, NAN, 1.0, 0.30, 0.28};
     double pairs[EXPERTS * EXPERT_PAIRS], none[EXPERTS * EXPERT_PAIRS];
-    const double one[EXPERT_PAIRS] = {0.34, 0.31, 0.90, 0.29, 0.80, 0.285};
+    const double one[EXPERT_PAIRS] = {0.34, 0.31, 0.90, 0.29, 0.80, 0.285, NAN, NAN, NAN, NAN, NAN, NAN};  // no ternary pair
     for (size_t i = 0; i < EXPERTS * EXPERT_PAIRS; ++i) pairs[i] = one[i % EXPERT_PAIRS], none[i] = NAN;
     uint32_t uses[EXPERTS] = {1000, 1000};
     struct moe_sensitivity moe = {.model = &model, .layers = 1, .experts = EXPERTS, .errors = errors, .uses = uses,
@@ -251,10 +335,114 @@ static void check_pairs(void)
     free(scalar), free(unmeasured), free(picked), free(no_evidence), free(even), free(protected_plan), free(partial);
 }
 
+// Pairs with a ternary matrix: their bytes (base-3 for the ternary one, aligned extents), the pair table order, and an
+// allocation that takes them only when ternary is offered, measured, and the expert is past the mapped prefix's ranks.
+static void check_ternary_pairs(void)
+{
+    enum { CORE = 2, EXPERTS = 2, UNITS = CORE + EXPERTS };
+    struct composition composition = {.matrix_count = CORE};
+    struct model model = {.layers = 1, .experts = EXPERTS, .experts_per_token = 1, .expert_hidden = 512,
+                          .width = 512, .vocab = 256, .composition = &composition};
+    const unsigned up_t = expert_projection_v1(WIDTH_TERNARY, 3), down_t = expert_projection_v1(3, WIDTH_TERNARY);
+    const double two = moe_unit_bytes(&model, CORE, 2), t13 = moe_unit_bytes(&model, CORE, up_t);
+    // Gate and up ternary (58,368 bytes each, 16 KiB less than at 2 bits) and a 3-bit down: the extent of 2 bits here.
+    assert(t13 == (double)((2 * t1_bytes(512, 512) + pack_bytes(512, 512, 3) + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN));
+    assert(t13 == two && t13 < moe_unit_bytes(&model, CORE, expert_projection_v1(2, 3)));
+    assert(moe_unit_bytes(&model, CORE, down_t) == (double)((expert_file_bytes(&model, down_t) + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN));
+    assert(moe_unit_bytes(&model, CORE, expert_projection_v1(WIDTH_TERNARY, 2)) < moe_unit_bytes(&model, CORE, WIDTH_TERNARY) + two);
+    assert(expert_file_bytes(&model, WIDTH_TERNARY) < expert_file_bytes(&model, down_t));
+    // The table order keeps the six affine pairs where they were, then (1,2) (1,3) (1,4) (2,1) (3,1) (4,1).
+    assert(EXPERT_PAIRS == 12 && expert_pair_index(2, 3) == 0 && expert_pair_index(4, 3) == 5);
+    assert(expert_pair_index(1, 2) == 6 && expert_pair_index(1, 4) == 8 && expert_pair_index(2, 1) == 9 && expert_pair_index(4, 1) == 11);
+    for (unsigned i = 0; i < EXPERT_PAIRS; ++i) assert(expert_pair_ternary(i) == (i >= EXPERT_AFFINE_PAIRS));
+
+    double kappa = 1;
+    double errors[EXPERTS * EXPERT_WIDTHS] = {NAN, 3.0, 1.0, 0.30, 0.28, NAN, 3.0, 1.0, 0.30, 0.28};
+    double pairs[EXPERTS * EXPERT_PAIRS], affine_only[EXPERTS * EXPERT_PAIRS];
+    // (2,3) (2,4) (3,2) (3,4) (4,2) (4,3), then (1,2) (1,3) (1,4) (2,1) (3,1) (4,1): a ternary gate and up with a 3-bit
+    // down loses little, ternary down loses a lot.
+    const double one[EXPERT_PAIRS] = {0.34, 0.31, 0.90, 0.29, 0.80, 0.285, 2.8, 0.6, 0.55, 2.9, 2.0, 1.9};
+    for (size_t i = 0; i < EXPERTS * EXPERT_PAIRS; ++i)
+        pairs[i] = one[i % EXPERT_PAIRS], affine_only[i] = i % EXPERT_PAIRS < EXPERT_AFFINE_PAIRS ? one[i % EXPERT_PAIRS] : NAN;
+    uint32_t uses[EXPERTS] = {1000, 10};
+    struct moe_sensitivity moe = {.model = &model, .layers = 1, .experts = EXPERTS, .errors = errors, .uses = uses,
+                                  .kappa = &kappa, .pairs = pairs};
+    struct sensitivity sensitivity = {.count = UNITS, .moe = &moe};
+    const double core = moe_unit_bytes(&model, 0, 3) + moe_unit_bytes(&model, 1, 3), budget = core + 2 * two;
+    const unsigned scalar2[UNITS] = {3, 3, 2, 2}, both[UNITS] = {3, 3, up_t, up_t}, cold[UNITS] = {3, 3, 2, up_t};
+
+    // Not offered (the default), the ternary pairs do not exist: the plan is the affine table's, bytes and range too.
+    unsigned *plan = moe_allocate(&sensitivity, budget), *reference;
+    assert(!memcmp(plan, scalar2, sizeof(scalar2)) && moe_predicted(&sensitivity, plan) == 2.0);
+    double lo, hi, lo_affine, hi_affine;
+    moe_range(&sensitivity, &lo, &hi);
+    moe.pairs = affine_only;
+    reference = moe_allocate(&sensitivity, budget);
+    moe_range(&sensitivity, &lo_affine, &hi_affine);
+    assert(!memcmp(reference, plan, sizeof(scalar2)) && lo == lo_affine && hi == hi_affine);
+    assert(moe_min_bytes(&sensitivity) == core + 2 * moe_unit_bytes(&model, CORE, 2));
+    free(plan), free(reference);
+
+    // Offered and measured: both experts take (1,3), the same bytes as 2 bits at 0.6 against 1.0 each.
+    moe.offered = 1u << WIDTH_TERNARY, moe.pairs = pairs;
+    plan = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(plan, both, sizeof(both)) && moe_predicted(&sensitivity, plan) == 2 * one[expert_pair_index(1, 3)]);
+    double bytes = 0;
+    for (unsigned u = 0; u < UNITS; ++u) bytes += moe_unit_bytes(&model, u, plan[u]);
+    assert(bytes == budget);
+    char *text = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&text, &size);
+    assert(out);
+    moe_projection_json(out, &sensitivity, plan);
+    assert(!fclose(out) && strstr(text, "\"gate_up\": 1, \"down\": 3") && strstr(text, "\"scalar_at_equal_error\": {\"width\": 3,"));
+    assert(strstr(text, "\"scalar_at_equal_bytes\": {\"width\": 2,"));
+    free(text), free(plan);
+
+    // The ternary pairs not measured (NAN): nothing changes. A table without pairs cannot cost one.
+    moe.pairs = affine_only;
+    plan = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(plan, scalar2, sizeof(scalar2)));
+    moe.pairs = NULL;
+    assert(isnan(moe_predicted(&sensitivity, both)));
+    moe.pairs = pairs;
+    free(plan);
+
+    // The mapped prefix holds the most used experts: expert 0 (1000 routes, rank 0) stays out of ternary pairs when one
+    // rank is streamed, the colder expert 1 takes it.
+    moe.streamed = 1;
+    plan = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(plan, cold, sizeof(cold)) && moe_predicted(&sensitivity, plan) == errors[2] + one[expert_pair_index(1, 3)]);
+    free(plan);
+    moe.streamed = 0;
+
+    // Domain evidence: a domain that routes to expert 0 without measuring (1,3) takes that pair away from it.
+    const size_t rows[LANGUAGES] = {2, 2, 2, 2, 2};
+    uint64_t counts[LANGUAGES * EXPERTS];
+    double parts[EXPERTS * EXPERT_WIDTHS * LANGUAGES], pair_parts[EXPERTS * EXPERT_PAIRS * LANGUAGES];
+    for (unsigned g = 0; g < LANGUAGES; ++g)
+        for (size_t e = 0; e < EXPERTS; ++e) counts[g * EXPERTS + e] = 200;
+    for (size_t o = 0; o < EXPERTS * EXPERT_WIDTHS; ++o)
+        for (unsigned g = 0; g < LANGUAGES; ++g) parts[o * LANGUAGES + g] = isnan(errors[o]) ? NAN : errors[o] / LANGUAGES;
+    for (size_t o = 0; o < EXPERTS * EXPERT_PAIRS; ++o)
+        for (unsigned g = 0; g < LANGUAGES; ++g) pair_parts[o * LANGUAGES + g] = pairs[o] / LANGUAGES;
+    moe_domain_errors_pairs(&moe, rows, counts, parts, pair_parts);
+    plan = moe_allocate(&sensitivity, budget);
+    assert(!memcmp(plan, both, sizeof(both)));
+    free(plan);
+    for (unsigned g = 0; g < LANGUAGES; ++g) pair_parts[expert_pair_index(1, 3) * LANGUAGES + g] = NAN;  // expert 0
+    moe_domain_errors_pairs(&moe, rows, counts, parts, pair_parts);
+    plan = moe_allocate(&sensitivity, budget);
+    assert(plan[CORE] != up_t && plan[CORE + 1] == up_t);
+    free(plan);
+    free(moe.domains);
+}
+
 int main(void)
 {
     check_projection_candidates();
     check_pairs();
+    check_ternary_pairs();
     enum { CORE = 2, EXPERTS = 3, UNITS = CORE + EXPERTS };
     struct composition composition = {.matrix_count = CORE};
     struct model model = {.layers = 1, .experts = EXPERTS, .experts_per_token = 1, .expert_hidden = 512,

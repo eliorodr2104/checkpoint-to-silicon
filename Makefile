@@ -145,7 +145,7 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_sme_outliers build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
 
 build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
@@ -209,7 +209,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_ple_prefetch build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -224,6 +224,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	build/test_adaptive_prefill
 	MODEL_THREADS=2 build/test_message_schedule
 	build/test_expert_io build
+	build/test_expert_unpack build
 	build/test_ple_prefetch build
 	MODEL_THREADS=5 build/test_message_schedule
 	build/test_gate
@@ -242,6 +243,7 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-low-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-projection-bits.json
+	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-ternary-projection-bits.json
 	$(with_model) build/test_moe_small "$(TINY_MOE)"
 	$(with_model) --check "$(TINY_INKLING)"; s=$$?; if [ $$s -eq 0 ]; then build/test_moe_small measurement-storage "$(TINY_INKLING)"; elif [ $$s -ne 77 ]; then exit $$s; fi
 	$(with_model) build/test_inkling "$(TINY_INKLING)"

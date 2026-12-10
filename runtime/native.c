@@ -2561,7 +2561,8 @@ static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned c
 // The expert-tier service reads each expert into a slot on demand or maps it in place. It knows extents and widths only; the router and
 // the expert FFN are the MoE technology's (tech/moe.c). Expert e of a collection's layer is one extent at its table
 // entry: gate, up (hidden rows each), down (MODEL_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
-// can be 0, a pruned expert (no extent: the router masks it), or 1, a ternary expert stored base-3 (T1, below).
+// can be 0, a pruned expert (no extent: the router masks it), or 1, a ternary expert stored base-3 (T1, below). A
+// projection descriptor (expert_format.h) can have a ternary gate/up or down: only those matrices are T1.
 #define MOE_K MODEL_EXPERTS_PER_TOKEN  // the most experts a token takes in any MoE op (lower: the largest top-k)
 static size_t expert_entry(const struct expert_collection *c, unsigned layer, unsigned e) { return c->base + (size_t)layer * c->count + e; }
 static struct weight expert_extent(const struct expert_collection *c, unsigned layer, unsigned e)
@@ -2569,7 +2570,7 @@ static struct weight expert_extent(const struct expert_collection *c, unsigned l
     return c->table[(size_t)layer * c->count + e];
 }
 
-static unsigned expert_layout(unsigned bits) { return bits == 1 ? 2 : bits; }  // a ternary expert runs as 2-bit codes
+static unsigned expert_layout(unsigned bits) { return expert_compute_format(bits); }  // a ternary matrix runs as 2-bit codes
 
 static bool projected_expert(unsigned bits)
 {
@@ -2606,8 +2607,9 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 // already resident, which would otherwise mask reads and hold memory outside the budget.
 static size_t expert_size(const struct expert_collection *c, unsigned bits)
 {
-    const unsigned gate = projected_expert(bits) ? expert_gate_width(bits) : bits;
-    const unsigned down = projected_expert(bits) ? expert_down_width(bits) : bits;
+    const unsigned layout = expert_compute_format(bits);  // the slot's layout: a ternary matrix is unpacked to 2-bit
+    const unsigned gate = projected_expert(layout) ? expert_gate_width(layout) : layout;
+    const unsigned down = projected_expert(layout) ? expert_down_width(layout) : layout;
     const size_t bytes = 2 * matrix_bytes(gate, c->hidden, MODEL_WIDTH) + matrix_bytes(down, MODEL_WIDTH, c->hidden);
     return (bytes + 16383) / 16384 * 16384;  // extents are 16 KB-aligned in the file
 }
@@ -2622,9 +2624,23 @@ static size_t expert_size(const struct expert_collection *c, unsigned bits)
 // loaded whole before it is stored, and the pointers carry no restrict so the compiler keeps that order. Assumes
 // rows % 4 == 0 and cols % QUANT_GROUP == 0, as every quantized matrix.
 static size_t t1_size(unsigned rows, unsigned cols) { return (size_t)rows / 4 * (8 + cols / QUANT_GROUP * 56); }
-static size_t t1_extent(const struct expert_collection *c)
+// A matrix of an expert with a ternary matrix as the file stores it: T1, or the affine bytes as they are.
+static size_t file_matrix_bytes(unsigned width, unsigned rows, unsigned cols)
 {
-    return (2 * t1_size(c->hidden, MODEL_WIDTH) + t1_size(MODEL_WIDTH, c->hidden) + 16383) / 16384 * 16384;
+    return width == 1 ? t1_size(rows, cols) : matrix_bytes(width, rows, cols);
+}
+// The file extent (16 KB aligned) of an expert with a ternary matrix, and what unpacking adds to its raw bytes.
+static size_t t1_extent(const struct expert_collection *c, unsigned bits)
+{
+    const size_t bytes = 2 * file_matrix_bytes(expert_gate_width(bits), c->hidden, MODEL_WIDTH)
+                         + file_matrix_bytes(expert_down_width(bits), MODEL_WIDTH, c->hidden);
+    return (bytes + 16383) / 16384 * 16384;
+}
+static size_t t1_growth(const struct expert_collection *c, unsigned bits)
+{
+    const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
+    return 2 * (gate == 1 ? matrix_bytes(2, c->hidden, MODEL_WIDTH) - t1_size(c->hidden, MODEL_WIDTH) : 0)
+           + (down == 1 ? matrix_bytes(2, MODEL_WIDTH, c->hidden) - t1_size(MODEL_WIDTH, c->hidden) : 0);
 }
 
 static inline uint8x16_t trit_digits(uint8x16_t q, uint8x16_t power)
@@ -2851,7 +2867,8 @@ static void expert_prefetch_outcome(unsigned slot, bool useful)
 static bool in_prefix(const struct expert_collection *c, unsigned layer, unsigned e)
 {
     const struct weight w = expert_extent(c, layer, e);
-    return w.bits >= 2 && w.offset + expert_size(c, w.bits) <= tier.prefix_bytes;  // pruned and ternary ones never
+    // pruned experts never, and none with a ternary matrix (T1 is unpacked into a slot)
+    return w.bits >= 2 && !expert_has_ternary(w.bits) && w.offset + expert_size(c, w.bits) <= tier.prefix_bytes;
 }
 
 // In memory now: mapped in the prefix or held by a slot (MODEL_SKIP keeps those, prefetch skips them).
@@ -2998,7 +3015,7 @@ static struct weight at_address(const unsigned char *address, unsigned bits)
 static size_t expert_transfer_bytes(const struct expert_collection *c, struct weight w)
 {
 #ifdef MODEL_EXPERT_LOW_WIDTHS
-    if (w.bits == 1) return t1_extent(c);
+    if (expert_has_ternary(w.bits)) return t1_extent(c, w.bits);
 #endif
     return expert_size(c, w.bits);
 }
@@ -3029,7 +3046,8 @@ static double expert_slot_cost(const struct expert_collection *c, unsigned s)
 
 // Reads run on the global queue, many at a time (the SSD probe reached 3.4 GB/s at queue depth 4 or higher); a slot's ready word
 // turns 1 when its read is in, and its waiters wake.
-// A ternary expert's extent is read into the slot's end and unpacked forward in place (t1_unpack).
+// The extent of an expert with a ternary matrix is read into the slot's end and unpacked forward in place (t1_unpack,
+// and a plain copy for its affine matrices).
 static void read_slot(unsigned s, const struct expert_collection *c, struct weight w, bool speculative, struct demand_expert *demand)
 {
     if (demand) demand->submit = demand_tick();
@@ -3037,10 +3055,9 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
     const off_t offset = (off_t)w.offset;
     const unsigned F = c->hidden;
 #ifdef MODEL_EXPERT_LOW_WIDTHS
-    const bool ternary = w.bits == 1;
-    const size_t bytes = ternary ? t1_extent(c) : expert_size(c, w.bits), at = ternary ? MODEL_EXPERT_SLOT_BYTES - bytes : 0;
-    const size_t growth = 2 * F * quant_row_bytes(2, MODEL_WIDTH) + MODEL_WIDTH * quant_row_bytes(2, F) -
-                          2 * t1_size(F, MODEL_WIDTH) - t1_size(MODEL_WIDTH, F);
+    const bool ternary = expert_has_ternary(w.bits);
+    const size_t bytes = ternary ? t1_extent(c, w.bits) : expert_size(c, w.bits), at = ternary ? MODEL_EXPERT_SLOT_BYTES - bytes : 0;
+    const size_t growth = ternary ? t1_growth(c, w.bits) : 0;
     check(!ternary || (MODEL_EXPERT_SLOT_BYTES >= bytes && at >= growth), "expert slots too small to unpack T1 in place");
 #else
     const size_t bytes = expert_size(c, w.bits), at = 0;
@@ -3087,9 +3104,16 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
 #ifdef MODEL_EXPERT_LOW_WIDTHS
         if (ternary) {
             unsigned char *out = slot;
-            const unsigned char *in = t1_unpack(slot + at, F, MODEL_WIDTH, &out);
-            in = t1_unpack(in, F, MODEL_WIDTH, &out);
-            t1_unpack(in, MODEL_WIDTH, F, &out);
+            const unsigned char *in = slot + at;
+            for (unsigned which = 0; which < 3; ++which) {
+                const unsigned width = which == 2 ? expert_down_width(w.bits) : expert_gate_width(w.bits);
+                const unsigned rows = which == 2 ? MODEL_WIDTH : F, columns = which == 2 ? F : MODEL_WIDTH;
+                if (width == 1) in = t1_unpack(in, rows, columns, &out);
+                else {  // affine: the bytes move forward, behind the input
+                    const size_t n = matrix_bytes(width, rows, columns);
+                    memmove(out, in, n), in += n, out += n;
+                }
+            }
         }
 #endif
 #ifdef MODEL_EXPERT_SCHEDULE_V1
@@ -5547,7 +5571,11 @@ int main(int argc, char **argv)
 #endif
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
+#ifdef MODEL_EXPERT_PROJECTION_V2
+        fputs("\"expert_projection_version\":2,\"mixed_expert_backend\":\"neon\",", stdout);
+#else
         fputs("\"expert_projection_version\":1,\"mixed_expert_backend\":\"neon\",", stdout);
+#endif
 #endif
         // The mask encoding matches search_cohort_hash in eval.c: LE32 version and vocabulary, then one byte per ID.
         const uint32_t mask_header[] = {1, MODEL_VOCAB};

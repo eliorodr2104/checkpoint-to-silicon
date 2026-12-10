@@ -31,6 +31,39 @@ static size_t packed(unsigned b, unsigned hidden)
     return 2 * pack_bytes(hidden, WIDTH, expert_gate_width(b)) + pack_bytes(WIDTH, hidden, expert_down_width(b));
 }
 
+// An expert as the extent holds it: each ternary matrix base-3, the others as they are.
+static size_t file_bytes(unsigned b, unsigned hidden)
+{
+    const unsigned gate = expert_gate_width(b), down = expert_down_width(b);
+    return 2 * (gate == WIDTH_TERNARY ? t1_bytes(hidden, WIDTH) : pack_bytes(hidden, WIDTH, gate))
+           + (down == WIDTH_TERNARY ? t1_bytes(WIDTH, hidden) : pack_bytes(WIDTH, hidden, down));
+}
+
+// Ternary codes (all 1) in the 2-bit layout for one matrix.
+static void ternary_matrix(unsigned rows, unsigned columns, uint8_t *out)
+{
+    uint8_t *codes = malloc((size_t)rows * columns);
+    float *unit = malloc(rows * sizeof(float)), *offset = malloc((size_t)rows * columns / QUANT_GROUP * sizeof(float));
+    float *scale = malloc((size_t)rows * columns / QUANT_GROUP * sizeof(float));
+    memset(codes, 1, (size_t)rows * columns);
+    for (unsigned r = 0; r < rows; ++r) unit[r] = 1;
+    for (size_t g = 0; g < (size_t)rows * columns / QUANT_GROUP; ++g) offset[g] = -1, scale[g] = 1;
+    pack_matrix(codes, unit, offset, scale, rows, columns, WIDTH_TERNARY, out);
+    free(codes), free(unit), free(offset), free(scale);
+}
+
+// Quantized codes of an expert with the matrices of format b: ternary ones valid trits, the others bytes of fill.
+static void fill_expert(unsigned b, unsigned hidden, uint8_t fill, uint8_t *out)
+{
+    for (unsigned which = 0; which < 3; ++which) {
+        const unsigned width = which == 2 ? expert_down_width(b) : expert_gate_width(b);
+        const unsigned rows = which == 2 ? WIDTH : hidden, columns = which == 2 ? hidden : WIDTH;
+        if (width == WIDTH_TERNARY) ternary_matrix(rows, columns, out);
+        else memset(out, fill, pack_bytes(rows, columns, width));
+        out += pack_bytes(rows, columns, width);
+    }
+}
+
 static void fill_ternary(uint8_t *out)
 {
     uint8_t codes[WIDTH * HIDDEN];
@@ -82,7 +115,7 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
         for (unsigned e = 0; e < EXPERTS; ++e) {
             const unsigned id = l * EXPERTS + e, b = widths[id];
             const size_t size = packed(b, hidden);
-            if (b == WIDTH_TERNARY) fill_ternary(out);
+            if (expert_has_ternary(b)) fill_expert(b, hidden, (uint8_t)(0x20 + id), out);
             else memset(out, 0x20 + (int)id, size);
             out += size;
         }
@@ -95,7 +128,8 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     assert(schedule && !(policy ? setenv("MODELC_EXPERT_ORDER", policy, 1) : unsetenv("MODELC_EXPERT_ORDER")));
     const unsigned tags = write_experts(&q, schedule, sidecar);
     const bool projected = (widths[N - 1] & EXPERT_PROJECTION_FORMAT_V1) != 0;
-    const bool plain3 = expert_gate_width(widths[N - 1]) == 3;
+    const bool plain3 = expert_gate_width(widths[N - 1]) == 3 || expert_down_width(widths[N - 1]) == 3;
+    const bool ternary_projection = projected && expert_has_ternary(widths[N - 1]);
     if (hidden == HIDDEN)
         assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3)) | (plain3 ? 1u << 3 : 0)));
     assert(!fclose(schedule) && !munmap(codes, total) && !close(fd));
@@ -108,6 +142,7 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
     assert(slots && sscanf(slots, "#define MODEL_EXPERT_SLOT_BYTES %zu", &out.slot) == 1);
     assert((strstr(text, "#define MODEL_EXPERT_LOW_WIDTHS 1\n") != NULL) == (hidden == HIDDEN));
     assert((strstr(text, "#define MODEL_EXPERT_PROJECTION_V1 1\n") != NULL) == projected);
+    assert((strstr(text, "#define MODEL_EXPERT_PROJECTION_V2 1\n") != NULL) == ternary_projection);
     const char *record = strstr(text, "#define MODEL_EXPERT_LAYOUT_OFFSET ");
     assert((record != NULL) == projected);
     if (record) {
@@ -136,12 +171,11 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
             int consumed;
             assert(sscanf(pair, "{%zu, %u}%n", &out.offset[id], &bits, &consumed) == 2 && bits == widths[id]);
             pair += consumed + (e + 1 < EXPERTS ? 2 : 0);
-            const size_t raw = bits == WIDTH_TERNARY ? 2 * t1_bytes(HIDDEN, WIDTH) + t1_bytes(WIDTH, HIDDEN)
-                                                    : packed(bits, hidden);
+            const size_t raw = expert_has_ternary(bits) ? file_bytes(bits, HIDDEN) : packed(bits, hidden);
             out.extent[id] = padded(raw, PAGE);
             assert(out.offset[id] % PAGE == 0 && out.offset[id] + out.extent[id] <= out.size);
             const char *extent = out.bytes + out.offset[id];
-            if (bits >= 2)
+            if (bits >= 2 && !expert_has_ternary(bits))
                 for (size_t j = 0; j < raw; ++j) assert((uint8_t)extent[j] == 0x20 + id);
             for (size_t j = raw; j < out.extent[id]; ++j) {
                 const size_t at = out.offset[id] + j;
@@ -179,6 +213,46 @@ static void check_equal_bytes(const char *work)
     assert(a.slot == packed(widths[0], 1152) && a.slot % PAGE == 0);
     assert(a.record_at == N * a.slot && a.size == a.record_at + PAGE);
     free(a.bytes);
+}
+
+// A ternary matrix in either position of a projection: base-3 for it, the bytes as they are for the affine matrices,
+// and a slot that holds the unpacked 2-bit layout past the extent. Plans without one keep their sidecar and macros.
+static void check_ternary_projection(const char *work)
+{
+    const unsigned base[N] = {4, 2, WIDTH_TERNARY, WIDTH_PRUNED, 4, 2, QUANT_TABLE | 3, 4};
+    memcpy(widths, base, sizeof(base));
+    struct layout plain = write_layout(work, "frequency", true, HIDDEN);
+    const unsigned formats[] = {expert_projection_v1(WIDTH_TERNARY, 3), expert_projection_v1(3, WIDTH_TERNARY),
+                                expert_projection_v1(WIDTH_TERNARY, 2), expert_projection_v1(4, WIDTH_TERNARY)};
+    assert(expert_projection_version(formats[0]) == EXPERT_PROJECTION_FORMAT_V2 && expert_projection_version(3) == 0);
+    assert(expert_projection_version(expert_projection_v1(2, 3)) == 1 && expert_projection_v1(WIDTH_TERNARY, WIDTH_TERNARY) == 1);
+    for (unsigned f = 0; f < sizeof(formats) / sizeof(*formats); ++f) {
+        const unsigned b = formats[f];
+        widths[N - 1] = b;
+        struct layout x = write_layout(work, "frequency", true, HIDDEN);
+        const unsigned gate = expert_gate_width(b), down = expert_down_width(b);
+        assert(gate != down && (gate == WIDTH_TERNARY) != (down == WIDTH_TERNARY));
+        // File extent: per matrix, below the 2-bit extent of the same expert and above the all-T1 one.
+        assert(file_bytes(b, HIDDEN) < packed(b, HIDDEN) && file_bytes(b, HIDDEN) > 2 * t1_bytes(HIDDEN, WIDTH) + t1_bytes(WIDTH, HIDDEN));
+        assert(x.extent[N - 1] == padded(file_bytes(b, HIDDEN), PAGE));
+        // The unpacked expert plus the alignment fits the slot, and the other experts are as in the scalar plan.
+        assert(x.slot >= padded(x.extent[N - 1] + packed(b, HIDDEN) - file_bytes(b, HIDDEN), PAGE) && x.slot >= plain.slot);
+        for (unsigned i = 0; i + 1 < N; ++i) assert(x.offset[i] == plain.offset[i] && x.extent[i] == plain.extent[i]);
+        // The ternary matrices are the base-3 of the compute layout, the affine one is the plain bytes.
+        const uint8_t *at = (const uint8_t *)x.bytes + x.offset[N - 1];
+        uint8_t *codes = malloc(packed(b, HIDDEN)), *t1 = malloc(file_bytes(b, HIDDEN)), *expect = t1;
+        fill_expert(b, HIDDEN, (uint8_t)(0x20 + N - 1), codes);
+        const uint8_t *in = codes;
+        for (unsigned which = 0; which < 3; ++which) {
+            const unsigned width = which == 2 ? down : gate, rows = which == 2 ? WIDTH : HIDDEN, columns = which == 2 ? HIDDEN : WIDTH;
+            if (width == WIDTH_TERNARY) t1_pack(in, rows, columns, expect), expect += t1_bytes(rows, columns);
+            else memcpy(expect, in, pack_bytes(rows, columns, width)), expect += pack_bytes(rows, columns, width);
+            in += pack_bytes(rows, columns, width);
+        }
+        assert(!memcmp(at, t1, file_bytes(b, HIDDEN)));
+        free(codes), free(t1), free(x.bytes);
+    }
+    free(plain.bytes);
 }
 
 int main(int argc, char **argv)
@@ -231,6 +305,7 @@ int main(int argc, char **argv)
     free(projected.bytes);
     free(base.bytes);
     check_equal_bytes(work);
+    check_ternary_projection(work);
     assert(!rmdir(work));
     free(work);
     puts("expert order: aligned extents, exact density ties, P0/T1, streamed codes and no-count fallback");

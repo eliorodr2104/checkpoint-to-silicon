@@ -102,9 +102,9 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 // experts are the codes of its collection's matrix, at the op's padded inner width. From a codes file (the streaming
 // compile) each expert's codes are freed once copied: the experts of a 30B model are never twice on disk, and the C
 // model cannot read them after lower (test_moe_native scores it before). A pruned expert (WIDTH_PRUNED) has no extent:
-// its entry is {0, 0}, the width the router reads as "never choose". A ternary expert (WIDTH_TERNARY) is stored base-3
-// (t1_pack); the runtime reads it into the end of a slot and unpacks it forward in place into the 2-bit layout (16
-// bytes more per group), so a slot holds the padded extent plus that.
+// its entry is {0, 0}, the width the router reads as "never choose". A ternary matrix (WIDTH_TERNARY: all three or one
+// projection) is stored base-3 (t1_pack), the others as they are; the runtime reads the extent into the end of a slot and
+// unpacks it forward in place into the 2-bit layout (16 bytes more per group), so a slot holds the padded extent plus that.
 // F_NOCACHE reads need offset, length and buffer aligned.
 static size_t expert_aligned(size_t bytes) { return (bytes + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN; }
 
@@ -183,7 +183,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         for (size_t r = 0; r < count; ++r) {
             const size_t entry = expert_in_round(rank, L, E, r);
             const unsigned b = width[entry];
-            const size_t bytes = b >= 2 ? expert_aligned(expert_packed_bytes(W, F, b)) : 0;
+            const size_t bytes = b >= 2 && !expert_has_ternary(b) ? expert_aligned(expert_packed_bytes(W, F, b)) : 0;  // no T1 in the prefix
             const uint32_t uses = q->expert_uses[entry];
             order[r] = (struct expert_priority){entry, r, bytes, uses};
             observed |= bytes && uses;
@@ -198,16 +198,23 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, r);
         const unsigned l = (unsigned)(entry / E), b = width[entry];
         const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, b);
-        const size_t extent = b == WIDTH_TERNARY ? 2 * t1_bytes(F, W) + t1_bytes(W, F) : bytes;
+        const bool ternary = expert_has_ternary(b);
+        const size_t extent = ternary ? 2 * matrix_file_bytes(F, W, expert_gate_width(b)) + matrix_file_bytes(W, F, expert_down_width(b))
+                                      : bytes;
         const size_t padded = expert_aligned(extent);
         if (projected && record_at == SIZE_MAX && expert_layout_padding(extent)) record_at = position + extent;
         const uint8_t *codes = q->packed[i] + source[entry];
         uint8_t *t1 = NULL;
-        if (b == WIDTH_TERNARY) {  // gate, up, down each base-3
+        if (ternary) {  // each ternary matrix base-3, the others copied
             t1 = checked_malloc(extent);
-            t1_pack(codes, F, W, t1);
-            t1_pack(codes + pack_bytes(F, W, 2), F, W, t1 + t1_bytes(F, W));
-            t1_pack(codes + 2 * pack_bytes(F, W, 2), W, F, t1 + 2 * t1_bytes(F, W));
+            uint8_t *out = t1;
+            for (unsigned which = 0; which < 3; ++which) {
+                const unsigned width = which == 2 ? expert_down_width(b) : expert_gate_width(b);
+                const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
+                if (width == WIDTH_TERNARY) t1_pack(codes, rows, columns, out);
+                else memcpy(out, codes, pack_bytes(rows, columns, width));
+                codes += pack_bytes(rows, columns, width), out += matrix_file_bytes(rows, columns, width);
+            }
             codes = t1;
         }
         check(fwrite(codes, 1, extent, file) == extent && fwrite(zeros, 1, padded - extent, file) == padded - extent,
@@ -219,7 +226,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
             hole.fp_length = (start + (off_t)bytes) / page * page - hole.fp_offset;
             check(hole.fp_length <= 0 || fcntl(q->codes_fd, F_PUNCHHOLE, &hole) == 0, "lower: cannot free the expert codes");
         }
-        const size_t unpacked = b == WIDTH_TERNARY ? expert_aligned(padded + bytes - extent) : padded;
+        const size_t unpacked = ternary ? expert_aligned(padded + bytes - extent) : padded;
         offset[entry] = extent ? position : 0, position += padded;
         slot = padded > slot ? padded : slot, slot = unpacked > slot ? unpacked : slot;
         if (order) quantized_release(q, i);  // the global order has no per-layer rounds to bound clean mappings
@@ -250,18 +257,21 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         fputs("},\n", schedule);
     }
     fputs("};\n", schedule);
-    bool low = false;  // pruned or ternary experts need router masking or T1 unpacking
+    bool low = false, ternary_projected = false;  // pruned or ternary experts need router masking or T1 unpacking
     unsigned tags = 0;
     for (size_t i = 0; i < count; ++i) {
-        low |= width[i] < 2;
+        low |= width[i] < 2 || expert_has_ternary(width[i]);
+        ternary_projected |= expert_projection_version(width[i]) == EXPERT_PROJECTION_FORMAT_V2;
         if (width[i] != WIDTH_PRUNED) {
-            const unsigned b = width[i] == WIDTH_TERNARY ? 2 : width[i];
+            const unsigned b = expert_compute_format(width[i]);
             tags |= neon_dispatch_tag(expert_gate_width(b)) | neon_dispatch_tag(expert_down_width(b));
         }
     }
     if (low) fputs("#define MODEL_EXPERT_LOW_WIDTHS 1\n", schedule);
     if (projected) fputs("#ifndef EXPERT_PROJECTION_FORMAT_V1\n#error This expert sidecar requires projection format v1\n"
                          "#endif\n#define MODEL_EXPERT_PROJECTION_V1 1\n", schedule);
+    if (ternary_projected) fputs("#ifndef EXPERT_PROJECTION_FORMAT_V2\n#error This expert sidecar requires projection format v2\n"
+                                 "#endif\n#define MODEL_EXPERT_PROJECTION_V2 1\n", schedule);
     // The collection the expert-tier service serves (the capability record of the MoE technology: MODEL_EXPERTS
     // present, the tiers' settings apply).
     fprintf(schedule, "#define MODEL_EXPERT_COLLECTIONS 1\n#define MODEL_EXPERT_ENTRIES %zu\n"

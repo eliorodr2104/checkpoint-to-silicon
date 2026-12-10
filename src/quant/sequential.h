@@ -113,6 +113,8 @@ void quantized_release(const struct quantized_model *quantized, size_t i);
 size_t expert_bytes(const struct model *model, unsigned bits);
 // Its extent in the expert file: a ternary expert base-3 packed (t1_pack), the others as expert_bytes (pruned: 0).
 size_t expert_file_bytes(const struct model *model, unsigned bits);
+// One matrix in the expert file: base-3 (t1_bytes) when ternary, else pack_bytes.
+size_t matrix_file_bytes(size_t rows, size_t columns, unsigned bits);
 // The bytes of a layer's experts at widths bits (NULL: all at uniform).
 size_t layer_expert_bytes(const struct model *model, const unsigned *bits, unsigned uniform);
 // One MoE layer under expert_options (quantize_model's loop, once the layer's q, k, v and o are quantized): the
@@ -139,20 +141,30 @@ void quantize_bound_experts(struct quantized_model *quantized, unsigned layer, s
 // its tokens with that expert instead (as errors), and the weight residual |W_e - P W_c|^2 / |W_e|^2 after matching
 // c's hidden units to e's (greedy, by the cosine of their gate | up rows and down columns).
 // pair_errors (layers x experts x EXPERT_PAIRS, or NULL): the error with gate and up at a bits and down at b, from the
-// matrices quantized for the scalar widths a and b, where widths 2, 3 and 4 are measured; NAN elsewhere.
+// matrices quantized for the scalar widths a and b, where widths 2, 3 and 4 are measured (the ternary pairs: and 1); NAN elsewhere.
 enum { EXPERT_WIDTHS = 5, EXPERT_MIN_BITS = 0, MERGE_ANALYSIS = 1u << 7, MERGE_FIELDS = 4, MERGE_SAMPLE = 2048 };
-// Mixed projection widths (gate and up at a, down at b, a != b in 2..4), in the order (2,3) (2,4) (3,2) (3,4) (4,2) (4,3).
-enum { EXPERT_PAIRS = 6, EXPERT_PAIR_MIN = 2, EXPERT_PAIR_MAX = 4 };
+// Mixed widths (gate and up at a, down at b, a != b): the six affine pairs in the order (2,3) (2,4) (3,2) (3,4) (4,2) (4,3),
+// then the ternary ones (1,2) (1,3) (1,4) (2,1) (3,1) (4,1). Widths 1..4 are kept per expert while measuring (index width - 1).
+enum { EXPERT_AFFINE_PAIRS = 6, EXPERT_PAIRS = 12, EXPERT_PAIR_TERNARY = 1, EXPERT_PAIR_MIN = 2, EXPERT_PAIR_MAX = 4,
+       EXPERT_PAIR_WIDTHS = 4 };
 static inline unsigned expert_pair_index(unsigned gate, unsigned down)
 {
+    if (gate == EXPERT_PAIR_TERNARY) return EXPERT_AFFINE_PAIRS + down - EXPERT_PAIR_MIN;
+    if (down == EXPERT_PAIR_TERNARY) return EXPERT_AFFINE_PAIRS + 3 + gate - EXPERT_PAIR_MIN;
     return (gate - EXPERT_PAIR_MIN) * 2 + (down < gate ? down - EXPERT_PAIR_MIN : down - EXPERT_PAIR_MIN - 1);
 }
-static inline unsigned expert_pair_gate(unsigned pair) { return EXPERT_PAIR_MIN + pair / 2; }
+static inline unsigned expert_pair_gate(unsigned pair)
+{
+    if (pair >= EXPERT_AFFINE_PAIRS) return pair < EXPERT_AFFINE_PAIRS + 3 ? EXPERT_PAIR_TERNARY : EXPERT_PAIR_MIN + pair - EXPERT_AFFINE_PAIRS - 3;
+    return EXPERT_PAIR_MIN + pair / 2;
+}
 static inline unsigned expert_pair_down(unsigned pair)
 {
+    if (pair >= EXPERT_AFFINE_PAIRS) return pair < EXPERT_AFFINE_PAIRS + 3 ? EXPERT_PAIR_MIN + pair - EXPERT_AFFINE_PAIRS : EXPERT_PAIR_TERNARY;
     const unsigned gate = expert_pair_gate(pair), skip = pair % 2;
     return EXPERT_PAIR_MIN + skip + (EXPERT_PAIR_MIN + skip >= gate);
 }
+static inline bool expert_pair_ternary(unsigned pair) { return pair >= EXPERT_AFFINE_PAIRS; }
 struct expert_measure_resume {
     const bool *restored;           // authenticated results, one per stored layer
     void (*save)(void *, unsigned);  // called after a new layer's measurements finish

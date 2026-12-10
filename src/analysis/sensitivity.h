@@ -109,8 +109,8 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
                               struct rows calibration, struct rows heldout, unsigned weighting, double prior, bool anchor4,
                               const uint8_t *language, bool recover_domains, bool require_pooled,
                               struct sensitivity *s, float **targets);
-// 4: the pair table (mixed gate/up and down widths) next to the errors.
-enum { MOE_VERSION = 4 };
+// 4: the pair table (mixed gate/up and down widths) next to the errors. 5: it holds the six pairs with a ternary matrix too.
+enum { MOE_VERSION = 5 };
 // The bytes of a unit at a width (experts: their 16 KB extents in the expert file; a projection descriptor works too).
 double moe_unit_bytes(const struct model *model, size_t unit, unsigned bits);
 double moe_predicted(const struct sensitivity *s, const unsigned *widths);

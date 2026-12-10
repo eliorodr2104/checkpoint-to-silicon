@@ -10,10 +10,12 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from expert_cost import features, fit, measure, predict, request, study
 from routing_locality import Trace
-from simulate_tiers import EXPERT_PAGE, MixedSchedule, PrunedRouteError, replay_mixed, width_spec
+from simulate_tiers import EXPERT_PAGE, MixedSchedule, PrunedRouteError, compute_format, replay_mixed, ternary_matrices, width_spec
 
 
 MIXED_34 = 256 | (4 << 5) | 3
+TERNARY_GATE = 256 | (3 << 5) | 1  # ternary gate and up, 3-bit down
+TERNARY_DOWN = 256 | (1 << 5) | 3  # 3-bit gate and up, ternary down
 
 
 def check_fit():
@@ -55,12 +57,14 @@ def layout(root, name, widths, repeats=1, top_k=2, footer=None):
             extent_end += EXPERT_PAGE
     file_bytes = extent_end + (EXPERT_PAGE if footer == "trailing" else 0)
     dims = {"LAYERS": 1, "EXPERTS": 3, "EXPERTS_PER_TOKEN": top_k, "WIDTH": 64, "HIDDEN": 64,
-            "EXPERT_SLOT_BYTES": EXPERT_PAGE * (2 if 1 in widths else 1), "EXPERT_FILE_BYTES": file_bytes,
-            "EXPERT_COLLECTIONS": 1}
-    if any(b < 2 for b in widths):
+            "EXPERT_SLOT_BYTES": EXPERT_PAGE * (2 if any(ternary_matrices(b) for b in widths) else 1),
+            "EXPERT_FILE_BYTES": file_bytes, "EXPERT_COLLECTIONS": 1}
+    if any(b < 2 or ternary_matrices(b) for b in widths):
         dims["EXPERT_LOW_WIDTHS"] = 1
     if any(b & 256 for b in widths):
         dims["EXPERT_PROJECTION_V1"] = 1
+    if any(b & 256 and ternary_matrices(b) for b in widths):
+        dims["EXPERT_PROJECTION_V2"] = 1
     if footer is not None:
         dims["EXPERT_LAYOUT_OFFSET"] = extent_end if footer == "trailing" else footer
     schedule = directory / "schedule.h"
@@ -92,6 +96,44 @@ def check_replay(root):
     assert rounds == result["misses"][1] == 1
     assert result["slot_hits"][1] == 3 and result["read_bytes"][1] == 16_384
     assert sum(result["uses"].values()) == 12
+
+
+def check_ternary_projected(root):
+    # A ternary matrix in either position: T1 in the file (the share of the expert's elements decides its unpack
+    # cost), 2-bit codes for the kernels, never a prefix hit, and the sidecar must say version 2.
+    assert ternary_matrices(TERNARY_GATE) == 2 / 3 and ternary_matrices(TERNARY_DOWN) == 1 / 3
+    assert ternary_matrices(1) == 1 and ternary_matrices(MIXED_34) == 0 and ternary_matrices(4) == 0
+    assert compute_format(TERNARY_GATE) == 256 | (3 << 5) | 2 and compute_format(TERNARY_DOWN) == 256 | (2 << 5) | 3
+    assert compute_format(1) == 2 and compute_format(256 | (2 << 5) | 1) == 2 and compute_format(MIXED_34) == MIXED_34
+    assert width_spec(TERNARY_GATE) == {"gate": 1, "up": 1, "down": 3} and width_spec(TERNARY_DOWN) == {"gate": 3, "up": 3, "down": 1}
+    path = layout(root, "ternary-projected", [TERNARY_GATE, TERNARY_DOWN, 4], top_k=1)
+    schedule = MixedSchedule(path)
+    assert schedule.projection == 2 and schedule.low and schedule.slot == 2 * EXPERT_PAGE
+    route_report = dict(route("train"), experts_per_token=1)
+    trace = Trace(route_report, bytes([0, 1, 2, 1, 0, 2, 2, 0]))
+    sample = {"language": "en", "row": 0}
+    rounds, counts = replay_mixed(trace, schedule, "en", 0, 1, 1, 3 * EXPERT_PAGE)
+    assert not counts["prefix_hits"][TERNARY_GATE] and not counts["prefix_hits"][TERNARY_DOWN]
+    assert counts["misses"][TERNARY_GATE] + counts["misses"][TERNARY_DOWN] and counts["prefix_hits"][4] == counts["uses"][4] > 0
+    result = features(trace, schedule, sample, 1, 1, 3 * EXPERT_PAGE)
+    assert set(result["compute"]) == {compute_format(b) for b in counts["uses"]}
+    unpacked = (2 * counts["misses"][TERNARY_GATE] + counts["misses"][TERNARY_DOWN]) / 3
+    assert abs(result["io"][2] - unpacked / (trace.T - 1)) < 1e-12 and unpacked > 0
+    # A table that says version 2 without a ternary projection, or the reverse, is not a valid sidecar.
+    text = path.read_text()
+    for broken in (text.replace("#define MODEL_EXPERT_PROJECTION_V2 1\n", ""),
+                   layout(root, "plain-projected", [MIXED_34, 4, 4], top_k=1).read_text() + "#define MODEL_EXPERT_PROJECTION_V2 1\n"):
+        bad = root / "bad"
+        bad.mkdir(exist_ok=True)
+        (bad / "schedule.h").write_text(broken)
+        for name in ("forward.h", "weights.bin", "weights.bin.experts"):
+            (bad / name).write_bytes((root / "ternary-projected" / name).read_bytes())
+        try:
+            MixedSchedule(bad / "schedule.h")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a mismatched projection version passed")
 
 
 def check_pruned_projected(root):
@@ -148,7 +190,7 @@ def quality(root, name, widths):
               "experts": [[width_spec(b) for b in widths]],
               "bits": {"head": 4}, "passed_quality_gate": name != "q2"}
     if any(b & 256 for b in widths):
-        config["expert_projection_version"] = 1
+        config["expert_projection_version"] = 2 if any(b & 256 and ternary_matrices(b) for b in widths) else 1
     put(root / f"{name}.json", config)
 
 
@@ -331,5 +373,6 @@ if __name__ == "__main__":
         root = Path(temp)
         check_replay(root)
         check_pruned_projected(root)
+        check_ternary_projected(root)
         check_choice(root)
     print("expert cost: mixed replay, separate held-out fit and constrained format selection")

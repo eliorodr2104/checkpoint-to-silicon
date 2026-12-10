@@ -1,0 +1,25 @@
+{
+  "bits": {
+    "head": 4,
+    "0.q": 4, "0.k": 4, "0.v": 4, "0.o": 4,
+    "0.gate": 4, "0.up": 4, "0.down": 4,
+    "1.q": 4, "1.k": 4, "1.v": 4, "1.o": 4,
+    "1.gate": 4, "1.up": 4, "1.down": 4,
+    "embedding": 4
+  },
+  "expert_projection_version": 2,
+  "experts": [
+    [
+      {"gate": 1, "up": 1, "down": 3}, {"gate": 3, "up": 3, "down": 1},
+      {"gate": 1, "up": 1, "down": 2}, {"gate": 2, "up": 2, "down": 1},
+      {"gate": 1, "up": 1, "down": 4}, {"gate": 4, "up": 4, "down": 1},
+      {"gate": 3, "up": 3, "down": 4}, 1
+    ],
+    [
+      {"gate": 4, "up": 4, "down": 1}, {"gate": 1, "up": 1, "down": 4},
+      {"gate": 2, "up": 2, "down": 1}, {"gate": 1, "up": 1, "down": 2},
+      {"gate": 3, "up": 3, "down": 1}, {"gate": 1, "up": 1, "down": 3},
+      4, {"gate": 2, "up": 2, "down": 3}
+    ]
+  ]
+}

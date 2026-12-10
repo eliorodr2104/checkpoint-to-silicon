@@ -558,7 +558,7 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
         assert digest(carry) == receipt["carry_sha256"] and carry.stat().st_blocks * 512 == receipt["carry_allocated_bytes"]
         assert receipt["expert_uses"] == ([] if stage == "embed" else eager["expert_uses"][stage])
         if stage == 1:
-            assert receipt["ple_receipt_sha256"] == digest(ple_receipt)
+            assert receipt["ple_receipt_sha256"] == digest(ple[2])
         measurements.append({"stage": stage, **measure(receipt), "carry_allocated_bytes": receipt["carry_allocated_bytes"],
                              "fragment_allocated_bytes": receipt["fragment_allocated_bytes"]})
         previous = pinned(package / "receipt.json")
@@ -579,7 +579,7 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
             error="previous stage used different reference settings")
     changed = IDS.replace(b" 83 ", b" 84 ")
     run(stage_cmd(0, pinned(scratch / "q-embed" / "receipt.json"), rejected), row=changed,
-        error="differs in source, widths, reference or ordered calibration IDs")
+        error="differs in source, reference or ordered calibration IDs")
 
     incoming, previous_carry, previous_receipt = "-", None, None
     head_output = scratch / "q-head"
@@ -683,7 +683,7 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
     run(reject, row=wrong_routing, error="incomplete calibration routing counts")
     entries[1].write_bytes(first_layer)
     bad_bundle = scratch / "wrong.ple"
-    content = bundle.read_bytes()
+    content = ple[3].read_bytes()
     bad_bundle.write_bytes(bytes([content[0] ^ 1]) + content[1:])
     run([*lower, "--bits", pinned(plan), failed, *ple[:-1], bad_bundle, *operands], row=ordered,
         error="SHA-256 mismatch or changed input")
@@ -716,9 +716,9 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
     projected.write_text(json.dumps(widths))
     embed_dir, layer_dir = (scratch / "projected-embed"), (scratch / "projected-layer0")
 
-    def fit_projected(stage, previous, destination):
+    def fit_projected(stage, previous, destination, plan=projected):
         args = stage_cmd(stage, previous, destination)
-        args[args.index("--bits") + 1] = pinned(projected)
+        args[args.index("--bits") + 1] = pinned(plan)
         run(args, row=IDS)
         return destination / "receipt.json"
 
@@ -737,6 +737,48 @@ def test(cli, peer, source, scratch, link, search, retain_link, compact_ple):
     new_codes = projected_first.with_name("codes.bin").read_bytes()
     a, b = old_experts["offset"], new_experts["offset"]
     assert old_codes[a:a+gate_up_bytes] == new_codes[b:b+gate_up_bytes]
+
+    # A ternary matrix in either position (projection version 2): the fit's codes keep the 2-bit compute layout (the
+    # expert file packs them base-3 at lowering), and the ternary matrices use no code 3.
+    def no_code_three(blob, rows, columns):
+        tile = 8 + columns // 64 * 72
+        for t in range(rows // 4):
+            for g in range(columns // 64):
+                crumbs = blob[t * tile + 8 + g * 72 + 8:t * tile + 8 + (g + 1) * 72]
+                assert all((byte >> shift) & 3 != 3 for byte in crumbs for shift in (0, 2, 4, 6))
+
+    def layout_bytes(rows, columns, bits):
+        return rows * (2 + columns // 64 * (2 + 8 * bits))
+
+    widths["expert_projection_version"] = 2
+    for name, spec in (("gate", {"gate": 1, "up": 1, "down": 3}), ("down", {"gate": 3, "up": 3, "down": 1})):
+        widths["experts"][0][0] = spec
+        ternary = scratch / f"ternary-{name}-plan.json"
+        ternary.write_text(json.dumps(widths))
+        ternary_embed = fit_projected("embed", "-", scratch / f"ternary-{name}-embed", ternary)
+        ternary_first = fit_projected(0, pinned(ternary_embed), scratch / f"ternary-{name}-layer0", ternary)
+        receipt = json.loads(ternary_first.read_bytes())
+        assert receipt["widths_sha256"] == digest(ternary) and receipt["expert_uses"] == original["expert_uses"]
+        span = next(span for span in receipt["codes"] if span["matrix"] == "0.experts")
+        gate_bits, down_bits = (2, 3) if name == "gate" else (3, 2)
+        assert span["bytes"] - old_experts["bytes"] == (2 * layout_bytes(hidden, width, gate_bits) + layout_bytes(width, hidden, down_bits)
+                                                         - (2 * layout_bytes(hidden, width, 2) + layout_bytes(width, hidden, 2)))
+        codes = ternary_first.with_name("codes.bin").read_bytes()[span["offset"]:span["offset"] + span["bytes"]]
+        part = layout_bytes(hidden, width, gate_bits)
+        if name == "gate":
+            no_code_three(codes[:part], hidden, width), no_code_three(codes[part:2 * part], hidden, width)
+        else:
+            no_code_three(codes[2 * part:2 * part + layout_bytes(width, hidden, 2)], width, hidden)
+    widths["expert_projection_version"] = 1
+    for position in ({"gate": 1, "up": 1, "down": 3}, {"gate": 3, "up": 3, "down": 1}):
+        widths["experts"][0][0] = position
+        ternary = scratch / "ternary-version-1-plan.json"
+        ternary.write_text(json.dumps(widths))
+        rejected_args = stage_cmd("embed", "-", rejected)
+        rejected_args[rejected_args.index("--bits") + 1] = pinned(ternary)
+        run(rejected_args, row=IDS, error="needs expert_projection_version 2")
+        assert not rejected.exists() and not list(scratch.glob("*.part.*"))
+    widths["experts"][0][0] = {"gate": 2, "up": 2, "down": 3}
 
     unequal = scratch / "unequal-gate-up-plan.json"
     widths["experts"][0][0]["up"] = 4

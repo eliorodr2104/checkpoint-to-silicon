@@ -34,7 +34,7 @@ from bench_ablation import file_identity
 from expert_trace import decode_capture, identity as capture_identity, metrics, read_capture
 from pareto import digest, frontier, json_object, load_report, number
 from routing_locality import Trace
-from simulate_tiers import MixedSchedule, PrunedRouteError, replay_mixed, width_spec
+from simulate_tiers import MixedSchedule, PrunedRouteError, compute_format, replay_mixed, ternary_matrices, width_spec
 
 
 IO = ("read_mb", "read_rounds", "ternary_misses")
@@ -135,13 +135,13 @@ def features(trace, layout, sample, prompt, slots, prefix):
     n = trace.T - prompt
     compute = {}
     for bits, uses in counts["uses"].items():
-        physical = 2 if bits == 1 else bits
+        physical = compute_format(bits)
         compute[physical] = compute.get(physical, 0.) + uses / n
     formats = {bits: {key + "_per_token": values[bits] / n for key, values in counts.items()}
                for bits in sorted(counts["uses"])}
     for values in formats.values():
         values["hit_rate"] = (values["prefix_hits_per_token"] + values["slot_hits_per_token"]) / values["uses_per_token"]
-    return {"io": [sum(counts["read_bytes"].values()) / (1e6 * n), rounds / n, counts["misses"][1] / n],
+    return {"io": [sum(counts["read_bytes"].values()) / (1e6 * n), rounds / n, sum(misses * ternary_matrices(bits) for bits, misses in counts["misses"].items()) / n],
             "compute": compute, "formats": formats}
 
 

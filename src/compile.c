@@ -315,14 +315,18 @@ static bool width_value(const struct json *b, unsigned lo, unsigned hi, unsigned
     return false;
 }
 
-static unsigned expert_projection_width(const struct json *value, const char *path, size_t l, size_t e)
+// version: the plan's expert_projection_version; a ternary matrix (width 1) needs version 2.
+static unsigned expert_projection_width(const struct json *value, const char *path, size_t l, size_t e, unsigned version)
 {
     unsigned gate, up, down;
-    check(value->count == 3 && width_value(json_get(value, "gate"), 2, 4, &gate)
-          && width_value(json_get(value, "up"), 2, 4, &up) && width_value(json_get(value, "down"), 2, 4, &down)
+    check(value->count == 3 && width_value(json_get(value, "gate"), 1, 4, &gate)
+          && width_value(json_get(value, "up"), 1, 4, &up) && width_value(json_get(value, "down"), 1, 4, &down)
           && gate <= 4 && down <= 4 && gate == up,
-          "%s: expert %zu.%zu requires affine 2–4 bit gate, up and down, with matching gate/up widths", path, l, e);
-    return expert_projection_v1(gate, down);
+          "%s: expert %zu.%zu requires 1–4 bit gate, up and down (1 is ternary), with matching gate/up widths", path, l, e);
+    const unsigned format = expert_projection_v1(gate, down);
+    check(version >= expert_projection_version(format) || !(format & EXPERT_PROJECTION_FORMAT_V1),
+          "%s: expert %zu.%zu has a ternary projection, which needs expert_projection_version 2", path, l, e);
+    return format;
 }
 
 // A width as a widths file writes it.
@@ -351,9 +355,9 @@ unsigned *parse_widths(const struct model *m, const struct json *root, const cha
     const struct json *experts = json_get(root, "experts");
     const struct json *projection_version = json_get(root, "expert_projection_version");
     if (projection_version)
-        check(projection_version->type == JSON_NUMBER && projection_version->number == 1
+        check(projection_version->type == JSON_NUMBER && (projection_version->number == 1 || projection_version->number == 2)
               && experts && moe_projection_supported(m),
-              "%s: projection version 1 needs a supported stacked or split expert collection", file);
+              "%s: projection version 1 or 2 needs a supported stacked or split expert collection", file);
     if (experts && m->experts)
         check(experts->type == JSON_ARRAY && experts->count >= m->layers, "%s: incomplete expert width table", file);
     for (size_t l = 0; l < (m->experts ? m->layers : 0); ++l) {
@@ -367,8 +371,8 @@ unsigned *parse_widths(const struct model *m, const struct json *root, const cha
             const struct json *value = row ? row->items + e : NULL;
             if (!value) *width = widths[slot];
             else if (value->type == JSON_OBJECT) {
-                check(projection_version, "%s: expert %zu.%zu needs expert_projection_version 1", file, l, e);
-                *width = expert_projection_width(value, file, l, e);
+                check(projection_version, "%s: expert %zu.%zu needs expert_projection_version 1 (2 with a ternary matrix)", file, l, e);
+                *width = expert_projection_width(value, file, l, e, (unsigned)projection_version->number);
             } else check(width_value(value, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
         }
     }
@@ -502,18 +506,19 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     for (size_t i = 0; i < count; ++i) matrix_label(m, i, label), fprintf(out, "%s\"%s\": %s", i ? ", " : "", label, width_text(widths[i]));
     fputs("}", out);
     if (m->experts) {
-        unsigned experts[5] = {0}, tables = 0, projected = 0;
+        unsigned experts[5] = {0}, tables = 0, projected = 0, ternary_projected = 0;
         for (size_t i = count; i < widths_count(m); ++i) {
-            if (widths[i] & EXPERT_PROJECTION_FORMAT_V1) ++projected;
+            if (widths[i] & EXPERT_PROJECTION_FORMAT_V1) ++projected, ternary_projected += expert_has_ternary(widths[i]);
             else if (widths[i] & QUANT_TABLE) ++tables;
             else ++experts[widths[i]];
         }
         fputs(",\n \"expert_width_counts\": {", out);
         for (unsigned b = 0; b < 2; ++b) if (experts[b]) fprintf(out, "\"%u\": %u, ", b, experts[b]);
         if (tables) fprintf(out, "\"table\": %u, ", tables);
-        if (projected) fprintf(out, "\"projection_v1\": %u, ", projected);
+        if (projected > ternary_projected) fprintf(out, "\"projection_v1\": %u, ", projected - ternary_projected);
+        if (ternary_projected) fprintf(out, "\"projection_v2\": %u, ", ternary_projected);
         fprintf(out, "\"2\": %u, \"3\": %u, \"4\": %u},\n ", experts[2], experts[3], experts[4]);
-        if (projected) fputs("\"expert_projection_version\": 1,\n ", out);
+        if (projected) fprintf(out, "\"expert_projection_version\": %u,\n ", ternary_projected ? EXPERT_PROJECTION_FORMAT_V2 : 1u);
         fputs("\"experts\": [", out);
         for (size_t l = 0; l < m->layers; ++l) {
             fputs(l ? ",\n  [" : "\n  [", out);

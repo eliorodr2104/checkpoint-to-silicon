@@ -47,16 +47,34 @@ def width_spec(bits):
     if not bits & EXPERT_PROJECTION_V1:
         return bits
     gate, down = bits & 31, (bits >> 5) & 7
-    if gate not in (2, 3, 4) or down not in (2, 3, 4) or gate == down or bits != EXPERT_PROJECTION_V1 | (down << 5) | gate:
-        raise ValueError(f"invalid projection v1 expert descriptor {bits}")
+    if gate not in (1, 2, 3, 4) or down not in (1, 2, 3, 4) or gate == down or bits != EXPERT_PROJECTION_V1 | (down << 5) | gate:
+        raise ValueError(f"invalid projection expert descriptor {bits}")
     return {"gate": gate, "up": gate, "down": down}
 
 
+def ternary_matrices(bits):
+    """The share of an expert's elements held ternary (base-3 in the file): gate and up two thirds, down one third."""
+    gate, down = (bits & 31, (bits >> 5) & 7) if bits & EXPERT_PROJECTION_V1 else (bits, bits)
+    return (2 * (gate == 1) + (down == 1)) / 3
+
+
+def compute_format(bits):
+    """The descriptor the kernels read: a ternary matrix runs as 2-bit codes (equal widths collapse to the scalar)."""
+    if not bits & EXPERT_PROJECTION_V1:
+        return 2 if bits == 1 else bits
+    gate, down = (2 if w == 1 else w for w in (bits & 31, (bits >> 5) & 7))
+    return gate if gate == down else EXPERT_PROJECTION_V1 | (down << 5) | gate
+
+
 def stored_expert_bytes(spec, width, hidden):
-    if spec == 1:  # T1 packs each four-row tile's units and 56 bytes per quantization group
-        return 2 * (hidden // 4) * (8 + width // 64 * 56) + (width // 4) * (8 + hidden // 64 * 56)
     gate, down = (spec["gate"], spec["down"]) if isinstance(spec, dict) else (spec, spec)
-    return 2 * hidden * (2 + width // 64 * (2 + 8 * gate)) + width * (2 + hidden // 64 * (2 + 8 * down))
+
+    def matrix(rows, columns, bits):  # T1 packs each four-row tile's units and 56 bytes per quantization group
+        if bits == 1:
+            return (rows // 4) * (8 + columns // 64 * 56)
+        return rows * (2 + columns // 64 * (2 + 8 * bits))
+
+    return 2 * matrix(hidden, width, gate) + matrix(width, hidden, down)
 
 
 class PrunedRouteError(ValueError):
@@ -84,19 +102,21 @@ class MixedSchedule:
         self.slot, self.file_bytes = define("MODEL_EXPERT_SLOT_BYTES"), define("MODEL_EXPERT_FILE_BYTES")
         self.weight_bytes = self.file_bytes + define("OPERAND_BYTES")
         self.shape = (define("MODEL_WIDTH"), define("MODEL_HIDDEN"))
-        self.projection = define("MODEL_EXPERT_PROJECTION_V1", 0)
+        self.projection = define("MODEL_EXPERT_PROJECTION_V2", 0) and 2 or define("MODEL_EXPERT_PROJECTION_V1", 0)
         pairs = [(int(offset), int(bits)) for offset, bits in re.findall(r"\{(\d+),\s*(\d+)\}", table)]
         if (define("MODEL_EXPERT_COLLECTIONS") != 1 or len(pairs) != layers * self.experts
                 or not 0 < self.top_k <= self.experts or not layers or not self.slot
-                or any(not axis or axis % 64 for axis in self.shape) or self.projection not in (0, 1)):
+                or any(not axis or axis % 64 for axis in self.shape) or self.projection not in (0, 1, 2)):
             raise ValueError(f"{path}: unsupported expert table")
         specs = [width_spec(bits) for _, bits in pairs]
         if any(spec not in (0, 1, 2, 3, 4) and (not isinstance(spec, dict) or not self.projection) for spec in specs):
-            raise ValueError(f"{path}: replay requires P0, T1, affine 2–4 bit or projection v1 experts")
+            raise ValueError(f"{path}: replay requires P0, T1, affine 2–4 bit or projection experts")
         self.low = bool(define("MODEL_EXPERT_LOW_WIDTHS", 0))
-        if self.low != any(bits < 2 for _, bits in pairs):
+        if self.low != any(bits < 2 or ternary_matrices(bits) for _, bits in pairs):
             raise ValueError(f"{path}: P0/T1 expert table disagrees with MODEL_EXPERT_LOW_WIDTHS")
         identity = define("MODEL_EXPERT_LAYOUT_OFFSET", -1)
+        if (self.projection == 2) != any(bits & EXPERT_PROJECTION_V1 and ternary_matrices(bits) for _, bits in pairs):
+            raise ValueError(f"{path}: projection version 2 disagrees with the expert table")
         if identity >= 0 and (not self.projection or identity + 40 > self.file_bytes):
             raise ValueError(f"{path}: invalid expert layout record")
         trailing_record = identity >= 0 and identity == self.file_bytes - EXPERT_PAGE
@@ -169,7 +189,7 @@ def replay_mixed(trace, layout, language, row, prompt, slots, prefix):
                 offset, bits, extent = layout.table[key]
                 if not bits:
                     raise PrunedRouteError(f"{request} routes to P0 expert {layer}.{expert}; an active routing trace is required")
-                if bits >= 2 and offset + extent <= prefix:
+                if bits >= 2 and not ternary_matrices(bits) and offset + extent <= prefix:
                     length += 1
                     continue
                 if held == slots:
@@ -183,7 +203,7 @@ def replay_mixed(trace, layout, language, row, prompt, slots, prefix):
             for expert in choices[:length]:
                 key = layer * layout.experts + expert
                 offset, bits, extent = layout.table[key]
-                if bits >= 2 and offset + extent <= prefix:
+                if bits >= 2 and not ternary_matrices(bits) and offset + extent <= prefix:
                     counter = "prefix_hits"
                 elif key in owner_slot:
                     counter = "slot_hits"

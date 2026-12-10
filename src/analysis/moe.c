@@ -509,7 +509,8 @@ double moe_fixed_bytes(const struct model *m)
     return bytes + 2.0 * m->layers * m->experts * m->width + 64.0 * m->tensor_count;  // routers in FP16, alignment
 }
 
-// Allocation options per unit: the widths 0-4, then (with the pair table) the six mixed pairs.
+// Allocation options per unit: the widths 0-4, then (with the pair table) the twelve mixed pairs (six affine, six with a
+// ternary matrix).
 enum { MOE_OPTIONS = EXPERT_WIDTHS + EXPERT_PAIRS };
 static unsigned option_count(const struct moe_sensitivity *t)
 {
@@ -521,7 +522,7 @@ static unsigned option_of(const struct moe_sensitivity *t, unsigned width)
 {
     if (!(width & EXPERT_PROJECTION_FORMAT_V1)) return width < EXPERT_MIN_BITS + EXPERT_WIDTHS ? width - EXPERT_MIN_BITS : MOE_OPTIONS;
     const unsigned gate = expert_gate_width(width), down = expert_down_width(width);
-    const bool known = gate >= EXPERT_PAIR_MIN && gate <= EXPERT_PAIR_MAX && down >= EXPERT_PAIR_MIN && down <= EXPERT_PAIR_MAX
+    const bool known = gate >= EXPERT_PAIR_TERNARY && gate <= EXPERT_PAIR_MAX && down >= EXPERT_PAIR_TERNARY && down <= EXPERT_PAIR_MAX
                        && gate != down && width == expert_projection_v1(gate, down);
     return known && t->pairs ? EXPERT_WIDTHS + expert_pair_index(gate, down) : MOE_OPTIONS;
 }
@@ -543,7 +544,8 @@ static bool options_of(const struct sensitivity *s, const unsigned *widths, unsi
 // Per unit its options (widths 0-4, then the pairs): cost (KL) and bytes, INFINITY where a unit has no such option. Experts take 2-4,
 // and the widths of offered (bit b: width b) of 0 (pruned) and 1 (ternary; then only past the first `streamed` ranks
 // of their layer by FP uses, the experts the expected budget's mapped prefix holds: T1 is unpacked on the read path).
-// A width not measured (NAN) is not offered.
+// A width not measured (NAN) is not offered. A pair with a ternary matrix follows the ternary width's rules: offered, and
+// past the first `streamed` ranks (an expert with a ternary matrix is never in the mapped prefix).
 static void unit_options(const struct sensitivity *s, double *cost, double *bytes)
 {
     const unsigned offered = s->moe->offered;
@@ -560,8 +562,9 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
                 const size_t l = (u - C) / t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
                 const struct moe_domains *d = t->domains;
                 const bool measured = !d || (d->pair_values && d->pair_evidence[pair] & PAIR_OFFERED);
+                const bool low_ok = !expert_pair_ternary(o - EXPERT_WIDTHS) || (offered >> WIDTH_TERNARY & 1 && rank[u - C] >= t->streamed);
                 c = t->kappa[l] * t->pairs[pair], n = moe_unit_bytes(m, u, width_of(o));
-                if (!measured || isnan(c)) c = n = INFINITY;
+                if (!measured || !low_ok || isnan(c)) c = n = INFINITY;
             } else if (u >= C) {
                 const size_t l = (u - C) / t->experts;
                 // a layer keeps its top-k most used experts unpruned, so every token still finds k experts to route to
@@ -709,21 +712,24 @@ double moe_min_bytes(const struct sensitivity *s)
 }
 
 // The record of each mixed expert: bytes and error, the narrowest scalar width no worse in error (bytes saved), the
-// widest one no larger in bytes (error ratio) and the domain where its local error is worst.
+// widest one no larger in bytes (error ratio) and the domain where its local error is worst. The scalar widths are
+// those the allocator could take: ternary only when offered and past the mapped prefix's ranks.
 void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
 {
     const struct moe_sensitivity *t = s->moe;
     const struct model *m = t->model;
     if (!t->pairs) return;
     const size_t C = matrix_count(m), units = (size_t)t->layers * t->experts;
+    unsigned *rank = moe_ranks(t);
     bool first = true;
     for (size_t u = C; u < s->count; ++u) {
         const unsigned o = option_of(t, widths[u]);
         if (!(widths[u] & EXPERT_PROJECTION_FORMAT_V1) || o >= MOE_OPTIONS) continue;
+        const bool ternary_ok = t->offered >> WIDTH_TERNARY & 1 && rank[u - C] >= t->streamed;
         const size_t l = (u - C) / t->experts, e = (u - C) % t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
         const double bytes = moe_unit_bytes(m, u, widths[u]), error = t->kappa[l] * t->pairs[pair];
         int equal_error = -1, equal_bytes = -1;
-        for (unsigned w = EXPERT_PAIR_MIN; w <= EXPERT_PAIR_MAX; ++w) {
+        for (unsigned w = ternary_ok ? WIDTH_TERNARY : EXPERT_PAIR_MIN; w <= EXPERT_PAIR_MAX; ++w) {
             const double scalar_error = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + w - EXPERT_MIN_BITS];
             const double scalar_bytes = moe_unit_bytes(m, u, w);
             if (scalar_error <= error && (equal_error < 0 || scalar_bytes < moe_unit_bytes(m, u, (unsigned)equal_error))) equal_error = (int)w;
@@ -753,6 +759,7 @@ void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned 
         fputc('}', out);
     }
     if (!first) fputs("]", out);
+    free(rank);
 }
 
 void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
@@ -1192,7 +1199,7 @@ static void domain_errors_key(const struct moe_sensitivity *t, struct rows c, co
     domain_key(t->model, c, language, checkpoint, reference_id, rows_key);
     sha256_bytes((const uint8_t *)t->errors, (size_t)t->layers * t->experts * EXPERT_WIDTHS * sizeof(double), pooled_key);
     if (t->pairs) sha256_bytes((const uint8_t *)t->pairs, (size_t)t->layers * t->experts * EXPERT_PAIRS * sizeof(double), pair_key);
-    snprintf(identity, sizeof(identity), "domain-errors-v2:%s:%s:%s:%s", table_key, rows_key, pooled_key, pair_key);
+    snprintf(identity, sizeof(identity), "domain-errors-v3:%s:%s:%s:%s", table_key, rows_key, pooled_key, pair_key);
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
 }
 
@@ -1283,12 +1290,13 @@ static bool matching_domain_layer(const struct domain_recovery *r, unsigned laye
     if (memcmp(r->observed->uses + first, r->pooled->uses + first, E * sizeof(uint32_t)) ||
         !matching_domain_range(r->pooled, r->domains, first, first + E)) return false;
     for (size_t e = first; e < first + E; ++e) {
-        bool affine = true;  // widths 2, 3 and 4 measured: the pairs are
+        bool affine = true, ternary = false;  // widths 2, 3 and 4 measured: the affine pairs are; and 1: the ternary ones
         for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
             const size_t index = e * EXPERT_WIDTHS + w;
             const bool measured = !r->wanted || (r->wanted[layer] >> w & 1u) ||
                                   (r->observed->uses[e] < QUANT_GROUP && w != WIDTH_PRUNED);
             if (w >= EXPERT_PAIR_MIN && w <= EXPERT_PAIR_MAX) affine &= measured;
+            if (w == EXPERT_PAIR_TERNARY) ternary = measured;
             if (measured) {
                 if (memcmp(r->observed->errors + index, r->pooled->errors + index, sizeof(double)) ||
                     isnan(r->domains->errors[index * LANGUAGES])) return false;
@@ -1296,7 +1304,7 @@ static bool matching_domain_layer(const struct domain_recovery *r, unsigned laye
         }
         for (unsigned w = 0; r->pooled->pairs && w < EXPERT_PAIRS; ++w) {
             const size_t index = e * EXPERT_PAIRS + w;
-            if (affine) {
+            if (expert_pair_ternary(w) ? affine && ternary : affine) {
                 if (memcmp(r->observed->pairs + index, r->pooled->pairs + index, sizeof(double)) ||
                     isnan(r->domains->pair_errors[index * LANGUAGES])) return false;
             } else if (!isnan(r->observed->pairs[index]) || !isnan(r->domains->pair_errors[index * LANGUAGES])) return false;
@@ -1308,7 +1316,7 @@ static bool matching_domain_layer(const struct domain_recovery *r, unsigned laye
 static char *domain_layer_file(const struct domain_recovery *r, unsigned layer, char key[65])
 {
     char identity[96];
-    snprintf(identity, sizeof(identity), "domain-layer-v2:%s:%u", r->key, layer);
+    snprintf(identity, sizeof(identity), "domain-layer-v3:%s:%u", r->key, layer);
     sha256_bytes((const uint8_t *)identity, strlen(identity), key);
     char *file = checked_malloc(strlen(r->file) + 96);
     sprintf(file, "%s.partial-%s-%u", r->file, r->key, layer);
@@ -1367,12 +1375,12 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
                                                 + (t->pairs ? (1 + LANGUAGES) * EXPERT_PAIRS * sizeof(double) : 0))};
     char uses_id[65], identity[160];
     sha256_bytes((const uint8_t *)t->uses, uses, uses_id);
-    snprintf(identity, sizeof(identity), "domain-recovery-v2:%s:%s", domain_id, uses_id);
+    snprintf(identity, sizeof(identity), "domain-recovery-v3:%s:%s", domain_id, uses_id);
     sha256_bytes((const uint8_t *)identity, strlen(identity), recovery.key);
     recovery.payload = checked_malloc(recovery.bytes);
     struct domain_recovery prior = recovery;
     if (prior_domain_id) {
-        snprintf(identity, sizeof(identity), "domain-recovery-v2:%s:%s", prior_domain_id, uses_id);
+        snprintf(identity, sizeof(identity), "domain-recovery-v3:%s:%s", prior_domain_id, uses_id);
         sha256_bytes((const uint8_t *)identity, strlen(identity), prior.key);
     }
     bool *restored = checked_malloc(t->layers * sizeof(*restored));

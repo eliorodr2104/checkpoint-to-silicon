@@ -117,6 +117,23 @@ static int tiny(const char *directory)
     quantized_model_free(&qm);
     printf("test_moe_small: mixed gate/up 3 and down 4 bits: KL +%.4g against +%.4g predicted\n", klm - kl4, mixed_predicted);
     assert(klm > kl4 && (klm - kl4) / mixed_predicted > 0.4 && (klm - kl4) / mixed_predicted < 2.5);
+
+    // Pairs with a ternary matrix lie between the ternary scalar and the other matrix's width, and one of them predicts
+    // the C model's KL as the affine pair does (the same replay, one matrix at ternary).
+    for (unsigned w = 2; w <= 4; ++w) {
+        const unsigned up = expert_pair_index(WIDTH_TERNARY, w), down = expert_pair_index(w, WIDTH_TERNARY);
+        assert(sum[up] < scalar_sum[WIDTH_TERNARY] && sum[up] > scalar_sum[w]);
+        assert(sum[down] < scalar_sum[WIDTH_TERNARY] && sum[down] > scalar_sum[w]);
+    }
+    double ternary_predicted = 0;
+    for (size_t i = 0; i < L * E; ++i) {
+        mixed[C + i] = expert_projection_v1(WIDTH_TERNARY, 4);
+        ternary_predicted += t->kappa[i / E] * (t->pairs[i * EXPERT_PAIRS + expert_pair_index(WIDTH_TERNARY, 4)] - t->errors[i * EXPERT_WIDTHS + 4]);
+    }
+    const double klt = model_kl(&m, &moe, mixed, &qm, &panels);
+    quantized_model_free(&qm);
+    printf("test_moe_small: ternary gate/up and down 4 bits: KL +%.4g against +%.4g predicted\n", klt - kl4, ternary_predicted);
+    assert(klt > kl4 && (klt - kl4) / ternary_predicted > 0.4 && (klt - kl4) / ternary_predicted < 2.5);
     free(mixed);
 
     // Lower: the expected T1 extents first (lower frees the codes it writes).
@@ -654,7 +671,7 @@ static int measurement_storage(const char *directory)
     const struct rows c = {ids, ROWS, TOKENS};
     const size_t units = (size_t)m.layers * m.experts;
     unsigned *wanted = checked_malloc(m.layers * sizeof(*wanted));
-    for (unsigned l = 0; l < m.layers; ++l) wanted[l] = 1u << WIDTH_PRUNED | 1u << 2 | 1u << 3 | 1u << 4;
+    for (unsigned l = 0; l < m.layers; ++l) wanted[l] = 1u << WIDTH_PRUNED | 1u << WIDTH_TERNARY | 1u << 2 | 1u << 3 | 1u << 4;
     uint32_t *uses[2];
     double *errors[2], *pairs[2], *residual[2];
     for (unsigned turn = 0; turn < 2; ++turn) {
@@ -675,10 +692,14 @@ static int measurement_storage(const char *directory)
     for (size_t i = 0; i < units; ++i) {
         for (unsigned p = 0; p < EXPERT_PAIRS; ++p) assert(isfinite(pairs[0][i * EXPERT_PAIRS + p]) && pairs[0][i * EXPERT_PAIRS + p] >= 0);
         for (unsigned p = 0; p < EXPERT_PAIRS; ++p) pair_sum[p] += pairs[0][i * EXPERT_PAIRS + p];
-        for (unsigned w = 2; w <= 4; ++w) scalar_sum[w] += errors[0][i * EXPERT_WIDTHS + w];
+        for (unsigned w = 1; w <= 4; ++w) scalar_sum[w] += errors[0][i * EXPERT_WIDTHS + w];
     }
     assert(pair_sum[expert_pair_index(4, 2)] > scalar_sum[4] && pair_sum[expert_pair_index(2, 4)] > scalar_sum[4]);
     assert(pair_sum[expert_pair_index(4, 2)] < scalar_sum[2] + scalar_sum[4] && pair_sum[expert_pair_index(2, 4)] < scalar_sum[2] + scalar_sum[4]);
+    // A ternary projection with a 4-bit partner costs more error than all 4-bit, but less than both errors added.
+    for (unsigned p = EXPERT_AFFINE_PAIRS; p < EXPERT_PAIRS; ++p) assert(expert_pair_ternary(p) && pair_sum[p] > scalar_sum[4]);
+    assert(pair_sum[expert_pair_index(WIDTH_TERNARY, 4)] < scalar_sum[WIDTH_TERNARY] + scalar_sum[4]);
+    assert(pair_sum[expert_pair_index(4, WIDTH_TERNARY)] < scalar_sum[WIDTH_TERNARY] + scalar_sum[4]);
     for (unsigned i = 0; i < 2; ++i) free(uses[i]), free(errors[i]), free(pairs[i]), free(residual[i]);
     free(wanted);
     reference_close(&r);

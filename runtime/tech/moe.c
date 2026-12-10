@@ -690,15 +690,18 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                 detail_end(DETAIL_QUANT, mark);
             }
         }
+        // A mixed descriptor stays on NEON, also when a ternary matrix makes its slot layout a scalar 2-bit one.
+        const bool mixed = projected_expert(expert_extent(experts, layer, e).bits);
+        (void)mixed;
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= sme_tokens && !projected_expert(where[i].bits);
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens && !mixed;
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif
 #if MODEL_GPU_HYBRID
         // Metal takes scalar affine extents. Mixed widths use NEON, and token groups using SME keep that arithmetic.
         const unsigned capacity = hybrid_prefill && (hybrid_ops & HYBRID_EXPERT) ? gpu_hybrid_expert_capacity() : 0;
-        if (capacity && !expert_sme && T > 1 && tokens[e] >= 2
+        if (capacity && !expert_sme && !mixed && T > 1 && tokens[e] >= 2
             && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0
             && where[i].bits >= 2 && where[i].bits <= 4) {
             group_flush(plan, out, false);
