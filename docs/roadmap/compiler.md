@@ -337,6 +337,12 @@ Una matrice ternaria può ora essere adattata e impacchettata da sola, come gate
 
 Una matriz ternaria ahora puede ajustarse y empaquetarse por separado, como gate y up juntos o como down, mientras las otras proyecciones del experto siguen con 2 a 4 bits. El ajuste es el que ya existía; los códigos usan el formato de cálculo de dos bits sin el valor 3, y el lowering guarda esa matriz en base 3 y las demás sin cambios. No se hizo: umbral y escala según el error de las activaciones, correcciones dispersas ni ninguna comparación con filas reservadas.
 
+The ternary fit already chooses each group scale by the activation-weighted error of the GPTQ step (a share of the largest magnitude, then a refit of the scales). The share set now has sixteen values instead of eight and contains the old eight, so a group never fits worse. On the synthetic test matrix the output error fell from 0.747 to 0.738 (1.2%). Rotation against identity and the sparse residual are still not compared on real activations; the kernel measurements gave the residual no speed benefit.
+
+La scelta della scala di ogni gruppo ternario usa già l’errore pesato dalle attivazioni del passo GPTQ (una frazione del massimo, poi un riaggiustamento delle scale). L’insieme delle frazioni ora ha sedici valori invece di otto e contiene i precedenti, quindi un gruppo non peggiora mai. Sulla matrice sintetica del test l’errore di uscita è sceso da 0,747 a 0,738 (1,2%). Rotazione contro identità e residuo sparso non sono ancora confrontati su attivazioni reali; le misure dei kernel non hanno mostrato vantaggi di velocità per il residuo.
+
+La elección de la escala de cada grupo ternario ya usa el error ponderado por las activaciones del paso GPTQ (una fracción del máximo y luego un reajuste de las escalas). El conjunto de fracciones ahora tiene dieciséis valores en lugar de ocho y contiene los anteriores, así que un grupo nunca empeora. En la matriz sintética de la prueba el error de salida bajó de 0,747 a 0,738 (1,2%). La rotación frente a la identidad y la corrección dispersa aún no se comparan con activaciones reales; las medidas de los kernels no mostraron ventaja de velocidad para la corrección.
+
 <a id="cmp-ternary-kernels"></a>
 
 ## CMP-TERNARY-KERNELS · Generate and select native kernels for four ternary representations

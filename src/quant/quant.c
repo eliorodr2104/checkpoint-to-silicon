@@ -354,7 +354,8 @@ static void clip_grid(const float *v, const float *cost, unsigned levels, float 
 // lower than a min-max grid's (the threshold is s/2), hence the wider set of shares.
 static void ternary_grid(const float *v, const float *cost, float unit, float *lo, float *scale)
 {
-    static const float shares[] = {1, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.42f, 0.35f};
+    // Sixteen shares, a superset of the earlier eight (1, 0.9, 0.8, 0.7, 0.6, 0.5, 0.42, 0.35): the group's error never rises.
+    static const float shares[] = {1, 0.95f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f, 0.65f, 0.6f, 0.55f, 0.5f, 0.46f, 0.42f, 0.385f, 0.35f, 0.3f};
     enum { SHARES = sizeof(shares) / sizeof(*shares) };
     float top = 0, s[SHARES];
     for (size_t j = 0; j < QUANT_GROUP; ++j) top = fmaxf(top, fabsf(v[j]));
