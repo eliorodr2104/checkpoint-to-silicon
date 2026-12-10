@@ -644,7 +644,8 @@ struct ple_bundle compact_ple_bundle_mixed(const struct ple_bundle *source, int 
         target.payload += blocks * NGRAM_FILE_BLOCK;
     }
     target.bytes = ple_file_bytes(target.payload);
-    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / ngram_record_bytes(NGRAM_PLE_INT4, source->row_bytes);
+    // The smallest record (ternary) fits the most rows in a block.
+    const unsigned slots = (NGRAM_FILE_BLOCK - NGRAM_COMPACT_TAG_BYTES) / ngram_record_bytes(NGRAM_PLE_TERNARY, source->row_bytes);
     struct mixed_ple_pages pages = {source, &target, plan, first, 0, fd, checked_malloc((size_t)slots * target.row_bytes)};
     const int out = open(output, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     check(out >= 0, "PLE: cannot stage mixed table %s: %s", output, strerror(errno));

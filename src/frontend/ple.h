@@ -53,14 +53,16 @@ struct ple_bundle export_ple_bundle(const struct model *model, const char *path,
 struct ple_bundle compact_ple_bundle(const struct ple_bundle *source, int fd, const char *output,
                                      unsigned bits, char file_sha256[65]);
 // Per-group widths of a mixed compact table. Layer l's group g holds rows [g * group_rows, (g + 1) * group_rows)
-// in the INT4, INT6 or INT8 sidecar format. A plan is deterministic in the table, the touch counts and the budget.
-enum { PLE_MIXED_GROUP_ROWS = 4096, PLE_MIXED_GROUP_ROWS_MAX = 65536 };
+// in one sidecar row format. A plan is deterministic in the table, the touch counts, the budget and the minimum format.
+enum { PLE_MIXED_GROUP_ROWS = 4096, PLE_MIXED_GROUP_ROWS_MAX = 65536, PLE_MIXED_FORMATS = 5 };
 struct ple_mixed_plan {
-    unsigned group_rows, layer_count;
+    unsigned group_rows, layer_count, min_format;  // min_format: the lowest width offered (ternary, INT3 or INT4)
     struct ple_mixed_layer { uint64_t rows, groups; unsigned char *format; } *layers;
     double budget_bits, prior;
-    uint64_t touches, groups_by_format[3];     // INT4, INT6, INT8
-    double error_int4, error_plan, error_int8;  // importance-weighted mean squared relative reconstruction error
+    uint64_t touches, groups_by_format[PLE_MIXED_FORMATS];  // ternary, INT3, INT4, INT6, INT8
+    // Importance-weighted mean squared relative reconstruction error with every group at its lowest offered width,
+    // at INT4, as planned and at INT8.
+    double error_floor, error_int4, error_plan, error_int8;
 };
 // Sorted layer-relative rows that calibration touches in a layer, one entry per touch. The planner frees the result.
 typedef uint64_t *(*ple_touch_fn)(void *context, const struct ple_bundle_layer *layer, size_t *count);
@@ -68,6 +70,10 @@ typedef uint64_t *(*ple_touch_fn)(void *context, const struct ple_bundle_layer *
 // finished extents (scales, group padding and width maps included). A NULL touch weights every row equally.
 void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *source, int fd, double budget_bits,
                          unsigned group_rows, ple_touch_fn touch, void *context);
+// The same with the widths from min_format (NGRAM_PLE_TERNARY, NGRAM_PLE_INT3 or NGRAM_PLE_INT4) up on offer. The
+// budget may then be below 4 bits, down to the all-min_format size. ple_mixed_plan_make offers INT4 and up.
+void ple_mixed_plan_make_from(struct ple_mixed_plan *plan, const struct ple_bundle *source, int fd, double budget_bits,
+                              unsigned group_rows, unsigned min_format, ple_touch_fn touch, void *context);
 void ple_mixed_plan_free(struct ple_mixed_plan *plan);
 // Calibration token rows (COUNT ID... per row, equal counts) pinned by SHA-256; the caller frees ids.
 struct ple_ids { uint32_t *ids; size_t count, length; };

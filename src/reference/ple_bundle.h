@@ -26,6 +26,10 @@ void ple_bundle_reader_preview(struct ple_bundle_reader *reader, unsigned bits);
 void ple_bundle_reader_preview_plan(struct ple_bundle_reader *reader, const struct ple_codec *codec);
 // Reconstruct each row at the width its group has in the plan. The reader keeps the pointer; the caller owns the plan.
 void ple_bundle_reader_preview_mixed(struct ple_bundle_reader *reader, const struct ple_mixed_plan *plan);
+// Plan the reader's own BF16 bundle with uniform importance as lower-stages does (min_format 0: INT4) and preview that
+// plan. The caller owns plan and frees it with ple_mixed_plan_free after the reader is closed.
+void ple_bundle_reader_preview_mixed_spec(struct ple_bundle_reader *reader, struct ple_mixed_plan *plan, double budget_bits,
+                                          unsigned group_rows, unsigned min_format);
 void ple_bundle_reader_close(struct ple_bundle_reader *reader);
 
 // Read the requested layer's BF16 rows using its original hash parameters, then widen to a new FP32 buffer.

@@ -78,6 +78,14 @@ void ple_bundle_reader_preview_mixed(struct ple_bundle_reader *reader, const str
     reader->preview_mixed = plan;
 }
 
+void ple_bundle_reader_preview_mixed_spec(struct ple_bundle_reader *reader, struct ple_mixed_plan *plan, double budget_bits,
+                                          unsigned group_rows, unsigned min_format)
+{
+    ple_mixed_plan_make_from(plan, &reader->layout, reader->table.extents[0].fd, budget_bits, group_rows,
+                             min_format ? min_format : NGRAM_PLE_INT4, NULL, NULL);
+    ple_bundle_reader_preview_mixed(reader, plan);
+}
+
 struct ple_bundle_stats ple_bundle_reader_stats(const struct ple_bundle_reader *reader)
 {
     if (!reader) return (struct ple_bundle_stats){0};

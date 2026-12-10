@@ -7,7 +7,7 @@ struct pinned_layer_options {
     bool scored_prefix, calibrate, published_ple, packed;
     unsigned ple_bits;
     double ple_mixed;                // lower-stages --ple-bits mixed:BUDGET[:GROUP_ROWS]
-    unsigned ple_mixed_group;
+    unsigned ple_mixed_group, ple_mixed_min;  // rows per group (0: default), lowest offered row format (0: INT4)
     const char *ple_ids;             // --ple-ids SHA256:/PATH calibration rows for the touch counts
     unsigned gate_languages;
     const char *gate_rows;

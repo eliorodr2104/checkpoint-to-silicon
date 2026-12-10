@@ -57,8 +57,8 @@ static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_p
         t->extents[t->extent_count++] = (struct ngram_extent){.fd = fd, .owns_fd = owns_fd, .offset = part->offset, .first = t->rows,
                                                                  .end = t->rows + part->rows};
         struct stat st;
-        // A mixed extent is at least as large as an all-INT4 one; its exact size comes from its width map.
-        const uint64_t bytes = ngram_extent_bytes(mixed ? NGRAM_PLE_INT4 : format, part->rows, row_bytes);
+        // A mixed extent is at least as large as an all-ternary one; its exact size comes from its width map.
+        const uint64_t bytes = ngram_extent_bytes(mixed ? NGRAM_PLE_TERNARY : format, part->rows, row_bytes);
         // This bound keeps row offsets and read sizes representable before converting to off_t.
         if (!bytes || fstat(fd, &st) || !S_ISREG(st.st_mode) || part->offset > st.st_size ||
             bytes > (uint64_t)(st.st_size - part->offset) || (owns_fd && fcntl(fd, F_NOCACHE, 1)))

@@ -21,6 +21,7 @@
 #include "quant/block.h"
 #include "quant/sequential.h"
 #include "ir/model.h"
+#include "../runtime/tech/ngram_sidecar.h"
 #include "reference/reference.h"
 #include "reference/bound_text.h"
 #include "reference/layer_source.h"
@@ -47,7 +48,7 @@ static int usage(bool help)
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-uniform 2|3|4\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --plan-reuse SHA256:/OLD_PLAN SHA256:/NEW_PLAN\n"
           "       c2si lower-stages LAYOUT MANIFEST_SHA256 --bits SHA256:/PLAN OUTPUT\n"
-          "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8|mixed:BITS[:GROUP_ROWS] [--ple-ids SHA256:/IDS]]]\n"
+          "                         [--ple-bundle SHA256 RECEIPT BUNDLE [--ple-bits 4|6|8|mixed:BITS[:GROUP_ROWS[:MINWIDTH]] [--ple-ids SHA256:/IDS]]]\n"
           "                         [SHARD SHA256 FRAGMENT]... < RECEIPTS\n"
           "       c2si apply-layer MODEL_LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] [--score|--calibrate] CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] [--calibration-domains COHORT_SHA256:/LABELS]\n"
@@ -56,7 +57,7 @@ static int usage(bool help)
           "                       --after SHA256:/RECEIPT --gate-rows GATE_IDS_SHA256:/DIR [--languages ...] [SHARD SHA256 FRAGMENT]...\n"
           "       c2si apply-layer LAYOUT MANIFEST_SHA256 LAYER|embed|readout [--memory GIB] --score CARRY_IN OUTPUT\n"
           "                       [--after SHA256:/RECEIPT] --packed SHA256:/PLAN SHA256:/CODE_RECEIPT --search SHA256:/SEARCH\n"
-          "                       [--ple-preview-bits 4|6|8 | --ple-preview-plan SHA256:/PLE_PLAN]\n"
+          "                       [--ple-preview-bits 4|6|8 | --ple-preview-mixed BITS[:GROUP_ROWS[:MINWIDTH]] | --ple-preview-plan SHA256:/PLE_PLAN]\n"
           "                       [--ple-bundle SHA256 RECEIPT BUNDLE] [SHARD SHA256 FRAGMENT]... < IDS\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON [--ordinary] [FILE]\n"
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
@@ -683,19 +684,31 @@ static unsigned parse_ple_bits(const char *text)
     return (unsigned)(*text - '0');
 }
 
-// mixed:BITS[:GROUP_ROWS], BITS being the mean stored bits per table value the finished sidecar may use.
+// mixed:BITS[:GROUP_ROWS[:MINWIDTH]], BITS being the mean stored bits per table value the finished sidecar may use.
+// MINWIDTH (4, 3 or ternary) is the lowest width on offer; every wider one up to INT8 is offered too. Default 4.
 static void parse_ple_mixed(const char *text, struct pinned_layer_options *options)
 {
     char *end;
     const double bits = strtod(text, &end);
-    unsigned group = 0;
+    unsigned group = 0, minimum = NGRAM_PLE_INT4;
+    const char *const usage = "--ple-bits: expected 4, 6, 8 or mixed:BITS[:GROUP_ROWS[:4|3|ternary]]";
+    check(end != text && isfinite(bits) && bits > 0 && bits <= 16, "%s", usage);
     if (*end == ':') {
-        const unsigned long rows = strtoul(end + 1, &end, 10);
-        check(rows >= 1 && rows <= PLE_MIXED_GROUP_ROWS_MAX, "--ple-bits mixed: GROUP_ROWS must be 1 to %d", PLE_MIXED_GROUP_ROWS_MAX);
-        group = (unsigned)rows;
+        if (end[1] != ':') {
+            const unsigned long rows = strtoul(end + 1, &end, 10);
+            check(rows >= 1 && rows <= PLE_MIXED_GROUP_ROWS_MAX, "--ple-bits mixed: GROUP_ROWS must be 1 to %d", PLE_MIXED_GROUP_ROWS_MAX);
+            group = (unsigned)rows;
+        } else ++end;
     }
-    check(end != text && !*end && isfinite(bits) && bits > 0 && bits <= 16, "--ple-bits: expected 4, 6, 8 or mixed:BITS[:GROUP_ROWS]");
-    options->ple_mixed = bits, options->ple_mixed_group = group;
+    if (*end == ':') {
+        ++end;
+        if (!strcmp(end, "3")) minimum = NGRAM_PLE_INT3;
+        else if (!strcmp(end, "ternary")) minimum = NGRAM_PLE_TERNARY;
+        else check(!strcmp(end, "4"), "%s", usage);
+        end += strlen(end);
+    }
+    check(!*end, "%s", usage);
+    options->ple_mixed = bits, options->ple_mixed_group = group, options->ple_mixed_min = minimum;
 }
 
 static unsigned parse_loop_passes(const char *text)
@@ -853,11 +866,13 @@ int main(int argc, char **argv)
             fragments += 5;
         }
         while (fragments < argc && (!strcmp(argv[fragments], "--ple-preview-bits") ||
+                                     !strcmp(argv[fragments], "--ple-preview-mixed") ||
                                      !strcmp(argv[fragments], "--ple-preview-plan"))) {
             check(options.packed, "apply-layer: PLE preview requires --packed --search");
-            check(!options.ple_bits && !options.ple_preview_plan, "apply-layer: choose one PLE preview option");
+            check(!options.ple_bits && !options.ple_preview_plan && !options.ple_mixed, "apply-layer: choose one PLE preview option");
             if (argc - fragments < 2) return usage(false);
             if (!strcmp(argv[fragments], "--ple-preview-plan")) options.ple_preview_plan = argv[fragments + 1];
+            else if (!strcmp(argv[fragments], "--ple-preview-mixed")) parse_ple_mixed(argv[fragments + 1], &options);
             else options.ple_bits = parse_ple_bits(argv[fragments + 1]);
             fragments += 2;
         }

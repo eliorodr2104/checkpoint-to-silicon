@@ -15,7 +15,7 @@ from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
 from make_tiny_inkling import write_tokenizer
 
 
-def fixture_config(indexer_budget):
+def fixture_config(indexer_budget, ngram_vocab_base=61):
     return dict(model_type="qwen4_moe_text", vocab_size=320, hidden_size=128, num_hidden_layers=4,
                 layer_types=["linear_attention"] * 3 + ["full_attention"], num_attention_heads=4,
                 num_key_value_heads=2, head_dim=32, hidden_act="silu", rms_norm_eps=1e-6,
@@ -27,7 +27,7 @@ def fixture_config(indexer_budget):
                 partial_rotary_factor=0.25, mrope_section=[2, 1, 1], mrope_interleaved=True),
                 indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=indexer_budget,
                 indexer_compress_ratio=4, max_position_embeddings=max(256, indexer_budget), ple_layer_ids=[2], ple_embed_dim=128,
-                ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=61,
+                ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=ngram_vocab_base,
                 make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4,
                 bos_token_id=1, eos_token_id=1, tie_word_embeddings=False)
 
@@ -104,11 +104,11 @@ def sparse_oracle(model, directory, text):
 
 
 @torch.inference_mode()
-def generate(directory, indexer_budget, indexed_oracle=False):
+def generate(directory, indexer_budget, indexed_oracle=False, ngram_vocab_base=61):
     torch.manual_seed(20261208)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    text = fixture_config(indexer_budget)
+    text = fixture_config(indexer_budget, ngram_vocab_base)
     config = vendor.Qwen4MoeTextConfig.from_dict(text)
     config._attn_implementation = "eager"
     config._experts_implementation = "eager"
@@ -158,6 +158,8 @@ if __name__ == "__main__":
                         help="512 admits the standard compile search panels; 64 preserves the original fixture")
     parser.add_argument("--indexed-oracle", action="store_true",
                         help="also save sparse vendor logits and a dense ablation beyond the 64-token budget")
+    parser.add_argument("--ngram-vocab-base", type=int, default=61,
+                        help="n-gram table size parameter; 61 is the original 272-row fixture, 4001 gives a multi-block table")
     args = parser.parse_args()
     dest = args.output.resolve()
     if dest.exists():
@@ -165,5 +167,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp) / "checkpoint"
         stage.mkdir()
-        generate(stage, args.indexer_budget, args.indexed_oracle)
+        generate(stage, args.indexer_budget, args.indexed_oracle, args.ngram_vocab_base)
         stage.rename(dest)

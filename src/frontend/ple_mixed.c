@@ -1,4 +1,5 @@
-// Mixed-width PLE planning: choose INT4, INT6 or INT8 for each group of rows from measured error and calibration use.
+// Mixed-width PLE planning: choose a row format (ternary, INT3, INT4, INT6 or INT8) for each group of rows from measured
+// error and calibration use.
 #include "ple.h"
 
 #include <math.h>
@@ -11,8 +12,9 @@
 
 #pragma STDC FP_CONTRACT OFF
 
-enum { FORMATS = 3 };
-static const unsigned format_of[FORMATS] = {NGRAM_PLE_INT4, NGRAM_PLE_INT6, NGRAM_PLE_INT8};
+// Formats are indexed by their place on the ladder (ternary, INT3, INT4, INT6, INT8). A plan offers those from its minimum up.
+enum { FORMATS = NGRAM_MIXED_LADDER, INT4_AT = 2, INT8_AT = FORMATS - 1 };
+#define format_of(f) ngram_mixed_ladder(f)
 
 // An untouched row weighs as one touch, so calibration never drives a group below the uniform-importance floor.
 static const double PRIOR = 1;
@@ -39,8 +41,8 @@ static double slope(double from_bytes, double from_error, double to_bytes, doubl
     return to_bytes > from_bytes ? (from_error - to_error) / (to_bytes - from_bytes) : INFINITY;
 }
 
-// Relative squared reconstruction error of one BF16 row at each width, from the sidecar codec itself.
-static void row_errors(const uint16_t *row, unsigned width, double error[FORMATS])
+// Relative squared reconstruction error of one BF16 row at each offered width, from the sidecar codec itself.
+static void row_errors(const uint16_t *row, unsigned width, unsigned lowest, double error[FORMATS])
 {
     float x[NGRAM_COMPACT_MAX_WIDTH], y[NGRAM_COMPACT_MAX_WIDTH];
     unsigned char encoded[2 + NGRAM_COMPACT_MAX_WIDTH];
@@ -50,9 +52,9 @@ static void row_errors(const uint16_t *row, unsigned width, double error[FORMATS
         memcpy(x + i, &bits, sizeof(bits));
         norm += (double)x[i] * x[i];
     }
-    for (unsigned f = 0; f < FORMATS; ++f) {
-        check(ngram_pack_row(row, format_of[f], width, encoded) && ngram_unpack_row(encoded, format_of[f], width, y),
-              "PLE mixed: a table row cannot be represented in the INT%u sidecar codec", ngram_packed_bits(format_of[f]));
+    for (unsigned f = lowest; f < FORMATS; ++f) {
+        check(ngram_pack_row(row, format_of(f), width, encoded) && ngram_unpack_row(encoded, format_of(f), width, y),
+              "PLE mixed: a table row cannot be represented in the sidecar codec of format %u", format_of(f));
         double sum = 0;
         for (unsigned i = 0; i < width; ++i) sum += ((double)x[i] - y[i]) * ((double)x[i] - y[i]);
         error[f] = norm ? sum / norm : 0;
@@ -66,22 +68,37 @@ static uint64_t group_bytes(unsigned format, uint64_t rows, unsigned row_bytes)
     return (rows + slots - 1) / slots * NGRAM_FILE_BLOCK;
 }
 
+static const char *format_name(unsigned format)
+{
+    return format == NGRAM_PLE_TERNARY ? "ternary" : format == NGRAM_PLE_INT3 ? "INT3" : format == NGRAM_PLE_INT4 ? "INT4"
+         : format == NGRAM_PLE_INT6 ? "INT6" : "INT8";
+}
+
 void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *source, int fd, double budget_bits,
                          unsigned group_rows, ple_touch_fn touch, void *context)
 {
+    ple_mixed_plan_make_from(plan, source, fd, budget_bits, group_rows, NGRAM_PLE_INT4, touch, context);
+}
+
+void ple_mixed_plan_make_from(struct ple_mixed_plan *plan, const struct ple_bundle *source, int fd, double budget_bits,
+                              unsigned group_rows, unsigned min_format, ple_touch_fn touch, void *context)
+{
     const unsigned row_bytes = source->row_bytes, width = row_bytes / sizeof(uint16_t);
+    unsigned lowest = 0;
+    while (lowest <= INT4_AT && format_of(lowest) != min_format) ++lowest;
+    check(lowest <= INT4_AT, "PLE mixed: the lowest width must be ternary, 3 or 4");
     check(source->format == NGRAM_PLE_BF16 && source->layer_count && ngram_record_bytes(NGRAM_PLE_INT4, row_bytes) &&
           group_rows >= 1 && group_rows <= PLE_MIXED_GROUP_ROWS_MAX && isfinite(budget_bits) && budget_bits > 0,
           "PLE mixed: needs a sealed BF16 source with rows of 4 to 128 values in groups of four, and 1 to %d rows per group",
           PLE_MIXED_GROUP_ROWS_MAX);
     *plan = (struct ple_mixed_plan){.group_rows = group_rows, .layer_count = source->layer_count, .budget_bits = budget_bits,
-                                    .prior = PRIOR};
+                                    .prior = PRIOR, .min_format = min_format};
     plan->layers = checked_malloc(source->layer_count * sizeof(*plan->layers));
     uint64_t groups = 0, values = 0;
     for (unsigned l = 0; l < source->layer_count; ++l) {
         const uint64_t rows = source->layers[l].rows, n = rows / group_rows + (rows % group_rows != 0);
         plan->layers[l] = (struct ple_mixed_layer){rows, n, checked_malloc(n)};
-        memset(plan->layers[l].format, NGRAM_PLE_INT4, n);
+        memset(plan->layers[l].format, min_format, n);
         groups += n, values += rows * width;
     }
     double (*error)[FORMATS] = checked_malloc(groups * sizeof(*error));
@@ -106,11 +123,11 @@ void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *s
                 while (next < count && touched[next] == first + r) ++next, ++touches;
                 const double weight = touches + PRIOR;
                 double row[FORMATS];
-                row_errors(rows + r * width, width, row);
-                for (unsigned f = 0; f < FORMATS; ++f) error[at][f] += weight * row[f];
+                row_errors(rows + r * width, width, lowest, row);
+                for (unsigned f = lowest; f < FORMATS; ++f) error[at][f] += weight * row[f];
                 total_weight += weight;
             }
-            floor_bytes += group_bytes(NGRAM_PLE_INT4, n, row_bytes);
+            floor_bytes += group_bytes(min_format, n, row_bytes);
         }
         free(touched);
     }
@@ -125,10 +142,10 @@ void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *s
         for (uint64_t g = 0; g < plan->layers[l].groups; ++g, ++at) {
             const uint64_t n = plan->layers[l].rows - g * group_rows < group_rows ? plan->layers[l].rows - g * group_rows
                                                                                   : group_rows;
-            unsigned hull[FORMATS] = {0}, size = 1;
-            double bytes[FORMATS];
-            for (unsigned f = 0; f < FORMATS; ++f) bytes[f] = (double)group_bytes(format_of[f], n, row_bytes);
-            for (unsigned f = 1; f < FORMATS; ++f) {
+            unsigned hull[FORMATS] = {lowest}, size = 1;
+            double bytes[FORMATS] = {0};
+            for (unsigned f = lowest; f < FORMATS; ++f) bytes[f] = (double)group_bytes(format_of(f), n, row_bytes);
+            for (unsigned f = lowest + 1; f < FORMATS; ++f) {
                 if (!(error[at][f] < error[at][hull[size - 1]])) continue;
                 while (size >= 2 && slope(bytes[hull[size - 2]], error[at][hull[size - 2]], bytes[hull[size - 1]], error[at][hull[size - 1]]) <=
                                     slope(bytes[hull[size - 1]], error[at][hull[size - 1]], bytes[f], error[at][f])) --size;
@@ -143,23 +160,24 @@ void ple_mixed_plan_make(struct ple_mixed_plan *plan, const struct ple_bundle *s
     }
     qsort(steps, step_count, sizeof(*steps), step_order);
     const double limit = budget_bits / 8 * (double)values;
-    check((double)floor_bytes <= limit, "PLE mixed: budget %.4g bits per value is below the all-INT4 size of %.4g bits",
-          budget_bits, (double)floor_bytes * 8 / (double)values);
+    check((double)floor_bytes <= limit, "PLE mixed: budget %.4g bits per value is below the all-%s size of %.4g bits",
+          budget_bits, format_name(min_format), (double)floor_bytes * 8 / (double)values);
     uint64_t used = floor_bytes;
     unsigned char *choice = checked_malloc(groups);
-    memset(choice, 0, groups);
+    memset(choice, (int)lowest, groups);
     for (size_t i = 0; i < step_count && (double)(used + steps[i].bytes) <= limit; ++i)
         choice[steps[i].group] = (unsigned char)steps[i].to, used += steps[i].bytes;
 
     at = 0;
     for (unsigned l = 0; l < source->layer_count; ++l)
         for (uint64_t g = 0; g < plan->layers[l].groups; ++g, ++at) {
-            plan->layers[l].format[g] = (unsigned char)format_of[choice[at]];
+            plan->layers[l].format[g] = (unsigned char)format_of(choice[at]);
             ++plan->groups_by_format[choice[at]];
-            plan->error_int4 += error[at][0], plan->error_int8 += error[at][FORMATS - 1];
-            plan->error_plan += error[at][choice[at]];
+            plan->error_floor += error[at][lowest], plan->error_int4 += error[at][INT4_AT];
+            plan->error_int8 += error[at][INT8_AT], plan->error_plan += error[at][choice[at]];
         }
-    plan->error_int4 /= total_weight, plan->error_int8 /= total_weight, plan->error_plan /= total_weight;
+    plan->error_floor /= total_weight, plan->error_int4 /= total_weight, plan->error_int8 /= total_weight;
+    plan->error_plan /= total_weight;
     free(choice), free(steps), free(error);
 }
 

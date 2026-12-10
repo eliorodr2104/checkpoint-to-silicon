@@ -344,7 +344,7 @@ struct packed_search {
     struct stage_file file;
     struct search_cohort cohort;
     struct rows ids;
-    char pin[65], preview_plan_sha256[65];
+    char pin[65], preview_plan_sha256[65], preview_mixed[96];
     unsigned domains, preview_bits;
 };
 
@@ -378,6 +378,9 @@ static void check_previous_stage(const char *previous, const char *input, struct
             check((!bits && !search->preview_bits) || (bits && bits->type == JSON_NUMBER &&
                   json_number(r, "ple_preview_bits", -1) == search->preview_bits),
                   "apply-layer: search carry uses a different PLE precision");
+            check(*search->preview_mixed ? receipt_string(r, "ple_preview_mixed", search->preview_mixed)
+                                         : !json_get(r, "ple_preview_mixed"),
+                  "apply-layer: search carry uses a different mixed PLE preview");
             const char *plan = search->preview_plan_sha256;
             check(*plan ? receipt_string(r, "ple_preview_plan_sha256", plan) : !json_get(r, "ple_preview_plan_sha256"),
                   "apply-layer: search carry uses a different PLE preview plan");
@@ -615,12 +618,16 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
     const bool export_teacher = options.gate_rows != NULL;
     const bool ngram = layout.application && m->composition->ngram_layer &&
                        m->composition->ngram_layer[layout.application->layer];
-    check(!options.ple_bits || !options.ple_preview_plan, "apply-layer: choose one PLE preview option");
-    check(!(options.ple_bits || options.ple_preview_plan) || (input && options.packed && scored_prefix &&
+    check(!!options.ple_bits + !!options.ple_preview_plan + (options.ple_mixed > 0) <= 1, "apply-layer: choose one PLE preview option");
+    check(!(options.ple_bits || options.ple_preview_plan || options.ple_mixed > 0) || (input && options.packed && scored_prefix &&
           !export_teacher && m->ple && m->ple->layer_count && (!ngram || published_ple)),
           "apply-layer: PLE preview requires packed search and the original bundle at each n-gram layer");
     struct packed_search search = {.preview_bits = options.ple_bits};
+    if (options.ple_mixed > 0)
+        snprintf(search.preview_mixed, sizeof(search.preview_mixed), "%.17g:%u:%u", options.ple_mixed,
+                 options.ple_mixed_group ? options.ple_mixed_group : PLE_MIXED_GROUP_ROWS, options.ple_mixed_min);
     struct ple_codec preview = {0};
+    struct ple_mixed_plan mixed_plan = {0};
     if (options.ple_preview_plan) {
         check(pinned_path(options.ple_preview_plan), "apply-layer: --ple-preview-plan requires SHA256:/absolute/path");
         memcpy(search.preview_plan_sha256, options.ple_preview_plan, 64);
@@ -756,6 +763,10 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             if (reader) {
                 if (options.ple_bits) ple_bundle_reader_preview(reader, options.ple_bits);
                 if (preview.kind) ple_bundle_reader_preview_plan(reader, &preview);
+                if (options.ple_mixed > 0)
+                    ple_bundle_reader_preview_mixed_spec(reader, &mixed_plan, options.ple_mixed,
+                                                         options.ple_mixed_group ? options.ple_mixed_group : PLE_MIXED_GROUP_ROWS,
+                                                         options.ple_mixed_min);
                 bound_text_layer_set_ple(weights, reader);
             }
             float *row = weights ? NULL : checked_malloc((size_t)tokens * m->width * sizeof(*row));
@@ -779,6 +790,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
             if (weights) bound_text_layer_close(weights);
             ple = ple_bundle_reader_stats(reader);
             ple_bundle_reader_close(reader);
+            ple_mixed_plan_free(&mixed_plan);
             free(row), free(carry);
         }
         char input_sha256[65] = {0}, output_sha256[65];
@@ -859,6 +871,7 @@ void run_pinned_layer(const char *directory, const char *pin, const char *layer,
         }
         if (options.ple_bits) printf(",\"ple_preview_bits\":%u", options.ple_bits);
         if (search.preview_plan_sha256[0]) printf(",\"ple_preview_plan_sha256\":\"%s\"", search.preview_plan_sha256);
+        if (search.preview_mixed[0]) printf(",\"ple_preview_mixed\":\"%s\"", search.preview_mixed);
         if (published_ple) printf(",\"ple_receipt_sha256\":\"%s\"", options.ple_receipt_pin);
         if (labels) print_router_observation(&observation, options.calibration_domains, tokens);
         free(observation.expert), free(labels);

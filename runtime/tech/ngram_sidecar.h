@@ -19,8 +19,11 @@
 #define NGRAM_PLE_INT8 2
 #define NGRAM_PLE_INT4 3
 #define NGRAM_PLE_INT6 4
-// A mixed extent stores a width map, then groups of rows. Every group is INT4, INT6 or INT8 and fills whole blocks.
+// A mixed extent stores a width map, then groups of rows. Every group has one row format below and fills whole blocks.
 #define NGRAM_PLE_MIXED 5
+// Row formats only a mixed extent offers: 3-bit signed samples, and five base-3 digits (trits) per byte.
+#define NGRAM_PLE_INT3 6
+#define NGRAM_PLE_TERNARY 7
 #define NGRAM_MIXED_HEADER_BYTES 12
 #define NGRAM_COMPACT_MAX_WIDTH 128
 #define NGRAM_COMPACT_TAG_BYTES 4
@@ -31,8 +34,18 @@ static inline unsigned ngram_packed_bits(unsigned format)
     case NGRAM_PLE_INT8: return 8;
     case NGRAM_PLE_INT6: return 6;
     case NGRAM_PLE_INT4: return 4;
+    case NGRAM_PLE_INT3: return 3;
     default: return 0;
     }
+}
+
+// A mixed extent's row formats in order of increasing record size (and, for a plan, of rising precision).
+#define NGRAM_MIXED_LADDER 5
+static inline unsigned ngram_mixed_ladder(unsigned i)
+{
+    static const unsigned char ladder[NGRAM_MIXED_LADDER] = {NGRAM_PLE_TERNARY, NGRAM_PLE_INT3, NGRAM_PLE_INT4,
+                                                             NGRAM_PLE_INT6, NGRAM_PLE_INT8};
+    return i < NGRAM_MIXED_LADDER ? ladder[i] : 0;
 }
 
 static inline unsigned ngram_format_from_bits(unsigned bits)
@@ -45,14 +58,15 @@ static inline unsigned ngram_format_from_bits(unsigned bits)
     }
 }
 
-// The compact formats store a two-byte FP16 scale followed by signed samples.
+// The compact formats store a two-byte FP16 scale followed by signed samples (LSB first) or, for ternary, trit bytes.
 static inline unsigned ngram_record_bytes(unsigned format, unsigned row_bytes)
 {
     if (format == NGRAM_PLE_BF16) return row_bytes;
     const unsigned bits = ngram_packed_bits(format);
-    if (!bits || !row_bytes || row_bytes > NGRAM_COMPACT_MAX_WIDTH * sizeof(uint16_t) ||
+    if ((!bits && format != NGRAM_PLE_TERNARY) || !row_bytes || row_bytes > NGRAM_COMPACT_MAX_WIDTH * sizeof(uint16_t) ||
         row_bytes % (4 * sizeof(uint16_t))) return 0;
-    return 2 + (row_bytes / sizeof(uint16_t)) * bits / 8;
+    const unsigned count = row_bytes / sizeof(uint16_t);
+    return 2 + (bits ? (count * bits + 7) / 8 : (count + 4) / 5);
 }
 
 // Mixed extent: block 0 starts with "PLMX", the group row count and the group count (LE32 each), then one format byte
@@ -65,7 +79,9 @@ static inline uint64_t ngram_mixed_header_blocks(uint64_t groups)
 
 static inline bool ngram_mixed_format_ok(unsigned format)
 {
-    return format == NGRAM_PLE_INT4 || format == NGRAM_PLE_INT6 || format == NGRAM_PLE_INT8;
+    for (unsigned i = 0; i < NGRAM_MIXED_LADDER; ++i)
+        if (format == ngram_mixed_ladder(i)) return true;
+    return false;
 }
 
 // Returns the extent's block count, or 0 for an invalid width map, geometry or a count beyond 32 bits.

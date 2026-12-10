@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "../common/json.h"
+#include "../../runtime/tech/ngram_sidecar.h"
 #include "../common/util.h"
 #include "../compile.h"
 #include "../eval/eval.h"
@@ -60,8 +61,9 @@ static struct ple_bundle_reader *stage_ple(const struct staged_lower_request *re
         }
         const struct ple_touch_source touch = {request->model, &ids};
         const struct ple_bundle *layout = ple_bundle_reader_layout(reader);
-        ple_mixed_plan_make(mixed, layout, source.file.fd, o->ple_mixed, o->ple_mixed_group ? o->ple_mixed_group : PLE_MIXED_GROUP_ROWS,
-                            o->ple_ids ? ple_model_touches : NULL, (void *)&touch);
+        ple_mixed_plan_make_from(mixed, layout, source.file.fd, o->ple_mixed, o->ple_mixed_group ? o->ple_mixed_group : PLE_MIXED_GROUP_ROWS,
+                                 o->ple_mixed_min ? o->ple_mixed_min : NGRAM_PLE_INT4, o->ple_ids ? ple_model_touches : NULL,
+                                 (void *)&touch);
         *compact = compact_ple_bundle_mixed(layout, source.file.fd, path, mixed, digest);
         free(ids.ids);
         ple_bundle_reader_close(reader);
@@ -118,14 +120,17 @@ static void publish_lower(const struct staged_lower_request *r, const struct sta
         fprintf(record, ",\"ple_bits\":%u,\"bf16_ple_receipt_sha256\":\"%s\"",
                 r->options->ple_bits, r->options->ple_receipt_pin);
     if (mixed->layer_count)
-        fprintf(record, ",\"ple_mixed\":{\"budget_bits\":%.17g,\"group_rows\":%u,\"prior_touches\":%.17g,"
-                        "\"importance\":\"%s\",\"touches\":%llu,\"groups\":{\"int4\":%llu,\"int6\":%llu,\"int8\":%llu},"
-                        "\"weighted_mean_squared_relative_error\":{\"int4\":%.17g,\"plan\":%.17g,\"int8\":%.17g}},"
-                        "\"bf16_ple_receipt_sha256\":\"%s\"",
-                mixed->budget_bits, mixed->group_rows, mixed->prior, r->options->ple_ids ? "calibration-touches" : "uniform",
-                (unsigned long long)mixed->touches, (unsigned long long)mixed->groups_by_format[0],
-                (unsigned long long)mixed->groups_by_format[1], (unsigned long long)mixed->groups_by_format[2],
-                mixed->error_int4, mixed->error_plan, mixed->error_int8, r->options->ple_receipt_pin);
+        fprintf(record, ",\"ple_mixed\":{\"budget_bits\":%.17g,\"group_rows\":%u,\"min_width\":\"%s\",\"prior_touches\":%.17g,"
+                        "\"importance\":\"%s\",\"touches\":%llu,\"groups\":{\"ternary\":%llu,\"int3\":%llu,\"int4\":%llu,"
+                        "\"int6\":%llu,\"int8\":%llu},\"weighted_mean_squared_relative_error\":{\"floor\":%.17g,\"int4\":%.17g,"
+                        "\"plan\":%.17g,\"int8\":%.17g}},\"bf16_ple_receipt_sha256\":\"%s\"",
+                mixed->budget_bits, mixed->group_rows,
+                mixed->min_format == NGRAM_PLE_TERNARY ? "ternary" : mixed->min_format == NGRAM_PLE_INT3 ? "3" : "4",
+                mixed->prior, r->options->ple_ids ? "calibration-touches" : "uniform", (unsigned long long)mixed->touches,
+                (unsigned long long)mixed->groups_by_format[0], (unsigned long long)mixed->groups_by_format[1],
+                (unsigned long long)mixed->groups_by_format[2], (unsigned long long)mixed->groups_by_format[3],
+                (unsigned long long)mixed->groups_by_format[4], mixed->error_floor, mixed->error_int4, mixed->error_plan,
+                mixed->error_int8, r->options->ple_receipt_pin);
     fputs("}\n", record);
     check(!ferror(record) && !fclose(record), "lower-stages: cannot finish receipt");
     char *path = path_join(pending_lower, "receipt.json");
