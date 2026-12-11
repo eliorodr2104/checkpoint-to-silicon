@@ -15,8 +15,8 @@ static void step_embed(const struct phase *p, unsigned t)
         const uint64_t at = kernel_begin();
         const struct kscope outer = kscope_set(K_EMBED, embedding.bits);
         embed(step.ids[t], step.x[t]);
+        kernel_end(at, (double)quant_row_bytes(embedding.bits, MODEL_WIDTH), 0);  // before the scope ends: it names the class
         kscope = outer;
-        kernel_end(at, (double)quant_row_bytes(embedding.bits, MODEL_WIDTH), 0);
     }
     for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
         float angle = (step.position + t) * step.frequency[j];

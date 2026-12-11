@@ -668,7 +668,9 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         static float logits[BLOCK][MODEL_EXPERTS];
         const unsigned rows = E;
         float *y = logits[0];
+        const struct kscope outer = kscope_set(K_ROUTER, KBITS_BF16);
         bf16_multiply(1, &w->router, &rows, &y, x[0], MODEL_WIDTH, T);
+        kscope = outer;
         for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, w->bias == SIZE_MAX ? NULL : vector_f32(w->bias), routes + t);
     } else {
         moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
@@ -840,12 +842,12 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
     const bool gated = w->mix != SIZE_MAX;
     struct bf16_job jobs[3] = {{bf16_rows(w->gate), x[0], gate, F}, {bf16_rows(w->up), x[0], up, F}};
     if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
-    const struct kscope outer = kscope_set(K_FFN_GATE_UP, KBITS_BF16);
+    const struct kscope outer = kscope_set(K_SHARED_GATE_UP, KBITS_BF16);
     bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
     for (size_t j = 0; j < (size_t)T * F; j += 4)
         vst1q_f32(gate + j, silu_up(vld1q_f32(gate + j), vld1q_f32(up + j)));
     const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
-    kscope_set(K_FFN_DOWN, KBITS_BF16);
+    kscope_set(K_SHARED_DOWN, KBITS_BF16);
     bf16_neon(1, &project, F, T);
     kscope = outer;
     for (unsigned t = 0; t < T; ++t) {

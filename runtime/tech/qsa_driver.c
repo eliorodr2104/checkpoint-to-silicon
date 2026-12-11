@@ -112,7 +112,9 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
                                    (size_t)BLOCK * MODEL_QSA_MAX_ROWS * sizeof(float));
     const struct bf16_job job = {bf16_rows(index->qk) + (size_t)skip_rows * MODEL_WIDTH, input, qk, projected_rows};
     // Keep the index projection's accumulation order fixed across prefill and decode.
+    const struct kscope outer = kscope_set(K_INDEXER, KBITS_BF16);
     bf16_neon(1, &job, MODEL_WIDTH, T);
+    kscope = outer;
     const float *k_norm = vector_f32(index->k_norm);
     for (unsigned t = 0; t < T; ++t) {
         const unsigned p = position + t, g = p / index->group;
@@ -132,6 +134,8 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
                                               (size_t)BLOCK * MODEL_CONTEXT * sizeof(*work));
     qsa_batch = (typeof(qsa_batch)){.index = index, .keys = saved->keys, .q_norm = vector_f32(index->q_norm), .qk = qk,
                                    .position = position, .rows = projected_rows, .stride = stride, .eps = eps, .mask = mask, .work = work};
+    kscope_set(K_INDEXER, 0);
     per_token(qsa_select_row, T);
+    kscope = outer;
     options->qsa_mask = mask;
 }

@@ -17,7 +17,9 @@ static void step_norm(const struct phase *p, unsigned t)
 static void norm_tokens_apply(unsigned T, bool add, size_t norm, void (*weighted)(const struct phase *, unsigned))
 {
     step.add = add, step.norm = norm;
+    const struct kscope outer = kscope_set(K_NORM, 0);
     per_token(norm == SIZE_MAX ? step_norm : weighted, T);
+    kscope = outer;
 }
 
 // The residual add of the layer before (none in the first), then the norm (SIZE_MAX: none).
@@ -98,7 +100,9 @@ static void attention_residual_many(const float *const *sources, unsigned n, con
     const uint64_t mark = detail_start();
     check(n <= CARRY_SOURCES, "too many residual sources");
     res.sources = sources, res.n = n, res.count = count, res.queries = queries, res.out = out;
+    const struct kscope outer = kscope_set(K_BLOCK_RESIDUAL, 0);
     per_token(residual_task, T);  // a few tokens on main: a pool round's wake-up costs more than their work
+    kscope = outer;
     detail_end(DETAIL_RESIDUAL, mark);
 }
 
