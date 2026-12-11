@@ -1123,6 +1123,7 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     }
 #endif
     const struct kv_layer kv = attention_store(model, layer, position, T, step.key[0], step.value[0]);
+    const struct kscope core = kscope_set(K_ATTN_CORE, 0);
 #if SME_PREFILL
     if (!kv_spill_enabled && use_sme && T >= sme_tokens) {
         if (position + T >= sme8_from) sme8_attention(query[0], &kv, model->format, T, position, mixed[0]);
@@ -1157,6 +1158,7 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         }
         merge_attention(attention, T, mixed[0]);
     }
+    kscope = core;
     if (__builtin_expect(attention_trace.active, 0) && layer == attention_trace.layer)
         attention_trace_row(c, &kv, model->format, T, position, query[0], mixed[0]);
     if (kv_side(model->format, 1) == KV_INT8) per_token(step_mixed, T);
@@ -1421,6 +1423,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
     // Equal KV widths already have the required head order and stride, including for the subsequent int8 rotation.
     att.wide_key = C == MODEL_KV ? (float (*)[MODEL_KV])k : wide_key;
     att.wide_value = C == MODEL_KV ? (float (*)[MODEL_KV])v : wide_value;
+    const struct kscope core = kscope_set(K_ATTN_CORE, 0);  // everything but the projections (MODEL_PROFILE=kernels)
     per_token(attention_prepare, T);
     struct phase options = {.window = c->window, .slots = ring ? MODEL_RING_SLOTS : 0, .extent = c->extent, .d_rel = c->d_rel,
                             .sinks = c->sink ? sink[0] : NULL, .relative = c->d_rel ? relative : NULL,
@@ -1563,6 +1566,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
 finish_attention:
 #endif
     per_token(attention_finish, T);
+    kscope = core;
     float *o = out[0];
     upcoming = pool_after(plan + 2, T);
     quant_multiply_many(1, &w->o, &o, &width, mixed[0], MODEL_Q, T, false, INPUT_O);

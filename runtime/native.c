@@ -1458,9 +1458,8 @@ struct phase {
     bool sme_split;                    // an SME phase (fused_unit): split by sme_shares
     struct ahead ahead;                // the next pool phase, count 0: none
     unsigned ahead_rows[POOL_MAX + 1];  // thread w prefetches rows [ahead_rows[w], ahead_rows[w + 1]) of it
-#ifdef MODEL_EXPERTS
-    double task_bytes;  // expert phases: the weight bytes they read, for MODEL_PROFILE
-#endif
+    double task_bytes;  // task phases: the weight bytes they read, for MODEL_PROFILE
+    double flops;       // task phases: the multiply-adds (2 per) they do, for MODEL_PROFILE=kernels
 };
 static struct phase phases[2];
 static _Atomic uint64_t ticket;
@@ -1473,6 +1472,10 @@ static struct { _Alignas(128) _Atomic uint64_t word; } slices[POOL_MAX], ran[POO
 // Per thread, its share of the units of decode's matrix phases and of SME phases, learned from the units it ran: SME
 // phases share each cluster's one SME unit, whose P:E ratio is not decode's bandwidth ratio.
 static float shares[POOL_MAX], sme_shares[POOL_MAX];
+// MODEL_PROFILE=kernels|detail: phase_timed is set for the passes whose pool phases are timed (decoded tokens, and with
+// kernel_profile the multi-token ones); the threads that ran units then add their busy time to busy[]. See kernel_add.
+static bool kernel_profile, phase_timed;
+static struct { _Alignas(128) uint64_t ticks; } busy[POOL_MAX];
 #define SLICE_TAG 44
 #define SLICE_FRONT 22
 #define SLICE_FIELD ((1ULL << 22) - 1)
@@ -1536,10 +1539,12 @@ static void run_phase(uint64_t seen, unsigned me)
     const uint64_t tag = generation & ((1u << (64 - SLICE_TAG)) - 1);
     const struct phase *p = phases + (generation & 1);
     unsigned unit, done = 0;
+    const uint64_t timed = phase_timed ? mach_absolute_time() : 0;
     while (claim(me, tag, true, &unit)) run_unit(p, unit), ++done;
     for (unsigned i = 1; i <= workers; ++i)
         while (claim((me + i) % (workers + 1), tag, false, &unit)) run_unit(p, unit), ++done;
     atomic_store_explicit(&ran[me].word, (uint64_t)generation << 32 | done, memory_order_relaxed);
+    if (done && timed) busy[me].ticks += mach_absolute_time() - timed;  // before the release below: main reads it after
     if (done) atomic_fetch_add_explicit(&completed, done, memory_order_release);
 }
 
@@ -1675,6 +1680,7 @@ static struct phase *next_phase(void)
     p->task = NULL;
     p->sme_split = false;
     p->ahead.count = 0;
+    p->task_bytes = p->flops = 0;
     return p;
 }
 
@@ -1703,6 +1709,56 @@ static struct profile_phase {
     bool gated, here, mixed;
 } profile[PROFILE_PHASES];
 static bool profiling;
+
+// MODEL_PROFILE=kernels (or detail): per kernel class and weight layout, what the pool phases that ran it cost. Decode
+// (one-token passes, per token) and multi-token passes (prefill) are kept apart. A caller names the class around the
+// phases it starts with kscope_set; quant_multiply_many names it from its input kind when no caller has. Unnamed phases
+// are K_OTHER. Per entry: wall time of the phases (the main thread's view), the busy time summed over the threads that
+// ran units, the weight bytes the layout says they read, and the multiply-adds. Off: kscope is a plain store.
+enum kclass {
+    K_OTHER, K_EXPERT_GATE_UP, K_EXPERT_DOWN, K_FFN_GATE_UP, K_FFN_DOWN, K_ATTN_QKV, K_ATTN_O, K_LINEAR_PROJ, K_ROUTER,
+    K_LM_HEAD, K_EMBED, K_ATTN_CORE, K_LINEAR_CORE, K_CLASSES
+};
+enum { KBITS_BF16 = 31, KBITS_SLOTS = 32 };  // layout slot: 0 unknown, weight.bits (table format: WEIGHT_TABLE | bits), BF16
+struct kscope { enum kclass class; unsigned bits; };
+static struct kscope kscope;
+static struct kernel_total { uint64_t calls, wall, busy; double bytes, flops; } kernel_decode[K_CLASSES][KBITS_SLOTS],
+    kernel_prefill[K_CLASSES][KBITS_SLOTS];
+static uint64_t kernel_prefill_ticks, kernel_prefill_tokens;
+static bool profile_prefill;
+
+static inline struct kscope kscope_set(enum kclass class, unsigned bits)
+{
+    const struct kscope before = kscope;
+    kscope = (struct kscope){class, bits};
+    return before;
+}
+
+static void kernel_add(uint64_t wall, uint64_t busy_ticks, double bytes, double flops)
+{
+    struct kernel_total *t = &(profiling ? kernel_decode : kernel_prefill)[kscope.class][kscope.bits % KBITS_SLOTS];
+    t->calls += 1, t->wall += wall, t->busy += busy_ticks, t->bytes += bytes, t->flops += flops;
+}
+
+// Work on the main thread outside the pool (small BF16 products, the router, an embedding row, the SME multiply).
+static inline uint64_t kernel_begin(void)
+{
+    return phase_timed ? mach_absolute_time() : 0;
+}
+
+static inline void kernel_end(uint64_t start, double bytes, double flops)
+{
+    if (!start) return;
+    const uint64_t ticks = mach_absolute_time() - start;
+    kernel_add(ticks, ticks, bytes, flops);
+}
+
+static uint64_t busy_total(void)
+{
+    uint64_t sum = 0;
+    for (unsigned w = 0; w <= workers; ++w) sum += busy[w].ticks;
+    return sum;
+}
 
 // MODEL_PROFILE=detail instruments short decode sections independently of phase numbers. Attention accumulates
 // task time across lanes; the other counters measure the caller's elapsed time and exclude named pool phases.
@@ -1761,8 +1817,21 @@ static unsigned profile_at;
 static bool profile_truncated;
 static uint64_t profile_last, profile_tokens, profile_token_ticks, profile_end_serial;
 
-static void profile_phase(const struct phase *p, uint64_t start, uint64_t claimed, uint64_t done, bool here)
+static void profile_phase(const struct phase *p, uint64_t start, uint64_t claimed, uint64_t done, bool here, uint64_t busy_ticks)
 {
+    if (kernel_profile) {
+        double bytes = p->task_bytes, flops = p->flops;
+        if (!p->task) {
+            bytes = 0;
+            for (unsigned k = 0; k < (p->gated ? 2 : p->count); ++k) {
+                const double rows = p->rows[p->gated ? 0 : k];
+                bytes += rows * quant_row_bytes(p->weight[k].bits, p->in->cols);
+                flops += 2.0 * rows * p->in->cols * p->in->tokens;
+            }
+        }
+        kernel_add(done - start, here ? done - start : busy_ticks, bytes, flops);
+    }
+    if (!profiling) return;
     if (profile_at >= PROFILE_PHASES) {
         profile_truncated = true;
         return;
@@ -1775,14 +1844,71 @@ static void profile_phase(const struct phase *p, uint64_t start, uint64_t claime
     if (!p->task)
         for (unsigned k = 0; k < (p->gated ? 2 : p->count); ++k)
             e->bytes += (double)p->rows[p->gated ? 0 : k] * quant_row_bytes(p->weight[k].bits, p->in->cols);
-#ifdef MODEL_EXPERTS
     else e->bytes += p->task_bytes;
-#endif
     profile_last = done;
+}
+
+static const char *const kernel_names[K_CLASSES] = {
+    "other", "expert_gate_up", "expert_down", "ffn_gate_up", "ffn_down", "attn_qkv", "attn_o", "linear_proj", "router",
+    "lm_head", "embed", "attn_core", "linear_core"
+};
+
+// "name" or "name:layout": 4b, t4b (table format), bf16 or 16b.
+static const char *kernel_label(unsigned class, unsigned bits, char *out, size_t size)
+{
+    if (!bits) snprintf(out, size, "%s", kernel_names[class]);
+    else if (bits == KBITS_BF16) snprintf(out, size, "%s:bf16", kernel_names[class]);
+    else if (bits > WEIGHT_TABLE) snprintf(out, size, "%s:t%ub", kernel_names[class], bits & (WEIGHT_TABLE - 1));
+    else snprintf(out, size, "%s:%ub", kernel_names[class], bits);
+    return out;
+}
+
+// One line per used class and layout, per decoded token: the greppable "profile: kernel name=... " lines.
+//   calls   pool phases (or main-thread runs) per token       mb      weight MB read per token
+//   wall_us the phases' wall time per token                   worker_us  the threads' busy time summed, per token
+//   gbps    mb over wall_us (the rate the main thread saw)    gbps_worker  mb over worker_us (per busy thread-second)
+static void kernel_report_decode(double us_per_tick)
+{
+    double wall = 0, bytes = 0;
+    for (unsigned c = 0; c < K_CLASSES; ++c)
+        for (unsigned b = 0; b < KBITS_SLOTS; ++b) {
+            const struct kernel_total *t = &kernel_decode[c][b];
+            if (!t->calls) continue;
+            char name[48];
+            const double w = (double)t->wall * us_per_tick, u = (double)t->busy * us_per_tick, mb = t->bytes / 1e6 / profile_tokens;
+            fprintf(stderr, "profile: kernel name=%s calls=%.1f mb=%.3f wall_us=%.1f worker_us=%.1f gbps=%.1f gbps_worker=%.1f\n",
+                    kernel_label(c, b, name, sizeof(name)), (double)t->calls / profile_tokens, mb, w, u,
+                    w ? mb * 1e3 / w : 0.0, u ? mb * 1e3 / u : 0.0);
+            wall += w, bytes += mb;
+        }
+    fprintf(stderr, "profile: kernel-total mb=%.3f wall_us=%.1f token_us=%.1f threads=%u\n", bytes, wall,
+            (double)profile_token_ticks * us_per_tick, workers + 1);
+}
+
+// Multi-token passes, totals over the run: tokens, ms, and per class the effective rates (weights counted once per call).
+static void kernel_report_prefill(void)
+{
+    if (!kernel_prefill_tokens) return;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const double ms = (double)base.numer / base.denom / 1e6;
+    fprintf(stderr, "profile: prefill-total tokens=%llu ms=%.2f threads=%u\n", (unsigned long long)kernel_prefill_tokens,
+            (double)kernel_prefill_ticks * ms, workers + 1);
+    for (unsigned c = 0; c < K_CLASSES; ++c)
+        for (unsigned b = 0; b < KBITS_SLOTS; ++b) {
+            const struct kernel_total *t = &kernel_prefill[c][b];
+            if (!t->calls) continue;
+            char name[48];
+            const double wall = (double)t->wall * ms, busy_ms = (double)t->busy * ms;
+            fprintf(stderr, "profile: prefill-kernel name=%s calls=%llu mb=%.1f ms=%.2f worker_ms=%.2f gbps=%.1f gflops=%.1f\n",
+                    kernel_label(c, b, name, sizeof(name)), (unsigned long long)t->calls, t->bytes / 1e6, wall, busy_ms,
+                    wall ? t->bytes / 1e6 / wall : 0.0, wall ? t->flops / 1e6 / wall : 0.0);
+        }
 }
 
 static void profile_report(void)
 {
+    if (kernel_profile) kernel_report_prefill();
     if (!profile_tokens) return;
     mach_timebase_info_data_t base;
     mach_timebase_info(&base);
@@ -1806,6 +1932,7 @@ static void profile_report(void)
                     "token, %.1f GB/s inside the phases\n", profile_token_ticks * us, wall, tail, serial, bytes / 1e6,
             bytes / (profile_token_ticks * us * 1e3), bytes / (wall * 1e3));
     if (profile_truncated) fprintf(stderr, "profile: a token ran more than %u phases; the rest are not listed\n", PROFILE_PHASES);
+    if (kernel_profile) kernel_report_decode((double)base.numer / base.denom / 1e3);
     if (profile_detail) {
         static const char *const names[DETAIL_STAGES] = {
             "quant_prepare", "convolution", "residual_read", "message_blend", "bf16_on_main",
@@ -1833,7 +1960,8 @@ static void announce(struct phase *p)
 
 static void run_pool(const struct phase *p)
 {
-    const uint64_t profile_start = profiling ? mach_absolute_time() : 0;
+    const uint64_t profile_start = phase_timed ? mach_absolute_time() : 0;
+    const uint64_t busy_before = phase_timed ? busy_total() : 0;
     const unsigned units = p->first[p->count];
     unsigned edge[POOL_MAX + 1];
     float *own = p->sme_split ? sme_shares : shares;
@@ -1847,7 +1975,7 @@ static void run_pool(const struct phase *p)
     atomic_store(&ticket, start);
     if (atomic_load(&sleepers)) os_sync_wake_by_address_all(&ticket, sizeof(ticket), OS_SYNC_WAKE_BY_ADDRESS_NONE);
     run_phase(start, 0);
-    const uint64_t claimed = profiling ? mach_absolute_time() : 0;
+    const uint64_t claimed = phase_timed ? mach_absolute_time() : 0;
     while (atomic_load_explicit(&completed, memory_order_acquire) < units) __asm__ volatile("yield");
     // Speeds from matrix and SME phases, where every thread works to the end on units of one size.
     if ((!p->task || p->sme_split) && units >= 4 * (workers + 1))
@@ -1856,17 +1984,17 @@ static void run_pool(const struct phase *p)
             const float share = (uint32_t)(r >> 32) == (uint32_t)(start >> 32) ? (float)(uint32_t)r / units : 0;
             own[w] += (share - own[w]) / 8;
         }
-    if (profiling) profile_phase(p, profile_start, claimed, mach_absolute_time(), false);
+    if (phase_timed) profile_phase(p, profile_start, claimed, mach_absolute_time(), false, busy_total() - busy_before);
 }
 
 // A small phase on main alone, while the workers prefetch what the last pool phase announced.
 static void run_here(const struct phase *p)
 {
-    const uint64_t profile_start = profiling ? mach_absolute_time() : 0;
+    const uint64_t profile_start = phase_timed ? mach_absolute_time() : 0;
     for (unsigned u = 0; u < p->first[p->count]; ++u) run_unit(p, u);
-    if (profiling) {
+    if (phase_timed) {
         const uint64_t done = mach_absolute_time();
-        profile_phase(p, profile_start, done, done, true);
+        profile_phase(p, profile_start, done, done, true, 0);
     }
 }
 
@@ -2330,6 +2458,8 @@ static void sme_multiply_many(unsigned count, const struct weight *weight, float
         p->acc[k] = sme_acc + (size_t)row * input.spans * BLOCK;
         p->first[k + 1] = p->first[k] + rows[k] / 32;
     }
+    for (unsigned k = 0; k < count; ++k)  // the conversion phase reads the weights; the GEMM's multiply-adds go to it too
+        p->task_bytes += (double)rows[k] * quant_row_bytes(weight[k].bits, cols), p->flops += 2.0 * rows[k] * cols * tokens;
     uint64_t at = sme_stage(SME_STAGES, 0);
     run_pool(p);
     at = sme_stage(SME_CONVERT, at);
@@ -2338,10 +2468,13 @@ static void sme_multiply_many(unsigned count, const struct weight *weight, float
         job.rows[k] = rows[k], job.panels[k] = p->panels[k], job.acc[k] = p->acc[k];
         job.first[k + 1] = job.first[k] + rows[k] / 32;
     }
+    const uint64_t gemm_start = kernel_begin();
     sme_gemm(&job);
+    kernel_end(gemm_start, 0, 0);
     at = sme_stage(SME_GEMM, at);
     struct phase *f = next_phase();
     *f = *p;
+    f->task_bytes = f->flops = 0;
     f->task = sme_finish;
     f->gated = gated;
     f->count = gated ? 1 : count;
@@ -2436,8 +2569,8 @@ static void sme_down_outliers(const struct weight *weight, float *y, unsigned ro
 }
 #endif
 
-static void quant_multiply_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
-                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
+static void quant_multiply_run(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
+                               const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
 #if SME_PREFILL
     bool panels = count <= 3;  // the SME path holds three matrices of 32-row panels
@@ -2531,6 +2664,18 @@ static void quant_multiply_many(unsigned count, const struct weight *weight, flo
         run_pool(p);
     }
     if (p->best) argmax = (struct argmax){y[0], tokens, p->first[1], best};
+}
+
+// The class of a quantized matrix phase, from its input kind unless the caller named one (the experts, the shared branch).
+static void quant_multiply_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
+                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
+{
+    static const enum kclass of_kind[] = {[INPUT_QKV] = K_ATTN_QKV, [INPUT_O] = K_ATTN_O, [INPUT_GATE_UP] = K_FFN_GATE_UP,
+                                          [INPUT_DOWN] = K_FFN_DOWN, [INPUT_READOUT] = K_LM_HEAD, [INPUT_OTHER] = K_LINEAR_PROJ};
+    const struct kscope before = kscope;
+    if (!before.class) kscope = (struct kscope){of_kind[kind], weight[0].bits};
+    quant_multiply_run(count, weight, y, rows, x, cols, tokens, gated, kind);
+    kscope = before;
 }
 
 static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned cols)
@@ -4608,13 +4753,18 @@ static void prefill(struct compiled_model *model, const unsigned *ids, unsigned 
         const char *profile_on = SETTING("PROFILE");
         wanted = profile_on && strcmp(profile_on, "score-attention");
         profile_detail = profile_on && !strcmp(profile_on, "detail");
+        kernel_profile = profile_detail || (profile_on && !strcmp(profile_on, "kernels"));
+        if (kernel_profile) atexit(profile_report);
     }
     const bool profile_token = count == 1 && wanted;
-    const uint64_t start = profile_token ? mach_absolute_time() : 0;
+    const bool profile_kernels = count > 1 && kernel_profile;
+    const uint64_t start = profile_token || profile_kernels ? mach_absolute_time() : 0;
     if (profile_token) {
-        if (!profile_tokens) atexit(profile_report);
+        if (!profile_tokens && !kernel_profile) atexit(profile_report);
         profiling = true, profile_at = 0, profile_last = start;
     }
+    profile_prefill = profile_kernels;
+    phase_timed = profile_token || profile_kernels;
 #if SME_PREFILL
     sme_profiling = wanted && use_sme && count > 1 && count >= sme_tokens;
     if (sme_profiling && !sme_passes) atexit(sme_report);
@@ -4633,6 +4783,8 @@ static void prefill(struct compiled_model *model, const unsigned *ids, unsigned 
         const uint64_t end = mach_absolute_time();
         profiling = false, profile_tokens += 1, profile_token_ticks += end - start, profile_end_serial += end - profile_last;
     }
+    if (profile_kernels) kernel_prefill_ticks += mach_absolute_time() - start, kernel_prefill_tokens += count;
+    profile_prefill = phase_timed = false;
 }
 
 struct score_normalizer { unsigned best; double log_mass; };

@@ -77,6 +77,15 @@ for k in dense moe looped; do
     # The decode profiler.
     MODEL_PROFILE=1 "$b" generate 3 < "$dir/$k/rows" > /dev/null 2> "$dir/$k/err"
     grep -q "^profile: .* decoded tokens" "$dir/$k/err" || fail "$k: MODEL_PROFILE printed no decode profile"
+    # The kernel profiler: per-class decode and prefill lines, and the same greedy tokens as without it.
+    "$b" generate 3 < "$dir/$k/rows" 2> /dev/null | grep '^TOKEN ' > "$dir/$k/plain"
+    for v in kernels detail; do
+        MODEL_PROFILE=$v "$b" generate 3 < "$dir/$k/rows" > "$dir/$k/profiled" 2> "$dir/$k/err"
+        [ "$(grep '^TOKEN ' "$dir/$k/profiled")" = "$(cat "$dir/$k/plain")" ] || fail "$k: MODEL_PROFILE=$v changed the tokens"
+        for line in "kernel name=" "kernel-total mb=" "prefill-total tokens=" "prefill-kernel name="; do
+            grep -q "^profile: $line" "$dir/$k/err" || fail "$k: MODEL_PROFILE=$v printed no '$line' line"
+        done
+    done
     # Drafts: same greedy tokens as without them, and accepted on a repeating prompt after one of the prefill paths
     # (a random model repeats its prompt by chance; which path's greedy tokens do depends on the model).
     accepted=0

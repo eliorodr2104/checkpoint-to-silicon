@@ -99,9 +99,13 @@ static void router_rows_task(const struct phase *p, unsigned u)
 static void router_logits(const uint16_t *weights, const float *x, unsigned rows, bool bf16, bool decode, float *p)
 {
     const size_t bytes = (size_t)rows * MODEL_WIDTH * sizeof(*weights);
+    const struct kscope outer = kscope_set(K_ROUTER, bf16 ? KBITS_BF16 : 16);
     // At the audit's half-MiB router size the row slices can repay the dispatch. Prefill already parallelizes tokens.
     if (!decode || !workers || rows < 8 || bytes < (512u << 10)) {
+        const uint64_t at = kernel_begin();
         router_rows(weights, x, rows, bf16, p);
+        kernel_end(at, (double)bytes, 2.0 * rows * MODEL_WIDTH);
+        kscope = outer;
         return;
     }
     const unsigned lanes = workers < 3 ? workers + 1 : 4;
@@ -110,6 +114,7 @@ static void router_logits(const uint16_t *weights, const float *x, unsigned rows
     struct phase *phase = next_phase();
     *phase = (struct phase){.task = router_rows_task, .first = {(rows + unit - 1) / unit}, .task_bytes = (double)bytes};
     run_pool(phase);
+    kscope = outer;
 }
 
 // Selection stays on the caller, in expert-id order, after the disjoint row slices finish.
@@ -172,8 +177,11 @@ static void moe_sme_expert(const struct moe_c *c, struct weight where, const flo
     const struct weight own = expert_matrix(experts, where, 2);
     float *gate_up_out[2] = {hidden, up};
     unsigned width = MODEL_WIDTH;
+    const struct kscope outer = kscope_set(K_EXPERT_GATE_UP, where.bits);
     moe_sme_gate_up(c, gate_up, gate_up_out, experts->hidden, x, n);
+    kscope_set(K_EXPERT_DOWN, where.bits);
     quant_multiply_many(1, &own, &down, &width, hidden, experts->hidden, n, false, INPUT_DOWN);
+    kscope = outer;
 }
 #endif
 
@@ -247,7 +255,7 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
     if (!m) return;
     const unsigned F = group.c->experts->hidden;
     unsigned gate_bits = 0, down_bits = 0;
-    double bytes[2] = {0, 0};
+    double bytes[2] = {0, 0}, flops[2] = {0, 0};
     for (unsigned i = 0; i < m; ++i) {
         const unsigned j = group.run[i], b = group.where[j].bits;
         const unsigned gate = projected_expert(b) ? expert_gate_width(b) : b;
@@ -256,6 +264,8 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
         down_bits = down > down_bits ? down : down_bits;
         for (unsigned k = 0; k < F / group.block; ++k) atomic_store_explicit(group_ready[j] + k, 0, memory_order_relaxed);
         bytes[0] += 2.0 * F * quant_row_bytes(gate, MODEL_WIDTH), bytes[1] += (double)MODEL_WIDTH * quant_row_bytes(down, F);
+        const double n = group.first[j + 1] - group.first[j];  // the expert's tokens
+        flops[0] += 2.0 * n * 2 * F * MODEL_WIDTH, flops[1] += 2.0 * n * MODEL_WIDTH * F;
     }
     if (demand_trace.visit) {
         const uint64_t consume = demand_tick();
@@ -267,17 +277,20 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
     group.unit = expert_unit(2 * quant_row_bytes(gate_bits, MODEL_WIDTH), F, group.block, gate_bits);
     group.units = (F + group.unit - 1) / group.unit;
     struct phase *p = next_phase();
-    *p = (struct phase){.task = group_gate_up, .first = {m * group.units}, .task_bytes = bytes[0]};
+    *p = (struct phase){.task = group_gate_up, .first = {m * group.units}, .task_bytes = bytes[0], .flops = flops[0]};
+    const struct kscope outer = kscope_set(K_EXPERT_GATE_UP, gate_bits);  // the widest layout of the run's experts
     run_pool(p);
+    kscope_set(K_EXPERT_DOWN, down_bits);
     group.unit = expert_unit(quant_row_bytes(down_bits, F), MODEL_WIDTH, 0, down_bits);
     group.units = (MODEL_WIDTH + group.unit - 1) / group.unit;
     p = next_phase();
-    *p = (struct phase){.task = group_down_task, .first = {m * group.units}, .task_bytes = bytes[1]};
+    *p = (struct phase){.task = group_down_task, .first = {m * group.units}, .task_bytes = bytes[1], .flops = flops[1]};
     if (last) {
         upcoming = pool_after(plan, 1);
         announce(p);
     }
     run_pool(p);
+    kscope = outer;
 }
 
 // Runs the group and adds its experts' outputs into out, expert by expert in id order (the C model's sums).
@@ -661,7 +674,9 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
         struct phase *p = next_phase();
         *p = (struct phase){.task = route_task, .first = {T}};
+        const struct kscope outer = kscope_set(K_ROUTER, 0);
         run_pool(p);
+        kscope = outer;
     }
 #ifdef MODEL_TEST_REFIT_TRACE
     trace_refit_routes(layer, T, x[0], routes, c->top_k);
@@ -825,11 +840,14 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
     const bool gated = w->mix != SIZE_MAX;
     struct bf16_job jobs[3] = {{bf16_rows(w->gate), x[0], gate, F}, {bf16_rows(w->up), x[0], up, F}};
     if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
+    const struct kscope outer = kscope_set(K_FFN_GATE_UP, KBITS_BF16);
     bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
     for (size_t j = 0; j < (size_t)T * F; j += 4)
         vst1q_f32(gate + j, silu_up(vld1q_f32(gate + j), vld1q_f32(up + j)));
     const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
+    kscope_set(K_FFN_DOWN, KBITS_BF16);
     bf16_neon(1, &project, F, T);
+    kscope = outer;
     for (unsigned t = 0; t < T; ++t) {
         const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
         expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);
