@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "app/actions.h"
 #include "app/app.h"
 #include "backend/child.h"
 #include "backend/wire.h"
@@ -137,6 +138,7 @@ static void session_finish(struct app *app)
 
 void session_tick(struct app *app)
 {
+    app_flush_settings(app);
     if (app->child.pid > 0 && child_tick(&app->child)) session_finish(app);
     if (app->child.pid <= 0 && app->pending >= 0 && !app->quit) {
         app->active = app->pending;

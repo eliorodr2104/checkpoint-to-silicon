@@ -21,10 +21,8 @@ struct overview {
 static struct overview overview(const struct app *app)
 {
     struct overview view = {0};
-    const enum setting start = app->experiments ? QSA_INDEX : EFFORT;
-    const enum setting end = app->experiments ? SETTING_COUNT : QSA_INDEX;
-    for (enum setting i = start; i < end; i++) {
-        if (app->experiments && !app->settings.modes[i].current[0]) continue;
+    for (enum setting i = 0; i < SETTING_COUNT; i++) {
+        if (setting_page(i) != app->page || (app->page == PAGE_EXPERIMENTS && !setting_available(&app->settings, i))) continue;
         if (i == app->field) view.selected = view.count;
         view.fields[view.count++] = i;
     }
@@ -34,7 +32,7 @@ static struct overview overview(const struct app *app)
 static struct panel_bounds panel_bounds(const struct app *app)
 {
     int height = app->editing && setting_has_modes(app->field) ? 8 + (int)app->settings.modes[app->field].count
-               : app->experiments ? 15 : 11;
+               : app->page == PAGE_EXPERIMENTS ? 15 : 11;
     if (height < 8) height = 8;
     if (height > LINES) height = LINES;
     int width = COLS < 62 ? COLS : 62;
@@ -57,6 +55,11 @@ static const char *mode_text(enum setting field, const char *value)
             return labels[value[2] - '0'];
         if (!strcmp(value, "disk5")) return "disk5  Compact on disk";
     }
+    if (field == THEME) {
+        if (!strcmp(value, "auto")) return "Auto · from the terminal";
+        return !strcmp(value, "dark") ? "Dark" : "Light";
+    }
+    if (field == REASONING) return !strcmp(value, "show") ? "Shown" : "Hidden";
     if (field == DRAFT) {
         if (!strcmp(value, "default")) return "Runtime default";
         if (!strcmp(value, "lookup2")) return "Prompt lookup · up to 2 drafts";
@@ -81,6 +84,9 @@ static const wchar_t *field_detail(const struct app *app)
     case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow. Hides disk latency. Off reads on demand.";
     case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode. Hides disk latency. Off reads on demand.";
     case DRAFT: return L"Propose up to two tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
+    case THEME: return L"Colors for dark or light terminal backgrounds. Auto reads COLORFGBG and assumes dark when it is not set. Takes effect at once.";
+    case REASONING: return L"Show the model's reasoning in the transcript. Same as Ctrl-T and /think. Takes effect at once.";
+    case MOUSE: return L"On: click the status bar and menus. Off: the terminal selects and copies text. Takes effect at once.";
     default: return L"";
     }
 }
@@ -104,20 +110,42 @@ static const wchar_t *choice_detail(enum setting field, const char *value)
         if (!strcmp(value, "dspark2")) return L"A small draft model proposes tokens. Needs KV0 in RAM.";
     }
     if (field == QSA_INDEX && !strcmp(value, "fixed-on")) return L"This build always uses the index.";
+    if (field == THEME) {
+        if (!strcmp(value, "auto")) return L"Light if COLORFGBG says the background is light, dark otherwise.";
+        return !strcmp(value, "dark") ? L"Bright grays and cyan, for dark backgrounds." : L"Dark grays and blue, for light backgrounds.";
+    }
     return NULL;
 }
 
+// The value shown in the list. A change waiting for the backend replaces it and is marked "queued".
 static void field_value(const struct app *app, enum setting field, wchar_t *out, size_t count)
 {
-    if (setting_has_modes(field)) {
-        const char *value = app->settings.modes[field].current;
-        swprintf(out, count, L"%hs", mode_text(field, value));
-    }
+    const char *queued = app->queue.has[field] ? app->queue.value[field] : NULL;
+    const wchar_t *mark = queued ? L" · queued" : L"";
+    if (setting_has_modes(field))
+        swprintf(out, count, L"%hs%ls", mode_text(field, queued ? queued : app->settings.modes[field].current), mark);
+    else if (queued)
+        swprintf(out, count, L"%hs %ls%ls", queued, field == RAM ? L"GiB" : L"tokens", mark);
     else if (field == RAM)
         swprintf(out, count, L"%.3g GiB", (double)app->settings.ram_bytes / 1073741824.0);
     else if (field == OUTPUT)
         swprintf(out, count, L"%ju tokens", (uintmax_t)app->settings.output);
     else swprintf(out, count, L"%ju tokens", (uintmax_t)app->settings.context);
+}
+
+static const wchar_t *page_title(enum setting_page page)
+{
+    return page == PAGE_EXPERIMENTS ? L"Decoder experiments" : page == PAGE_INTERFACE ? L"Interface" : L"Local model settings";
+}
+
+// The page Tab leads to: the next one whose settings can be shown now.
+static enum setting_page next_page(const struct app *app)
+{
+    for (int step = 1; step < PAGE_COUNT; step++) {
+        const enum setting_page page = (app->page + step) % PAGE_COUNT;
+        if (page == PAGE_INTERFACE || (app->ready && app->settings.native_context)) return page;
+    }
+    return app->page;
 }
 
 void settings_sheet_draw(struct app *app)
@@ -132,14 +160,17 @@ void settings_sheet_draw(struct app *app)
     delwin(panel);
     const int left = b.x + 2, room = b.width - 4;
     int row = b.y + 1;
+    // A backend setting chosen during a reply waits for the reply to end.
+    const bool waits = app->busy && !setting_is_local(app->field);
     attron(A_BOLD);
-    const wchar_t *heading = app->editing ? setting_names[app->field] :
-                             app->experiments ? L"Decoder experiments" : L"Local model settings";
+    const wchar_t *heading = app->editing ? setting_names[app->field] : page_title(app->page);
     draw_text(row, left, heading, wcslen(heading), room);
     attroff(A_BOLD);
     row += 2;
-    const wchar_t *hint = app->experiments ? L"Tab settings · ↑↓ Select · Enter edit · Esc"
-                                          : L"Tab experiments · ↑↓ Select · Enter edit · Esc";
+    wchar_t overview_hint[80];
+    const wchar_t *hint = overview_hint;
+    static const wchar_t *const tab_names[PAGE_COUNT] = {L"settings", L"experiments", L"interface"};
+    swprintf(overview_hint, 80, L"Tab %ls · ↑↓ Select · Enter edit · Esc", tab_names[next_page(app)]);
     if (!app->editing) {
         const struct overview view = overview(app);
         const int area = b.height - 7;
@@ -179,7 +210,7 @@ void settings_sheet_draw(struct app *app)
             struct viewport view = {.row=b.y + b.height - 2 - reserved, .rows=reserved, .width=room, .x=left, .paint=true};
             viewport_wrap(&view, detail, wcslen(detail), A_DIM);
         }
-        hint = L"↑↓ select   Enter apply   Esc back";
+        hint = waits ? L"↑↓ select   Enter queue   Esc back" : L"↑↓ select   Enter apply   Esc back";
     } else {
         wchar_t value[96], bounds[96];
         swprintf(value, 96, L"› %hs", app->value);
@@ -189,16 +220,16 @@ void settings_sheet_draw(struct app *app)
         swprintf(bounds, 96, format, max);
         draw_text(row++, left, value, wcslen(value), room);
         draw_text(row, left, bounds, wcslen(bounds), room);
-        hint = L"Type a value   Enter apply   Esc back";
+        hint = waits ? L"Type a value   Enter queue   Esc back" : L"Type a value   Enter apply   Esc back";
     }
-    if (!app->editing && !app->setting_error.len && (!app->experiments || app->settings.modes[app->field].current[0])) {
+    if (!app->editing && !app->setting_error.len && (app->page != PAGE_EXPERIMENTS || app->settings.modes[app->field].current[0])) {
         const wchar_t *detail = field_detail(app);
         struct viewport view = {.row=row, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
         if (view.rows > 0) viewport_wrap(&view, detail, wcslen(detail), A_DIM);
         // Name the experiments this decoder lacks, so a missing row reads as "not built in", not "hidden".
         wchar_t missing[160] = L"Not in this build: ";
         size_t used = wcslen(missing), absent = 0;
-        for (enum setting i = QSA_INDEX; app->experiments && app->settings.modes[app->field].current[0] && i < SETTING_COUNT; i++) {
+        for (enum setting i = QSA_INDEX; app->page == PAGE_EXPERIMENTS && app->settings.modes[app->field].current[0] && i < BACKEND_SETTING_COUNT; i++) {
             if (app->settings.modes[i].current[0] || used + wcslen(setting_names[i]) + 3 >= 160) continue;
             used += (size_t)swprintf(missing + used, 160 - used, L"%ls%ls", absent++ ? L", " : L"", setting_names[i]);
         }
@@ -218,16 +249,21 @@ void settings_sheet_draw(struct app *app)
     attroff(A_DIM);
 }
 
+static int next_page_overview(const struct app *app)
+{
+    const enum setting_page page = next_page(app);
+    return page == PAGE_EXPERIMENTS ? EXPERIMENTS_OVERVIEW : page == PAGE_INTERFACE ? INTERFACE_OVERVIEW : SETTINGS_OVERVIEW;
+}
+
 void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
 {
-    if (app->applying) return;
     if ((!special && key == 27) || (special && key == KEY_F(3))) {
         if (app->editing && key != KEY_F(3)) app->editing = false;
         else app->panel = false;
         return;
     }
     if (!app->editing && !special && key == '\t') {
-        app_open_settings(app, app->experiments ? SETTINGS_OVERVIEW : EXPERIMENTS_OVERVIEW);
+        app_open_settings(app, next_page_overview(app));
         return;
     }
     const struct overview view = overview(app);
@@ -263,7 +299,7 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
     if (setting_has_modes(app->field)) {
         if (delta > 0 && app->level + 1 < app->settings.modes[app->field].count) app->level++;
         if (delta < 0 && app->level > 0) app->level--;
-        if (enter) (void)app_apply_setting(app, app->settings.modes[app->field].levels[app->level]);
+        if (enter) (void)app_apply_setting(app, app->field, app->settings.modes[app->field].levels[app->level]);
         return;
     }
     size_t len = strlen(app->value);
@@ -279,6 +315,6 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
         app->replace_value = false;
     } else if (enter) {
         if (app->replace_value) app->editing = false;
-        else (void)app_apply_setting(app, app->value);
+        else (void)app_apply_setting(app, app->field, app->value);
     }
 }

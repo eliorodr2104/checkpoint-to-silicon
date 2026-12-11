@@ -45,6 +45,7 @@ test-chat: chat-ui
 	"$(PYTHON)" -B tests/test_chat_session.py
 	"$(PYTHON)" -B tests/test_qwen4_tools.py
 	"$(PYTHON)" -B tests/test_chat_terminal.py
+	"$(PYTHON)" -B tests/test_chat_ui.py
 
 chat: chat-ui
 	"$(PYTHON)" frontend/chat/app.py --workspace "$(WORKSPACE)"

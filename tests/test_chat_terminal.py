@@ -196,9 +196,9 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'\x1bOB\x1bOB\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'borrow on'] in events())
                 resize(12, 42)
-                wait_for(lambda: b'Tab settings' in screen)
+                wait_for(lambda: b'Tab interface' in screen)
                 screen.clear()
-                os.write(master, b'\t')
+                os.write(master, b'\t\t')  # experiments, interface, then the model settings again
                 wait_for(lambda: b'Local model settings' in screen)
                 resize(30, 101)
                 os.write(master, b'\x1b')

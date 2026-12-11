@@ -78,8 +78,16 @@ static size_t count_words(const char *text)
     return words;
 }
 
+// "long" is answered with this text, so a reply lasts long enough to stop it or to change settings meanwhile.
+#define LONG_PROMPT "long"
+#define LONG_REPLY "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
+                   "seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix " \
+                   "twentyseven twentyeight twentynine thirty thirtyone thirtytwo thirtythree thirtyfour thirtyfive " \
+                   "thirtysix thirtyseven thirtyeight thirtynine forty"
+
 static void respond(const char *prompt)
 {
+    if (!strcmp(prompt, LONG_PROMPT)) prompt = LONG_REPLY;
     const size_t words = count_words(prompt);
     if (strcmp(effort, "none")) {
         char thought[96];

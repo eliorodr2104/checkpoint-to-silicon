@@ -70,7 +70,7 @@ void chat_view_handle_key(struct app *app, wint_t key, bool special)
     if (special && key == KEY_MOUSE && !chat_view_click(app, n, &enter)) return;
     if (app->picker) { model_picker_handle_key(app, key, special, enter); return; }
     if (!special && key == 20) {
-        app->show_reasoning = !app->show_reasoning;
+        app_toggle_reasoning(app);
         return;
     }
     if (special && (key == KEY_PPAGE || key == KEY_NPAGE)) {

@@ -12,6 +12,7 @@ bool app_init(struct app *app, int argc, char **argv)
                         .workspace = argv[3], .child = CHILD_NONE,
                         .assistant = SIZE_MAX,
                         .follow = true, .redraw = true, .status = L"Choose a model"};
+    settings_init_local(&app->settings);
     app->models = calloc(count, sizeof(*app->models));
     if (!app->models) return false;
     for (size_t i = 0; i < count; i++) {
@@ -54,7 +55,8 @@ void app_clear_chat(struct app *app)
         free(app->messages[i].thought.data);
     }
     app->panel = app->editing = app->applying = false;
-    app->settings = (struct settings){0};
+    settings_reset_backend(&app->settings);
+    app->queue = (struct setting_queue){0};
     wide_clear(&app->setting_error);
     app->count = 0;
     app->assistant = SIZE_MAX;

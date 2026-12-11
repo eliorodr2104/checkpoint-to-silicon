@@ -33,7 +33,9 @@ struct app {
 
     // Settings sheet
     struct settings settings;
-    bool panel, experiments, editing, applying, replace_value;
+    struct setting_queue queue;  // backend settings chosen while a request was running
+    enum setting_page page;
+    bool panel, editing, applying, replace_value;
     enum setting field;
     size_t level;
     char value[32];

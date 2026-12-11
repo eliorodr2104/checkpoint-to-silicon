@@ -8,6 +8,9 @@
 
 #include "app/app.h"
 #include "app/session.h"
+#include "model/command.h"
+#include "views/shared/terminal.h"
+#include "views/shared/theme.h"
 
 void app_open_help(struct app *app)
 {
@@ -15,20 +18,26 @@ void app_open_help(struct app *app)
     app->help_top = 0;
 }
 
+static enum setting first_field(const struct app *app, enum setting_page page)
+{
+    enum setting field = page == PAGE_MODEL ? EFFORT : page == PAGE_EXPERIMENTS ? QSA_INDEX : THEME;
+    while (!setting_available(&app->settings, field) && setting_page(field + 1) == page) field++;
+    return field;
+}
+
 void app_open_settings(struct app *app, int field)
 {
-    if (!app->ready || app->busy || !app->settings.native_context) {
-        app_notice(app, app->busy ? L"Settings can be changed between turns." : L"Session settings are unavailable.");
+    const enum setting_page page = field == EXPERIMENTS_OVERVIEW ? PAGE_EXPERIMENTS : field == INTERFACE_OVERVIEW ? PAGE_INTERFACE
+                                 : field < 0 ? PAGE_MODEL : setting_page(field);
+    if (page != PAGE_INTERFACE && (!app->ready || !app->settings.native_context)) {
+        app_notice(app, L"Session settings are unavailable.");
         return;
     }
     app->panel = true;
     app->picker = false;
-    app->experiments = field == EXPERIMENTS_OVERVIEW || setting_is_experiment(field);
-    if (field == EXPERIMENTS_OVERVIEW) {
-        app->field = QSA_INDEX;
-        while (app->field < SETTING_COUNT - 1 && !app->settings.modes[app->field].current[0]) app->field++;
-    } else app->field = field < 0 ? (app->settings.modes[EFFORT].count ? EFFORT : RAM) : (enum setting)field;
-    app->editing = field >= 0 && (!setting_has_modes(field) || app->settings.modes[field].count) && (field != RAM || app->settings.max_gib);
+    app->page = page;
+    app->field = field < 0 ? first_field(app, page) : (enum setting)field;
+    app->editing = field >= 0 && setting_editable(&app->settings, field);
     const struct setting_modes *m = &app->settings.modes[app->field];
     app->level = 0;
     while (app->level + 1 < m->count && strcmp(m->levels[app->level], m->current))
@@ -43,17 +52,67 @@ void app_open_settings(struct app *app, int field)
     wide_clear(&app->setting_error);
 }
 
-bool app_apply_setting(struct app *app, const char *value)
+static void reject_setting(struct app *app)
 {
-    char setting[80];
-    int length = snprintf(setting, sizeof(setting), "%s %s", setting_keys[app->field], value);
-    if (!*value || length < 0 || (size_t)length >= sizeof(setting) ||
-        !child_enqueue(&app->child, "SET", setting, (size_t)length)) return false;
-    app->applying = app->busy = true;
+    const wchar_t *error = L"This setting value is unavailable.";
     app->editing = false;
-    app->status = L"Applying settings…";
     wide_clear(&app->setting_error);
+    (void)wide_append(&app->setting_error, error, wcslen(error));
+}
+
+static bool has_level(const struct setting_modes *modes, const char *value)
+{
+    for (size_t i = 0; i < modes->count; i++)
+        if (!strcmp(modes->levels[i], value)) return true;
+    return false;
+}
+
+void app_toggle_reasoning(struct app *app)
+{
+    (void)app_apply_setting(app, REASONING, app->show_reasoning ? "hide" : "show");
+}
+
+// Interface settings never reach the backend, so they apply whatever the backend is doing.
+static bool apply_local(struct app *app, enum setting field, const char *value)
+{
+    struct setting_modes *modes = &app->settings.modes[field];
+    if (!has_level(modes, value)) return false;
+    snprintf(modes->current, sizeof(modes->current), "%s", value);
+    if (field == THEME) (void)theme_apply(value);
+    else if (field == REASONING) app->show_reasoning = !strcmp(value, "show");
+    else if (field == MOUSE) terminal_set_mouse(!strcmp(value, "on"));
     return true;
+}
+
+bool app_apply_setting(struct app *app, enum setting field, const char *value)
+{
+    if (!*value) return false;
+    app->editing = false;
+    wide_clear(&app->setting_error);
+    if (setting_is_local(field)) {
+        if (apply_local(app, field, value)) return true;
+        reject_setting(app);
+        return false;
+    }
+    if (strlen(value) >= sizeof(app->queue.value[field])) return false;
+    settings_queue_put(&app->queue, field, value);
+    app_flush_settings(app);
+    return true;
+}
+
+void app_flush_settings(struct app *app)
+{
+    enum setting field;
+    char value[32], setting[80];
+    if (!app->ready || app->busy || app->child.send.len || settings_queue_empty(&app->queue)) return;
+    (void)settings_queue_take(&app->queue, &field, value);
+    const int length = snprintf(setting, sizeof(setting), "%s %s", setting_keys[field], value);
+    if (!child_enqueue(&app->child, "SET", setting, (size_t)length)) {
+        settings_queue_put(&app->queue, field, value);
+        return;
+    }
+    app->applying = app->busy = true;
+    app->status = L"Applying settings…";
 }
 
 void app_answer_confirmation(struct app *app, bool yes)
@@ -63,68 +122,64 @@ void app_answer_confirmation(struct app *app, bool yes)
     app->status = L"Waiting for backend";
 }
 
-void app_submit_prompt(struct app *app)
+static void open_overview(struct app *app, int overview)
 {
-    const wchar_t *prompt = app->prompt.data;
-    if (!prompt || !app->prompt.len) return;
-    if (!wcscmp(prompt, L"/settings")) {
-        app_clear_prompt(app);
-        app_open_settings(app, SETTINGS_OVERVIEW);
-        return;
+    app_clear_prompt(app);
+    app_open_settings(app, overview);
+}
+
+static void run_setting_command(struct app *app, const struct command_call *call)
+{
+    const enum setting field = (enum setting)call->command->setting;
+    app_open_settings(app, field);
+    if (*call->argument && app->panel) {
+        char value[32];
+        size_t length = wcstombs(value, call->argument, sizeof(value));
+        while (length < sizeof(value) && length && value[length - 1] == ' ') value[--length] = '\0';
+        if (length >= sizeof(value) || !setting_editable(&app->settings, field)) reject_setting(app);
+        else (void)app_apply_setting(app, field, value);
     }
-    if (!wcscmp(prompt, L"/experiments")) {
-        app_clear_prompt(app);
-        app_open_settings(app, EXPERIMENTS_OVERVIEW);
-        return;
-    }
-    for (int i = 0; i < SETTING_COUNT && prompt[0] == L'/'; i++) {
-        wchar_t command[20];
-        int n = swprintf(command, 20, L"/%hs", setting_keys[i]);
-        if (n <= 0 || wcsncmp(prompt, command, (size_t)n) || (prompt[n] && prompt[n] != L' ')) continue;
-        const wchar_t *arg = prompt + n;
-        while (*arg == L' ') arg++;
-        app_open_settings(app, i);
-        if (*arg && app->panel) {
-            char value[32];
-            size_t len = wcstombs(value, arg, sizeof(value));
-            if (len < sizeof(value) && (!setting_has_modes(i) || app->settings.modes[i].count)) (void)app_apply_setting(app, value);
-            else {
-                app->editing = false;
-                const wchar_t *error = L"This setting value is unavailable.";
-                (void)wide_append(&app->setting_error, error, wcslen(error));
-            }
-        }
-        app_clear_prompt(app);
-        return;
-    }
-    if (!wcscmp(prompt, L"/models")) {
+    app_clear_prompt(app);
+}
+
+static void run_command(struct app *app, const struct command_call *call)
+{
+    switch (call->command->kind) {
+    case CMD_SETTINGS: open_overview(app, SETTINGS_OVERVIEW); break;
+    case CMD_EXPERIMENTS: open_overview(app, EXPERIMENTS_OVERVIEW); break;
+    case CMD_INTERFACE: open_overview(app, INTERFACE_OVERVIEW); break;
+    case CMD_SETTING: run_setting_command(app, call); break;
+    case CMD_MODELS:
         app->selected = (size_t)app->active;
         app->picker = true;
         app_clear_prompt(app);
-        return;
-    }
-    if (!wcscmp(prompt, L"/reset")) {
-        session_select_model(app, app->active, L"Reset opened a new session.");
-        return;
-    }
-    if (!wcscmp(prompt, L"/quit")) {
-        app->quit = true;
-        return;
-    }
-    if (!wcscmp(prompt, L"/think") || !wcscmp(prompt, L"/help")) {
-        if (!wcscmp(prompt, L"/think")) app->show_reasoning = !app->show_reasoning;
-        else app_open_help(app);
+        break;
+    case CMD_RESET: session_select_model(app, app->active, L"Reset opened a new session."); break;
+    case CMD_QUIT: app->quit = true; break;
+    case CMD_THINK:
+        app_toggle_reasoning(app);
         app_clear_prompt(app);
-        return;
+        break;
+    case CMD_HELP:
+        app_open_help(app);
+        app_clear_prompt(app);
+        break;
     }
-    if (!app->ready || app->busy) return;
+}
+
+enum send_result { SEND_SKIPPED, SEND_QUEUED, SEND_FAILED };
+
+// Encodes the prompt as UTF-8 and queues it for the backend.
+static enum send_result send_prompt(struct app *app)
+{
+    const wchar_t *prompt = app->prompt.data;
     mbstate_t state = {0};
     const wchar_t *start = prompt;
     size_t bytes = wcsrtombs(NULL, &start, 0, &state);
-    if (bytes == (size_t)-1 || !bytes) return;
+    if (bytes == (size_t)-1 || !bytes) return SEND_SKIPPED;
     if (bytes > MAX_PROMPT) {
         app->status = L"Prompt exceeds 64 KiB in UTF-8";
-        return;
+        return SEND_SKIPPED;
     }
     char *encoded = malloc(bytes + 1);
     struct wide *message = NULL;
@@ -135,7 +190,21 @@ void app_submit_prompt(struct app *app)
             message = app_new_message(app, L"You");
         free(encoded);
     }
-    if (!message || !wide_append(message, prompt, app->prompt.len)) {
+    return message && wide_append(message, prompt, app->prompt.len) ? SEND_QUEUED : SEND_FAILED;
+}
+
+void app_submit_prompt(struct app *app)
+{
+    if (!app->prompt.data || !app->prompt.len) return;
+    struct command_call call;
+    if (command_parse(app->prompt.data, &call)) {
+        run_command(app, &call);
+        return;
+    }
+    if (!app->ready || app->busy) return;
+    const enum send_result sent = send_prompt(app);
+    if (sent == SEND_SKIPPED) return;
+    if (sent == SEND_FAILED) {
         app_notice(app, L"Could not prepare the prompt. Use /reset to start a new session.");
         session_stop(app);
         return;

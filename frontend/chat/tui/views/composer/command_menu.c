@@ -31,9 +31,14 @@ bool command_menu_handle_key(struct app *app, wint_t key, bool special, bool ent
     if (special && key == KEY_DOWN) { app->suggestion = (app->suggestion + 1) % n; return true; }
     if (!special && key == 27) { app->dismiss_suggestions = true; return true; }
     if (enter || (!special && key == '\t')) {
-        const wchar_t *name = commands[matches[app->suggestion]].name;
+        const struct command *command = &commands[matches[app->suggestion]];
         wide_clear(&app->prompt);
-        if (!wide_append(&app->prompt, name, wcslen(name))) { app->cursor = 0; return true; }
+        // Tab leaves room for the value of a setting. Enter runs the command as it is.
+        const bool value = !enter && command->kind == CMD_SETTING;
+        if (!wide_append(&app->prompt, command->name, wcslen(command->name)) || (value && !wide_append(&app->prompt, L" ", 1))) {
+            app->cursor = 0;
+            return true;
+        }
         app->cursor = app->prompt.len;
         app->suggestion = 0;
         if (enter) app_submit_prompt(app);

@@ -3,14 +3,21 @@
 
 #include <stdbool.h>
 
+#include "model/settings.h"
+
 struct app;
 
-enum { SETTINGS_OVERVIEW = -1, EXPERIMENTS_OVERVIEW = -2 };
+enum { SETTINGS_OVERVIEW = -1, EXPERIMENTS_OVERVIEW = -2, INTERFACE_OVERVIEW = -3 };
 void app_open_help(struct app *app);
-// Edit a setting directly, or open either overview.
+// Edit a setting directly, or open one of the overviews.
 void app_open_settings(struct app *app, int field);
-// Sends "SET <field> <value>" to the backend. False if the value is empty, too long or the pipe is busy.
-bool app_apply_setting(struct app *app, const char *value);
+// Sets field to value. Interface settings take effect at once. Backend settings are sent when the backend is
+// idle, and wait in the queue while a request runs. False if the value is empty or invalid.
+bool app_apply_setting(struct app *app, enum setting field, const char *value);
+// Sends the next queued setting if the backend is idle. Call every loop turn.
+void app_flush_settings(struct app *app);
+// Shows or hides the model's reasoning, like the Reasoning setting.
+void app_toggle_reasoning(struct app *app);
 // Answers the pending tool confirmation with the stored nonce. Does nothing if the pipe is busy.
 void app_answer_confirmation(struct app *app, bool yes);
 // Runs the prompt as a slash command or sends it to the model.

@@ -11,6 +11,7 @@
 #include "app/app.h"
 #include "app/loop.h"
 #include "core/signals.h"
+#include "views/shared/terminal.h"
 #include "views/shared/theme.h"
 
 int main(int argc, char **argv)
@@ -28,7 +29,7 @@ int main(int argc, char **argv)
     (void)keypad(stdscr, TRUE);
     (void)nodelay(stdscr, TRUE);
     (void)set_escdelay(25);
-    (void)mousemask(BUTTON1_CLICKED, NULL);
+    terminal_set_mouse(true);
     theme_init();
     const bool signals_ok = signals_install();
     if (signals_ok) app_run(&app);
