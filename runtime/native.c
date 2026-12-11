@@ -1718,8 +1718,9 @@ static bool profiling;
 // residual add and norm passes, block_residual the block attention residual mix, linear_prep a DeltaNet layer's
 // convolution, gate inputs and gated norm (its scan is linear_core), attn_aux the attention's BF16 side products (relative
 // bias, sinks, dynamic taps), loop_message a looped model's message products, hyper_mix the hyper
-// connections' elementwise passes on main (expand, norm, mix, read, write). Per entry: wall time of the phases (the main thread's view), the busy time summed over the threads that
-// ran units, the weight bytes the layout says they read, and the multiply-adds. Off: kscope is a plain store.
+// connections' elementwise passes on main (expand, norm, mix, read). Per entry: wall time of the phases (the main
+// thread's view), the busy time summed over the threads that ran units, the weight bytes the layout says they read, and
+// the multiply-adds. Off: kscope is a plain store.
 enum kclass {
     K_OTHER, K_EXPERT_GATE_UP, K_EXPERT_DOWN, K_FFN_GATE_UP, K_FFN_DOWN, K_ATTN_QKV, K_ATTN_O, K_LINEAR_PROJ, K_ROUTER,
     K_LM_HEAD, K_EMBED, K_ATTN_CORE, K_LINEAR_CORE,
