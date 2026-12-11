@@ -43,6 +43,18 @@ CONTINUATION_SECONDS = 120
 CONTEXT_INTERVAL = 16
 GIB = 1 << 30
 TOOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+CONTEXT_FILES = ('AGENTS.md', 'CLAUDE.md')
+MAX_CONTEXT_BYTES = 4096  # project instructions share an 8K-token window with the chat
+SYSTEM_PROMPT = (
+    'You are a coding assistant working in the user\'s project folder. Your tools: ls lists a folder, read reads a '
+    'file, edit replaces one exact piece of a file, write creates or replaces a whole file. Read a file before you '
+    'edit it. The user approves every edit and write. Answer briefly in Markdown. To color a short phrase, write '
+    '{success}text{/}, {warning}text{/} or {danger}text{/}.')
+COMPACT_PROMPT = (
+    'Summarize the conversation above so it can continue from the summary alone. Use these sections: '
+    '## Goal, ## Constraints & Preferences, ## Progress (Done, In Progress, Blocked), ## Key Decisions, '
+    '## Next Steps, ## Critical Context. Keep file paths, names and numbers exact. Be brief.')
+MAX_COMPACT_TOOL_CHARS = 2000
 MEMORY_VALUE = re.compile(r'\s*(\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)([kKmMgG](?:i?B)?)?')
 
 
@@ -481,7 +493,7 @@ class Chat:
             if value != self.effort:
                 encode, tools = self.render_effort(value)
                 if set(tools) != self.tools:
-                    raise ValueError('This effort would change the available project tools.')
+                    raise ValueError('This effort would change the available file tools.')
                 used = self.history_slots(encode, self.context)
                 self.encode, self.effort, self.used = encode, value, used
             return
@@ -658,6 +670,38 @@ class Chat:
             output.context()
         return reply, budget, output
 
+    def compact(self, instructions, wire, stats):
+        """Replace the history with a summary written by the model, in pi's sections. The transcript stays in the UI."""
+        if not self.messages:
+            raise ValueError('There is nothing to summarize yet.')
+        parts = []
+        for message in self.messages:
+            content = message.get('content') or ''
+            if message['role'] == 'tool':
+                parts.append(f'Tool {message.get("name")} returned: {content[:MAX_COMPACT_TOOL_CHARS]}')
+                continue
+            calls = ', '.join(call['function']['name'] for call in message.get('tool_calls') or ())
+            parts.append(f'{message["role"].capitalize()}: {content}' + (f' [called {calls}]' if calls else ''))
+        transcript = '\n\n'.join(parts)
+        request = COMPACT_PROMPT + (f' Also: {instructions.strip()}' if instructions.strip() else '')
+        reserve = min(self.output_limit, max(1, self.context // 4))
+        while True:
+            messages = [{'role': 'user', 'content': f'<conversation>\n{transcript}\n</conversation>\n\n{request}'}]
+            if len(self.encode(messages)) + reserve <= self.context or len(transcript) < 256:
+                break
+            transcript = '… ' + transcript[len(transcript) // 4:]  # drop the oldest quarter until it fits
+        reply, _, output = self.generate(messages, wire, cap=reserve)
+        stats.record(reply)
+        summary = output.text(reply).strip()
+        if not summary:
+            raise ValueError('The model wrote no summary. The conversation is unchanged.')
+        self.messages = [{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
+                         {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}]
+        self.history_start, self.omit_reasoning, self.partial_turn = 0, False, None
+        self.used = len(self.encode(self.messages))
+        wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
+        wire.send('CONTEXT', f'{self.used} {self.context}')
+
     def save_reply(self, messages, turn_start, answer, thinking, partial):
         self.messages = [*messages, {'role': 'assistant', 'content': answer, 'reasoning_content': thinking}]
         self.partial_turn = turn_start if partial else None
@@ -793,12 +837,16 @@ class Chat:
             for call in calls:
                 fn = call['function']
                 name = fn['name']
-                wire.send('TOOL', f'Workspace tool {name}')
+                path = fn['arguments'].get('path', '.') if isinstance(fn['arguments'], dict) else ''
+                wire.send('TOOL', f'{name}\t{path}')
                 result = self.workspace.execute(name, fn['arguments'], wire.approve)
                 if wire.closed:
                     return
                 if not isinstance(result, str):
                     raise ValueError('The workspace tool returned an invalid result.')
+                wire.send('TOOLOUT', result)
+                wire.send('TOOLEND', 'error' if result.startswith('Error:') else
+                          'declined' if result.endswith('declined.') else 'ok')
                 messages.append({'role': 'tool', 'name': name, 'content': result})
             # Carry completed side effects in history. Only newly generated calls can execute.
             self.messages = messages.copy()
@@ -815,6 +863,47 @@ class Chat:
                 effort = ' lower /effort,' if self.effort_options else ''
                 notices.append(f'Increase /output,{effort} or increase /context if available, then resend the prompt.')
             wire.send('NOTICE', ' '.join(notices))
+
+
+def project_context(workspace):
+    """AGENTS.md or CLAUDE.md from the workspace and the folders above it, outermost first, as pi reads them."""
+    blocks, size = [], 0
+    for folder in reversed((workspace, *workspace.parents)):
+        for name in CONTEXT_FILES:
+            path = folder / name
+            try:
+                if not path.is_file():
+                    continue
+                text = path.read_bytes()[:MAX_CONTEXT_BYTES + 1].decode('utf-8', errors='replace')
+            except OSError:
+                continue
+            blocks.append((path, text))
+            break  # one file per folder: AGENTS.md wins over CLAUDE.md
+    kept = []
+    for path, text in reversed(blocks):  # the nearest files matter most: keep them when the budget runs out
+        if size + len(text.encode()) > MAX_CONTEXT_BYTES:
+            text = text.encode()[:max(0, MAX_CONTEXT_BYTES - size)].decode('utf-8', errors='ignore')
+            text += '\n[Cut to fit the context budget.]'
+        size += len(text.encode())
+        kept.append(f'<project_instructions path="{path}">\n{text}\n</project_instructions>')
+        if size >= MAX_CONTEXT_BYTES:
+            break
+    return list(reversed(kept))
+
+
+def system_prompt(workspace):
+    blocks = project_context(workspace)
+    context = ('\n\n<project_context>\nProject-specific instructions and guidelines:\n\n' + '\n\n'.join(blocks)
+               + '\n</project_context>') if blocks else ''
+    return f'{SYSTEM_PROMPT}{context}\n\nProject folder: {workspace}'
+
+
+def with_system(render_effort, prompt):
+    """Put the system prompt before every view of the history, so token counts include it."""
+    def render(mode):
+        encode, names = render_effort(mode)
+        return (lambda messages: encode([{'role': 'system', 'content': prompt}, *messages])), names
+    return render
 
 
 def tool_renderer(path, source, tools, effort):
@@ -932,6 +1021,8 @@ def open_chat(binary, folder, workspace):
                     raise ValueError(str(error)) from error
             return encode, tool_names
 
+    if target:  # only templates with tools are known to take a system turn
+        render_effort = with_system(render_effort, system_prompt(target.root))
     encode, tool_names = render_effort(effort)
     weights = info.get('weights_bytes', 0)
     return Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
@@ -957,12 +1048,12 @@ def run(wire, chat):
                 wire.send('CONTEXT', f'{chat.used} {chat.context}')
             wire.send('DONE')
             continue
-        if verb != b'SEND':
+        if verb not in (b'SEND', b'COMPACT'):
             wire.send('ERROR', 'No write proposal is waiting for this command.')
             continue
         stats, turn = TurnStats(), len(chat.messages)
         try:
-            chat.send(prompt, wire, stats)
+            (chat.send if verb == b'SEND' else chat.compact)(prompt, wire, stats)
         except TurnStopped:
             resume = ' Send “Continue” to resume from the visible answer.' if chat.partial_turn == turn else ''
             wire.send('NOTICE', 'Stopped.' + resume)
@@ -986,7 +1077,7 @@ def main(argv=None):
         chat = open_chat(args.binary.resolve(), args.model, args.workspace)
         wire.watch(chat.engine.abort)
         label = args.binary.parent.resolve().name if args.binary.name in ('bin', 'model') else args.binary.name
-        mode = 'project tools' if chat.tools else 'text only'
+        mode = 'file tools' if chat.tools else 'chat only'
         wire.send('READY', f'{label} · {mode}')
         for notice in chat.decoder.notices if chat.decoder else ():
             wire.send('NOTICE', notice)

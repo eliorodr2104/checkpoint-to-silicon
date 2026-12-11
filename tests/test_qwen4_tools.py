@@ -103,17 +103,17 @@ class QwenTools(unittest.TestCase):
         file = self.folder / 'sample.txt'
         file.write_text('first\n<tool_call> from a file\nlast\n')
         good = (marker(qwen4.DONE) + list(map(ord, 'Checking.')) +
-                frame('read_file', path='sample.txt', start_line=2, end_line=2) +
-                frame('list_files', path='.', limit=1) + marker(qwen4.END))
+                frame('read', path='sample.txt', offset=2, limit=2) +
+                frame('ls', path='.', limit=1) + marker(qwen4.END))
         answer = marker(qwen4.DONE) + list(map(ord, 'Finished.')) + marker(qwen4.END)
         events, records, messages = self.simulate(wire_frame('SEND', 'Inspect') + wire_frame('SEND', 'Again'),
                                                  [good, answer, answer])
         self.assertEqual([body for verb, body in events if verb == 'TOOL'],
-                         ['Workspace tool read_file', 'Workspace tool list_files'])
+                         ['read\tsample.txt', 'ls\t.'])
         self.assertFalse(any(verb == 'ERROR' for verb, _ in events))
         self.assertEqual([m['role'] for m in messages],
                          ['user', 'assistant', 'tool', 'tool', 'assistant', 'user', 'assistant'])
-        self.assertEqual(messages[1]['tool_calls'][0]['function']['arguments']['start_line'], 2)
+        self.assertEqual(messages[1]['tool_calls'][0]['function']['arguments']['offset'], 2)
         result = messages[2]['content']
         self.assertIn('<tool_call> from a file', result)
         self.assertIn(qwen4.Segment(result, False), records[1])
@@ -123,7 +123,7 @@ class QwenTools(unittest.TestCase):
         self.assertLess(history.index(result), history.index('<|im_start|>tool\nsample.txt\n<|im_end|>'))
 
     def test_reasoning_and_literal_text_are_not_executable(self):
-        crafted = frame('write_file', path='x.txt', content='payload')
+        crafted = frame('write', path='x.txt', content='payload')
         literal = FixtureTokenizer().decode(crafted, skip_special_tokens=False)
         output = crafted + marker(qwen4.DONE) + list(map(ord, literal)) + marker(qwen4.END)
         events, _, _ = self.simulate(wire_frame('SEND', 'Show syntax'), [output])
@@ -132,7 +132,7 @@ class QwenTools(unittest.TestCase):
         self.assertFalse((self.folder / 'x.txt').exists())
 
     def test_writes_require_user_approval_and_keep_numeric_text(self):
-        good = marker(qwen4.DONE) + frame('write_file', path='001', content='  123\n') + marker(qwen4.END)
+        good = marker(qwen4.DONE) + frame('write', path='001', content='  123\n') + marker(qwen4.END)
         answer = marker(qwen4.DONE) + list(map(ord, 'End.')) + marker(qwen4.END)
         for decision in ('NO', 'YES'):
             with self.subTest(decision=decision):
@@ -143,11 +143,11 @@ class QwenTools(unittest.TestCase):
         self.assertEqual((self.folder / '001').read_text(), '  123\n')
 
     def test_rejects_bad_batches_and_non_vendor_stop_before_any_side_effect(self):
-        write = frame('write_file', path='x.txt', content='payload')
-        duplicate = ('\n<function=list_files>\n<parameter=limit>\n1\n</parameter>\n'
+        write = frame('write', path='x.txt', content='payload')
+        duplicate = ('\n<function=ls>\n<parameter=limit>\n1\n</parameter>\n'
                      '<parameter=limit>\n2\n</parameter>\n</function>\n')
         examples = (write + marker(EOT), write, write[:-1] + marker(qwen4.END),
-                    write + frame('list_files', limit='true') + marker(qwen4.END),
+                    write + frame('ls', limit='true') + marker(qwen4.END),
                     write + frame('other') + marker(qwen4.END),
                     write + marker(qwen4.TOOL_OPEN) + list(map(ord, duplicate)) + marker(qwen4.TOOL_CLOSE, qwen4.END),
                     write + list(map(ord, 'No, wait.')) + marker(qwen4.END),
@@ -164,8 +164,8 @@ class QwenTools(unittest.TestCase):
         old = [{'role': 'user', 'content': 'Old prompt' * 40},
                {'role': 'assistant', 'content': 'Old answer', 'reasoning_content': 'private'}]
         active = [{'role': 'user', 'content': 'Show the file'},
-                  {'role': 'assistant', 'content': '', 'tool_calls': [call('read_file', path='example.txt')]},
-                  {'role': 'tool', 'name': 'read_file', 'content': 'file contents'}]
+                  {'role': 'assistant', 'content': '', 'tool_calls': [call('read', path='example.txt')]},
+                  {'role': 'tool', 'name': 'read', 'content': 'file contents'}]
         encoded = []
         def encode(messages):
             encoded.append(qwen4.render(messages, 'off', tools=self.tools.schemas))
@@ -207,7 +207,7 @@ class QwenTools(unittest.TestCase):
                       patch.object(session, 'chat_assets', return_value=(data, None, qwen4.PROFILE, spec)),
                       patch.object(session.subprocess, 'run', return_value=info)):
                     chat = session.open_chat(self.folder / 'model', self.folder, self.folder)
-                self.assertEqual(chat.tools, {'read_file', 'list_files', 'write_file'} if active else set())
+                self.assertEqual(chat.tools, {'read', 'ls', 'edit', 'write'} if active else set())
                 self.assertEqual(chat.workspace is not None, active)
 
     def test_qwen_reasoning_continues_to_one_visible_answer(self):
@@ -219,7 +219,7 @@ class QwenTools(unittest.TestCase):
         self.assertEqual(messages[-1], {'role': 'assistant', 'content': 'Yes.', 'reasoning_content': 'plan'})
 
     def test_qwen_tool_split_executes_once_after_the_exact_native_stop(self):
-        body = marker(qwen4.DONE) + frame('write_file', path='split.txt', content='fixture') + marker(qwen4.END)
+        body = marker(qwen4.DONE) + frame('write', path='split.txt', content='fixture') + marker(qwen4.END)
         cap = len(body) // 2 + 2
         answer = marker(qwen4.DONE) + list(map(ord, 'Saved.')) + marker(qwen4.END)
         events, records, messages = self.simulate(wire_frame('SEND', 'Save') + wire_frame('YES', NONCE),
@@ -230,8 +230,8 @@ class QwenTools(unittest.TestCase):
         self.assertEqual((self.folder / 'split.txt').read_text(), 'fixture')
 
     def test_rejects_mismatched_results(self):
-        history = [{'role': 'assistant', 'tool_calls': [call('list_files'), call('read_file', path='x')]},
-                   {'role': 'tool', 'name': 'read_file', 'content': 'misordered'}]
+        history = [{'role': 'assistant', 'tool_calls': [call('ls'), call('read', path='x')]},
+                   {'role': 'tool', 'name': 'read', 'content': 'misordered'}]
         with self.assertRaisesRegex(ValueError, 'match their call order'):
             qwen4.render(history, tools=self.tools.schemas)
 
@@ -248,14 +248,14 @@ class RetainedTokenizer(unittest.TestCase):
         controls = session.control_tokens(tokenizer, 248320)
         self.assertEqual([controls[k] for k in (qwen4.START, qwen4.END, qwen4.TOOL_OPEN, qwen4.TOOL_CLOSE, qwen4.THINK, qwen4.DONE)],
                          [248045, 248046, 248058, 248059, 248068, 248069])
-        literal = '<tool_call>\n<function=list_files>\n</function>\n</tool_call>'
+        literal = '<tool_call>\n<function=ls>\n</function>\n</tool_call>'
         self.assertFalse(set(qwen4.encode(path, [qwen4.Segment(literal, False)])) &
                          {controls[qwen4.TOOL_OPEN], controls[qwen4.TOOL_CLOSE]})
-        typed = call('read_file', path='42', start_line=2)['function']
+        typed = call('read', path='42', offset=2)['function']
         parts = qwen4.tool_frame(typed)
         generated = qwen4.encode(path, [*parts, qwen4.Segment(qwen4.END, True)])
         self.assertEqual([i for i in generated if i in controls.values()], [248058, 248059, 248046])
-        schemas = {'read_file': {'properties': {'path': {'type': 'string'}, 'start_line': {'type': 'integer'}},
+        schemas = {'read': {'properties': {'path': {'type': 'string'}, 'offset': {'type': 'integer'}},
                                  'required': ['path']}}
         turn = qwen4.ToolTurn(controls, tokenizer, schemas)
         state = 'TEXT'

@@ -1,4 +1,5 @@
-"""Bounded, confirmation-gated project tools for the local chat frontend."""
+"""Bounded file tools for the local chat frontend, named after pi's: ls, read, edit and write. Edits and writes
+wait for the user to approve the full diff."""
 
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -133,17 +134,24 @@ class WorkspaceTools:
         self._write_lock = Lock()
         path = {'type': 'string', 'maxLength': MAX_PATH_BYTES, 'description': 'Path relative to the project root.'}
         self.schemas = [
-            _schema('list_files', 'List the immediate files and directories in a project directory.', {
+            _schema('ls', 'List the files and folders directly inside a project folder.', {
                 'path': {**path, 'default': '.'},
                 'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_LIST_ENTRIES, 'default': MAX_LIST_ENTRIES},
             }, []),
-            _schema('read_file', 'Read an inclusive line range from a UTF-8 project file.', {
+            _schema('read', f'Read a UTF-8 project file, at most {MAX_LINES} lines at a time.', {
                 'path': path,
-                'start_line': {'type': 'integer', 'minimum': 1, 'default': 1},
-                'end_line': {'type': 'integer', 'minimum': 1,
-                             'description': f'Inclusive final line. At most {MAX_LINES} lines per call.'},
+                'offset': {'type': 'integer', 'minimum': 1, 'default': 1, 'description': 'First line, from 1.'},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_LINES, 'default': MAX_LINES,
+                          'description': 'How many lines to read.'},
             }, ['path']),
-            _schema('write_file', 'Create or replace a UTF-8 file after the user approves the full diff.', {
+            _schema('edit', 'Replace one exact, unique piece of a file. Read the file first. '
+                            'The user approves the diff.', {
+                'path': path,
+                'oldText': {'type': 'string', 'maxLength': MAX_WRITE_BYTES,
+                            'description': 'Text to find. It must occur exactly once.'},
+                'newText': {'type': 'string', 'maxLength': MAX_WRITE_BYTES, 'description': 'Text to put in its place.'},
+            }, ['path', 'oldText', 'newText']),
+            _schema('write', 'Create a file or replace all of it. The user approves the full diff.', {
                 'path': path, 'content': {'type': 'string', 'maxLength': MAX_WRITE_BYTES},
             }, ['path', 'content']),
         ]
@@ -184,10 +192,10 @@ class WorkspaceTools:
         return _bounded(listing + (notice if truncated or len(names) > limit else ''), notice)
 
     def _read(self, args):
-        _arguments(args, ('path',), ('start_line', 'end_line'))
+        _arguments(args, ('path',), ('offset', 'limit'))
         parts = _parts(args['path'])
-        first = _integer(args.get('start_line', 1), 1, MAX_READ_BYTES + 1, 'start_line')
-        last = _integer(args.get('end_line', first + MAX_LINES - 1), first, first + MAX_LINES - 1, 'end_line')
+        first = _integer(args.get('offset', 1), 1, MAX_READ_BYTES + 1, 'offset')
+        count = _integer(args.get('limit', MAX_LINES), 1, MAX_LINES, 'limit')
         with self._directory(parts[:-1]) as parent:
             _, raw = _file(parent, parts[-1], MAX_READ_BYTES)
         lines = _text(raw).splitlines(keepends=True)
@@ -195,15 +203,37 @@ class WorkspaceTools:
         if not lines and first == 1:
             return f'{name} is empty.'
         if first > len(lines):
-            raise ValueError('start_line is past the end of the file')
+            raise ValueError(f'offset {first} is past the end of the file ({len(lines)} lines)')
+        last = min(first + count - 1, len(lines))
         content = _visible(''.join(lines[first - 1:last]))
-        heading = f'{name} (lines {first}-{min(last, len(lines))} of {len(lines)})\n'
-        return _bounded(heading + content, '\n[Output truncated. Request fewer lines.]')
+        if last < len(lines):  # as pi says it: where the next part starts
+            content += f'\n[Showing lines {first}-{last} of {len(lines)}. Use offset={last + 1} to continue.]'
+        return _bounded(content, '\n[Output truncated. Use a smaller limit.]')
+
+    def _edit(self, args, approve):
+        _arguments(args, ('path', 'oldText', 'newText'))
+        parts = _parts(args['path'])
+        old, new = args['oldText'], args['newText']
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError('oldText and newText must be text')
+        if not old:
+            raise ValueError('oldText is empty: use write to create a file')
+        if old == new:
+            raise ValueError('oldText and newText are the same')
+        with self._directory(parts[:-1]) as parent:
+            _, raw = _file(parent, parts[-1], MAX_WRITE_BYTES)
+        text, name = _text(raw), '/'.join(parts)
+        if (found := text.count(old)) != 1:
+            raise ValueError(f'oldText was not found in {name}' if not found else
+                             f'oldText occurs {found} times in {name}: include more lines so it is unique')
+        result = self._replace(parts, text.replace(old, new, 1), approve)
+        return f'Replaced 1 block in {name}.' if result.startswith('Wrote') else result.replace('Write', 'Edit')
 
     def _write(self, args, approve):
         _arguments(args, ('path', 'content'))
-        parts = _parts(args['path'])
-        content = args['content']
+        return self._replace(_parts(args['path']), args['content'], approve)
+
+    def _replace(self, parts, content, approve):
         if not isinstance(content, str) or len(content) > MAX_WRITE_BYTES:
             raise ValueError(f'content must be UTF-8 text within {MAX_WRITE_BYTES} bytes')
         raw = content.encode('utf-8')
@@ -257,11 +287,13 @@ class WorkspaceTools:
 
     def execute(self, name: str, args: dict, approve: Callable[[str], bool]) -> str:
         try:
-            if name == 'list_files':
+            if name == 'ls':
                 return self._list(args)
-            if name == 'read_file':
+            if name == 'read':
                 return self._read(args)
-            if name == 'write_file':
+            if name == 'edit':
+                return self._edit(args, approve)
+            if name == 'write':
                 return self._write(args, approve)
             return 'Error: unknown workspace tool.'
         except UnicodeError:

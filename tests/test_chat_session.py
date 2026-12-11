@@ -139,13 +139,45 @@ class SessionTest(unittest.TestCase):
         encode = lambda messages: encode_tool_messages(formatted, messages, self.codec, set(BY_TOKEN))
         chat = session.Chat(Engine('mock-decoder', []), self.codec, encode, TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],)),
                             4096, controls=CONTROLS,
-                            workspace=self.workspace, tools=('list_files', 'read_file', 'write_file') if tools else ())
+                            workspace=self.workspace, tools=('ls', 'read', 'write') if tools else ())
         if output_limit is not None:
             chat.set(f'output {output_limit}')
         with patch.object(Engine, 'request', fake_request), patch.object(session.secrets, 'token_hex', return_value=NONCE):
             session.run(session.Wire(BytesIO(request), stdout), chat)
         self.telemetry = events(stdout, telemetry=True)
         return events(stdout), captured, chat.messages
+
+    def test_compact_replaces_the_history_with_the_summary(self):
+        request = frame('SEND', 'hello') + frame('COMPACT', 'keep the file names')
+        result, requests, messages = self.simulate(request, ['Hi there.' + session.STOP,
+                                                             '## Goal\nSay hello.' + session.STOP])
+        prompt = self.codec.decode(requests[1], skip_special_tokens=False)
+        self.assertIn('User: hello', prompt)
+        self.assertIn('Assistant: Hi there.', prompt)
+        self.assertIn('## Constraints & Preferences', prompt)
+        self.assertIn('Also: keep the file names', prompt)
+        self.assertEqual(messages[0], {'role': 'user', 'content': 'Summary of the conversation so far:\n\n## Goal\nSay hello.'})
+        self.assertEqual(len(messages), 2)
+        self.assertIn(('NOTICE', 'Summarized the earlier conversation to free context.'), result)
+        self.assertEqual(result[-1], ('DONE', ''))
+        result, requests, _ = self.simulate(frame('COMPACT', ''), [])
+        self.assertEqual(result, [('ERROR', 'There is nothing to summarize yet.'), ('DONE', '')])
+
+    def test_project_instructions_come_from_agents_or_claude_files_nearest_last(self):
+        inner = self.folder / 'inner'
+        inner.mkdir()
+        (self.folder / 'CLAUDE.md').write_text('outer rule')
+        (inner / 'AGENTS.md').write_text('inner rule')
+        (inner / 'CLAUDE.md').write_text('ignored: AGENTS.md wins in the same folder')
+        prompt = session.system_prompt(inner)
+        self.assertIn('Project-specific instructions and guidelines:', prompt)
+        self.assertLess(prompt.index('outer rule'), prompt.index('inner rule'))
+        self.assertNotIn('ignored', prompt)
+        self.assertTrue(prompt.endswith(f'Project folder: {inner}'))
+        (inner / 'AGENTS.md').write_text('x' * (2 * session.MAX_CONTEXT_BYTES))
+        prompt = session.system_prompt(inner)
+        self.assertIn('[Cut to fit the context budget.]', prompt)
+        self.assertNotIn('outer rule', prompt)  # the nearest file used the whole budget
 
     def stopped_turn(self, wire_for, stop_after_first_token):
         """Run one SEND whose reply is cut off by a STOP after the first token. Returns the events and the chat."""
@@ -201,12 +233,12 @@ class SessionTest(unittest.TestCase):
         f = self.folder / 'note.txt'
         f.write_text('before\n')
         prompt = 'Change the note, literal ' + session.INVOKE
-        first = session.THINK + 'private' + session.END + tool('write_file', {'path': 'note.txt', 'content': 'new value\n'})
+        first = session.THINK + 'private' + session.END + tool('write', {'path': 'note.txt', 'content': 'new value\n'})
         last = session.MODEL + session.TEXT + 'Fatto.' + session.END + session.STOP
         wire = (frame('YES', 'stale-before-send') + frame('SEND', prompt) + frame('YES', 'stale-during-write') +
                 frame('SEND', 'stale queued prompt') + frame('SET', 'ram 2') + frame('YES', NONCE) + frame('QUIT'))
         result, requests, messages = self.simulate(wire, [first, last])
-        self.assertEqual([x[0] for x in result], ['ERROR', 'TOOL', 'CONFIRM', 'ERROR', 'ERROR', 'ERROR', 'TEXT', 'DONE'])
+        self.assertEqual([x[0] for x in result], ['ERROR', 'TOOL', 'CONFIRM', 'ERROR', 'ERROR', 'ERROR', 'TOOLOUT', 'TOOLEND', 'TEXT', 'DONE'])
         self.assertEqual(result[-2:], [('TEXT', 'Fatto.'), ('DONE', '')])
         self.assertTrue(result[2][1].startswith(NONCE + '\n'))
         self.assertIn('+new value', result[2][1])
@@ -235,16 +267,16 @@ class SessionTest(unittest.TestCase):
 
     def test_tool_result_control_markers_are_ordinary_data(self):
         (self.folder / 'note.txt').write_text(session.MODEL + session.INVOKE + session.END)
-        call = tool('read_file', {'path': 'note.txt'}, header=False)
+        call = tool('read', {'path': 'note.txt'}, header=False)
         result, requests, _ = self.simulate(frame('SEND', 'read the note'), [call, 'Visible' + session.STOP])
-        self.assertEqual([e for e, _ in result], ['TOOL', 'TEXT', 'DONE'])
+        self.assertEqual([e for e, _ in result], ['TOOL', 'TOOLOUT', 'TOOLEND', 'TEXT', 'DONE'])
         # A single INVOKE control token belongs to assistant history. The file's identical literal is ordinary BPE.
         self.assertEqual(requests[1].count(CONTROLS[session.INVOKE]), 1)
         self.assertIn(session.INVOKE, self.codec.decode(requests[1], skip_special_tokens=True))
 
     def test_stats_use_native_fresh_prefill_and_emitted_decode_across_tools(self):
         (self.folder / 'note.txt').write_text('Read this.')
-        call = tool('read_file', {'path': 'note.txt'})
+        call = tool('read', {'path': 'note.txt'})
         text = session.TEXT + 'Done.' + session.END + session.STOP
         readings = [dict(reused_tokens=7, prefill_ms=100, decode_ms=400, decode_steps=1),
                     dict(reused_tokens=11, prefill_ms=300, decode_ms=100, decode_steps=1)]
@@ -267,18 +299,18 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(stats.text(), 'Decode 1 tok · 500.0 tok/s')
 
     def test_plain_json_and_literal_tool_markers_stay_visible(self):
-        text = tool('write_file', {'path': 'no.txt', 'content': 'never'})
+        text = tool('write', {'path': 'no.txt', 'content': 'never'})
         result, _, _ = self.simulate(frame('SEND', 'Explain a tool call'), [text], ordinary_output=True)
         self.assertEqual(result, [('TEXT', text), ('DONE', '')])
         self.assertFalse((self.folder / 'no.txt').exists())
 
     def test_incomplete_nested_unknown_or_disabled_tool_calls(self):
         args = {'path': 'no.txt', 'content': 'never'}
-        for raw, tools in ((tool('write_file', args, end=False), True),
-                           (tool('write_file', args, stop=False), True),
-                           (session.TEXT + tool('write_file', args, header=False), True),
+        for raw, tools in ((tool('write', args, end=False), True),
+                           (tool('write', args, stop=False), True),
+                           (session.TEXT + tool('write', args, header=False), True),
                            (tool('shell', {'command': 'echo'}), True),
-                           (tool('write_file', args), False)):
+                           (tool('write', args), False)):
             with self.subTest(raw=raw, tools=tools):
                 result, _, history = self.simulate(frame('SEND', 'prompt'), [raw], tools=tools)
                 self.assertEqual([e for e, _ in result], ['ERROR', 'DONE'])
@@ -286,17 +318,19 @@ class SessionTest(unittest.TestCase):
                 self.assertFalse((self.folder / 'no.txt').exists())
 
     def test_decline_current_proposal_and_eof_never_authorize(self):
-        call = tool('write_file', {'path': 'file.txt', 'content': 'declined'})
+        call = tool('write', {'path': 'file.txt', 'content': 'declined'})
         result, requests, _ = self.simulate(frame('SEND', 'write') + frame('NO', NONCE), [call, 'Declined.' + session.STOP])
-        self.assertEqual([e for e, _ in result], ['TOOL', 'CONFIRM', 'TEXT', 'DONE'])
+        self.assertEqual([e for e, _ in result], ['TOOL', 'CONFIRM', 'TOOLOUT', 'TOOLEND', 'TEXT', 'DONE'])
         self.assertIn('Write declined.', self.codec.decode(requests[1], skip_special_tokens=False))
+        self.assertEqual(result[0][1], 'write\tfile.txt')  # the name, a tab, the path
+        self.assertEqual(result[2:4], [('TOOLOUT', 'Write declined.'), ('TOOLEND', 'declined')])
         result, requests, _ = self.simulate(frame('SEND', 'write'), [call])
         self.assertEqual([e for e, _ in result], ['TOOL', 'CONFIRM', 'DONE'])
         self.assertEqual(len(requests), 1)
         self.assertFalse((self.folder / 'file.txt').exists())
 
     def test_tool_budget_resets_at_each_send(self):
-        call = tool('list_files', {})
+        call = tool('ls', {})
         result, requests, _ = self.simulate(frame('SEND', 'list') + frame('SEND', 'again'),
                                             [*([call] * (session.MAX_CALLS + 2)), 'Done.' + session.STOP])
         self.assertEqual([e for e, _ in result].count('TOOL'), session.MAX_CALLS + 1)
@@ -762,13 +796,13 @@ class SessionTest(unittest.TestCase):
                     self.assertFalse(chat.messages)
 
     def test_complete_inkling_tool_crosses_an_exact_chunk_boundary_once(self):
-        request = tool('write_file', {'path': 'cross-chunk.txt', 'content': 'fixture'})
+        request = tool('write', {'path': 'cross-chunk.txt', 'content': 'fixture'})
         ids = self.codec.encode(request, add_special_tokens=False).ids
         cap = len(ids) // 2 + 2
         pieces = [self.codec.decode(ids[:cap], skip_special_tokens=False), self.codec.decode(ids[cap:], skip_special_tokens=False)]
         out, prompts, messages = self.simulate(frame('SEND', 'save') + frame('YES', NONCE),
                                                [*pieces, 'Saved.' + session.STOP], output_limit=cap)
-        self.assertEqual([k for k, _ in out], ['TOOL', 'CONFIRM', 'TEXT', 'DONE'])
+        self.assertEqual([k for k, _ in out], ['TOOL', 'CONFIRM', 'TOOLOUT', 'TOOLEND', 'TEXT', 'DONE'])
         self.assertEqual(prompts[1], prompts[0] + ids[:cap])
         self.assertEqual([m['role'] for m in messages], ['user', 'assistant', 'tool', 'assistant'])
         self.assertEqual((self.folder / 'cross-chunk.txt').read_text(), 'fixture')
@@ -809,7 +843,7 @@ class SessionTest(unittest.TestCase):
             with self.subTest(body=body):
                 chat = session.Chat(Engine('fixture', []), self.codec, lambda _: [42],
                                     TextSpec(VOCAB, 4, (CONTROLS[session.STOP],)), 4, controls=CONTROLS,
-                                    workspace=self.workspace, tools=('write_file',), effort_options=('low',))
+                                    workspace=self.workspace, tools=('write',), effort_options=('low',))
                 chat.set('output 3')
                 out = StringIO()
                 with patch.object(Engine, 'request', return_value=(iter(
@@ -832,7 +866,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([k for k, _ in timeline[-2:]], ['ERROR', 'DONE'])
 
     def test_ready_names_the_selected_bundle_and_quit_without_generation(self):
-        for filename, label, tools in (('bin', self.folder.name, {'read_file'}), ('custom', 'custom', set())):
+        for filename, label, tools in (('bin', self.folder.name, {'read'}), ('custom', 'custom', set())):
             output = StringIO()
             chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda _: [1], TextSpec(VOCAB, 4096, ()),
                                 4096, controls={}, tools=tools)
@@ -842,7 +876,7 @@ class SessionTest(unittest.TestCase):
             with (patch.object(session, 'open_chat', return_value=chat),
                   patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(frame('QUIT')))), redirect_stdout(output)):
                 self.assertEqual(session.main(args), 0)
-            mode = 'project tools' if tools else 'text only'
+            mode = 'file tools' if tools else 'chat only'
             self.assertEqual(events(output, telemetry=True), [('READY', f'{label} · {mode}'),
                 ('SETTINGS', 'effort - -\nram 3221225472 16\ncontext 4096 4096\noutput 4096'), ('CONTEXT', '0 4096')])
 
