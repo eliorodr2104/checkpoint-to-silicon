@@ -43,7 +43,10 @@ static void redraw(struct app *app)
     app->redraw = false;
 }
 
-// How long poll() may sleep: until the backend must be closed, or the stop grace period ends.
+#define SPINNER_MS 100
+
+// How long poll() may sleep: until the backend must be closed, or the stop grace period ends, or the spinner
+// in the header needs its next frame.
 static int poll_timeout(const struct app *app)
 {
     const struct child *child = &app->child;
@@ -53,6 +56,7 @@ static int poll_timeout(const struct app *app)
         const int closing = delay < 0 ? 0 : (int)delay;
         if (timeout < 0 || closing < timeout) timeout = closing;
     }
+    if (app->busy && (timeout < 0 || timeout > SPINNER_MS)) timeout = SPINNER_MS;
     return timeout;
 }
 
@@ -76,6 +80,7 @@ void app_run(struct app *app)
         const int timeout = buffered_keys ? 0 : poll_timeout(app);
         const int count = poll(fds, sizeof(fds) / sizeof(*fds), timeout);
         if (count < 0) { if (errno != EINTR) app->quit = true; continue; }
+        if (app->busy) app->redraw = true;
         if (fds[1].revents) service_signals(app);
         if (fds[2].revents) {
             if (!session_read(app)) {

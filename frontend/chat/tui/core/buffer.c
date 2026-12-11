@@ -62,3 +62,18 @@ void wide_clear(struct wide *text)
     text->len = 0;
     if (text->data) text->data[0] = L'\0';
 }
+
+char *wide_to_utf8(const wchar_t *text, size_t *size)
+{
+    mbstate_t state = {0};
+    const wchar_t *source = text;
+    const size_t bytes = wcsrtombs(NULL, &source, 0, &state);
+    *size = bytes == (size_t)-1 ? 0 : bytes;
+    if (!*size) return NULL;
+    char *encoded = malloc(bytes + 1);
+    if (!encoded) return NULL;
+    memset(&state, 0, sizeof(state));
+    source = text;
+    if (wcsrtombs(encoded, &source, bytes + 1, &state) != bytes) { free(encoded); *size = 0; return NULL; }
+    return encoded;
+}

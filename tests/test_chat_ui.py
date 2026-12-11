@@ -7,6 +7,7 @@ import select
 import struct
 import subprocess
 import re
+import shutil
 import tempfile
 import termios
 import time
@@ -124,7 +125,7 @@ class Screen:
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
-    def __init__(self, test, rows=30, columns=100):
+    def __init__(self, test, rows=30, columns=100, path=None):
         self.test, self.screen = test, bytearray()
         self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
@@ -133,7 +134,7 @@ class Chat:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
         self.proc = subprocess.Popen([UI, MOCK, 'mock', self.workspace.name, 'Mock model', 'mock', 'mock'],
                                      stdin=slave, stdout=slave, stderr=slave,
-                                     env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8'})
+                                     env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8', **({'PATH': path} if path else {})})
         os.close(slave)
         test.addCleanup(self.close)
 
@@ -185,6 +186,10 @@ class Chat:
     def shows(self, text, timeout=8, absent=None):
         """Wait until the screen shows text, and not absent."""
         self.wait(lambda: text in self.text() and not (absent and absent in self.text()), timeout)
+
+    def idle(self):
+        """Wait until the reply that is running has ended: the header has no spinner."""
+        self.wait(lambda: not re.search(r'[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]', self.rows()[0]))
 
     def ready(self):
         self.wait('Context 0 / 8192')  # drawn once the backend reported its settings
@@ -376,6 +381,51 @@ class EditingShortcuts(unittest.TestCase):
         self.assertIsNone(chat.proc.poll())  # text before the cursor: Ctrl-D deletes nothing and does not quit
         chat.send('\x7f\x7f\x7f\x04')
         chat.wait(lambda: chat.proc.poll() is not None)
+
+
+class Conveniences(unittest.TestCase):
+    def test_up_and_down_recall_sent_prompts_and_bring_back_the_draft(self):
+        chat = Chat(self, columns=60)
+        chat.ready()
+        for prompt in ('first', 'second'):
+            chat.send(prompt + '\r')
+            chat.shows('You said: ' + prompt)
+            chat.idle()
+        chat.send('draft')
+        chat.send('\x1bOA')
+        chat.shows('› second')
+        chat.send('\x1bOA')
+        chat.shows('› first')
+        chat.send('\x1bOA')  # already the oldest
+        chat.send('\x1bOB')
+        chat.shows('› second')
+        chat.send('\x1bOB')
+        chat.shows('› draft')
+
+    def test_copy_puts_the_last_answer_on_the_clipboard(self):
+        bin_dir = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parent, prefix='.chat-bin-'))
+        self.addCleanup(shutil.rmtree, bin_dir)
+        pbcopy = bin_dir / 'pbcopy'
+        pbcopy.write_text(f'#!/bin/sh\ncat > "{bin_dir}/clipboard"\n')
+        pbcopy.chmod(0o755)
+        chat = Chat(self, path=f'{bin_dir}:{os.environ["PATH"]}')
+        chat.ready()
+        chat.send('/copy\r')
+        chat.shows('There is no answer to copy yet.')
+        chat.send('hello\r')
+        chat.shows('You said: hello')
+        chat.idle()
+        chat.send('/copy\r')
+        chat.shows('Copied the last answer.')
+        self.assertEqual((bin_dir / 'clipboard').read_text(), 'You said: hello')
+
+    def test_the_header_shows_a_spinner_and_the_seconds_while_a_reply_runs(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('long\r')
+        chat.wait(lambda: re.search(r'[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] .*\d+s', chat.rows()[0]))
+        chat.escape()
+        chat.idle()
 
 
 if __name__ == '__main__':

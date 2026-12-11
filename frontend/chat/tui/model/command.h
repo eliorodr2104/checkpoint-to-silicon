@@ -5,12 +5,12 @@
 #include <stddef.h>
 #include <wchar.h>
 
-#define COMMAND_COUNT 21
+#define COMMAND_COUNT 22
 
 enum command_kind {
     CMD_MODELS, CMD_SETTINGS, CMD_EXPERIMENTS, CMD_INTERFACE,
     CMD_SETTING,  // /<setting> [value], see command.setting
-    CMD_THINK, CMD_RESET, CMD_HELP, CMD_QUIT
+    CMD_THINK, CMD_COPY, CMD_RESET, CMD_HELP, CMD_QUIT
 };
 
 // A command without a description is valid but not offered in the menu.

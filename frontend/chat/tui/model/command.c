@@ -16,6 +16,7 @@ const struct command commands[COMMAND_COUNT] = {
     {L"/theme",       L"Auto, dark or light colors", CMD_SETTING, THEME},
     {L"/mouse",       L"Mouse on, or off to select text", CMD_SETTING, MOUSE},
     {L"/think",       L"Show or hide reasoning", CMD_THINK, 0},
+    {L"/copy",        L"Copy the last answer", CMD_COPY, 0},
     {L"/reset",       L"Start a new conversation", CMD_RESET, 0},
     {L"/help",        L"Show shortcuts", CMD_HELP, 0},
     {L"/quit",        L"Exit chat", CMD_QUIT, 0},

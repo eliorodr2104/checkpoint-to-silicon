@@ -113,6 +113,16 @@ static void enter(struct app *app)
     else app_submit_prompt(app);
 }
 
+// Up on the first row and Down on the last one step through the sent prompts.
+static void recall(struct app *app, int step)
+{
+    const struct wide *text = history_step(&app->history, &app->prompt, step);
+    if (!text) return;
+    wide_clear(&app->prompt);
+    (void)wide_append(&app->prompt, text->data, text->len);
+    app->cursor = app->prompt.len;
+}
+
 // Cursor movements. With a selection, the cursor goes to the start or the end of it and the selection ends.
 static void move_cursor(struct app *app, enum action action)
 {
@@ -125,8 +135,8 @@ static void move_cursor(struct app *app, enum action action)
     switch (action) {
     case LEFT: if (app->cursor) app->cursor--; break;
     case RIGHT: if (app->cursor < p->len) app->cursor++; break;
-    case UP: (void)move_vertically(app, -1); break;
-    case DOWN: (void)move_vertically(app, 1); break;
+    case UP: if (!move_vertically(app, -1)) recall(app, -1); break;
+    case DOWN: if (!move_vertically(app, 1)) recall(app, 1); break;
     case LINE_START: app->cursor = line_start(p, app->cursor); break;
     case LINE_END: app->cursor = line_end(p, app->cursor); break;
     case WORD_LEFT: app->cursor = word_start(p, app->cursor); break;

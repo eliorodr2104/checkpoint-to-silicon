@@ -8,6 +8,8 @@
 
 #include "app/app.h"
 #include "app/session.h"
+#include "core/clipboard.h"
+#include "core/sys.h"
 #include "model/command.h"
 #include "views/shared/terminal.h"
 #include "views/shared/theme.h"
@@ -142,6 +144,19 @@ static void run_setting_command(struct app *app, const struct command_call *call
     app_clear_prompt(app);
 }
 
+// Puts the text of the latest assistant message on the clipboard and says so.
+static void copy_last_answer(struct app *app)
+{
+    size_t at = app->count;
+    while (at && wcscmp(app->messages[at - 1].role, L"Assistant")) at--;
+    size_t bytes = 0;
+    char *encoded = at ? wide_to_utf8(app->messages[at - 1].text.data, &bytes) : NULL;
+    if (!bytes) { app_notice(app, L"There is no answer to copy yet."); return; }
+    const bool copied = encoded && clipboard_copy(encoded, bytes);
+    free(encoded);
+    app_notice(app, copied ? L"Copied the last answer." : L"Could not copy the answer.");
+}
+
 static void run_command(struct app *app, const struct command_call *call)
 {
     switch (call->command->kind) {
@@ -152,6 +167,10 @@ static void run_command(struct app *app, const struct command_call *call)
     case CMD_MODELS:
         app->selected = (size_t)app->active;
         app->picker = true;
+        app_clear_prompt(app);
+        break;
+    case CMD_COPY:
+        copy_last_answer(app);
         app_clear_prompt(app);
         break;
     case CMD_RESET: session_select_model(app, app->active, L"Reset opened a new session."); break;
@@ -172,25 +191,18 @@ enum send_result { SEND_SKIPPED, SEND_QUEUED, SEND_FAILED };
 // Encodes the prompt as UTF-8 and queues it for the backend.
 static enum send_result send_prompt(struct app *app)
 {
-    const wchar_t *prompt = app->prompt.data;
-    mbstate_t state = {0};
-    const wchar_t *start = prompt;
-    size_t bytes = wcsrtombs(NULL, &start, 0, &state);
-    if (bytes == (size_t)-1 || !bytes) return SEND_SKIPPED;
+    size_t bytes;
+    char *encoded = wide_to_utf8(app->prompt.data, &bytes);
+    if (!encoded && !bytes) return SEND_SKIPPED;
     if (bytes > MAX_PROMPT) {
+        free(encoded);
         app->status = L"Prompt exceeds 64 KiB in UTF-8";
         return SEND_SKIPPED;
     }
-    char *encoded = malloc(bytes + 1);
     struct wide *message = NULL;
-    if (encoded) {
-        memset(&state, 0, sizeof(state));
-        start = prompt;
-        if (wcsrtombs(encoded, &start, bytes + 1, &state) == bytes && child_enqueue(&app->child, "SEND", encoded, bytes))
-            message = app_new_message(app, L"You");
-        free(encoded);
-    }
-    return message && wide_append(message, prompt, app->prompt.len) ? SEND_QUEUED : SEND_FAILED;
+    if (encoded && child_enqueue(&app->child, "SEND", encoded, bytes)) message = app_new_message(app, L"You");
+    free(encoded);
+    return message && wide_append(message, app->prompt.data, app->prompt.len) ? SEND_QUEUED : SEND_FAILED;
 }
 
 void app_submit_prompt(struct app *app)
@@ -198,6 +210,7 @@ void app_submit_prompt(struct app *app)
     if (!app->prompt.data || !app->prompt.len) return;
     struct command_call call;
     if (command_parse(app->prompt.data, &call)) {
+        (void)history_add(&app->history, &app->prompt);
         run_command(app, &call);
         return;
     }
@@ -211,6 +224,8 @@ void app_submit_prompt(struct app *app)
     }
     app->assistant = SIZE_MAX;
     app->busy = app->follow = true;
+    app->turn_start = clock_ms();
     app->status = L"Processing prompt…";
+    (void)history_add(&app->history, &app->prompt);
     app_clear_prompt(app);
 }

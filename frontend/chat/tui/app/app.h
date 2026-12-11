@@ -10,6 +10,7 @@
 #include "core/buffer.h"
 #include "core/limits.h"
 #include "model/catalog.h"
+#include "model/history.h"
 #include "model/message.h"
 #include "model/settings.h"
 
@@ -27,6 +28,7 @@ struct app {
 
     // Prompt, status line and scrolling
     struct wide prompt, label, workspace_label, workspace_short;  // the short one starts with ~ inside $HOME
+    struct history history;  // sent prompts, recalled with Up and Down on the first or last row
     struct wide killed;      // text removed by Ctrl-K, Ctrl-U, Ctrl-W and Alt-D, put back by Ctrl-Y
     bool prompt_selected;    // select all: the whole prompt, replaced by the next key typed
     size_t cursor, top, shown, history_rows, prompt_top;  // prompt_top: first visible composer row
@@ -47,6 +49,7 @@ struct app {
     // Stopping the running reply: the STOP frame is queued, then the backend has STOP_GRACE_MS to end the turn
     enum stop_state { STOP_NONE, STOP_WANTED, STOP_SENT } stop;
     int64_t stop_deadline;
+    int64_t turn_start;  // clock_ms() when the prompt was sent, for the elapsed time in the header
 
     // Screen and turn state
     bool picker, quit, ready, busy, follow, redraw, confirm, discard_input;

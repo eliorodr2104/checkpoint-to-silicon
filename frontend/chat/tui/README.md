@@ -47,6 +47,7 @@ Every key goes through one table in `views/composer/prompt_editor.c`, so adding 
 | Ctrl-U / Ctrl-K | cut to the start / end of the line (Ctrl-K at the end joins the next line) |
 | Ctrl-W, Alt-Backspace / Alt-D | cut the word before / after the cursor |
 | Ctrl-Y | paste the last cut text |
+| Up / Down on the first / last row | recall the prompts sent earlier in this run; Down past the newest brings back the draft |
 | Ctrl-D | delete a character; exits when the prompt is empty |
 | Ctrl-J, Alt-Enter, `\` then Enter | new line |
 | Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow ends it |

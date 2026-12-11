@@ -247,6 +247,8 @@ class ChatTerminal(unittest.TestCase):
                 self.assertEqual([e for e in events() if e[0] == 'SEND'], [['SEND', 'reasoning-test']])
                 screen.clear()
                 os.write(master, b'/help\r')
+                wait_for(lambda: b'Navigation' in screen)
+                os.write(master, b'\x1b[6~' * 3)  # the help is longer than the screen: scroll to the end
                 wait_for(lambda: b'Project folder' in screen)
                 # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
                 screen.clear()
@@ -261,7 +263,7 @@ class ChatTerminal(unittest.TestCase):
                 self.assertIn(['SEND', 'caffè'], events())
                 screen.clear()
                 os.write(master, b'\x1bOP')
-                wait_for(lambda: b'Workspace tools' in screen)
+                wait_for(lambda: b'Navigation' in screen)
                 screen.clear()
                 os.write(master, b'y\x1bOPy')  # Approval in help and input queued at close are ignored.
                 wait_for(lambda: b'+hello' in screen)

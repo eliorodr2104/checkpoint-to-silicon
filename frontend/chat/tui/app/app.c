@@ -44,6 +44,7 @@ void app_free(struct app *app)
     free(app->messages);
     free(app->prompt.data);
     free(app->killed.data);
+    history_free(&app->history);
     free(app->label.data);
     free(app->setting_error.data);
     free(app->workspace_label.data);
