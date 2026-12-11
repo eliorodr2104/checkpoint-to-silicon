@@ -10,8 +10,14 @@ static void embed(unsigned id, float *x)
 // The per-token start of a block: the token's row, and the rotary angles of its position that the attention reads.
 static void step_embed(const struct phase *p, unsigned t)
 {
-    (void)p;
-    embed(step.ids[t], step.x[t]);
+    if (p) embed(step.ids[t], step.x[t]);  // a pool task runs on several threads: only main's rows are counted
+    else {
+        const uint64_t at = kernel_begin();
+        const struct kscope outer = kscope_set(K_EMBED, embedding.bits);
+        embed(step.ids[t], step.x[t]);
+        kscope = outer;
+        kernel_end(at, (double)quant_row_bytes(embedding.bits, MODEL_WIDTH), 0);
+    }
     for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 2; ++j) {
         float angle = (step.position + t) * step.frequency[j];
         step.cosine[t][j] = cosf(angle) * rope_gain;  // 1 below YaRN's crossing: the same bits
@@ -51,7 +57,9 @@ static void finish_readout(const float *src, unsigned stride, float *dst, unsign
         struct phase *p = next_phase();
         *p = (struct phase){.x = src, .unit = stride, .y = {dst}, .cols = cols, .chunks = chunks, .logit_cap = cap,
                             .first = {tokens * chunks}, .task = cap_readout_task};
+        const struct kscope outer = kscope_set(K_LM_HEAD, head.bits);
         run_pool(p);
+        kscope = outer;
     } else if (cap || src != dst) {
         for (unsigned t = 0; t < tokens; ++t) {
             if (cap) cap_readout_row(src, dst, cols, cap);

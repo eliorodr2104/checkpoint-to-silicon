@@ -107,18 +107,15 @@ static void bf16_task(const struct phase *p, unsigned u)
 static inline __attribute__((always_inline)) void bf16_neon_units(void (*task)(const struct phase *, unsigned),
                                                                   unsigned units, size_t elements, unsigned tokens)
 {
+    const double bytes = (double)(elements / tokens) * sizeof(uint16_t);  // elements: rows x cols x tokens
     if (elements <= BF16_MAIN) {
-        const uint64_t mark = detail_start();
+        const uint64_t mark = detail_start(), at = kernel_begin();
         for (unsigned u = 0; u < units; ++u) task(NULL, u);
         detail_end(DETAIL_BF16, mark);
+        kernel_end(at, bytes, 2.0 * elements);
     } else {
         struct phase *p = next_phase();
-        *p = (struct phase){.task = task, .first = {units}};
-#ifdef MODEL_EXPERTS
-        p->task_bytes = (double)(elements / tokens) * sizeof(uint16_t);
-#else
-        (void)tokens;
-#endif
+        *p = (struct phase){.task = task, .first = {units}, .task_bytes = bytes, .flops = 2.0 * elements};
         run_pool(p);
     }
 }
@@ -244,7 +241,12 @@ static void bf16_multiply(unsigned count, const size_t *offset, const unsigned *
             bf.first[k + 1] = bf.first[k] + (rows[k] + 31) / 32;
         }
         tasks(bf16_transpose_task, (T + 31) / 32);
-        tasks(bf16_sme_task, bf.first[count]);
+        double elements = 0;
+        for (unsigned k = 0; k < count; ++k) elements += (double)rows[k] * cols;
+        struct phase *p = next_phase();  // tasks(bf16_sme_task, ...) with the weight bytes and multiply-adds
+        *p = (struct phase){.task = bf16_sme_task, .first = {bf.first[count]}, .task_bytes = elements * sizeof(uint16_t),
+                            .flops = 2.0 * elements * T};
+        run_pool(p);
         return;
     }
 #endif

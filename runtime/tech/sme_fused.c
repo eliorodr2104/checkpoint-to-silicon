@@ -409,6 +409,8 @@ static void sme_fused_many(unsigned count, const struct weight *weight, float *c
     f->first[0] = 0;
     for (unsigned k = 0; k < count; ++k) f->weight[k] = weight[k], f->rows[k] = rows[k], f->y[k] = y[k];
     for (unsigned k = 0; k < f->count; ++k) f->first[k + 1] = f->first[k] + rows[k] / 32;
+    for (unsigned k = 0; k < count; ++k)
+        f->task_bytes += (double)rows[k] * quant_row_bytes(weight[k].bits, cols), f->flops += 2.0 * rows[k] * cols * tokens;
     run_pool(f);
     if (chained) chain_ready = y[0];
     sme_stage(SME_GEMM, at);

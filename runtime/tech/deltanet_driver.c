@@ -27,7 +27,11 @@ static void delta_project(unsigned count, const struct weight *weight, const uns
         upcoming = pool_after(plan, T);
         quant_multiply_many(nquant, quant, quant_out, quant_rows, input, columns, T, false, INPUT_OTHER);
     }
-    if (nb) bf16_neon(nb, bf16, columns, T);
+    if (nb) {
+        const struct kscope outer = kscope_set(K_LINEAR_PROJ, KBITS_BF16);
+        bf16_neon(nb, bf16, columns, T);
+        kscope = outer;
+    }
 }
 
 static struct {
@@ -97,8 +101,12 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     deltanet_conv(p, vector_f32(w->conv), state->storage + tiled, position, mixed_qkv, T, qkv);
     deltanet_inputs(p, vector_f32(w->a_log), vector_f32(w->dt_bias), qkv, a, b, T, a, b);
     delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards, direct};
+    const struct kscope core = kscope_set(K_LINEAR_CORE, 0);
+    const uint64_t scan = kernel_begin();
     if (shards == 1) delta_heads(NULL, 0);
     else tasks(delta_heads, shards);
+    if (shards == 1) kernel_end(scan, 0, 0);
+    kscope = core;
     deltanet_gated_norm(p, vector_f32(w->norm), mixed, z, T, mixed);
     const unsigned width = MODEL_WIDTH;
     float *row = out[0];
