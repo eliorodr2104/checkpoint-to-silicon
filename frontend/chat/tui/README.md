@@ -50,12 +50,12 @@ Every key goes through one table in `views/composer/prompt_editor.c`, so adding 
 | Up / Down on the first / last row | recall the prompts sent earlier in this run; Down past the newest brings back the draft |
 | Ctrl-D | delete a character; exits when the prompt is empty |
 | Ctrl-J, Alt-Enter, `\` then Enter | new line |
-| Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow ends it |
+| Ctrl-S, Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow or Esc ends it |
 
 What a terminal sends decides what works:
 
 - **Alt needs Option as Meta.** Terminal.app: Settings → Profiles → Keyboard → "Use Option as Meta key". iTerm2: Profiles → Keys → "Left Option key: Esc+". Ghostty: `macos-option-as-alt = true`. kitty: `macos_option_as_alt yes`. WezTerm: `send_composed_key_when_left_alt_is_pressed = false`. Terminals that send Esc then the letter work with no setting (Linux terminals do).
-- **Cmd-A is taken by the terminal** (it selects the screen), so the interface never sees it. Bind it to send `Esc a`, which is Alt-A: iTerm2 Keys → add `⌘A` → "Send Escape Sequence" `a`; Ghostty `keybind = super+a=esc:a`; kitty `map cmd+a send_text all \x1ba`; WezTerm `{ key = 'a', mods = 'CMD', action = act.SendString '\x1ba' }`. Terminal.app has no such binding (untested): use Alt-A there. Terminals that report keys in the kitty protocol (`CSI 97;9u`) are understood directly.
+- **Cmd never reaches the interface.** Terminals keep every Cmd shortcut for themselves, and Cmd-A selects the whole terminal window, so select-all in the prompt is Ctrl-S, which every terminal delivers. To make Cmd-A do it too, bind it in the terminal to send Ctrl-S (`0x13`): iTerm2 Keys → add `⌘A` → "Send Hex Code" `0x13`; Ghostty `keybind = super+a=text:\x13`; kitty `map cmd+a send_text all \x13`; WezTerm `{ key = 'a', mods = 'CMD', action = act.SendString '\x13' }`. Terminal.app cannot override a menu shortcut. Terminals that report keys in the kitty protocol (`CSI 97;9u`) are understood directly.
 - Cmd-← / Cmd-→ (`CSI 1;9D/C`, line start / end) work only where the terminal sends them: kitty and Ghostty do, Terminal.app and iTerm2 need a binding that sends Ctrl-A / Ctrl-E.
 - An Escape sent together with the next character in one burst, for example pasted text, is read as Alt with that character. A lone Esc is told apart after 25 ms.
 

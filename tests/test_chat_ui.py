@@ -364,10 +364,21 @@ class EditingShortcuts(unittest.TestCase):
         self.assertEqual(self.edit('ab', '\x01', '\x04'), 'b')                       # Ctrl-D deletes a character
 
     def test_select_all_is_replaced_by_the_next_character_or_removed_by_delete(self):
-        self.assertEqual(self.edit('some text', '\x1ba', 'X'), 'X')                    # Alt-A (Cmd-A mapped to it)
+        self.assertEqual(self.edit('some text', '\x13', 'X'), 'X')                    # Ctrl-S: reaches every terminal
+        self.assertEqual(self.edit('some text', '\x1ba', 'X'), 'X')                    # Alt-A
         self.assertEqual(self.edit('some text', '\x1b[97;9u', 'X'), 'X')               # Cmd-A as a CSI u key
         self.assertTrue(self.edit('some text', '\x1ba', '\x7f').startswith('Write a message'))  # emptied
         self.assertEqual(self.edit('some text', '\x1ba', '\x1bOD', 'X'), 'Xsome text')  # Left ends the selection at its start
+
+    def test_escape_ends_a_selection_without_stopping_anything(self):
+        self.assertEqual(self.edit('some text', '\x13', '\x1b', 'X'), 'some textX')
+
+    def test_help_documents_ctrl_s_and_does_not_promise_cmd_a(self):
+        chat = Chat(self, rows=50)
+        chat.ready()
+        chat.send('\x1bOP')
+        chat.shows('Ctrl-S')
+        self.assertNotIn('Cmd-A', chat.text())
 
     def test_alt_enter_starts_a_new_line_and_ctrl_d_quits_only_when_empty(self):
         chat = Chat(self)

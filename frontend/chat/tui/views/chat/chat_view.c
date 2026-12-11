@@ -91,7 +91,8 @@ void chat_view_handle_key(struct app *app, wint_t key, bool special)
         }
         return;
     }
-    // Esc stops the running reply, unless it first closes the command menu
+    // Esc first ends a selection, then closes the command menu, then stops the running reply
+    if (!special && key == 27 && app->prompt_selected) { app->prompt_selected = false; return; }
     if (!special && key == 27 && !n && (app->busy || app->confirm)) {
         session_stop_turn(app);
         return;

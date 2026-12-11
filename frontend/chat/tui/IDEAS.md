@@ -23,5 +23,3 @@ Built from this list: input history (Up/Down), `/copy`, the spinner with elapsed
 - **Show tool results folded.** Collapse long tool output to one line with a key to expand it.
 - **Terminal title and bell.** Set the title to the workspace and ring the bell when a long reply ends, so a
   background tab gets noticed.
-- **Cmd-A without a terminal binding.** Only works with the kitty keyboard protocol (`CSI > 1 u` to enable). A real
-  fix is detecting the protocol with a query at start-up.

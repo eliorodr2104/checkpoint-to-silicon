@@ -16,6 +16,8 @@ enum action {
 };
 
 // Terminals send Ctrl-letters as control codes and Alt-letters as Escape then the letter (KEY_META | letter).
+// Select all is Ctrl-S, the one key every terminal delivers: Cmd never reaches a program, and Cmd-A selects the
+// terminal's own screen. Alt-A and the kitty keyboard protocol's Cmd-A are aliases.
 static const struct { wint_t key; bool special; enum action action; } bindings[] = {
     {KEY_LEFT, true, LEFT}, {KEY_RIGHT, true, RIGHT}, {KEY_UP, true, UP}, {KEY_DOWN, true, DOWN},
     {KEY_HOME, true, LINE_START}, {KEY_END, true, LINE_END}, {KEY_LINE_START, true, LINE_START},
@@ -23,7 +25,7 @@ static const struct { wint_t key; bool special; enum action action; } bindings[]
     {KEY_BACKSPACE, true, BACKSPACE}, {KEY_DC, true, DELETE}, {KEY_ENTER, true, SUBMIT}, {KEY_SELECT_ALL, true, SELECT_ALL},
     {1, false, LINE_START}, {2, false, LEFT}, {4, false, DELETE}, {5, false, LINE_END}, {6, false, RIGHT},
     {8, false, BACKSPACE}, {127, false, BACKSPACE}, {10, false, NEWLINE}, {11, false, KILL_TO_END}, {13, false, SUBMIT},
-    {14, false, DOWN}, {16, false, UP}, {21, false, KILL_TO_START}, {23, false, KILL_WORD_BACK}, {25, false, YANK},
+    {14, false, DOWN}, {16, false, UP}, {19, false, SELECT_ALL}, {21, false, KILL_TO_START}, {23, false, KILL_WORD_BACK}, {25, false, YANK},
     {KEY_META | 'b', false, WORD_LEFT}, {KEY_META | 'f', false, WORD_RIGHT}, {KEY_META | 'd', false, KILL_WORD_FORWARD},
     {KEY_META | 127, false, KILL_WORD_BACK}, {KEY_META | 8, false, KILL_WORD_BACK}, {KEY_META | '\r', false, NEWLINE},
     {KEY_META | '\n', false, NEWLINE}, {KEY_META | 'a', false, SELECT_ALL},
