@@ -2,17 +2,25 @@
 
 Small features seen in other terminal chats, left out to keep each change small. One line of motivation each.
 Built from this list: input history (Up/Down), `/copy`, the spinner with elapsed seconds, the editing keys, resize,
-folded tool output (Ctrl-O), live tokens per second (shown when the backend sends `STATUS`).
+folded tool output (Ctrl-O), live tokens per second (shown when the backend sends `STATUS`), mouse-wheel scroll,
+the command palette, Markdown in answers, `/compact`.
 
-- **Mouse-wheel scroll.** Wheel over the transcript is the first thing people try. The system ncurses here is mouse
-  protocol version 1, which has no wheel buttons, so it needs either ncurses 6 with `NCURSES_MOUSE_VERSION` 2 or
-  reading the SGR sequences by hand.
+- **Wheel down without the workaround.** ncurses 6.0 reports wheel up as button 4 but fails `getmouse()` on wheel
+  down, so that failure is read as wheel down. A newer ncurses (mouse version 2) or reading SGR sequences by hand
+  would make it exact.
+- **Cmd-P and Cmd-A through the kitty keyboard protocol.** kitty, Ghostty and WezTerm can report Cmd. Turning the
+  protocol on (`CSI > 1 u`) changes how every key arrives, so it needs its own key reader and tests in each terminal.
+- **Automatic compaction.** pi summarizes on its own when the context is nearly full. `/compact` works by hand; doing
+  it automatically needs the backend to decide before a turn, and a measured threshold on the real model.
+- **A `bash` tool.** pi's fourth tool. It needs a sandbox and an approval for each command before a local model may
+  run shell commands.
 - **Bracketed paste.** A pasted block with newlines or an Escape should stay text and never submit or become Alt keys.
   Needs `CSI ? 2004 h` and one more key source in `read_key`.
 - **Persist interface settings.** Theme, mouse and reasoning view reset every run. A tiny file under
   `~/.config/c2si` would keep them.
 - **Persist the input history.** Up works across restarts in a shell. Same file idea, 100 lines at most.
-- **Resume a conversation.** The backend owns the transcript, so this needs a `LOAD` frame and saved turns first.
+- **Resume a conversation (`/resume`).** The backend owns the history, so this needs saved sessions and a `LOAD`
+  frame first, as pi keeps them.
 - **Queue the next prompt while a reply runs.** Type ahead instead of waiting. Settings already have a queue to copy.
 - **Search in the transcript.** `/` and `n` in the scrolled view to find an earlier answer in a long session.
 - **Reverse history search (Ctrl-R).** Faster than Up when the history is long.

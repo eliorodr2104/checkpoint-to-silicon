@@ -18,7 +18,7 @@ python3 -B tests/test_chat_terminal.py
 
 ## Debug build and mock model
 
-The debug build uses `-O0 -g3` and the address and undefined-behavior sanitizers (`SANITIZE=` turns them off). It runs against `debug/mock_session.c`, a backend that speaks the same wire protocol but runs no model. It thinks for a moment, then answers `You said: <your text>`, and it applies the Settings panel values. Use it to work on the interface without a compiled checkpoint.
+The debug build uses `-O0 -g3` and the address and undefined-behavior sanitizers (`SANITIZE=` turns them off). It runs against `debug/mock_session.c`, a backend that speaks the same wire protocol but runs no model. It thinks for a moment, then answers `You said: <your text>`, and it applies the Settings panel values. Some prompts show more: `tools` (a turn with tool calls and a question), `markdown` (every Markdown element, the color markup and escape sequences that must not reach the terminal), `many` (3000 lines, for scrolling), `status`, `long`. `/compact` is answered too. Use it to work on the interface without a compiled checkpoint.
 
 | From the repository root | In this folder | Does |
 |---|---|---|
@@ -44,7 +44,7 @@ Every key goes through one table in `views/composer/prompt_editor.c`, so adding 
 | Keys | Action |
 | --- | --- |
 | Ctrl-A / Ctrl-E | start / end of the line |
-| Ctrl-B / Ctrl-F / Ctrl-P / Ctrl-N, arrows | move by character or row |
+| Ctrl-B / Ctrl-F, arrows | move by character or row |
 | Alt-B / Alt-F, Alt-← / Alt-→, Ctrl-← / Ctrl-→ | move by word |
 | Ctrl-U / Ctrl-K | cut to the start / end of the line (Ctrl-K at the end joins the next line) |
 | Ctrl-W, Alt-Backspace / Alt-D | cut the word before / after the cursor |
@@ -52,25 +52,26 @@ Every key goes through one table in `views/composer/prompt_editor.c`, so adding 
 | Up / Down on the first / last row | recall the prompts sent earlier in this run; Down past the newest brings back the draft |
 | Ctrl-D | delete a character; exits when the prompt is empty |
 | Ctrl-J, Alt-Enter, `\` then Enter | new line |
-| Ctrl-S, Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow or Esc ends it |
+| Ctrl-A Ctrl-A, Alt-A | select the whole prompt (the first Ctrl-A goes to the start of the line); typing or Backspace replaces it, an arrow or Esc ends it, Ctrl-Y brings it back |
 
-Outside the prompt: Ctrl-T shows the reasoning, Ctrl-O the output of tool calls, F1 the help, F2 or Tab the models, F3 the settings, F4 the status popup, PgUp / PgDn scroll. Esc closes a popup, then stops a running reply.
+Outside the prompt: Ctrl-P the palette (every command and key, fuzzy search), Ctrl-G the help, Ctrl-S the settings, Tab the models, Ctrl-T the reasoning, Ctrl-O the output of tool calls. PgUp / PgDn and the wheel scroll the chat; on an empty prompt Home goes to the top and End to the latest message. Esc closes a popup, then stops a running reply. There are no F keys. Why each key: [DESIGN.md](DESIGN.md#keys).
 
 What a terminal sends decides what works:
 
 - **Alt needs Option as Meta.** Terminal.app: Settings → Profiles → Keyboard → "Use Option as Meta key". iTerm2: Profiles → Keys → "Left Option key: Esc+". Ghostty: `macos-option-as-alt = true`. kitty: `macos_option_as_alt yes`. WezTerm: `send_composed_key_when_left_alt_is_pressed = false`. Terminals that send Esc then the letter work with no setting (Linux terminals do).
-- **Cmd never reaches the interface.** Terminals keep every Cmd shortcut for themselves, and Cmd-A selects the whole terminal window, so select-all in the prompt is Ctrl-S, which every terminal delivers. To make Cmd-A do it too, bind it in the terminal to send Ctrl-S (`0x13`): iTerm2 Keys → add `⌘A` → "Send Hex Code" `0x13`; Ghostty `keybind = super+a=text:\x13`; kitty `map cmd+a send_text all \x13`; WezTerm `{ key = 'a', mods = 'CMD', action = act.SendString '\x13' }`. Terminal.app cannot override a menu shortcut. Terminals that report keys in the kitty protocol (`CSI 97;9u`) are understood directly.
+- **Cmd never reaches the interface.** Terminals keep every Cmd shortcut for themselves, and Cmd-A selects the whole terminal window, so select-all in the prompt is Ctrl-A twice, which every terminal delivers. To make Cmd-A do it too, bind it in the terminal to send `0x01 0x01`: iTerm2 Keys → add `⌘A` → "Send Hex Code" `0x01 0x01`; Ghostty `keybind = super+a=text:\x01\x01`; kitty `map cmd+a send_text all \x01\x01`; WezTerm `{ key = 'a', mods = 'CMD', action = act.SendString '\x01\x01' }`. The same works for Cmd-P with `0x10`. Terminal.app cannot override a menu shortcut. Terminals that report keys in the kitty protocol (`CSI 97;9u`) are understood directly for Cmd-A.
 - Cmd-← / Cmd-→ (`CSI 1;9D/C`, line start / end) work only where the terminal sends them: kitty and Ghostty do, Terminal.app and iTerm2 need a binding that sends Ctrl-A / Ctrl-E.
 - An Escape sent together with the next character in one burst, for example pasted text, is read as Alt with that character. A lone Esc is told apart after 25 ms.
 
 ## Status and tool frames
 
-Besides the frames `session.py` sends today, the interface understands four optional ones. A backend that does not
-send them still works: the interface infers what it can.
+`session.py` sends `TOOL`, `TOOLOUT` and `TOOLEND` for every call; `STATUS` is optional. A backend that sends none
+of them still works: the interface infers what it can. The interface sends `COMPACT` (payload: optional
+instructions) for `/compact`; the backend answers with the summary as `TEXT`, then `NOTICE`, `CONTEXT` and `DONE`.
 
 | Frame | Payload | Without it |
 |---|---|---|
-| `TOOL` | `name<TAB>short arguments` (`Workspace tool name` is read as `name`) | (sent today, name only) |
+| `TOOL` | `name<TAB>short arguments`, e.g. `read<TAB>src/main.c` (`Workspace tool name` is still read as `name`) | (required) |
 | `TOOLOUT` | output of the running call, appended; shown folded under its line | no output to unfold; a confirmation preview becomes the output |
 | `TOOLEND` | `ok`, `error` or `declined` | the call ends as done when any other frame arrives (failed on `ERROR`), declined when the user answers n; the duration is measured by the interface |
 | `STATUS` | `key value` lines: `decode_tps`, `prefill_tps`, `sme on\|off`, `ssd_wait_ms`, `cache_hit_pct`; unknown keys are ignored | tok/s comes from the `STATS` line after the reply; SME use, SSD wait and expert cache show "n/d ¹" in `/status` |
@@ -78,6 +79,10 @@ send them still works: the interface infers what it can.
 RAM, CPU and GPU are read by the interface itself (`core/machine.c`): the physical footprint and CPU time of the backend process and all its descendants (`proc_pid_rusage`), system memory and pressure (`host_statistics64`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`), CPU load (`HOST_CPU_LOAD_INFO`), GPU "Device Utilization %" (IOKit `IOAccelerator`) and SME hardware (`hw.optional.arm.FEAT_SME`). None of it needs privileges; it is sampled once a second.
 
 `debug/mock_session.c` sends all four: `tools` runs a turn with several calls, `status` reports every `STATUS` key, and every reply reports its speed while it streams.
+
+## Markdown and colors
+
+Answers are drawn as Markdown (headings, bold, italic, inline code, fenced blocks with their language, lists, quotes, links, tables) by `views/transcript/markdown.c`. A model, or any agent behind the backend, colors a phrase with `{success}text{/}`; the names are the theme roles `accent`, `success`, `warning`, `danger`, `muted`, `strong` and `code`. Nothing from the model reaches the terminal as a control: `core/buffer.c` turns every control and non-printable character into `�` before parsing, and colors come only from the theme. The full table is in [DESIGN.md](DESIGN.md#markdown-and-colors-in-answers).
 
 ## Layout
 
@@ -98,13 +103,13 @@ RAM, CPU and GPU are read by the interface itself (`core/machine.c`): the physic
 
 | Folder | Files | Role |
 |---|---|---|
-| `chat/` | `chat_view`, `layout`, `header_view`, `status_line`, `footer_view` | Main screen. `layout` places every part once per frame; `chat_view` draws them and routes keys. The header holds the workspace and the model chip, the status line the state, speed and resources, the footer the keys that work now. Header and footer own their click regions. |
-| `transcript/` | `transcript_view`, `message_row`, `tool_row` | The scrolling conversation: one gutter per turn, tool calls inside the answer that made them. |
-| `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The rule and the prompt (or the allow/decline question), editing its text, and the slash-command popup above it. |
-| `overlays/` | `settings_sheet`, `help_view`, `status_view`, `model_picker` | Popups: settings, help, status details, and the model list where the command popup goes. |
+| `chat/` | `chat_view`, `layout`, `header_view`, `status_line` | Main screen. `layout` places every part once per frame; `chat_view` draws them and routes keys. The header holds the workspace and the session mode, the status line the model, state, speed and resources. |
+| `transcript/` | `transcript_view`, `message_row`, `tool_row`, `markdown` | The scrolling conversation: one gutter per turn, tool calls inside the answer that made them, answers drawn as Markdown. Heights are cached per message, so only the visible messages are wrapped. |
+| `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The rounded box with the prompt (or the allow/decline question) and its contextual keys, editing its text, and the slash-command popup above it. |
+| `overlays/` | `settings_sheet`, `help_view`, `status_view`, `model_picker`, `palette` | Popups: settings, help, status details, the Models card and the command palette. |
 | `shared/` | `theme`, `popup`, `menu_list`, `viewport`, `draw`, `units`, `terminal` | The design tokens, the popup frame, the selectable list, wrapped scrolling lines, clipped text and key hints, number formats, terminal modes. |
 
-Popups stack as flags on `struct app`: `panel` (settings), `help` and `status_open` lie over the chat view and take the keyboard in that order (`app/input.c`); `picker` and `confirm` change what the chat view shows.
+Popups stack as flags on `struct app`: `panel` (settings), `help`, `status_open` and `palette` lie over the chat view and take the keyboard in that order (`app/input.c`); `picker` and `confirm` change what the chat view shows.
 
 ## Conventions
 

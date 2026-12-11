@@ -1,29 +1,31 @@
 # Chat TUI design
 
 What the screen looks like and why. The interface keeps its own identity (the gutter that holds a turn together, a
-quiet monochrome base) and borrows what works in Claude Code, Codex CLI and OpenCode: tool calls inside the answer,
-a status line next to the prompt, slash-command popups. The rules come from Apple's HIG translated to a grid of
-cells: one clear hierarchy, every value in one place, color only where it carries meaning.
+quiet monochrome base) and borrows what works in Claude Code, Codex CLI, OpenCode and pi: tool calls inside the
+answer, a status line next to the prompt, slash commands and a command palette. The rules come from Apple's HIG
+translated to a grid of cells: one clear hierarchy, every value in one place, color only where it carries meaning.
 
 ## Principles
 
-1. **One place per value.** Each fact has a home and is never repeated elsewhere: the model is in the header, the
-   activity and speed are on the left of the status line, resources on its right, keys in the footer. Details live
-   in one popup (`/status`).
+1. **One place per value.** Each fact has a home and is never repeated: the workspace is in the header, the model,
+   activity and speed on the left of the status line, resources on its right. Details live in one popup (`/status`).
 2. **Hierarchy by weight before color.** Normal text for content, bold for who speaks, dim for everything secondary.
    Color adds a second channel, never the only one: everything reads the same with `NO_COLOR`.
-3. **One accent.** It marks what is active or actionable: the selected row, the agent label, key names in hints,
-   the spinner. Green, yellow and red exist only for states (done, waiting or pressure, failed).
+3. **One accent, violet.** It marks what is active or actionable: the selected row, the agent label, key names in
+   hints, the spinner. Green, yellow and red mean states (done, waiting or pressure, failed) and blue is left out, so
+   violet is the one hue that never means a state. It is a theme token like every other color.
 4. **Consistent spacing.** Column 1 is the left margin of every row. Content in the transcript starts at column 3,
-   after a gutter at column 1. Popups have a one-cell border and one cell of padding.
+   after a gutter at column 1. Popups have a one-cell border and two cells of padding.
 5. **Nothing moves on its own.** The layout is computed once per frame from the screen size; a reply never shifts
-   the header, the status line or the composer. Narrow screens drop the least important pieces first.
+   the header, the status line or the composer, and never pulls the view down while you read above.
 6. **Esc always goes back one step**: selection, then popup, then the running reply.
+7. **Hints only when they help.** There is no key footer. The composer's border shows keys only in states where
+   they are not obvious: answering a tool question, a selection, a running reply.
 
 ## Main screen (100 × 30)
 
 ```
- C2Si  ~/Projects/demo                                  debug build, no model   ▾ Mock model   ← header
+ C2Si  ~/Projects/demo · file tools                                                                ← header
                                                                                                    ← gap
  ╭ You
  │ fix the typo in notes.md
@@ -31,137 +33,275 @@ cells: one clear hierarchy, every value in one place, color only where it carrie
  ╭ ● Mock model
  │ Reasoning ▸
  │ I will read the file first.
- │ ✓ read_file   notes.md                                                                  0.2s
- │ ✓ write_file  notes.md                                                                  1.4s
+ │ ✓ read  notes.md                                                                         0.2s
+ │ ✓ edit  notes.md                                                                         1.4s
  │ Fixed: "teh" became "the".
  │ 42 tok · 16.0 tok/s                                                                             ← turn footnote
  ╰
                                                                                                    ← transcript ends
- ✓ Ready · 16.0 tok/s                                    RAM 6.2/10G  CPU 4%  GPU 18%  ctx 640/8192 ← status line
- ──────────────────────────────────────────────────────────────────────────────────────────────── ← rule
- › Write a message…                                                                                ← composer
- Enter send  / commands  Ctrl-J newline  F1 help  F3 settings  Ctrl-S select all  Ctrl-O tools      ← footer
+ Mock model  ✓ Ready · 16.0 tok/s                       RAM 6.2/10G  CPU 4%  GPU 18%  ctx 640/8192 ← status line
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ › Write a message…   / commands · Ctrl-P palette                                               │ ← composer
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 | Row | Holds | Never holds |
 |---|---|---|
-| Header | product name, workspace (cut on the left); on the right the session mode from `READY` and the model chip | state, numbers |
+| Header | product name, workspace (cut on the left), the session mode from `READY` in dim | state, numbers |
 | Transcript | turns; tool calls and the speed footnote inside the turn that made them | global state |
-| Status line | left: state, spinner, elapsed seconds, tok/s. right: RAM, CPU, GPU, context | keys |
-| Rule + composer | the prompt, or the allow/decline question | hints |
-| Footer | key hints for what can be done now, keys in the accent | values |
+| Status line | left: model, state, spinner, elapsed seconds, tok/s. right: RAM, CPU, GPU, context | keys |
+| Composer box | the prompt, or the allow/decline question; contextual keys in its bottom border | values |
+
+The model is text in the status line, not a button: Tab, `/model` or the palette open the Models card.
 
 ## Status line while a reply runs, and at narrow widths
 
 ```
- ⠹ Responding 12s · 15.8 tok/s                           RAM 6.2/10G  CPU 81%  GPU 22%  ctx 1.2k/8.2k
- ⠹ Stopping… 13s                                          RAM 6.2/10G  CPU 9%   ctx 1.2k/8.2k   (70 cols)
- ⠹ 12s · 15.8 tok/s                         RAM 6.2/10G  ctx 15%                               (60 cols)
+ Mock model  ⠹ Responding 12s · 15.8 tok/s               RAM 6.2/10G  CPU 81%  GPU 22%  ctx 1.2k/8.2k
+ Mock model  ⠹ Stopping… 13s                              RAM 6.2/10G  CPU 9%   ctx 1.2k/8.2k   (70 cols)
+ Mock model  ⠹ 12s · 15.8 tok/s             RAM 6.2/10G  ctx 15%                               (60 cols)
 ```
 
-Pieces leave in this order: GPU, CPU, then the context turns into a percentage, then RAM goes; the speed on the
-left gives way before the context does. RAM turns yellow under system memory pressure "warn" and red at "critical"; context turns yellow past 80%. A value that is not
-known shows nothing in the line and "n/d" in `/status`.
+The model takes at most a third of the width. Pieces leave in this order: GPU, CPU, then the context turns into a
+percentage, then RAM goes; the speed on the left gives way before the context does. RAM turns yellow under system
+memory pressure "warn" and red at "critical"; context turns yellow past 80%. A value that is not known shows nothing
+in the line and "n/d ¹" in `/status`.
 
-## Status popup (`/status`, F4)
+## Composer
 
-```
- ╭─ Status ────────────────────────────────────────────╮
- │ Model        Mock model · debug build, no model     │
- │ RAM budget   10 GiB                                 │
- │ Backend RAM  6.2 GiB  (footprint, all processes)    │
- │ System RAM   12.8 / 16 GiB · pressure normal        │
- │ Swap         1.1 GiB                                │
- │ CPU          backend 81% · system 34%               │
- │ GPU          22% (whole device)                     │
- │ SME          hardware yes · in use n/d ¹            │
- │ Speed        decode 15.8 tok/s · prefill 128 tok/s  │
- │ SSD wait     n/d ¹                                  │
- │ Expert cache n/d ¹                                  │
- │ Context      1,204 / 8,192 tokens (15%)             │
- │                                                     │
- │ ¹ the runtime does not report it yet                │
- ╰──────────────────────────────────────── Esc close ──╯
-```
-
-Sources: model, budget and context come from the backend frames that exist (`READY`, `SETTINGS`, `CONTEXT`); speed
-from `STATS` after each reply, or live from the optional `STATUS` frame; RAM, CPU and GPU are read by the interface
-from macOS for the backend process and its children (no privileges needed); SME hardware from `sysctl`.
-
-## Command suggestions popup
+A box with rounded corners, apart from the transcript. It grows with the text up to half the screen, then scrolls
+(arrows at the right edge). Its bottom border carries the keys of the moment:
 
 ```
- ╭─ Commands ──────────────────────────────────────────────╮
- │ › /models        Choose a model                 session │
- │   /reset         Start a new conversation               │
- │   /copy          Copy the last answer                   │
- │   /settings      Local model settings             model │
- │   /effort        Change reasoning effort                │
- ╰───────── ↑↓ choose  Tab complete  Enter run  Esc close ─╯
- ⠹ Responding 12s                                         RAM 6.2/10G  ctx 15%
- ────────────────────────────────────────────────────────────────────────────
- › /
+ ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ ? Allow edit?                                                                                │
+ ╰──────────────────────────────────────────────── y allow  n decline  Esc stop  Ctrl-O output ─╯
 ```
 
-The popup sits on the transcript, its bottom edge on the status line, left-aligned with the prompt. The group name
-is written on the first row of each group. The model picker uses the same frame.
+At rest the border is empty and the placeholder says where commands are. During a reply it shows `Esc stop  Ctrl-T
+reasoning`, with a selection `type replaces  Esc cancel`.
 
-## Settings popup
+## Popups
+
+Every popup uses one frame (`views/shared/popup.c`): title in the top border, keys in the bottom border, two cells of
+padding. Width follows the content between 32 and 84 columns; height follows the content up to a maximum, then the
+list scrolls and a `┃` thumb on the right border shows where you are. Cards are centered on the screen.
+Explanations are never mixed with choices: they sit at the bottom, under a rule, in dim italic.
+
+### Command palette (Ctrl-P)
 
 ```
-            ╭─ Local model settings ─────────────────────────────╮
-            │                                                    │
-            │ › Reasoning effort                           low   │
-            │   RAM budget                                10 GiB │
-            │   Context window                     8192 tokens   │
-            │   Output limit                       4096 tokens   │
-            │                                                    │
-            │ Reasoning level used for the next reply.           │
-            ╰ Tab experiments  ↑↓ choose  Enter edit  Esc close ─╯
+                  ╭─ Commands and keys ──────────────────────────────────────────╮
+                  │ › thm                                                        │
+                  │ ──────────────────────────────────────────────────────────── │
+                  │ › Theme: auto, dark, light   /theme                          │
+                  │   Show or hide reasoning     /think                   Ctrl-T │
+                  ╰──────────────────────────── ↑↓ choose  Enter run  Esc close ─╯
+```
+
+Every `/` command and every action that is only a key (stop, select the prompt, new line, jump to the latest
+message), each with its shortcut. Typing filters by fuzzy match: the letters in order, a bonus at the start of a word
+and for letters next to each other. Enter runs, Esc or Ctrl-P closes. The prompt is left as it was.
+
+### Command suggestions (`/`)
+
+```
+ ╭─ Commands ──────────────────────────────────────╮
+ │ › /new          New conversation        session ┃
+ │   /model        Switch model                    ┃
+ │   /compact      Summarize to free context       │
+ │   /copy         Copy the last answer            │
+ ╰─ ↑↓ choose  Tab complete  Enter run  Esc close ─╯
+
+ Mock model  ⠹ Responding 12s                                  RAM 6.2/10G  ctx 15%
+```
+
+Above the composer, left-aligned with it, one free row above the status line, at most 8 rows. The group name is on
+the first row of each group.
+
+| Command | Does | Key |
+|---|---|---|
+| `/new` (`/clear`, `/reset`) | New conversation | |
+| `/model` | Switch model | Tab |
+| `/compact [what to keep]` | Summarize the history to free context | |
+| `/copy` | Copy the last answer | |
+| `/exit` (`/quit`) | Quit | Ctrl-D |
+| `/help` | Keys and commands | Ctrl-G |
+| `/status` | Memory, speed, context | |
+| `/think` | Show or hide reasoning | Ctrl-T |
+| `/tools` | Show or hide tool output | Ctrl-O |
+| `/theme` | Theme: auto, dark, light | |
+| `/settings` | Model settings | Ctrl-S |
+| `/experiments` | Decoder experiments | |
+
+Each setting also has a hidden direct command (`/effort low`, `/ram 8`, `/context 8192`, `/kv disk5`…), typed in full.
+
+### Models card
+
+```
+                               ╭─ Models ───────────────────────────╮
+                               │ › Mock model ●                     │
+                               │   Other model                      │
+                               ╰─ ↑↓ choose  Enter open  Esc close ─╯
+```
+
+The model in use is dim with a green `●`; no word is needed.
+
+### Settings
+
+```
+                      ╭─ Local model settings ───────────────────────────────╮
+                      │                                                      │
+                      │ › Reasoning effort       low                         │
+                      │   RAM budget             4 GiB                       │
+                      │   Context window         8192 tokens                 │
+                      │   Tokens per generation  4096 tokens                 │
+                      │                                                      │
+                      │ ──────────────────────────────────────────────────── │
+                      │ Reasoning level used for the next reply.             │
+                      ╰── Tab experiments  ↑↓ choose  Enter edit  Esc close ─╯
 ```
 
 Settings and `/` commands keep working while a reply runs: interface settings apply at once, model settings are
 marked "queued" and sent when the reply ends.
+
+### Status (`/status`)
+
+```
+ ╭─ Status ────────────────────────────────────────────────────────╮
+ │ Model        Mock model · file tools                            │
+ │ RAM budget   10 GiB                                             │
+ │ …                                                               │
+ │ Context      1,204 / 8,192 tokens (15%)                         │
+ │ Tools        ls, read, edit, write in the folder · edits ask first│
+ │ ─────────────────────────────────────────────────────────────── │
+ │ ¹ the runtime does not report it yet                            │
+ ╰──────────────────────────────────────────────────── Esc close ──╯
+```
+
+Sources: model, budget and context come from `READY`, `SETTINGS` and `CONTEXT`; speed from `STATS` after each reply,
+or live from the optional `STATUS` frame; RAM, CPU and GPU are read by the interface from macOS for the backend
+process and its children (no privileges needed); SME hardware from `sysctl`.
 
 ## A reply with tool calls
 
 ```
  ╭ ● Mock model
  │ I will look at the project first.
- │ ✓ list_files  .                                                                  0.1s
- │ ▾ ✓ read_file  src/main.c                                                        0.3s
+ │ ✓ ls  .                                                                          0.1s
+ │ ▾ ✓ read  src/main.c                                                             0.3s
  │   │ int main(void)
  │   │ {
  │   │ … 18 more lines
- │ ? write_file  notes.md                                               waiting for you
+ │ ✗ edit  src/main.c                                                               0.7s
+ │ ? write  notes.md                                                    waiting for you
  │   │ --- a/notes.md
  │   │ +++ b/notes.md
  │   │ +hello
  ╰
- ? Waiting for you                                    RAM 6.2/10G  CPU 3%  ctx 1.2k/8.2k
- ──────────────────────────────────────────────────────────────────────────────────────
- ? Allow write_file?
- y allow  n decline  Esc stop  Ctrl-O tools
 ```
 
-One line per call: fold marker (when there is output), state glyph, name, short arguments (dim, cut with an ellipsis), duration on the right. Output is
-folded; Ctrl-O shows or hides it for every call (`▾` marks an open one), and a finished call shows 12 rows at most,
-then "… n more lines". A call waiting for approval always shows
-its preview. States: `⠹` running (accent), `✓` done (green), `✗` failed (red), `–` declined (dim), `?` waiting
-(yellow). Text the model writes after the calls continues in the same turn, under the same gutter.
+One line per call: fold marker (when there is output), state glyph, name, short arguments (dim, cut with an
+ellipsis), duration on the right. Output is folded; Ctrl-O shows or hides it for every call (`▾` marks an open one),
+and a finished call shows 12 rows at most, then "… n more lines". A call waiting for approval always shows its
+preview. States: `⠹` running (accent), `✓` done (green), `✗` failed (red), `–` declined (dim), `?` waiting (yellow).
+
+"Project tools" used to name this in the header without saying what it was. The tools are file tools: the header
+says "file tools" (or "chat only" for a model without them) and `/status` lists them.
+
+## Scrolling
+
+The transcript is a viewport over the conversation. Each message caches its height for the current width and show
+flags (`layout_key`, a hash of what changes the wrap), so a frame adds the cached heights, skips the messages above
+the view and wraps only the ones on screen; with thousands of lines a key costs the same as with ten. PgUp / PgDn
+move a page, the wheel three lines, Home / End (on an empty prompt) go to the top and to the latest message. The
+view follows new text only when it is already at the bottom; otherwise a ` ↓ Latest  End ` pill sits at the bottom
+right of the transcript.
+
+## Markdown and colors in answers
+
+Answers are drawn from a small Markdown subset with curses attributes, never by passing escape sequences through:
+
+| Markdown | Drawn as |
+|---|---|
+| `#`…`######` headings | bold, the first level underlined |
+| `**bold**`, `*italic*`, `_italic_` | bold, italic (where the terminal has it) |
+| `` `code` `` | the `code` color |
+| ```` ```lang ```` fenced block | the language in dim italic, then the lines indented 2 in the `code` color, cut at the edge, no syntax colors |
+| `-`, `*`, `+` and `1.` lists | `•` and numbers, nested by indent |
+| `> quote` | a `▏` bar on every row, in the reasoning color |
+| `[label](url)` | the label underlined in the accent, the URL dim after it |
+| `| a | b |` tables | columns with `│` and a `┼` rule, up to 8 columns; text again when too wide |
+| `---` | a rule |
+
+Colors for agents: `{name}text{/}` colors a phrase on one line, where name is a theme role: `accent`, `success`,
+`warning`, `danger`, `muted`, `strong`, `code`. An unknown name, or a span left open at the end of the line, is
+shown as typed. `\` escapes the next character.
+
+Safety: text from the model can never reach the terminal as a control sequence. Every character goes through
+`wide_append_utf8`, which turns C0 and C1 controls, DEL, invalid UTF-8 and non-printable characters (bidi overrides
+included) into `�` and tabs into a space, before any parsing. Colors come only from the theme table through
+`{name}`; the model cannot write a color number, an SGR sequence, a hyperlink or a title.
+
+## Keys
+
+Cmd never reaches a terminal program, and F keys are awkward on a Mac keyboard, so every action has a Ctrl key that
+every terminal sends:
+
+| Key | Action | Why this key |
+|---|---|---|
+| Ctrl-P | palette | closest to Cmd-P, as in OpenCode. History moved to Up/Down on the first/last row of the prompt only. |
+| Ctrl-G | help | free in readline-style editors; nano uses it for help |
+| Ctrl-S | settings | free once `raw()` disables flow control |
+| Ctrl-A Ctrl-A | select the whole prompt | Ctrl-A alone stays "start of line", as in every shell and as iTerm's Cmd-← sends it; a second Ctrl-A at the start selects all. Alt-A also works with Option as Meta. Ctrl-Y brings back text a selection replaced. |
+| Ctrl-T / Ctrl-O | reasoning / tool output | as in pi |
+| Tab | models | the composer has no completion outside `/` |
+| Esc | back one step | |
+
+Cmd-P through the kitty keyboard protocol was left out: turning the protocol on changes how every key is reported,
+which would need a second key reader and tests in kitty, Ghostty and WezTerm.
+
+## What came from pi
+
+pi (`badlogic/pi-mono`, the coding agent) was read for its tools, context files, system prompt, compaction and
+commands. Adopted, adapted to our wire protocol and the 8K context of a local model:
+
+- **Tools named like pi's:** `ls`, `read(path, offset, limit)` with pi's "[Showing lines A-B of N. Use offset=K to
+  continue.]", `edit(path, oldText, newText)` with an exact, unique match and pi's errors (not found, N
+  occurrences, empty, unchanged), `write(path, content)`.
+- **Context files:** `AGENTS.md` (or `CLAUDE.md`) from the workspace and every folder above it, outermost first, in
+  `<project_instructions path=…>` blocks under "Project-specific instructions and guidelines:", after a short
+  system prompt that lists the tools and ends with the project folder. 4 KB at most, nearest files kept first.
+- **Compaction:** `/compact [what to keep]` asks the model for a summary with pi's sections (Goal, Constraints &
+  Preferences, Progress, Key Decisions, Next Steps, Critical Context), tool results cut to 2000 characters, and
+  replaces the history with it. The transcript on screen stays.
+- **Commands and keys:** `/new`, `/model`, `/compact`, `/copy`, `/settings`, Ctrl-T reasoning, Ctrl-O tools.
+
+Left out, and why:
+
+- **`bash`.** A local model running shell commands needs a sandbox and an approval flow for commands; file edits
+  already ask first. Not before a sandbox exists.
+- **Several edits in one `edit` call.** The Qwen4 tool frame carries only strings and integers, so `edits[]` would
+  need a JSON parameter; one edit per call keeps it to strings.
+- **`write` creating parent folders.** Our writes walk the path with `O_NOFOLLOW` and refuse what they cannot check;
+  creating folders is a separate decision.
+- **Output limits of 2000 lines / 50 KB.** Ours stay at 200 lines and 16 KB, which fits an 8K window.
+- **Automatic compaction** when the context fills, **`/resume`**, **sessions as trees**, **`/export`** and
+  **model cycling with Ctrl-P**: they need saved sessions or runtime work (see IDEAS.md).
 
 ## Theme
 
-`views/shared/theme.c` is the only file with colors and glyphs: a table of roles (text, muted, accent, selected,
-success, warning, danger, border, thought) with a hex color for dark and for light backgrounds, an 8-color fallback
-and the attributes used without color, and a table of glyphs. Colors are written as hex and mapped to the nearest of
-the 256 xterm colors at start, because the system ncurses (6.0) cannot address 24-bit color. 16- and 8-color
-terminals get the fallback, and `NO_COLOR` (or a terminal without color) gets attributes only: bold, dim, reverse.
+`views/shared/theme.c` is the only file with colors and glyphs: a table of roles (text, muted, strong, accent,
+selected, success, warning, danger, border, thought, code) with a hex color for dark and for light backgrounds, an
+8-color fallback and the attributes used without color, and a table of glyphs. Colors are written as hex and mapped
+to the nearest of the 256 xterm colors at start, because the system ncurses (6.0) cannot address 24-bit color. 16-
+and 8-color terminals get the fallback (the accent is magenta), and `NO_COLOR` (or a terminal without color) gets
+attributes only: bold, dim, reverse.
 
 ## Sizes
 
-- 60 columns: header cuts the workspace on the left, the status line drops GPU and CPU, the footer drops hints from
-  the right, popups use the full width minus the margins.
-- Fewer than 16 rows: the gap under the header goes. Fewer than 12: the footer goes. Fewer than 8 rows or 12
-  columns: only "Resize terminal".
+- 60 columns: the header cuts the workspace on the left, the status line drops GPU and CPU, popups use the full
+  width minus the margins, the composer's placeholder shortens.
+- Fewer than 16 rows: the gap under the header goes. Popups keep one free row above and below and scroll.
+  Fewer than 8 rows or 12 columns: only "Resize terminal".
 - Every frame is drawn into curses' buffer and sent as a diff, so a resize or a spinner tick does not flicker.
