@@ -136,11 +136,10 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Alpha' in screen)
                 wait_for(lambda: any(e[:2] == ['open','first'] for e in events()))
                 wait_for(lambda: b'tools' in screen.lower())
-                wait_for(lambda: b'Context n/d' in screen)
-                self.assertIn(b'F3 Settings', screen)
-                # Click the model chip on row 30 using the mouse protocol enabled by curses.
-                click = (b'\x1b[<0;2;30M\x1b[<0;2;30m' if b'1006' in screen
-                         else b'\x1b[M' + bytes([32, 34, 62]) + b'\x1b[M' + bytes([35, 34, 62]))
+                wait_for(lambda: b'settings' in screen)
+                # Click the model chip at the right of the header using the mouse protocol enabled by curses.
+                click = (b'\x1b[<0;96;1M\x1b[<0;96;1m' if b'1006' in screen
+                         else b'\x1b[M' + bytes([32, 128, 33]) + b'\x1b[M' + bytes([35, 128, 33]))
                 os.write(master, click)
                 wait_for(lambda: b'Beta' in screen)
                 escape()
@@ -188,7 +187,7 @@ class ChatTerminal(unittest.TestCase):
                     os.write(master, command + b'\r')
                     wait_for(lambda: ['SET', setting] in events())
                     resize(30, width)
-                    wait_for(lambda: b'Enter edit' in screen)
+                    wait_for(lambda: b'edit' in screen)
                     escape()
                     resize(30, 101)
                     wait_for(lambda: b'Write a message' in screen)
@@ -201,11 +200,11 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'\x1bOB\r')  # KV cache choices explain the highlighted format
                 wait_for(lambda: b'KIVI' in screen)
                 os.write(master, b'\x1b\x1bOA')
-                wait_for(lambda: b'Where attention keeps past tokens' in screen or b'Enter edit' in screen)
+                wait_for(lambda: b'Where attention keeps past tokens' in screen or b'edit' in screen)
                 os.write(master, b'\x1bOB\x1bOB\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'borrow on'] in events())
                 resize(12, 42)
-                wait_for(lambda: b'Tab interface' in screen)
+                wait_for(lambda: b'interface' in screen)
                 screen.clear()
                 os.write(master, b'\t\t')  # experiments, interface, then the model settings again
                 wait_for(lambda: b'Local model settings' in screen)
@@ -220,7 +219,7 @@ class ChatTerminal(unittest.TestCase):
                 screen.clear()
                 reasoning = 'internal café reasoning'.encode()
                 os.write(master, b'reasoning-test\r')
-                wait_for(lambda: b'128 / 512 tokens (25.0%)' in screen)
+                wait_for(lambda: b'128/512' in screen)
                 self.assertIn(b'Thinking', screen)
                 self.assertNotIn(reasoning, screen)
                 os.write(master, b'\x14')  # Ctrl-T while the model is still responding
@@ -232,11 +231,13 @@ class ChatTerminal(unittest.TestCase):
                          and b'Reply ended at its token limit.' in screen)
                 wait_for(lambda: b'Prefill 32 tok' in screen and b'Decode 8 tok' in screen)
                 screen.clear()
+                screen.clear()
                 os.write(master, b'/think\r')
+                wait_for(lambda: '▸'.encode() in screen)  # the reasoning caption is folded now
                 screen.clear()
                 resize(16, 28)
                 wait_for(lambda: b'25%' in screen)
-                self.assertIn(b'F3', screen)
+                self.assertIn(b'commands', screen)
                 self.assertNotIn(b'internal', screen)
                 screen.clear()
                 resize(30, 100)
@@ -253,10 +254,12 @@ class ChatTerminal(unittest.TestCase):
                 # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
                 screen.clear()
                 resize(30, 100)
-                wait_for(lambda: str(root.parent.parent).encode() in screen)
-                self.assertIn(b'Workspace tools', screen)
+                wait_for(lambda: str(root.parent.parent).encode() in screen and b'Workspace tools' in screen)
                 os.write(master, b'\x1bOP')  # xterm F1 closes help
-                wait_for(lambda: b'128 / 512 tokens (25.0%)' in screen)
+                wait_for(lambda: b'a message' in screen)
+                screen.clear()
+                resize(30, 101)
+                wait_for(lambda: b'128/512' in screen)
                 screen.clear()
                 os.write(master, 'caffè\r'.encode())
                 wait_for(lambda: b'+hello' in screen)
@@ -290,7 +293,7 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Beta' in screen)
                 os.write(master, b'\x1bOB\r')  # xterm application-cursor Down, then Enter
                 wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
-                wait_for(lambda: b'n/d' in screen and b'project tools' in screen)
+                wait_for(lambda: b'project tools' in screen)
                 self.assertNotIn(reasoning, screen)
                 # The draft survives the model switch, so remove it before the command and type it again after.
                 os.write(master, b'\x7f' * len('unsent draft'))

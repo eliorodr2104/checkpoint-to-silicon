@@ -9,6 +9,7 @@ static void render(const struct app *app, struct viewport *view)
 {
     const int width = view->width;
     view->x = 3;
+    view->gutter = 1;
     view->width = width - 2;
     for (size_t i = 0; i < app->count; i++) message_row_render(app, view, i);
     view->width = width;

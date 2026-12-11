@@ -8,6 +8,7 @@ import struct
 import subprocess
 import re
 import shutil
+import signal
 import tempfile
 import termios
 import time
@@ -125,7 +126,7 @@ class Screen:
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
-    def __init__(self, test, rows=30, columns=100, path=None):
+    def __init__(self, test, rows=30, columns=100, path=None, env=None):
         self.test, self.screen = test, bytearray()
         self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
@@ -134,7 +135,8 @@ class Chat:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
         self.proc = subprocess.Popen([UI, MOCK, 'mock', self.workspace.name, 'Mock model', 'mock', 'mock'],
                                      stdin=slave, stdout=slave, stderr=slave,
-                                     env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8', **({'PATH': path} if path else {})})
+                                     env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8',
+                                          **({'PATH': path} if path else {}), **(env or {})})
         os.close(slave)
         test.addCleanup(self.close)
 
@@ -175,6 +177,13 @@ class Chat:
     def mark(self):
         self.screen.clear()
 
+    def resize(self, rows, columns):
+        """Change the terminal size. The interface repaints the whole screen after a resize."""
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+        self.pump(.1)
+        self.display = Screen(rows, columns)
+        os.kill(self.proc.pid, signal.SIGWINCH)
+
     def escape(self):
         """A lone Escape. Sent with a character right behind it, it would be read as Alt with that character."""
         self.send('\x1b')
@@ -188,11 +197,17 @@ class Chat:
         self.wait(lambda: text in self.text() and not (absent and absent in self.text()), timeout)
 
     def idle(self):
-        """Wait until the reply that is running has ended: the header has no spinner."""
-        self.wait(lambda: not re.search(r'[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]', self.rows()[0]))
+        """Wait until the reply that is running has ended: the status line says Ready."""
+        self.wait(lambda: self.status_line().startswith(' ✓ Ready'))
+
+    def status_line(self):
+        """The row above the rule over the composer."""
+        rows = self.rows()
+        rules = [i for i, line in enumerate(rows) if line.startswith(' ───')]
+        return rows[rules[-1] - 1] if rules else ''
 
     def ready(self):
-        self.wait('Context 0 / 8192')  # drawn once the backend reported its settings
+        self.wait(lambda: 'ctx 0/8192' in self.text())  # drawn once the backend reported its settings
 
 
 class SettingsDuringReply(unittest.TestCase):
@@ -260,7 +275,7 @@ class StoppingAReply(unittest.TestCase):
         chat = Chat(self)
         chat.ready()
         chat.send('confirm\r')
-        chat.wait('Allow this action?')
+        chat.wait('Allow write_file?')
         chat.escape()
         chat.wait('Stopped.')
         chat.shows('Declined')
@@ -283,12 +298,12 @@ class WorkspacePath(unittest.TestCase):
 
 
 class GrowingComposer(unittest.TestCase):
-    """Rows of the composer on a 30 x 60 screen: the text is 55 cells wide, the status bar is the last row."""
+    """Rows of the composer on a 30 x 60 screen: the text is 55 cells wide, the footer is the last row."""
 
     def composer(self, chat):
         """The rows from the divider down, without the status bar."""
         rows = chat.rows()
-        dividers = [i for i, line in enumerate(rows) if line.startswith(' qqq')]
+        dividers = [i for i, line in enumerate(rows) if line.startswith(' ───')]
         return (dividers[-1], rows[dividers[-1] + 1:-1]) if dividers else (None, [])
 
     def wait_for_rows(self, chat, count):
@@ -430,13 +445,170 @@ class Conveniences(unittest.TestCase):
         chat.shows('Copied the last answer.')
         self.assertEqual((bin_dir / 'clipboard').read_text(), 'You said: hello')
 
-    def test_the_header_shows_a_spinner_and_the_seconds_while_a_reply_runs(self):
+    def test_the_status_line_shows_a_spinner_and_the_seconds_while_a_reply_runs(self):
         chat = Chat(self)
         chat.ready()
         chat.send('long\r')
-        chat.wait(lambda: re.search(r'[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] .*\d+s', chat.rows()[0]))
+        chat.wait(lambda: re.search(r'^ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] .*\d+s', chat.status_line()))
         chat.escape()
         chat.idle()
+
+
+class ToolCalls(unittest.TestCase):
+    """Tool calls belong to the answer that made them: one line each, under the turn's gutter."""
+
+    def test_calls_are_drawn_inside_the_answer_and_the_turn_reads_as_one_unit(self):
+        chat = Chat(self, rows=40)
+        chat.ready()
+        chat.send('tools\r')
+        chat.shows('Allow write_file?')
+        rows = chat.rows()
+        waiting = next(r for r in rows if 'write_file' in r)
+        self.assertRegex(waiting, r'^ │ ▾ \? write_file  notes\.md +waiting for you$')
+        self.assertIn(' │   │ +hello', rows)  # the preview of a call waiting for approval is always open
+        chat.send('y')
+        chat.shows('Fixed the typo in notes.md.')
+        chat.idle()
+        rows = chat.rows()
+        start = rows.index(' ╭ ● Mock model')
+        end = next(i for i in range(start, len(rows)) if rows[i].startswith(' ╰'))
+        turn = rows[start + 1:end]
+        self.assertTrue(all(r.startswith(' │ ') for r in turn), turn)  # one gutter from the header to the end
+        order = [next(i for i, r in enumerate(turn) if text in r)
+                 for text in ('I will look', 'list_files', 'read_file', 'run_tests', 'write_file', 'Fixed the typo', 'tok/s')]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(turn[order[1]], r'^ │ ▸ ✓ list_files  \. +\d+\.\ds$')
+        self.assertRegex(turn[order[3]], r'^ │ ▸ ✗ run_tests  make test --quiet +\d+\.\ds$')
+        self.assertNotIn('Tool', [r.strip() for r in rows])  # no separate tool message
+        self.assertNotIn('line 1 of src/main.c', chat.text())  # output is folded
+
+    def test_ctrl_o_unfolds_the_output_and_cuts_a_long_one(self):
+        chat = Chat(self, rows=50)
+        chat.ready()
+        chat.send('tools\r')
+        chat.shows('Allow write_file?')
+        chat.send('y')
+        chat.idle()
+        chat.send('\x0f')
+        chat.shows('line 11 of src/main.c')
+        text = chat.text()
+        self.assertIn(' │ ▾ ✓ read_file', text)
+        self.assertIn(' │   │ README.md', text)
+        self.assertNotIn('line 12 of src/main.c', text)
+        self.assertIn('… 19 more lines', text)
+        chat.send('\x0f')
+        chat.wait(lambda: 'line 1 of src/main.c' not in chat.text())
+
+
+class StatusArea(unittest.TestCase):
+    def test_the_status_line_shows_state_resources_and_speed(self):
+        chat = Chat(self)
+        chat.ready()
+        line = chat.status_line()
+        self.assertRegex(line, r'^ ✓ Ready +RAM \d+\.\d/4\.0G  CPU \d+%  (GPU \d+%  )?ctx 0/8192$')
+        chat.send('long\r')
+        chat.wait(lambda: re.search(r'Responding \d+s · 1\d\.\d tok/s', chat.status_line()))  # live, from STATUS
+        chat.idle()
+        self.assertIn('Ready · 16.0 tok/s', chat.status_line())  # the last reply, from STATS
+
+    def test_the_status_popup_marks_what_the_runtime_does_not_report(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/status\r')
+        chat.shows('Status')
+        text = chat.text()
+        for label in ('Model', 'RAM budget', 'Backend RAM', 'System RAM', 'CPU', 'GPU', 'SME', 'Speed', 'SSD wait', 'Context'):
+            self.assertIn(label, text)
+        self.assertRegex(text, r'SSD wait +n/d ¹')
+        self.assertIn('¹ the runtime does not report it yet', text)
+        chat.escape()
+        chat.wait(lambda: 'SSD wait' not in chat.text())
+        chat.send('status\r')  # the mock reports every optional value for this prompt
+        chat.idle()
+        chat.send('\x1bOS')  # F4
+        chat.shows('420 ms this reply')
+        text = chat.text()
+        self.assertIn('in use yes', text)
+        self.assertNotIn('¹ the runtime', text)
+
+
+class Popups(unittest.TestCase):
+    def test_commands_popup_is_framed_grouped_and_closes_with_escape(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/')
+        chat.shows('Esc close')
+        rows = chat.rows()
+        top = next(i for i, r in enumerate(rows) if r.startswith(' ╭─ Commands'))
+        self.assertRegex(rows[top + 1], r'^ │ › /models +Choose a model +session │$')
+        self.assertTrue(any(re.search(r'/settings .* model │$', r) for r in rows))
+        bottom = next(i for i in range(top, len(rows)) if rows[i].startswith(' ╰'))
+        self.assertIn('Enter run', rows[bottom])
+        self.assertTrue(chat.status_line())  # the popup stops above the status line
+        chat.send('\x1bOB')
+        chat.wait(lambda: re.search(r'› /reset', chat.text()))
+        chat.escape()
+        chat.wait(lambda: 'Commands' not in chat.text())
+
+    def test_help_and_settings_are_popups_over_the_chat(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('\x1bOP')
+        chat.shows('╭─ Help')
+        self.assertIn('C2Si', chat.rows()[0])  # the chat stays behind it
+        chat.escape()
+        chat.wait(lambda: 'Help' not in chat.text())
+        chat.send('\x1bOR')
+        chat.shows('╭─ Local model settings')
+        self.assertRegex(chat.text(), r'│ › Reasoning effort +low')
+        chat.escape()
+        chat.wait(lambda: 'Local model settings' not in chat.text())
+
+
+class Sizes(unittest.TestCase):
+    def check_rows(self, chat, columns):
+        for row in chat.rows():
+            self.assertLessEqual(sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in row), columns, row)
+
+    def test_sixty_columns_keep_every_part_usable(self):
+        chat = Chat(self, rows=20, columns=60)
+        chat.ready()
+        chat.send('tools\r')
+        chat.shows('Allow write_file?')
+        rows = chat.rows()
+        self.assertIn('▾ Mock model', rows[0])
+        self.assertIn('Esc stop', rows[-1])
+        self.assertRegex(chat.status_line(), r'Waiting for you .*ctx')
+        self.check_rows(chat, 60)
+
+    def test_resize_to_a_short_screen_drops_the_footer_then_asks_to_resize(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.resize(11, 40)
+        chat.wait(lambda: chat.rows()[-1].startswith(' › '))  # the composer is the last row: no footer
+        self.assertIn('ctx', chat.status_line())
+        chat.resize(7, 40)
+        chat.shows('Resize terminal')
+        chat.resize(30, 100)
+        chat.wait(lambda: 'F1 help' in chat.rows()[-1])
+
+
+class Colors(unittest.TestCase):
+    def test_no_color_draws_with_attributes_only(self):
+        chat = Chat(self, env={'NO_COLOR': '1'})
+        chat.ready()
+        chat.send('/')
+        chat.shows('Commands')
+        chat.shows('Esc close')
+        params = [p for sgr in re.findall(rb'\x1b\[([0-9;]*)m', bytes(chat.screen)) for p in sgr.split(b';')]
+        self.assertFalse([p for p in params if p.startswith(b'3') and len(p) == 2], params)  # no foreground color
+        self.assertIn(b'7', params)  # the selected row is reversed instead
+
+    def test_eight_color_terminals_get_the_basic_palette(self):
+        chat = Chat(self, env={'TERM': 'xterm'})
+        chat.ready()
+        self.assertNotIn(b'38;5;', bytes(chat.screen))
+        self.assertIn(b'\x1b[34m', bytes(chat.screen))  # the accent falls back to blue
 
 
 if __name__ == '__main__':

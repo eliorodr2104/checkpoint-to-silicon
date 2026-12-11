@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/sys.h"
+
 // The workspace for the header: "~" replaces the home folder.
 static bool short_path(struct app *app)
 {
@@ -23,9 +25,10 @@ bool app_init(struct app *app, int argc, char **argv)
     const size_t count = (size_t)(argc - 4) / 3;
     *app = (struct app){.model_count = count, .active = -1, .pending = 0, .python = argv[1], .session = argv[2],
                         .workspace = argv[3], .child = CHILD_NONE,
-                        .assistant = SIZE_MAX,
+                        .assistant = SIZE_MAX, .tool_owner = SIZE_MAX,
                         .follow = true, .redraw = true, .status = L"Choose a model"};
     settings_init_local(&app->settings);
+    status_init(&app->readings);
     app->models = calloc(count, sizeof(*app->models));
     if (!app->models) return false;
     for (size_t i = 0; i < count; i++) {
@@ -68,16 +71,14 @@ void app_clear_prompt(struct app *app)
 
 void app_clear_chat(struct app *app)
 {
-    for (size_t i = 0; i < app->count; i++) {
-        free(app->messages[i].text.data);
-        free(app->messages[i].thought.data);
-    }
+    for (size_t i = 0; i < app->count; i++) message_free(&app->messages[i]);
     app->panel = app->editing = app->applying = false;
     settings_reset_backend(&app->settings);
     app->queue = (struct setting_queue){0};
     wide_clear(&app->setting_error);
     app->count = 0;
-    app->assistant = SIZE_MAX;
+    app->assistant = app->tool_owner = SIZE_MAX;
+    app->turn_first = 0;
     app->top = 0;
     app->follow = true;
     app->busy = false;
@@ -98,13 +99,44 @@ struct wide *app_new_message(struct app *app, const wchar_t *role)
     return &items[app->count++].text;
 }
 
+// A new assistant message. It continues the turn when the message above is the turn's own answer.
+static struct message *new_answer(struct app *app)
+{
+    const bool continued = app->count > app->turn_first && app->count &&
+                           !wcscmp(app->messages[app->count - 1].role, L"Assistant");
+    if (!app_new_message(app, L"Assistant")) return NULL;
+    app->assistant = app->count - 1;
+    app->messages[app->assistant].continued = continued;
+    return &app->messages[app->assistant];
+}
+
 struct message *app_assistant_message(struct app *app)
 {
-    if (app->assistant == SIZE_MAX) {
-        if (!app_new_message(app, L"Assistant")) return NULL;
-        app->assistant = app->count - 1;
-    }
+    if (app->assistant == SIZE_MAX || app->messages[app->assistant].tool_count) return new_answer(app);
     return &app->messages[app->assistant];
+}
+
+struct message *app_turn_message(struct app *app)
+{
+    if (app->assistant != SIZE_MAX) return &app->messages[app->assistant];
+    const size_t last = app->count - 1;
+    if (app->count > app->turn_first && app->count && !wcscmp(app->messages[last].role, L"Assistant")) {
+        app->assistant = last;
+        return &app->messages[last];
+    }
+    return new_answer(app);
+}
+
+struct tool_call *app_running_tool(struct app *app)
+{
+    return app->tool_owner == SIZE_MAX ? NULL : &app->messages[app->tool_owner].tools[app->tool_index];
+}
+
+void app_finish_tool(struct app *app, enum tool_state state)
+{
+    struct tool_call *call = app_running_tool(app);
+    if (call) tool_call_finish(call, state, clock_ms());
+    app->tool_owner = SIZE_MAX;
 }
 
 void app_notice(struct app *app, const wchar_t *message)

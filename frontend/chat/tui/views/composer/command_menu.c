@@ -15,14 +15,19 @@ size_t command_menu_matches(const struct app *app, size_t matches[COMMAND_COUNT]
 
 static void command_row(const void *context, size_t choice, struct menu_row *out)
 {
-    const struct command *command = &commands[((const size_t *)context)[choice]];
+    const size_t *matches = context;
+    const struct command *command = &commands[matches[choice]];
     out->name = command->name;
     out->description = command->description;
+    // The group is named on its first row only, so the list reads as sections.
+    if (!choice || commands[matches[choice - 1]].group != command->group) out->tag = command->group;
 }
 
-void command_menu_draw(const struct app *app, int top, int rows, const size_t *matches)
+void command_menu_draw(const struct app *app, struct rect r, const size_t *matches, size_t n)
 {
-    menu_list_draw(top, rows, app->suggestion, command_row, matches);
+    static const struct hint hints[] = {{L"↑↓", L"choose"}, {L"Tab", L"complete"}, {L"Enter", L"run"}, {L"Esc", L"close"}};
+    popup_frame(r, L"Commands", hints, sizeof(hints) / sizeof(*hints));
+    menu_list_draw(popup_inside(r), n, app->suggestion, command_row, matches);
 }
 
 bool command_menu_handle_key(struct app *app, wint_t key, bool special, bool enter, const size_t *matches, size_t n)

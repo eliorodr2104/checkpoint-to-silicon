@@ -17,6 +17,7 @@
 void app_open_help(struct app *app)
 {
     app->help = true;
+    app->status_open = false;
     app->help_top = 0;
 }
 
@@ -120,6 +121,9 @@ void app_flush_settings(struct app *app)
 void app_answer_confirmation(struct app *app, bool yes)
 {
     if (!child_enqueue(&app->child, yes ? "YES" : "NO", app->nonce, strlen(app->nonce))) return;
+    struct tool_call *call = app_running_tool(app);
+    if (call && yes) call->state = TOOL_RUNNING;
+    else app_finish_tool(app, TOOL_DECLINED);
     app_clear_confirmation(app);
     app->status = L"Waiting for backend";
 }
@@ -179,6 +183,14 @@ static void run_command(struct app *app, const struct command_call *call)
         app_toggle_reasoning(app);
         app_clear_prompt(app);
         break;
+    case CMD_TOOLS:
+        app->show_tools = !app->show_tools;
+        app_clear_prompt(app);
+        break;
+    case CMD_STATUS:
+        app->status_open = true;
+        app_clear_prompt(app);
+        break;
     case CMD_HELP:
         app_open_help(app);
         app_clear_prompt(app);
@@ -223,6 +235,7 @@ void app_submit_prompt(struct app *app)
         return;
     }
     app->assistant = SIZE_MAX;
+    app->turn_first = app->count;
     app->busy = app->follow = true;
     app->turn_start = clock_ms();
     app->status = L"Processing prompt…";

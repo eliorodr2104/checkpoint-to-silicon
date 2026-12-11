@@ -15,6 +15,7 @@
 #include "views/chat/chat_view.h"
 #include "views/overlays/help_view.h"
 #include "views/overlays/settings_sheet.h"
+#include "views/overlays/status_view.h"
 
 static void service_signals(struct app *app)
 {
@@ -34,19 +35,32 @@ static void service_signals(struct app *app)
 static void redraw(struct app *app)
 {
     erase();
+    const bool typing = chat_view_draw(app);
+    // Popups lie over the chat, the one with the keyboard on top.
+    if (app->status_open) status_view_draw(app);
     if (app->help) help_view_draw(app);
-    else {
-        chat_view_draw(app);
-        if (app->panel) settings_sheet_draw(app);
-    }
+    if (app->panel) settings_sheet_draw(app);
+    // Set once per frame, so the cursor never blinks on and off between the views.
+    curs_set(typing && !app->status_open && !app->help && !app->panel);
     refresh();
     app->redraw = false;
 }
 
 #define SPINNER_MS 100
+#define SAMPLE_MS 1000
 
-// How long poll() may sleep: until the backend must be closed, or the stop grace period ends, or the spinner
-// in the header needs its next frame.
+// Reads the machine's memory, CPU and GPU once a second for the status line.
+static void sample_machine(struct app *app)
+{
+    const int64_t now = clock_ms();
+    if (now < app->next_sample) return;
+    machine_sample(&app->readings.machine, app->child.pid, now);
+    app->next_sample = now + SAMPLE_MS;
+    app->redraw = true;
+}
+
+// How long poll() may sleep: until the backend must be closed, the stop grace period ends, the spinner needs its
+// next frame or the machine its next sample.
 static int poll_timeout(const struct app *app)
 {
     const struct child *child = &app->child;
@@ -57,6 +71,9 @@ static int poll_timeout(const struct app *app)
         if (timeout < 0 || closing < timeout) timeout = closing;
     }
     if (app->busy && (timeout < 0 || timeout > SPINNER_MS)) timeout = SPINNER_MS;
+    const int64_t sample = app->next_sample - clock_ms();
+    const int next = sample < 0 ? 0 : (int)sample;
+    if (timeout < 0 || next < timeout) timeout = next;
     return timeout;
 }
 
@@ -73,6 +90,7 @@ void app_run(struct app *app)
             app->discard_input = false;
             buffered_keys = false;
         }
+        if (!app->quit) sample_machine(app);
         if (app->redraw && !app->quit) redraw(app);
         struct child *child = &app->child;
         struct pollfd fds[] = {{app->quit ? -1 : STDIN_FILENO, POLLIN, 0}, {signal_pipe[0], POLLIN, 0},

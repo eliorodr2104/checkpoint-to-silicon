@@ -15,12 +15,16 @@ void model_picker_open(struct app *app)
 
 static void model_row(const void *context, size_t choice, struct menu_row *out)
 {
-    out->name = ((const struct app *)context)->models[choice].label.data;
+    const struct app *app = context;
+    out->name = app->models[choice].label.data;
+    if ((int)choice == app->active) out->tag = L"open";
 }
 
-void model_picker_draw(const struct app *app, int top, int rows)
+void model_picker_draw(const struct app *app, struct rect r)
 {
-    menu_list_draw(top, rows, app->selected, model_row, app);
+    static const struct hint hints[] = {{L"↑↓", L"choose"}, {L"Enter", L"open"}, {L"Esc", L"close"}};
+    popup_frame(r, L"Models", hints, sizeof(hints) / sizeof(*hints));
+    menu_list_draw(popup_inside(r), app->model_count, app->selected, model_row, app);
 }
 
 void model_picker_handle_key(struct app *app, wint_t key, bool special, bool enter)

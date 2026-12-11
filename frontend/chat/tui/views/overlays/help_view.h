@@ -1,4 +1,4 @@
-// Full-screen help: shortcuts, commands and the project folder.
+// The help popup: the key table, grouped, and the project folder.
 #pragma once
 
 #include <stdbool.h>

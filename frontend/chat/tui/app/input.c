@@ -8,6 +8,7 @@
 #include "views/chat/chat_view.h"
 #include "views/overlays/help_view.h"
 #include "views/overlays/settings_sheet.h"
+#include "views/overlays/status_view.h"
 #include "views/shared/terminal.h"
 
 // Ctrl-C stops the running reply and stays in the chat. Pressed again while the backend is still stopping, it
@@ -29,6 +30,7 @@ void app_handle_key(struct app *app, wint_t key, bool special)
     if (!special && key == 3) { interrupt(app); return; }   // Ctrl-C
     if (app->panel) { settings_sheet_handle_key(app, key, special); return; }
     if (app->help) { help_view_handle_key(app, key, special); return; }
+    if (app->status_open) { status_view_handle_key(app, key, special); return; }
     chat_view_handle_key(app, key, special);
 }
 

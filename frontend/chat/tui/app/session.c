@@ -23,12 +23,85 @@ static bool read_context(struct app *app, const char *text, size_t size)
     return true;
 }
 
+// TOOL "name<TAB>short arguments". session.py writes "Workspace tool name", which reads the same without the prefix.
+static bool start_tool(struct app *app, const char *wire, size_t size)
+{
+    static const char legacy[] = "Workspace tool ";
+    if (size >= sizeof(legacy) - 1 && !memcmp(wire, legacy, sizeof(legacy) - 1)) {
+        wire += sizeof(legacy) - 1;
+        size -= sizeof(legacy) - 1;
+    }
+    const char *tab = memchr(wire, '\t', size);
+    const size_t name = tab ? (size_t)(tab - wire) : size;
+    struct message *msg = name ? app_turn_message(app) : NULL;
+    struct tool_call *call = msg ? message_add_tool(msg, clock_ms()) : NULL;
+    if (!call || !wide_append_utf8(&call->name, wire, name) || (tab && !wide_append_utf8(&call->args, tab + 1, size - name - 1)))
+        return false;
+    app->tool_owner = (size_t)(msg - app->messages);
+    app->tool_index = msg->tool_count - 1;
+    app->status = L"Running a tool";
+    return true;
+}
+
+// TOOLEND "ok", "error" or "declined". Optional: any later frame ends a running call as done.
+static bool end_tool(struct app *app, const char *wire, size_t size)
+{
+    static const struct { const char *word; enum tool_state state; } states[] = {
+        {"ok", TOOL_DONE}, {"error", TOOL_FAILED}, {"declined", TOOL_DECLINED}};
+    if (!app_running_tool(app)) return false;
+    for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++) {
+        if (strlen(states[i].word) != size || memcmp(states[i].word, wire, size)) continue;
+        app_finish_tool(app, states[i].state);
+        return true;
+    }
+    return false;
+}
+
+// CONFIRM "nonce\npreview": the running call waits for the user, with the preview as its output.
+static bool ask_confirmation(struct app *app, const char *wire, size_t size)
+{
+    const char *boundary = memchr(wire, '\n', size);
+    if (!app->ready || !app->busy || app->confirm || !boundary || boundary == wire) return false;
+    const size_t nonce_size = (size_t)(boundary - wire);
+    if (nonce_size > NONCE_MAX) return false;
+    for (size_t i = 0; i < nonce_size; i++)
+        if ((unsigned char)wire[i] < 32 || (unsigned char)wire[i] >= 127) return false;
+    memcpy(app->nonce, wire, nonce_size);
+    app->nonce[nonce_size] = '\0';
+    if (!app_running_tool(app) && !start_tool(app, "action", 6)) return false;
+    struct tool_call *call = app_running_tool(app);
+    call->state = TOOL_WAITING;
+    if (call->output.len && !wide_append(&call->output, L"\n", 1)) return false;
+    if (!wide_append_utf8(&call->output, boundary + 1, size - nonce_size - 1)) return false;
+    app->confirm = app->discard_input = app->follow = true;
+    app->panel = app->editing = app->picker = app->help = app->status_open = false;
+    app->status = L"Waiting for confirmation";
+    return true;
+}
+
+// STATS after a reply: its speed becomes the footnote of the turn, and the status line's tok/s.
+static bool record_stats(struct app *app, const char *wire, size_t size)
+{
+    (void)status_read_stats(&app->readings, wire, size);
+    const bool answered = app->count > app->turn_first && !wcscmp(app->messages[app->count - 1].role, L"Assistant");
+    struct wide *out = answered ? &app->messages[app->count - 1].stats : app_new_message(app, L"Performance");
+    return size && out && wide_append_utf8(out, wire, size);
+}
+
+// Frames that only report state. Any other frame means the backend moved past a running tool call.
+static bool is_report(const char *verb)
+{
+    return !strcmp(verb, "SETTINGS") || !strcmp(verb, "CONTEXT") || !strcmp(verb, "STATUS") || !strcmp(verb, "CONFIRM") ||
+           !strcmp(verb, "TOOLOUT") || !strcmp(verb, "TOOLEND");
+}
+
 // Applies one frame to the app state. Returns false if it is malformed or arrives in the wrong state.
 static bool receive_frame(struct app *app, char *line, size_t length)
 {
     char *verb, *wire;
     size_t size;
     if (!wire_decode(line, length, &verb, &wire, &size)) return false;
+    if (!is_report(verb)) app_finish_tool(app, strcmp(verb, "ERROR") ? TOOL_DONE : TOOL_FAILED);
     if (!strcmp(verb, "READY")) {
         wide_clear(&app->label);
         if (!wide_append_utf8(&app->label, wire, size)) return false;
@@ -41,7 +114,7 @@ static bool receive_frame(struct app *app, char *line, size_t length)
     } else if (!strcmp(verb, "DONE")) {
         if (size) return false;
         app->assistant = SIZE_MAX;
-        app->busy = app->applying = false;
+        app->busy = app->applying = app->readings.live = false;
         app->stop = STOP_NONE;
         app_clear_confirmation(app);
         app->status = app->ready ? L"Ready" : L"Waiting for backend";
@@ -54,35 +127,28 @@ static bool receive_frame(struct app *app, char *line, size_t length)
         if (!size || !notice || !wide_append_utf8(notice, wire, size)) return false;
         app->assistant = SIZE_MAX;
     } else if (!strcmp(verb, "STATS")) {
-        struct wide *stats = app_new_message(app, L"Performance");
-        if (!size || !stats || !wide_append_utf8(stats, wire, size)) return false;
+        if (!record_stats(app, wire, size)) return false;
+    } else if (!strcmp(verb, "STATUS")) {
+        if (!status_parse(&app->readings, wire, size)) return false;
     } else if (!strcmp(verb, "THINK")) {
         app->status = L"Thinking…";
         struct message *msg = app_assistant_message(app);
         if (!msg || !wide_append_utf8(&msg->thought, wire, size)) return false;
         msg->has_thought = true;
     } else if (!strcmp(verb, "CONFIRM")) {
-        const char *boundary = memchr(wire, '\n', size);
-        if (!app->ready || !app->busy || app->confirm || !boundary || boundary == wire) return false;
-        const size_t nonce_size = (size_t)(boundary - wire);
-        if (nonce_size > NONCE_MAX) return false;
-        for (size_t i = 0; i < nonce_size; i++)
-            if ((unsigned char)wire[i] < 32 || (unsigned char)wire[i] >= 127) return false;
-        memcpy(app->nonce, wire, nonce_size);
-        app->nonce[nonce_size] = '\0';
-        struct wide *preview = app_new_message(app, L"Confirm action");
-        if (!preview || !wide_append_utf8(preview, boundary + 1, size - nonce_size - 1)) return false;
-        app->confirm = app->discard_input = app->follow = true;
-        app->panel = app->editing = app->picker = app->help = false;
-        app->assistant = SIZE_MAX;
-        app->status = L"Waiting for confirmation";
-    } else if (!strcmp(verb, "TOOL") || !strcmp(verb, "ERROR")) {
-        const bool error = strcmp(verb, "ERROR") == 0;
-        struct wide *out = app->applying && app->panel && error
-            ? &app->setting_error : app_new_message(app, error ? L"Error" : L"Tool");
+        if (!ask_confirmation(app, wire, size)) return false;
+    } else if (!strcmp(verb, "TOOL")) {
+        if (!app->busy || !start_tool(app, wire, size)) return false;
+    } else if (!strcmp(verb, "TOOLOUT")) {
+        struct tool_call *call = app_running_tool(app);
+        if (!call || !wide_append_utf8(&call->output, wire, size)) return false;
+    } else if (!strcmp(verb, "TOOLEND")) {
+        if (!end_tool(app, wire, size)) return false;
+    } else if (!strcmp(verb, "ERROR")) {
+        struct wide *out = app->applying && app->panel ? &app->setting_error : app_new_message(app, L"Error");
         if (!out || !wide_append_utf8(out, wire, size)) return false;
         app->assistant = SIZE_MAX;
-        app->status = error ? L"Backend error" : L"Tool activity";
+        app->status = L"Backend error";
     } else return false;
     app->redraw = true;
     return true;
@@ -128,6 +194,7 @@ static void session_finish(struct app *app)
 {
     bool expected, failed;
     if (!child_finish(&app->child, &expected, &failed)) return;
+    app_finish_tool(app, TOOL_FAILED);
     app_clear_confirmation(app);
     app->ready = app->busy = app->applying = false;
     app->assistant = SIZE_MAX;

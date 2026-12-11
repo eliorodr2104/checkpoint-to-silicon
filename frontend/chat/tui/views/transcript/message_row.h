@@ -1,4 +1,5 @@
-// One transcript entry: role line, optional reasoning, then the text, framed by a left gutter.
+// One transcript entry: role line, optional reasoning, the text, its tool calls and its speed, framed by a left
+// gutter. A message that continues a turn shares the gutter of the one above it.
 #pragma once
 
 #include <stddef.h>

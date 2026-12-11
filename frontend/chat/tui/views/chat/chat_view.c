@@ -6,91 +6,88 @@
 #include "app/actions.h"
 #include "app/app.h"
 #include "app/session.h"
+#include "views/chat/footer_view.h"
+#include "views/chat/header_view.h"
+#include "views/chat/layout.h"
+#include "views/chat/status_line.h"
 #include "views/composer/command_menu.h"
 #include "views/composer/composer_view.h"
 #include "views/composer/prompt_editor.h"
-#include "views/shared/draw.h"
-#include "views/chat/header_view.h"
-#include "views/overlays/help_view.h"
-#include "views/shared/menu_list.h"
 #include "views/overlays/model_picker.h"
-#include "views/chat/status_bar.h"
+#include "views/shared/draw.h"
+#include "views/shared/menu_list.h"
 #include "views/transcript/transcript_view.h"
 
-// The line above the composer. The composer grows upward from the status bar.
-static int divider_row(const struct app *app)
+// The list shown above the status line now, if any: the model picker or the command suggestions.
+static struct rect menu_rect(const struct app *app, const struct layout *layout, size_t suggestions)
 {
-    return LINES - 2 - composer_view_rows(app);
+    return layout_menu(layout, app->picker ? app->model_count : suggestions);
 }
 
-void chat_view_draw(struct app *app)
+bool chat_view_draw(struct app *app)
 {
-    if (LINES < 8 || COLS < 12) {
-        curs_set(0);
+    const struct layout layout = layout_compute(app);
+    if (!layout.fits) {
         draw_label(0, 0, L"Resize terminal");
-        return;
+        return false;
     }
-    const int width = COLS - 2;
-    const int model_row = LINES - 1;
-    const int divider = divider_row(app);
     size_t matches[COMMAND_COUNT];
-    const size_t count = app->picker ? app->model_count : command_menu_matches(app, matches);
-    const int rows = menu_rows(count, composer_view_rows(app));
-    const int menu_top = divider - rows;
+    const size_t count = command_menu_matches(app, matches);
     header_view_draw(app);
-    transcript_view_draw(app, 2, menu_top > 2 ? menu_top - 2 : 0, width);
-    if (rows) {
-        if (app->picker) model_picker_draw(app, menu_top, rows);
-        else command_menu_draw(app, menu_top, rows, matches);
-    }
-    attron(A_DIM);
-    (void)mvhline(divider, 1, ACS_HLINE, width);
-    if (rows) draw_label(divider, 2, app->picker ? L" Models · Enter select · Esc " : L" Commands · Tab complete · Enter run ");
-    attroff(A_DIM);
-    status_bar_draw(app, model_row, width);
-    composer_view_draw(app);
+    transcript_view_draw(app, layout.transcript, layout.transcript_rows, COLS - 2);
+    const struct rect menu = menu_rect(app, &layout, count);
+    if (menu.height && app->picker) model_picker_draw(app, menu);
+    else if (menu.height) command_menu_draw(app, menu, matches, count);
+    status_line_draw(app, layout.status);
+    app->settings_hit_start = app->settings_hit_end = -1;
+    // A popup brings its own keys, so the footer is left empty under it.
+    if (layout.footer >= 0 && !app->help && !app->panel && !app->status_open) footer_view_draw(app, layout.footer);
+    composer_view_draw(app, &layout);
+    return !app->confirm && !app->picker;
 }
 
-// Mouse click on the status bar or a menu row. Returns true if a menu row was chosen, with *enter set.
+// Mouse click on the model chip, the settings hint or a menu row. Returns true if a menu row was chosen, with
+// *enter set.
 static bool chat_view_click(struct app *app, size_t suggestions, bool *enter)
 {
     MEVENT click;
-    if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED) || app->confirm || LINES < 8 || COLS < 12)
-        return false;
-    if (status_bar_click(app, click.y, click.x)) return false;
-    const int rows = menu_rows(app->picker ? app->model_count : suggestions, composer_view_rows(app));
-    const int end = divider_row(app);
-    if (!rows || click.y < end - rows || click.y >= end) return false;
+    const struct layout layout = layout_compute(app);
+    if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED) || app->confirm || !layout.fits) return false;
+    if (header_view_click(app, click.y, click.x) || footer_view_click(app, click.y, click.x)) return false;
+    const struct rect menu = menu_rect(app, &layout, suggestions);
     size_t *choice = app->picker ? &app->selected : &app->suggestion;
-    *choice = first_choice(*choice, rows) + (size_t)(click.y - end + rows);
+    if (!menu.height || !menu_list_hit(popup_inside(menu), app->picker ? app->model_count : suggestions, *choice, click.y, choice))
+        return false;
     *enter = true;
     return true;
+}
+
+// PgUp and PgDn scroll the transcript; reaching the end follows new text again.
+static void scroll_page(struct app *app, bool up)
+{
+    const size_t page = app->history_rows > 1 ? app->history_rows - 1 : 1;
+    if (up) {
+        app->top = app->top > page ? app->top - page : 0;
+        app->follow = false;
+    } else {
+        app->top += page;
+        app->follow = app->top >= app->shown;
+    }
 }
 
 void chat_view_handle_key(struct app *app, wint_t key, bool special)
 {
     if (special && key == KEY_F(3) && !app->confirm) { app_open_settings(app, -1); return; }
     if (special && key == KEY_F(1)) { app_open_help(app); return; }
+    if (special && key == KEY_F(4)) { app->status_open = true; return; }
     bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));
     size_t matches[COMMAND_COUNT];
     const size_t n = command_menu_matches(app, matches);
     if (special && key == KEY_MOUSE && !chat_view_click(app, n, &enter)) return;
     if (app->picker) { model_picker_handle_key(app, key, special, enter); return; }
-    if (!special && key == 20) {
-        app_toggle_reasoning(app);
-        return;
-    }
-    if (special && (key == KEY_PPAGE || key == KEY_NPAGE)) {
-        const size_t page = app->history_rows > 1 ? app->history_rows - 1 : 1;
-        if (key == KEY_PPAGE) {
-            app->top = app->top > page ? app->top - page : 0;
-            app->follow = false;
-        } else {
-            app->top += page;
-            app->follow = app->top >= app->shown;
-        }
-        return;
-    }
+    if (!special && key == 20) { app_toggle_reasoning(app); return; }  // Ctrl-T
+    if (!special && key == 15) { app->show_tools = !app->show_tools; return; }  // Ctrl-O
+    if (special && (key == KEY_PPAGE || key == KEY_NPAGE)) { scroll_page(app, key == KEY_PPAGE); return; }
     // Esc first ends a selection, then closes the command menu, then stops the running reply
     if (!special && key == 27 && app->prompt_selected) { app->prompt_selected = false; return; }
     if (!special && key == 27 && !n && (app->busy || app->confirm)) {

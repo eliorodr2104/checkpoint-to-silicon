@@ -1,15 +1,19 @@
-// The selectable list drawn above the divider. Shared by the command menu and the model picker.
+// The selectable list inside a popup. Shared by the command suggestions, the model picker and the settings.
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <wchar.h>
 
-struct menu_row { const wchar_t *name, *description; };
+#include "views/shared/popup.h"
 
-// Rows the list may use for count entries: up to the room above the divider, given a composer of composer_rows.
-int menu_rows(size_t count, int composer_rows);
+// name: the left column. description: muted, after the names. tag: muted, at the right (a group name).
+struct menu_row { const wchar_t *name, *description, *tag; };
+
 // Index of the first visible entry so that selected stays on screen.
 size_t first_choice(size_t selected, int rows);
-// Draws rows entries ending above the divider; row() fills in the text of one entry.
-void menu_list_draw(int top, int rows, size_t selected,
+// Draws the visible slice of count entries in area; row() fills in the text of one entry.
+void menu_list_draw(struct rect area, size_t count, size_t selected,
                     void (*row)(const void *context, size_t choice, struct menu_row *out), const void *context);
+// The entry under screen row y, or false if y is not on one.
+bool menu_list_hit(struct rect area, size_t count, size_t selected, int y, size_t *choice);

@@ -1,4 +1,4 @@
-# C2Si terminal chat: C17 and the system ncurses, nothing else.
+# C2Si terminal chat: C17, the system ncurses, and IOKit for the GPU load. Nothing else.
 #
 #   make release          build/chat-ui, the interface that `c2si` opens (default)
 #   make debug            build/debug/chat-ui with sanitizers, and build/debug/mock-session
@@ -15,6 +15,7 @@ BUILD     ?= $(abspath $(CURDIR)/../../../build)
 BINDIR    ?= $(HOME)/.local/bin
 WORKSPACE ?= $(CURDIR)
 SANITIZE  ?= address,undefined
+LIBS      := -lncurses -framework IOKit -framework CoreFoundation
 
 SOURCES := $(filter-out debug/%,$(wildcard *.c */*.c */*/*.c))
 
@@ -42,11 +43,11 @@ mock: $(MOCK)
 
 $(RELEASE): $(RELEASE_OBJECTS)
 	@mkdir -p $(@D)
-	$(CC) $^ -lncurses -o $@
+	$(CC) $^ $(LIBS) -o $@
 
 $(DEBUG): $(DEBUG_OBJECTS)
 	@mkdir -p $(@D)
-	$(CC) $(DEBUG_FLAGS) $^ -lncurses -o $@
+	$(CC) $(DEBUG_FLAGS) $^ $(LIBS) -o $@
 
 $(MOCK): $(MOCK_OBJECTS)
 	@mkdir -p $(@D)

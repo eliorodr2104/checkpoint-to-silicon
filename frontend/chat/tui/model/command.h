@@ -5,16 +5,16 @@
 #include <stddef.h>
 #include <wchar.h>
 
-#define COMMAND_COUNT 22
+#define COMMAND_COUNT 24
 
 enum command_kind {
     CMD_MODELS, CMD_SETTINGS, CMD_EXPERIMENTS, CMD_INTERFACE,
     CMD_SETTING,  // /<setting> [value], see command.setting
-    CMD_THINK, CMD_COPY, CMD_RESET, CMD_HELP, CMD_QUIT
+    CMD_THINK, CMD_TOOLS, CMD_STATUS, CMD_COPY, CMD_RESET, CMD_HELP, CMD_QUIT
 };
 
-// A command without a description is valid but not offered in the menu.
-struct command { const wchar_t *name, *description; enum command_kind kind; int setting; };
+// A command without a description is valid but not offered in the menu. group names its section of the menu.
+struct command { const wchar_t *name, *description; enum command_kind kind; int setting; const wchar_t *group; };
 struct settings;
 extern const struct command commands[COMMAND_COUNT];
 
