@@ -23,7 +23,7 @@ cells: one clear hierarchy, every value in one place, color only where it carrie
 ## Main screen (100 × 30)
 
 ```
- C2Si  ~/Projects/demo                                                              ▾ Mock model   ← header
+ C2Si  ~/Projects/demo                                  debug build, no model   ▾ Mock model   ← header
                                                                                                    ← gap
  ╭ You
  │ fix the typo in notes.md
@@ -40,12 +40,12 @@ cells: one clear hierarchy, every value in one place, color only where it carrie
  ✓ Ready · 16.0 tok/s                                    RAM 6.2/10G  CPU 4%  GPU 18%  ctx 640/8192 ← status line
  ──────────────────────────────────────────────────────────────────────────────────────────────── ← rule
  › Write a message…                                                                                ← composer
- ↵ send  ^J newline  / commands  ^S select all  ^O tools  F3 settings  F1 help                      ← footer
+ Enter send  / commands  Ctrl-J newline  F1 help  F3 settings  Ctrl-S select all  Ctrl-O tools      ← footer
 ```
 
 | Row | Holds | Never holds |
 |---|---|---|
-| Header | product name, workspace (cut on the left), model picker chip on the right | state, numbers |
+| Header | product name, workspace (cut on the left); on the right the session mode from `READY` and the model chip | state, numbers |
 | Transcript | turns; tool calls and the speed footnote inside the turn that made them | global state |
 | Status line | left: state, spinner, elapsed seconds, tok/s. right: RAM, CPU, GPU, context | keys |
 | Rule + composer | the prompt, or the allow/decline question | hints |
@@ -59,14 +59,14 @@ cells: one clear hierarchy, every value in one place, color only where it carrie
  ⠹ 12s · 15.8 tok/s                         RAM 6.2/10G  ctx 15%                               (60 cols)
 ```
 
-Pieces leave from the right end first: GPU, CPU, then the context turns into a percentage, then RAM goes. RAM turns
-yellow under system memory pressure "warn" and red at "critical"; context turns yellow past 80%. A value that is not
+Pieces leave in this order: GPU, CPU, then the context turns into a percentage, then RAM goes; the speed on the
+left gives way before the context does. RAM turns yellow under system memory pressure "warn" and red at "critical"; context turns yellow past 80%. A value that is not
 known shows nothing in the line and "n/d" in `/status`.
 
 ## Status popup (`/status`, F4)
 
 ```
- ╭ Status ─────────────────────────────────────────────╮
+ ╭─ Status ────────────────────────────────────────────╮
  │ Model        Mock model · debug build, no model     │
  │ RAM budget   10 GiB                                 │
  │ Backend RAM  6.2 GiB  (footprint, all processes)    │
@@ -91,13 +91,13 @@ from macOS for the backend process and its children (no privileges needed); SME 
 ## Command suggestions popup
 
 ```
- ╭ Commands ───────────────────────────────────────────────╮
+ ╭─ Commands ──────────────────────────────────────────────╮
  │ › /models        Choose a model                 session │
  │   /reset         Start a new conversation               │
  │   /copy          Copy the last answer                   │
- │   /settings      Local model settings          settings │
+ │   /settings      Local model settings             model │
  │   /effort        Change reasoning effort                │
- ╰──────────────────────── ↑↓ choose  Tab complete  ↵ run ─╯
+ ╰───────── ↑↓ choose  Tab complete  Enter run  Esc close ─╯
  ⠹ Responding 12s                                         RAM 6.2/10G  ctx 15%
  ────────────────────────────────────────────────────────────────────────────
  › /
@@ -109,7 +109,7 @@ is written on the first row of each group. The model picker uses the same frame.
 ## Settings popup
 
 ```
-            ╭ Local model settings ──────────────────────────────╮
+            ╭─ Local model settings ─────────────────────────────╮
             │                                                    │
             │ › Reasoning effort                           low   │
             │   RAM budget                                10 GiB │
@@ -117,7 +117,7 @@ is written on the first row of each group. The model picker uses the same frame.
             │   Output limit                       4096 tokens   │
             │                                                    │
             │ Reasoning level used for the next reply.           │
-            ╰────────── Tab experiments  ↑↓ choose  ↵ edit  Esc ─╯
+            ╰ Tab experiments  ↑↓ choose  Enter edit  Esc close ─╯
 ```
 
 Settings and `/` commands keep working while a reply runs: interface settings apply at once, model settings are
@@ -138,11 +138,15 @@ marked "queued" and sent when the reply ends.
  │   │ +++ b/notes.md
  │   │ +hello
  ╰
- ? Allow write_file?  y allow  n decline  Esc stop
+ ? Waiting for you                                    RAM 6.2/10G  CPU 3%  ctx 1.2k/8.2k
+ ──────────────────────────────────────────────────────────────────────────────────────
+ ? Allow write_file?
+ y allow  n decline  Esc stop  Ctrl-O tools
 ```
 
-One line per call: state glyph, name, short arguments (dim, cut with an ellipsis), duration on the right. Output is
-folded; Ctrl-O shows or hides it for every call (`▾` marks an open one). A call waiting for approval always shows
+One line per call: fold marker (when there is output), state glyph, name, short arguments (dim, cut with an ellipsis), duration on the right. Output is
+folded; Ctrl-O shows or hides it for every call (`▾` marks an open one), and a finished call shows 12 rows at most,
+then "… n more lines". A call waiting for approval always shows
 its preview. States: `⠹` running (accent), `✓` done (green), `✗` failed (red), `–` declined (dim), `?` waiting
 (yellow). Text the model writes after the calls continues in the same turn, under the same gutter.
 

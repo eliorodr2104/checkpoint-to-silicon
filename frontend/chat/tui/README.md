@@ -1,12 +1,14 @@
 # Terminal chat interface
 
-A C17 program that links only the system ncurses. `frontend/chat/app.py` starts it as
+A C17 program that links only system libraries: ncurses, and IOKit with CoreFoundation to read the GPU load. `frontend/chat/app.py` starts it as
 
 ```
 build/chat-ui PYTHON SESSION_SCRIPT WORKSPACE (LABEL BINARY MODEL_DIRECTORY)...
 ```
 
 and it starts `frontend/chat/session.py` as a child process. The two talk over a line protocol, `VERB<TAB>hex(payload)`, on the child's stdin and stdout.
+
+The look and the place of every value on screen are described in [DESIGN.md](DESIGN.md). Colors and glyphs are all in `views/shared/theme.c`.
 
 ```sh
 make chat-ui                  # from the repository root, writes build/chat-ui
@@ -52,6 +54,8 @@ Every key goes through one table in `views/composer/prompt_editor.c`, so adding 
 | Ctrl-J, Alt-Enter, `\` then Enter | new line |
 | Ctrl-S, Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow or Esc ends it |
 
+Outside the prompt: Ctrl-T shows the reasoning, Ctrl-O the output of tool calls, F1 the help, F2 or Tab the models, F3 the settings, F4 the status popup, PgUp / PgDn scroll. Esc closes a popup, then stops a running reply.
+
 What a terminal sends decides what works:
 
 - **Alt needs Option as Meta.** Terminal.app: Settings → Profiles → Keyboard → "Use Option as Meta key". iTerm2: Profiles → Keys → "Left Option key: Esc+". Ghostty: `macos-option-as-alt = true`. kitty: `macos_option_as_alt yes`. WezTerm: `send_composed_key_when_left_alt_is_pressed = false`. Terminals that send Esc then the letter work with no setting (Linux terminals do).
@@ -59,12 +63,28 @@ What a terminal sends decides what works:
 - Cmd-← / Cmd-→ (`CSI 1;9D/C`, line start / end) work only where the terminal sends them: kitty and Ghostty do, Terminal.app and iTerm2 need a binding that sends Ctrl-A / Ctrl-E.
 - An Escape sent together with the next character in one burst, for example pasted text, is read as Alt with that character. A lone Esc is told apart after 25 ms.
 
+## Status and tool frames
+
+Besides the frames `session.py` sends today, the interface understands four optional ones. A backend that does not
+send them still works: the interface infers what it can.
+
+| Frame | Payload | Without it |
+|---|---|---|
+| `TOOL` | `name<TAB>short arguments` (`Workspace tool name` is read as `name`) | (sent today, name only) |
+| `TOOLOUT` | output of the running call, appended; shown folded under its line | no output to unfold; a confirmation preview becomes the output |
+| `TOOLEND` | `ok`, `error` or `declined` | the call ends as done when any other frame arrives (failed on `ERROR`), declined when the user answers n; the duration is measured by the interface |
+| `STATUS` | `key value` lines: `decode_tps`, `prefill_tps`, `sme on\|off`, `ssd_wait_ms`, `cache_hit_pct`; unknown keys are ignored | tok/s comes from the `STATS` line after the reply; SME use, SSD wait and expert cache show "n/d ¹" in `/status` |
+
+RAM, CPU and GPU are read by the interface itself (`core/machine.c`): the physical footprint and CPU time of the backend process and all its descendants (`proc_pid_rusage`), system memory and pressure (`host_statistics64`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`), CPU load (`HOST_CPU_LOAD_INFO`), GPU "Device Utilization %" (IOKit `IOAccelerator`) and SME hardware (`hw.optional.arm.FEAT_SME`). None of it needs privileges; it is sampled once a second.
+
+`debug/mock_session.c` sends all four: `tools` runs a turn with several calls, `status` reports every `STATUS` key, and every reply reports its speed while it streams.
+
 ## Layout
 
 | Directory | Contents | Depends on |
 |---|---|---|
-| `core/` | Buffers, wide text, parsing, file descriptors, signals. | libc |
-| `model/` | Plain data: `message`, `settings` (and its parser), `command` table, `catalog`. | `core/` |
+| `core/` | Buffers, wide text, wrapping, parsing, file descriptors, signals, and `machine` (memory, CPU, GPU from macOS). | libc, IOKit |
+| `model/` | Plain data: `message` (with its tool calls), `status` (speed and runtime facts, and their parsers), `settings` (and its parser), `command` table, `catalog`. | `core/` |
 | `backend/` | The Python session process: spawn, frame queue, exit handling, wire decoding. | `core/` |
 | `app/` | `struct app`, applying backend frames (`session`), user intents (`actions`), key dispatch (`input`), event loop (`loop`). | all of the above, `views/` |
 | `views/` | Everything that draws or reads keys, in one folder per section of the screen. | `app/`, `model/`, `core/` |
@@ -78,13 +98,13 @@ What a terminal sends decides what works:
 
 | Folder | Files | Role |
 |---|---|---|
-| `chat/` | `chat_view`, `header_view`, `status_bar` | Main screen. `chat_view` composes everything and routes keys. The header is the top row (the workspace with `~` for the home folder, cut on the left when it does not fit, and the session state), the status bar is the bottom row (model, Settings hint, context usage) and owns its click regions. |
-| `transcript/` | `transcript_view`, `message_row` | The scrolling conversation, one row per message. |
-| `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The prompt line: drawing it, editing its text, and the slash-command suggestions above it. |
-| `overlays/` | `settings_sheet`, `help_view`, `model_picker` | What opens over or beside the chat: the modal settings panel, the full-screen help and the model list. |
-| `shared/` | `menu_list`, `viewport`, `draw`, `theme` | Pieces used by several sections: the selectable list, wrapped scrolling lines, clipped text, text attributes. |
+| `chat/` | `chat_view`, `layout`, `header_view`, `status_line`, `footer_view` | Main screen. `layout` places every part once per frame; `chat_view` draws them and routes keys. The header holds the workspace and the model chip, the status line the state, speed and resources, the footer the keys that work now. Header and footer own their click regions. |
+| `transcript/` | `transcript_view`, `message_row`, `tool_row` | The scrolling conversation: one gutter per turn, tool calls inside the answer that made them. |
+| `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The rule and the prompt (or the allow/decline question), editing its text, and the slash-command popup above it. |
+| `overlays/` | `settings_sheet`, `help_view`, `status_view`, `model_picker` | Popups: settings, help, status details, and the model list where the command popup goes. |
+| `shared/` | `theme`, `popup`, `menu_list`, `viewport`, `draw`, `units`, `terminal` | The design tokens, the popup frame, the selectable list, wrapped scrolling lines, clipped text and key hints, number formats, terminal modes. |
 
-Screens stack as flags on `struct app`: `help` and `panel` (settings) sit above the chat view, `picker` and `confirm` change what it shows. `app/input.c` tries them in that order.
+Popups stack as flags on `struct app`: `panel` (settings), `help` and `status_open` lie over the chat view and take the keyboard in that order (`app/input.c`); `picker` and `confirm` change what the chat view shows.
 
 ## Conventions
 
