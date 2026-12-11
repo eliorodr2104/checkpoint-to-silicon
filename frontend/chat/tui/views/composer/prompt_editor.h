@@ -1,4 +1,5 @@
-// Editing of the prompt text: cursor movement, insertion and deletion. Enter submits the prompt.
+// Editing of the prompt text: cursor movement, insertion, deletion, kill and yank, select all. Enter submits.
+// The keys are listed in README.md, with the terminals that send them.
 #pragma once
 
 #include <stdbool.h>

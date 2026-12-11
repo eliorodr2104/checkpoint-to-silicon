@@ -21,6 +21,9 @@ static void help_lines(const struct app *app, struct viewport *view)
             L"Ctrl-T or /think shows or hides model reasoning for all turns in this session.\n"
             L"Esc or Ctrl-C stops the reply and stays in the chat. What was printed is kept, and \"Continue\" resumes it. Ctrl-C again while it is stopping cancels hard and opens a new session without the history.\n"
             L"/reset starts a new session. Ctrl-C with no reply running, Ctrl-D or /quit exits. F1 or /help opens this help."},
+        {L"Editing", L"Ctrl-A / Ctrl-E: start / end of line. Alt-B / Alt-F or Alt-arrows: word. Ctrl-B / Ctrl-F / Ctrl-P / Ctrl-N: arrows.\n"
+            L"Ctrl-U / Ctrl-K: cut to the start / end of the line. Ctrl-W or Alt-Backspace: cut a word. Alt-D: cut the next word. Ctrl-Y: paste what was cut. Ctrl-D: delete a character.\n"
+            L"Alt-A selects the whole prompt; the next key replaces it. Alt-Enter starts a new line. Cmd-A needs a terminal binding, see the README."},
         {L"Workspace tools", L"When a tool asks to make a change, review the preview.\n"
             L"Press y to approve that action or n to decline it."},
     };

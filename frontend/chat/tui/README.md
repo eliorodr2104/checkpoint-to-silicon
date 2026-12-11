@@ -35,6 +35,29 @@ Esc or Ctrl-C while a reply streams sends a `STOP` frame (empty payload) and kee
 
 `session.py` reads `STOP` on a thread (`Wire.watch`). It kills the native decoder, since a running generation cannot be cancelled, keeps the partial reply so "Continue" works, and sends `NOTICE` then `DONE`. The decoder restarts on the next request and prefills the whole prompt again. `debug/mock_session.c` stops between words.
 
+## Editing keys
+
+Every key goes through one table in `views/composer/prompt_editor.c`, so adding a shortcut is one line.
+
+| Keys | Action |
+| --- | --- |
+| Ctrl-A / Ctrl-E | start / end of the line |
+| Ctrl-B / Ctrl-F / Ctrl-P / Ctrl-N, arrows | move by character or row |
+| Alt-B / Alt-F, Alt-← / Alt-→, Ctrl-← / Ctrl-→ | move by word |
+| Ctrl-U / Ctrl-K | cut to the start / end of the line (Ctrl-K at the end joins the next line) |
+| Ctrl-W, Alt-Backspace / Alt-D | cut the word before / after the cursor |
+| Ctrl-Y | paste the last cut text |
+| Ctrl-D | delete a character; exits when the prompt is empty |
+| Ctrl-J, Alt-Enter, `\` then Enter | new line |
+| Alt-A | select the whole prompt; typing or Backspace replaces it, an arrow ends it |
+
+What a terminal sends decides what works:
+
+- **Alt needs Option as Meta.** Terminal.app: Settings → Profiles → Keyboard → "Use Option as Meta key". iTerm2: Profiles → Keys → "Left Option key: Esc+". Ghostty: `macos-option-as-alt = true`. kitty: `macos_option_as_alt yes`. WezTerm: `send_composed_key_when_left_alt_is_pressed = false`. Terminals that send Esc then the letter work with no setting (Linux terminals do).
+- **Cmd-A is taken by the terminal** (it selects the screen), so the interface never sees it. Bind it to send `Esc a`, which is Alt-A: iTerm2 Keys → add `⌘A` → "Send Escape Sequence" `a`; Ghostty `keybind = super+a=esc:a`; kitty `map cmd+a send_text all \x1ba`; WezTerm `{ key = 'a', mods = 'CMD', action = act.SendString '\x1ba' }`. Terminal.app has no such binding (untested): use Alt-A there. Terminals that report keys in the kitty protocol (`CSI 97;9u`) are understood directly.
+- Cmd-← / Cmd-→ (`CSI 1;9D/C`, line start / end) work only where the terminal sends them: kitty and Ghostty do, Terminal.app and iTerm2 need a binding that sends Ctrl-A / Ctrl-E.
+- An Escape sent together with the next character in one burst, for example pasted text, is read as Alt with that character. A lone Esc is told apart after 25 ms.
+
 ## Layout
 
 | Directory | Contents | Depends on |

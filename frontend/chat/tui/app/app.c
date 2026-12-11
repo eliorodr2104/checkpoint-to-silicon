@@ -43,6 +43,7 @@ void app_free(struct app *app)
     app_clear_chat(app);
     free(app->messages);
     free(app->prompt.data);
+    free(app->killed.data);
     free(app->label.data);
     free(app->setting_error.data);
     free(app->workspace_label.data);
@@ -61,6 +62,7 @@ void app_clear_prompt(struct app *app)
 {
     wide_clear(&app->prompt);
     app->cursor = 0;
+    app->prompt_selected = false;
 }
 
 void app_clear_chat(struct app *app)

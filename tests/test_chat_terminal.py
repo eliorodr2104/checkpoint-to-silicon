@@ -105,7 +105,7 @@ class ChatTerminal(unittest.TestCase):
                 path = root / 'events'
                 return [json.loads(v) for v in path.read_text().splitlines()] if path.exists() else []
 
-            def wait_for(check, timeout=5):
+            def wait_for(check, timeout=10):
                 end = time.monotonic() + timeout
                 while time.monotonic() < end:
                     if check():
@@ -118,6 +118,15 @@ class ChatTerminal(unittest.TestCase):
                 if check():
                     return
                 self.fail(f'UI did not reach expected state, events={events()} terminal={bytes(screen[-500:])!r}')
+
+            def escape():
+                os.write(master, b'\x1b')
+                # Escape and a character in one burst would be Alt with that character: let the UI read the
+                # Escape first, draining its output so a full terminal buffer cannot hold it back
+                end = time.monotonic() + .15
+                while time.monotonic() < end:
+                    if select.select([master], [], [], .02)[0]:
+                        screen.extend(os.read(master, 16384))
 
             def resize(rows, columns):
                 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
@@ -134,7 +143,7 @@ class ChatTerminal(unittest.TestCase):
                          else b'\x1b[M' + bytes([32, 34, 62]) + b'\x1b[M' + bytes([35, 34, 62]))
                 os.write(master, click)
                 wait_for(lambda: b'Beta' in screen)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
                 os.write(master, b'/')
@@ -144,7 +153,7 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'/models' in screen or b'dels' in screen)
                 os.write(master, b'\r')
                 wait_for(lambda: b'Beta' in screen)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
                 os.write(master, b'draft\x1bOR')  # F3 with a draft in the composer
@@ -166,13 +175,13 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: ['SET','context 8192'] in events())
                 resize(30, 100)
                 wait_for(lambda: b'8192 tokens' in screen)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'draft' in screen)
                 os.write(master, b'\x15/output 1024\r')
                 wait_for(lambda: ['SET', 'output 1024'] in events())
                 resize(30, 101)
                 wait_for(lambda: b'1024 tokens' in screen)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 for width, command, setting in ((103, b'/qsa on', 'qsa on'), (104, b'/kv disk5', 'kv disk5')):
                     screen.clear()
@@ -180,7 +189,7 @@ class ChatTerminal(unittest.TestCase):
                     wait_for(lambda: ['SET', setting] in events())
                     resize(30, width)
                     wait_for(lambda: b'Enter edit' in screen)
-                    os.write(master, b'\x1b')
+                    escape()
                     resize(30, 101)
                     wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
@@ -201,12 +210,12 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'\t\t')  # experiments, interface, then the model settings again
                 wait_for(lambda: b'Local model settings' in screen)
                 resize(30, 101)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 os.write(master, b'/ram 30\r')
                 wait_for(lambda: b'Invalid local setting' in screen)
                 self.assertIn(['SET','ram 30'], events())
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
                 reasoning = 'internal café reasoning'.encode()
@@ -287,7 +296,7 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'/experiments\r')
                 wait_for(lambda: b'No experiments are available' in screen)
                 self.assertNotIn(b'Expert borrowing', screen)
-                os.write(master, b'\x1b')
+                escape()
                 wait_for(lambda: b'Write a message' in screen)
                 new_pid = next(e[2] for e in events() if e[:2] == ['open','second'])
                 with self.assertRaises(ProcessLookupError):

@@ -55,7 +55,9 @@ void composer_view_draw(struct app *app)
     size_t from, end;
     wrap_bounds(text, length, width, top, &from, &end);
     for (size_t i = 0; i < rows && from <= length; i++) {
+        if (app->prompt_selected) attron(A_REVERSE);
         draw_text(first_row + (int)i, 3, text + from, end - from, width);
+        if (app->prompt_selected) attroff(A_REVERSE);
         from = end < length && text[end] == L'\n' ? end + 1 : end;
         end = wrap_line_end(text, length, from, width);
     }

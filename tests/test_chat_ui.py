@@ -174,6 +174,11 @@ class Chat:
     def mark(self):
         self.screen.clear()
 
+    def escape(self):
+        """A lone Escape. Sent with a character right behind it, it would be read as Alt with that character."""
+        self.send('\x1b')
+        time.sleep(.1)
+
     def text(self):
         return '\n'.join(self.rows())
 
@@ -196,15 +201,15 @@ class SettingsDuringReply(unittest.TestCase):
         chat.send('/theme light\r')
         chat.wait('Interface')
         chat.shows('Light')
-        chat.send('\x1b')
+        chat.escape()
         chat.send('/mouse off\r')
         chat.shows('Off')
-        chat.send('\x1b')
+        chat.escape()
         # A model setting is queued, shown as such, and applied after the reply.
         chat.send('/effort high\r')
         chat.shows('high · queued')
         chat.shows('high', absent='queued', timeout=15)
-        chat.send('\x1b')
+        chat.escape()
         chat.shows('Write a message')
         chat.mark()
         chat.send('\x04')
@@ -251,7 +256,7 @@ class StoppingAReply(unittest.TestCase):
         chat.ready()
         chat.send('confirm\r')
         chat.wait('Allow this action?')
-        chat.send('\x1b')
+        chat.escape()
         chat.wait('Stopped.')
         chat.shows('Declined')
         chat.send('hello\r')
@@ -319,6 +324,58 @@ class GrowingComposer(unittest.TestCase):
         chat.send('\r')
         chat.wait(lambda: any('You said: first second third' in r.replace('\n', ' ') or 'You said' in r for r in chat.rows()))
         self.wait_for_rows(chat, 1)
+
+
+class EditingShortcuts(unittest.TestCase):
+    def edit(self, *keys):
+        """Types the keys on an empty composer and returns its first row once the screen has caught up."""
+        chat = Chat(self)
+        chat.ready()
+        for key in keys:
+            chat.send(key)
+            time.sleep(.08)  # a lone Escape is only Escape once curses has waited for the rest of a sequence
+        chat.send('\x1b[1;5C\x1b[1;5D')  # a marker the screen shows only when every key above was read
+        time.sleep(.2)
+        rows = [r for r in chat.rows() if r.startswith(' › ')]
+        return rows[-1][3:].rstrip() if rows else ''
+
+    def test_line_and_word_movement(self):
+        self.assertEqual(self.edit('hello world', '\x01', 'X'), 'Xhello world')       # Ctrl-A
+        self.assertEqual(self.edit('hello world', '\x01', '\x05', 'X'), 'hello worldX')  # Ctrl-E
+        self.assertEqual(self.edit('one two', '\x1bb', 'X'), 'one Xtwo')              # Alt-b
+        self.assertEqual(self.edit('one two', '\x1b[1;3D', 'X'), 'one Xtwo')          # Alt-Left
+        self.assertEqual(self.edit('one two', '\x1b[1;5D\x1b[1;5D', '\x1b[1;5C', 'X'), 'oneX two')  # Ctrl-Left/Right
+        self.assertEqual(self.edit('one two', '\x01', '\x1bf', 'X'), 'oneX two')     # Alt-f
+        self.assertEqual(self.edit('one two', '\x1b[1;9D', 'X'), 'Xone two')         # Cmd-Left
+        self.assertEqual(self.edit('ab', '\x02', 'X'), 'aXb')                         # Ctrl-B
+
+    def test_kill_yank_and_delete(self):
+        self.assertEqual(self.edit('abc def', '\x1bb', '\x15'), 'def')                # Ctrl-U to the line start
+        self.assertEqual(self.edit('abc def', '\x01', '\x1bf', '\x0b'), 'abc')       # Ctrl-K to the line end
+        self.assertEqual(self.edit('abc def', '\x17'), 'abc')                         # Ctrl-W the word before
+        self.assertEqual(self.edit('abc def', '\x1b\x7f'), 'abc')                     # Alt-Backspace
+        self.assertEqual(self.edit('abc def', '\x01', '\x1bd'), ' def')              # Alt-d the word after
+        self.assertEqual(self.edit('abc def', '\x17', '\x19\x19'), 'abc defdef')     # Ctrl-Y puts it back
+        self.assertEqual(self.edit('ab', '\x01', '\x04'), 'b')                       # Ctrl-D deletes a character
+
+    def test_select_all_is_replaced_by_the_next_character_or_removed_by_delete(self):
+        self.assertEqual(self.edit('some text', '\x1ba', 'X'), 'X')                    # Alt-A (Cmd-A mapped to it)
+        self.assertEqual(self.edit('some text', '\x1b[97;9u', 'X'), 'X')               # Cmd-A as a CSI u key
+        self.assertTrue(self.edit('some text', '\x1ba', '\x7f').startswith('Write a message'))  # emptied
+        self.assertEqual(self.edit('some text', '\x1ba', '\x1bOD', 'X'), 'Xsome text')  # Left ends the selection at its start
+
+    def test_alt_enter_starts_a_new_line_and_ctrl_d_quits_only_when_empty(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('a')
+        chat.send('\x1b\r')
+        chat.send('b')
+        chat.wait(lambda: any(r.startswith('   b') for r in chat.rows()))
+        chat.send('\x04')
+        time.sleep(.2)
+        self.assertIsNone(chat.proc.poll())  # text before the cursor: Ctrl-D deletes nothing and does not quit
+        chat.send('\x7f\x7f\x7f\x04')
+        chat.wait(lambda: chat.proc.poll() is not None)
 
 
 if __name__ == '__main__':

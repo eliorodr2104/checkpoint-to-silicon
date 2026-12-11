@@ -96,14 +96,7 @@ void app_run(struct app *app)
         }
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) app->quit = true;
         if (!app->quit && !app->discard_input && (buffered_keys || fds[0].revents & POLLIN)) {
-            wint_t value;
-            int code;
-            unsigned keys = 0;
-            while (keys < 128 && !app->quit && !app->discard_input && (code = get_wch(&value)) != ERR) {
-                app_handle_key(app, value, code == KEY_CODE_YES);
-                keys++;
-            }
-            buffered_keys = keys == 128;
+            buffered_keys = app_read_keys(app, 128) == 128;
         }
     }
 }
