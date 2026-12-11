@@ -26,7 +26,7 @@ struct app {
     size_t count, capacity, assistant;
 
     // Prompt, status line and scrolling
-    struct wide prompt, label, workspace_label;
+    struct wide prompt, label, workspace_label, workspace_short;  // the short one starts with ~ inside $HOME
     size_t cursor, top, shown, history_rows;
     size_t help_top, suggestion;
     int model_hit_end, settings_hit;  // click regions written by the status bar when it draws

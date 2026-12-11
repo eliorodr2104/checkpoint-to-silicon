@@ -155,5 +155,19 @@ class StoppingAReply(unittest.TestCase):
         chat.shows('You said: hello')
 
 
+class WorkspacePath(unittest.TestCase):
+    def test_header_shows_the_workspace_with_a_tilde_and_cuts_the_left_when_narrow(self):
+        chat = Chat(self)
+        chat.ready()
+        folder = Path(chat.workspace.name).resolve()
+        chat.shows(f'~/{folder.relative_to(Path.home())}' if folder.is_relative_to(Path.home()) else str(folder))
+        narrow = Chat(self, columns=60)
+        narrow.ready()
+        narrow.shows('…')
+        screen = narrow.fresh()
+        self.assertIn(Path(narrow.workspace.name).name.encode(), screen)  # the end of the path survives
+        self.assertNotIn(b'~/', screen)  # the start does not
+
+
 if __name__ == '__main__':
     unittest.main()

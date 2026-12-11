@@ -54,7 +54,7 @@ Esc or Ctrl-C while a reply streams sends a `STOP` frame (empty payload) and kee
 
 | Folder | Files | Role |
 |---|---|---|
-| `chat/` | `chat_view`, `header_view`, `status_bar` | Main screen. `chat_view` composes everything and routes keys. The header is the top row, the status bar is the bottom row (model, Settings hint, context usage) and owns its click regions. |
+| `chat/` | `chat_view`, `header_view`, `status_bar` | Main screen. `chat_view` composes everything and routes keys. The header is the top row (the workspace with `~` for the home folder, cut on the left when it does not fit, and the session state), the status bar is the bottom row (model, Settings hint, context usage) and owns its click regions. |
 | `transcript/` | `transcript_view`, `message_row` | The scrolling conversation, one row per message. |
 | `composer/` | `composer_view`, `prompt_editor`, `command_menu` | The prompt line: drawing it, editing its text, and the slash-command suggestions above it. |
 | `overlays/` | `settings_sheet`, `help_view`, `model_picker` | What opens over or beside the chat: the modal settings panel, the full-screen help and the model list. |

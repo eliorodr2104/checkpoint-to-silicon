@@ -5,6 +5,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The workspace for the header: "~" replaces the home folder.
+static bool short_path(struct app *app)
+{
+    const char *home = getenv("HOME"), *path = app->workspace;
+    const size_t length = home ? strlen(home) : 0;
+    const bool inside = length > 1 && !strncmp(path, home, length) && (!path[length] || path[length] == '/');
+    if (inside) {
+        path += length;
+        if (!wide_append(&app->workspace_short, L"~", 1)) return false;
+    }
+    return wide_append_utf8(&app->workspace_short, path, strlen(path));
+}
+
 bool app_init(struct app *app, int argc, char **argv)
 {
     const size_t count = (size_t)(argc - 4) / 3;
@@ -21,7 +34,8 @@ bool app_init(struct app *app, int argc, char **argv)
         app->models[i].binary = entry[1];
         app->models[i].directory = entry[2];
     }
-    return wide_append_utf8(&app->workspace_label, app->workspace, strlen(app->workspace));
+    if (!wide_append_utf8(&app->workspace_label, app->workspace, strlen(app->workspace))) return false;
+    return short_path(app);
 }
 
 void app_free(struct app *app)
@@ -32,6 +46,7 @@ void app_free(struct app *app)
     free(app->label.data);
     free(app->setting_error.data);
     free(app->workspace_label.data);
+    free(app->workspace_short.data);
     for (size_t i = 0; i < app->model_count; i++) free(app->models[i].label.data);
     free(app->models);
 }
