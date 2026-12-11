@@ -2,7 +2,7 @@
 # final_test.sh: il test unico su Qwen4-Mixed-16G (M4, 16 GB). Lancialo quando il Mac e' libero.
 #
 #   tools/final_test.sh                       tutto (circa 50-60 minuti, RAM del modello mai oltre 10 GiB)
-#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,profile,capture,energy,analyze)
+#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,capture,energy,analyze)
 #   tools/final_test.sh --keep                non cancella il build linkato alla fine
 #   tools/final_test.sh --selftest            prova l'analisi su dati sintetici (nessun modello, pochi secondi)
 #
@@ -236,6 +236,56 @@ def capture():
     report(f'\n## Cattura rotte\n\n`{path}`: {size / 1e6:.0f} MB. Resta li per gli studi offline (cancellalo quando non serve).')
 
 
+# ------------------------------------------------------------------ check
+def check():
+    """Token identity across slot layouts and across each MTPBASE switch, then C against NEON prefill and E in ABBA."""
+    mem = '8G'
+    log('check: lettura del budget a 8G')
+    probe = parse(run_serve(dict(BASE, MODEL_MEMORY=mem), request([0], 2), 'probe')[0].stdout)
+    if not probe: sys.exit('check: la lettura del budget non ha dato METRICS')
+    half = int(probe[0]['m']['expert_budget_bytes'] / 2 / 1687552)
+    arms = [('A', 'metà slot, slot fissi', dict(MODEL_EXPERT_COMPACT='0', MODEL_SLOTS=str(half))),
+            ('B', '3/4 slot, slot fissi', dict(MODEL_EXPERT_COMPACT='0')), ('C', 'default (riferimento)', {})]
+    arms += [(f'C+{k[6:]}', f'C con {k}={v}', {k: v}) for k, v in MTPBASE.items()]
+    arms.append(('E', 'C con tutte le impostazioni di E', dict(MTPBASE)))
+    toks = {}
+    report('\n## Controllo token: stessa risposta con layout di slot e interruttori diversi? (prompt 0, 64 token, 8G)\n')
+    report('| configurazione | token uguali a C | primo token diverso |')
+    report('|---|---|---|')
+    for key, name, extra in arms:
+        log(f'check token: {key} {name}')
+        reqs = parse(run_serve(dict(BASE, MODEL_MEMORY=mem, **extra), request([0], 64), f'check {key}')[0].stdout)
+        if not reqs: log('    ERRORE: nessuna risposta'); continue
+        toks[key] = reqs[0]['tokens']
+    ref = toks.get('C')
+    for key, name, _ in arms:
+        t = toks.get(key)
+        if t is None or ref is None: report(f'| {key} {name} | n/d | |'); continue
+        diff = next((i for i, (a, b) in enumerate(zip(t, ref)) if a != b), None if len(t) == len(ref) else min(len(t), len(ref)))
+        report(f'| {key} {name} | {"si" if diff is None else "NO"} | {"" if diff is None else diff} |')
+    report('\nUn "NO" per A o B (solo layout di slot) sarebbe un problema di correttezza del runtime; per C+X dice quale interruttore cambia i numeri.')
+    by = {k: (n, e) for k, n, e in [('C', 'default', {}), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon')), ('E', 'tutte le impostazioni di E', dict(MTPBASE))]}
+    order = ['C', 'N', 'E', 'E', 'N', 'C']
+    res = collections.defaultdict(list)
+    for i, key in enumerate(order, 1):
+        log(f'check velocita {i}/{len(order)}: {key} {by[key][0]}')
+        r, secs, s0, s1, noisy = run_serve(dict(BASE, MODEL_MEMORY=mem, **by[key][1]), request([0, 0, 6, 12]), f'check velocita {key}')
+        reqs = parse(r.stdout)
+        if len(reqs) != 4: log(f'    ERRORE: {len(reqs)} risposte'); continue
+        x = summarize_run(reqs); x['noisy'] = noisy; res[key].append(x)
+        log(f'    {x["warm_tok_s"]:.2f} tok/s | miss/token {x["misses_per_token"]:.1f}{"  <-- RUMOROSA" if noisy else ""}')
+    report('\n## Velocita a 8G: default contro prefill NEON contro E (ABBA)\n')
+    report('| configurazione | tok/s | vs C | miss/token | corse rumorose |')
+    report('|---|---|---|---|---|')
+    base = sum(v['warm_tok_s'] for v in res['C']) / len(res['C']) if res.get('C') else 0
+    for key in ('C', 'N', 'E'):
+        vs = res.get(key, [])
+        if not vs: continue
+        t = sum(v['warm_tok_s'] for v in vs) / len(vs)
+        report(f'| {key} {by[key][0]} | {t:.2f} | {f"{100 * (t / base - 1):+.1f}%" if base else "n/d"} | '
+               f'{sum(v["misses_per_token"] for v in vs) / len(vs):.1f} | {sum(v["noisy"] for v in vs)}/{len(vs)} |')
+
+
 # ------------------------------------------------------------------ energy
 def energy():
     arms = [('auto', 'prefill automatico (SME), tutti i thread', {}), ('neon', 'prefill NEON', dict(MODEL_PREFILL='neon')),
@@ -359,7 +409,7 @@ def selftest():
 
 
 if __name__ == '__main__':
-    {'matrix': matrix, 'profile': profile, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
+    {'matrix': matrix, 'check': check, 'profile': profile, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
 PY
 export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy
 
@@ -415,6 +465,7 @@ fi
 [ -x "$WORK/model" ] || { echo "manca $WORK/model: lancia anche il passo link"; exit 1; }
 
 has matrix  && { step "matrix: 5 configurazioni x 3 memorie x ABBA (circa 25 minuti)"; python3 "$OUT/ft.py" matrix; }
+has check   && { step "check: token identici e prefill NEON, 8G (circa 10 minuti)"; python3 "$OUT/ft.py" check; }
 has profile && { step "profile: dove vanno i 35 ms di calcolo (circa 3 minuti)"; python3 "$OUT/ft.py" profile; }
 has capture && { step "capture: rotte degli esperti per gli studi offline (circa 6 minuti)"; python3 "$OUT/ft.py" capture; }
 has energy  && { step "energy: NEON/SME e thread, joule per token (circa 10 minuti)"; python3 "$OUT/ft.py" energy; }
