@@ -148,6 +148,9 @@ static unsigned row_of(unsigned id) { return id; }
 #ifndef TUNE_GPU_TOKENS_SERVE
 #define TUNE_GPU_TOKENS_SERVE 48  // the same in serve, where the weights are already mapped for the GPU
 #endif
+#ifndef TUNE_EXPERT_SLOT_SHARE
+#define TUNE_EXPERT_SLOT_SHARE 3  // quarters of an untuned expert budget given to replaceable slots (the rest is the mapped prefix)
+#endif
 #ifndef TUNE_GPU_GROUPS
 #define TUNE_GPU_GROUPS 48  // fewest threadgroups for a 64-row Metal matmul tile, else 32 rows (metal.m, tile_for)
 #endif
@@ -2599,7 +2602,7 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 // and slots for on-demand pread with F_NOCACHE. MODEL_BUDGET accepts bytes or K, M or G suffixes (powers of 1,024).
 // Misses can be read in parallel. The kernels wait for the bytes they use to give identical output across budgets
 // with all selected experts enabled. MODEL_EXPERT_FILE overrides the file path.
-// MODEL_SLOTS overrides the slot count. Without tuning it uses half the budget, with at least one token's experts
+// MODEL_SLOTS overrides the slot count. Without tuning it uses three quarters of the budget (TUNE_EXPERT_SLOT_SHARE), with at least one token's experts
 // when slots are needed. Replacement uses decayed routing counts and recency, excluding slots held by the current
 // batch. MODEL_DECAY=0 selects LRU. The LRU scan took about 10 us at 6,000 slots on the measured full model.
 // On an 8-layer Qwen3-30B-A3B cut (EN, 256 decode tokens), at 0.48 / 0.8 / 1.2 GB the hit rate was 51 / 76 / 91%
@@ -2974,7 +2977,8 @@ static void open_experts(const struct compiled_model *model, bool borrow)
     if (!slotless || (memory.bounded && memory_room() >= floor)) {
         const unsigned slot_limit = SETTING("SLOTS") ? number(SETTING("SLOTS"), MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: 1 to every expert")
                                                      : MODEL_EXPERT_ENTRIES;
-        tier.count = SETTING("SLOTS") ? slot_limit : slots_default ? slots_default : (unsigned)(budget / 2 / slot);
+        tier.count = SETTING("SLOTS") ? slot_limit : slots_default ? slots_default
+                                                                                    : (unsigned)(budget / 4 * TUNE_EXPERT_SLOT_SHARE / slot);
         tier.count = tier.count < MOE_K ? MOE_K : tier.count > MODEL_EXPERT_ENTRIES ? MODEL_EXPERT_ENTRIES : tier.count;
         if (slotless) tier.count = MOE_K;  // dormant until the growing KV needs the prefix's space
         else {

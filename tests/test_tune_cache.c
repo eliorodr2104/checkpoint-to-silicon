@@ -412,13 +412,13 @@ static void check_protocol(const char *directory)
 
     // A cached result can preserve the kernel choices while the expert comparison is pending.
     const struct expert_grid expert = expert_candidates(2ULL << 30, (double)(10ULL << 30), 4 << 20, 3072, 8);
-    assert(expert.slots[0] == 256 && expert.slots[1] == 128 && expert.slots[2] == 384 && expert.prefetch[2] == 4);
+    assert(expert.slots[0] == 384 && expert.slots[1] == 256 && expert.slots[2] == 128 && expert.prefetch[2] == 4);
     assert(!expert_candidates(2ULL << 30, (double)(1ULL << 30), 4 << 20, 3072, 8).slots[0]);
     stored.knobs[KNOB_SME_INT16] = 11;
     write_sweep_cache(cache, key, &stored, NULL);
     assert(read_sweep_cache(cache, key, formats, &expert, &loaded, NULL) && !loaded.expert_tuned);
     stored.expert_tuned = true;
-    stored.knobs[KNOB_EXPERT_PREFETCH] = 4, stored.knobs[KNOB_EXPERT_SLOTS] = 384;
+    stored.knobs[KNOB_EXPERT_PREFETCH] = 4, stored.knobs[KNOB_EXPERT_SLOTS] = 256;
     write_sweep_cache(cache, key, &stored, NULL);
     assert(read_sweep_cache(cache, key, formats, &expert, &loaded, NULL) && loaded.expert_tuned);
     assert(!memcmp(stored.knobs, loaded.knobs, sizeof(stored.knobs)));
@@ -430,7 +430,7 @@ static void check_protocol(const char *directory)
     assert(text);
     tuning_defines(text, &loaded);
     assert(fclose(text) == 0);
-    assert(strstr(defines, "#define TUNE_EXPERT_PREFETCH 4\n") && strstr(defines, "#define TUNE_EXPERT_SLOTS 384\n"));
+    assert(strstr(defines, "#define TUNE_EXPERT_PREFETCH 4\n") && strstr(defines, "#define TUNE_EXPERT_SLOTS 256\n"));
     assert(strstr(defines, "#define TUNE_EXPERT_BUDGET 2147483648ULL\n"));
     assert(strstr(defines, "#define TUNE_EXPERT_BUDGET_LIMIT 2415919104ULL\n"));
     free(defines);
@@ -440,7 +440,7 @@ static void check_protocol(const char *directory)
     for (size_t i = 0; settings[i]; ++i) {
         dense_prefetch |= !strcmp(settings[i], "MODEL_PREFETCH_KB=4096");
         expert_prefetch |= !strcmp(settings[i], "MODEL_PREFETCH=4");
-        expert_slots |= !strcmp(settings[i], "MODEL_SLOTS=384");
+        expert_slots |= !strcmp(settings[i], "MODEL_SLOTS=256");
         sme_wide |= !strcmp(settings[i], "MODEL_SME_WIDE=3072");
         sme_mask |= !strcmp(settings[i], "MODEL_SME_INT16=11");
     }
