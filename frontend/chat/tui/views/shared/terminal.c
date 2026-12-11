@@ -130,17 +130,48 @@ bool terminal_cmd_keys(void)
     return kitty_on;
 }
 
-bool terminal_kitty_key(const char *params, wint_t *key, bool *special)
+// The cursor and editing keys in their CSI forms: "CSI A", "CSI 1;5D", "CSI 5~", and the keypad's "CSI 57419u".
+// terminfo names only the SS3 form (kcuu1=\EOA in xterm-256color), which a terminal sends in application cursor
+// mode; with the kitty protocol on, and in normal cursor mode, the keys arrive like this instead.
+static bool cursor_key(char final, unsigned long code, unsigned bits, wint_t *key)
 {
-    if (!params[0] || params[0] < '0' || params[0] > '9') return false;  // "?flags" is the reply to the query
+    static const char letters[] = "ABCDHF";
+    static const int by_letter[] = {KEY_UP, KEY_DOWN, KEY_RIGHT, KEY_LEFT, KEY_HOME, KEY_END};
+    static const int by_number[] = {0, KEY_HOME, KEY_IC, KEY_DC, KEY_END, KEY_PPAGE, KEY_NPAGE, KEY_HOME, KEY_END};
+    static const int keypad[] = {KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_PPAGE, KEY_NPAGE, KEY_HOME, KEY_END,
+                                 KEY_IC, KEY_DC};  // 57417 to 57426
+    const char *letter = final ? strchr(letters, final) : NULL;
+    int value = 0;
+    if (letter) value = by_letter[letter - letters];
+    else if (final == '~' && code < sizeof(by_number) / sizeof(*by_number)) value = by_number[code];
+    else if (final == 'u' && code >= 57417 && code <= 57426) value = keypad[code - 57417];
+    if (!value) return false;
+    // With Alt or Ctrl the side arrows move by word, with Cmd to the line's ends, as the bindings in
+    // terminal_bind_keys do for the forms curses knows. Shift is not used.
+    if (value == KEY_LEFT || value == KEY_RIGHT) {
+        if (bits & 8) value = value == KEY_LEFT ? KEY_LINE_START : KEY_LINE_END;
+        else if (bits & 6) value = value == KEY_LEFT ? KEY_WORD_LEFT : KEY_WORD_RIGHT;
+    }
+    *key = (wint_t)value;
+    return true;
+}
+
+bool terminal_csi_key(const char *params, char final, wint_t *key, bool *special)
+{
+    if (params[0] == '?' || params[0] == '>' || params[0] == '<' || params[0] == '=') return false;  // replies
+    if (final != 'u' && final != '~' && !(final && strchr("ABCDHF", final))) return false;
     char *end;
-    const unsigned long code = strtoul(params, &end, 10);
+    const unsigned long code = params[0] ? strtoul(params, &end, 10) : 1;
+    if (!params[0]) end = (char *)params;
     while (*end == ':') (void)strtoul(end + 1, &end, 10);  // alternate keys, not asked for
     unsigned long modifiers = 1;
     if (*end == ';') modifiers = strtoul(end + 1, &end, 10);
     const unsigned bits = modifiers ? (unsigned)(modifiers - 1) & 15 : 0;  // shift 1, alt 2, ctrl 4, super 8; not locks
     const bool shift = bits & 1, alt = bits & 2, ctrl = bits & 4, super = bits & 8;
+    *special = true;
+    if (cursor_key(final, code, bits, key)) return true;
     *special = false;
+    if (final != 'u') return false;
     if (code > 0x10ffff || (code >= 0xe000 && code <= 0xf8ff)) return false;  // keypad and other private-use keys
     wint_t value = (wint_t)code;
     if (code == 27) { *key = 27; return true; }  // a lone Escape, now told apart without waiting

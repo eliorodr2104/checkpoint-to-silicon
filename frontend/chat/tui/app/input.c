@@ -57,7 +57,8 @@ static bool read_key(wint_t *key, bool *special)
     wint_t next;
     code = get_wch(&next);
     if (code == OK && next == '[') {
-        // A sequence curses does not know: a kitty key report "CSI params u", or a terminal reply.
+        // A sequence curses does not know: a kitty key report "CSI params u", a cursor key in its CSI form
+        // ("CSI A", "CSI 1;5D", "CSI 5~"), or a terminal reply.
         char params[32];
         size_t n = 0;
         while ((code = get_wch(&next)) == OK && n < sizeof(params) - 1 &&
@@ -65,7 +66,7 @@ static bool read_key(wint_t *key, bool *special)
         params[n] = 0;
         if (code == ERR && !n) { *key = '[' | KEY_META; return true; }  // Alt-[
         if (code == KEY_CODE_YES) { ahead.key = next; ahead.special = ahead.held = true; }
-        if (code == OK && next == 'u' && terminal_kitty_key(params, key, special)) return true;
+        if (code == OK && next < 128 && terminal_csi_key(params, (char)next, key, special)) return true;
         return read_key(key, special);  // anything else is dropped
     }
     if (code == OK) *key = next | KEY_META;

@@ -868,5 +868,49 @@ class PiCommands(unittest.TestCase):
         chat.wait(lambda: '│ › /skill:pdf-tools ' in chat.text())
 
 
+class ArrowKeys(unittest.TestCase):
+    """Up and Down move the selection in every list, whichever form the terminal sends them in."""
+
+    FORMS = {  # name: (up, down)
+        'application mode (SS3, what terminfo names)': ('\x1bOA', '\x1bOB'),
+        'normal mode, and the kitty protocol (CSI)': ('\x1b[A', '\x1b[B'),
+        'with an empty modifier (CSI 1;1)': ('\x1b[1;1A', '\x1b[1;1B'),
+        'keypad, kitty protocol (CSI u)': ('\x1b[57419u', '\x1b[57420u'),
+    }
+    POPUPS = {'palette': ('\x10', 'Commands and keys'), 'commands': ('/', '/model'), 'settings': ('\x13', 'RAM budget')}
+
+    def check(self, chat):
+        chat.ready()
+        def selected():
+            return [row for row in chat.rows() if '›' in row]
+        for popup, (opener, sign) in self.POPUPS.items():
+            for form, (up, down) in self.FORMS.items():
+                with self.subTest(popup=popup, form=form):
+                    chat.send(opener)
+                    chat.shows(sign)
+                    chat.pump(.2)
+                    first = selected()
+                    chat.send(down)
+                    chat.wait(lambda: selected() != first)
+                    chat.send(up)
+                    chat.wait(lambda: selected() == first)
+                    chat.escape()
+                    chat.escape()
+                    chat.send('\x15')  # Ctrl-U: an empty prompt again
+                    chat.wait(lambda: '│ › Write a message' in chat.text())
+
+    def test_with_the_kitty_protocol(self):
+        self.check(Chat(self, kitty=True))
+
+    def test_without_it(self):
+        self.check(Chat(self, env={'C2SI_KITTY_KEYS': '0'}))
+
+    def test_side_arrows_in_csi_form_still_edit(self):
+        chat = Chat(self, kitty=True)
+        chat.ready()
+        chat.send('one two\x1b[1;3Dx\x1b[1;9Dy\x1b[Cz')  # Alt-Left: a word back; Cmd-Left: line start; Right
+        chat.wait(lambda: '│ › yozne xtwo ' in chat.text())
+
+
 if __name__ == '__main__':
     unittest.main()

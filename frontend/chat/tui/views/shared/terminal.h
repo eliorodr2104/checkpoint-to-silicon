@@ -32,6 +32,8 @@ void terminal_keyboard_on(void);
 void terminal_keyboard_off(void);
 // True while the protocol is on: Cmd-P and Cmd-A can arrive, so hints name them.
 bool terminal_cmd_keys(void);
-// Turns a kitty key report "CSI params u" into the key the rest of the interface knows: a control code for Ctrl,
-// KEY_META for Alt, KEY_SUPER for Cmd. False for a report that is not a key (the reply to the query).
-bool terminal_kitty_key(const char *params, wint_t *key, bool *special);
+// Turns a key sequence curses does not know, "CSI params final", into the key the rest of the interface knows.
+// final 'u' is a kitty key report: a control code for Ctrl, KEY_META for Alt, KEY_SUPER for Cmd. 'A' to 'D', 'H',
+// 'F' and '~' are the cursor and editing keys (KEY_UP, KEY_PPAGE…), sent this way with the kitty protocol on and
+// in normal cursor mode. False for anything else, such as a reply to a query.
+bool terminal_csi_key(const char *params, char final, wint_t *key, bool *special);

@@ -276,7 +276,7 @@ is `CSI 112;9u` and Cmd-A `CSI 97;9u`.
   Backspace and arrows keep their legacy bytes. `CSI < u` pops it before the screen is left, at a normal exit, an
   error exit, and from a handler for SIGSEGV, SIGBUS, SIGABRT, SIGFPE and SIGILL that writes the pop and re-raises.
   Each screen keeps its own stack, so even a killed process (SIGKILL) leaves the shell's screen untouched.
-- **Reading.** `read_key` collects `ESC [` parameters `u` and `terminal_kitty_key` turns them into the keys the rest
+- **Reading.** `read_key` collects `ESC [` parameters and a final byte, and `terminal_csi_key` turns them into the keys the rest
   of the interface already knows: Ctrl-letter into the control byte, Alt into `KEY_META`, Shift-Enter and Ctrl-Enter
   into a new line, Shift-Tab into `KEY_BTAB`, Esc (`CSI 27u`) into 27 at once with no 25 ms wait, Cmd into
   `KEY_SUPER | key`. Keypad and private-use keys the interface does not use are dropped, never typed.
