@@ -329,14 +329,13 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertFalse((self.folder / 'file.txt').exists())
 
-    def test_tool_budget_resets_at_each_send(self):
+    def test_a_request_can_make_any_number_of_tool_calls(self):
         call = tool('ls', {})
-        result, requests, _ = self.simulate(frame('SEND', 'list') + frame('SEND', 'again'),
-                                            [*([call] * (session.MAX_CALLS + 2)), 'Done.' + session.STOP])
-        self.assertEqual([e for e, _ in result].count('TOOL'), session.MAX_CALLS + 1)
-        self.assertEqual([e for e, _ in result].count('ERROR'), 1)
-        self.assertEqual([e for e, _ in result].count('DONE'), 2)
-        self.assertEqual(len(requests), session.MAX_CALLS + 3)
+        result, requests, _ = self.simulate(frame('SEND', 'list'), [*([call] * 20), 'Done.' + session.STOP])
+        self.assertEqual([e for e, _ in result].count('TOOL'), 20)
+        self.assertEqual([e for e, _ in result].count('ERROR'), 0)
+        self.assertEqual([e for e, _ in result].count('DONE'), 1)
+        self.assertEqual(len(requests), 21)
 
     def test_text_profile_and_native_context_use_default_or_explicit_cap(self):
         spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))

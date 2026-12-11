@@ -39,7 +39,6 @@ REQUIRED = (MODEL, TEXT, THINK, INVOKE, END, STOP, '<|message_user|>',
 INKLING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 MAX_INPUT = 2 * 65536 + 32
 DEFAULT_OUTPUT_TOKENS = 4096
-MAX_CALLS = 64  # a runaway-loop guard per request, not a working limit: the context and Esc stop a loop sooner
 CONTINUATION_SECONDS = 120
 CONTEXT_INTERVAL = 16
 GIB = 1 << 30
@@ -713,7 +712,6 @@ class Chat:
         turn_start = len(self.messages)
         previous = self.partial_turn if prompt.strip().casefold() in ('continue', 'continua', 'continúa') else None
         messages = [*self.messages, {'role': 'user', 'content': prompt}]
-        remaining = MAX_CALLS
         extra = self.context
         thinking_allowance = max(256, min(self.output_limit, DEFAULT_OUTPUT_TOKENS))
         thinking_extra, deadline = 0, None
@@ -829,12 +827,9 @@ class Chat:
                 self.save_reply(messages, turn_start, answer, thinking, False)
                 break
 
-            if len(calls) > remaining:
-                raise ValueError(f'The request reached the limit of {MAX_CALLS} tool calls.')
             if any(c['function']['name'] not in self.tools for c in calls):
                 raise ValueError('The model requested an unadvertised workspace tool.')
             messages.append({'role': 'assistant', 'content': answer, 'reasoning_content': thinking, 'tool_calls': calls})
-            remaining -= len(calls)
             for call in calls:
                 fn = call['function']
                 name = fn['name']
