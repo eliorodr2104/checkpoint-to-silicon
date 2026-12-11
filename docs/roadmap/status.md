@@ -53,7 +53,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (8)
+## Planned · In programma · Previsto (9)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -62,6 +62,7 @@
 - [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) · P0 · Fit ternary thresholds, rotations and sparse residuals
 - [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
+- [RUN-FINAL-DEFAULTS](runtime.md#run-final-defaults) · P1 · Ship every model with the fastest measured configuration on by default
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
 
 ## Blocked · Bloccato · Bloqueado (0)
