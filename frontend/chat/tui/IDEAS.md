@@ -3,13 +3,24 @@
 Small features seen in other terminal chats, left out to keep each change small. One line of motivation each.
 Built from this list: input history (Up/Down), `/copy`, the spinner with elapsed seconds, the editing keys, resize,
 folded tool output (Ctrl-O), live tokens per second (shown when the backend sends `STATUS`), mouse-wheel scroll,
-the command palette, Markdown in answers, `/compact`.
+the command palette, Markdown in answers, `/compact`, Cmd-P and Cmd-A through the kitty keyboard protocol, the
+terminal's own palette as the default theme, pi's skills and prompt templates.
 
 - **Wheel down without the workaround.** ncurses 6.0 reports wheel up as button 4 but fails `getmouse()` on wheel
   down, so that failure is read as wheel down. A newer ncurses (mouse version 2) or reading SGR sequences by hand
   would make it exact.
-- **Cmd-P and Cmd-A through the kitty keyboard protocol.** kitty, Ghostty and WezTerm can report Cmd. Turning the
-  protocol on (`CSI > 1 u`) changes how every key arrives, so it needs its own key reader and tests in each terminal.
+- **Choose dark or light from the terminal's background.** `ESC ] 11 ; ? BEL` returns the background color; with it
+  the fixed themes could pick themselves. The default theme already uses the terminal's palette, so this only
+  matters for `dark`/`light`, and costs one more query with a timeout at start.
+- **More named themes.** gruvbox, Solarized, Catppuccin as fixed hex sets, one entry each in `themes[]`, for
+  terminals whose 16 colors are not set up. Or read pi's theme JSON files into our roles.
+- **Project skills in the system prompt.** pi lists every skill's name and description so the model can pick one.
+  With an 8K window only the workspace's own skills fit, and `read` must be allowed to open them; measure on the
+  real model first.
+- **Tools as executables.** `.c2si/tools/name` with a manifest and an executable that reads JSON arguments: the
+  first step of plugins, see DESIGN.md "Plugins".
+- **Cmd-Z undo in the prompt.** With the kitty protocol on, Cmd-Z reaches the interface; an undo stack for the prompt
+  would make it useful.
 - **Automatic compaction.** pi summarizes on its own when the context is nearly full. `/compact` works by hand; doing
   it automatically needs the backend to decide before a turn, and a measured threshold on the real model.
 - **A `bash` tool.** pi's fourth tool. It needs a sandbox and an approval for each command before a local model may

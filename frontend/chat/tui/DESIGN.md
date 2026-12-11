@@ -234,8 +234,10 @@ Answers are drawn from a small Markdown subset with curses attributes, never by 
 | `| a | b |` tables | columns with `│` and a `┼` rule, up to 8 columns; text again when too wide |
 | `---` | a rule |
 
-Colors for agents: `{name}text{/}` colors a phrase on one line, where name is a theme role: `accent`, `success`,
-`warning`, `danger`, `muted`, `strong`, `code`. An unknown name, or a span left open at the end of the line, is
+Colors for agents: `{name}text{/}` colors a phrase on one line. name is a color of the terminal's palette (`black`,
+`red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `gray`), so an agent writes the color it means and
+the terminal's own theme decides the shade, or a theme role: `accent`, `success`, `warning`, `danger`, `muted`,
+`strong`, `code`. An unknown name, or a span left open at the end of the line, is
 shown as typed. `\` escapes the next character.
 
 Safety: text from the model can never reach the terminal as a control sequence. Every character goes through
@@ -245,21 +247,52 @@ included) into `�` and tabs into a space, before any parsing. Colors come only
 
 ## Keys
 
-Cmd never reaches a terminal program, and F keys are awkward on a Mac keyboard, so every action has a Ctrl key that
-every terminal sends:
+Every action has a Ctrl key that every terminal sends, and, where the terminal reports it, the Cmd key a Mac user
+reaches for first:
 
 | Key | Action | Why this key |
 |---|---|---|
-| Ctrl-P | palette | closest to Cmd-P, as in OpenCode. History moved to Up/Down on the first/last row of the prompt only. |
+| Cmd-P, Ctrl-P | palette | Cmd-P as in editors; Ctrl-P as in OpenCode. History moved to Up/Down on the first/last row of the prompt only. |
 | Ctrl-G | help | free in readline-style editors; nano uses it for help |
 | Ctrl-S | settings | free once `raw()` disables flow control |
-| Ctrl-A Ctrl-A | select the whole prompt | Ctrl-A alone stays "start of line", as in every shell and as iTerm's Cmd-← sends it; a second Ctrl-A at the start selects all. Alt-A also works with Option as Meta. Ctrl-Y brings back text a selection replaced. |
+| Cmd-A, Ctrl-A Ctrl-A | select the whole prompt | Ctrl-A alone stays "start of line", as in every shell; a second Ctrl-A at the start selects all. Alt-A also works with Option as Meta. Ctrl-Y brings back text a selection replaced. |
 | Ctrl-T / Ctrl-O | reasoning / tool output | as in pi |
 | Tab | models | the composer has no completion outside `/` |
 | Esc | back one step | |
 
-Cmd-P through the kitty keyboard protocol was left out: turning the protocol on changes how every key is reported,
-which would need a second key reader and tests in kitty, Ghostty and WezTerm.
+### Cmd through the kitty keyboard protocol
+
+A terminal sends a program only what fits in a byte stream, and the legacy encoding has no bit for Cmd. The kitty
+keyboard protocol (https://sw.kovidgoyal.net/kitty/keyboard-protocol/) adds one: with it on, keys arrive as
+`CSI code ; modifiers u`, where modifiers is 1 + shift 1, alt 2, ctrl 4, super 8. On a Mac, super is Cmd. So Cmd-P
+is `CSI 112;9u` and Cmd-A `CSI 97;9u`.
+
+- **Asking.** Before curses starts, `terminal_query_keyboard()` writes `CSI ? u` (the protocol's query) followed by
+  `CSI c` (primary device attributes, which every terminal answers), with the tty in raw mode, and reads for up to
+  300 ms until the attributes reply arrives. A `CSI ? flags u` before it means the terminal speaks the protocol. A
+  terminal that does not, answers only `CSI c`, so the wait ends at once; one that answers nothing costs 300 ms.
+- **On and off.** After the alternate screen is entered, `CSI > 1 u` pushes flag 1 ("disambiguate escape codes"),
+  the smallest step: Esc, Ctrl and Alt letters and modified keys arrive as `CSI u`, while plain text, Enter, Tab,
+  Backspace and arrows keep their legacy bytes. `CSI < u` pops it before the screen is left, at a normal exit, an
+  error exit, and from a handler for SIGSEGV, SIGBUS, SIGABRT, SIGFPE and SIGILL that writes the pop and re-raises.
+  Each screen keeps its own stack, so even a killed process (SIGKILL) leaves the shell's screen untouched.
+- **Reading.** `read_key` collects `ESC [` parameters `u` and `terminal_kitty_key` turns them into the keys the rest
+  of the interface already knows: Ctrl-letter into the control byte, Alt into `KEY_META`, Shift-Enter and Ctrl-Enter
+  into a new line, Shift-Tab into `KEY_BTAB`, Esc (`CSI 27u`) into 27 at once with no 25 ms wait, Cmd into
+  `KEY_SUPER | key`. Keypad and private-use keys the interface does not use are dropped, never typed.
+- **Hints.** The placeholder, the palette and the help say "Cmd-P" and "Cmd-A" only when the protocol is on in this
+  run, and "Ctrl-P", "Ctrl-A Ctrl-A" otherwise. What cannot be detected is whether the terminal keeps a Cmd key for
+  itself before the protocol sees it: Rex binds `cmd+a` by default, kitty and Ghostty bind `cmd+a`/`cmd+p` in some
+  configurations. The help therefore always lists the Ctrl key next to the Cmd key.
+- **Cmd-C, Cmd-V, Cmd-Z.** Left to the terminal. Copy and paste of the screen are the terminal's job (the prompt has
+  no clipboard of its own beyond Ctrl-Y), and there is no undo yet; binding them would only break the terminal's
+  own copy and paste.
+- `C2SI_KITTY_KEYS=0` skips the query: no protocol, Ctrl hints, as before.
+
+Which terminals: kitty, Ghostty, WezTerm (with `enable_kitty_keyboard = true`), foot, Alacritty and iTerm2 (with
+"Report keys using CSI u" in the profile) speak the protocol; Rex is built on libghostty, whose key encoder has the
+kitty flags. Terminal.app does not. None of them was tried for real: the parser is tested on a pseudo-terminal with
+the sequences these terminals are documented to send.
 
 ## What came from pi
 
@@ -291,12 +324,79 @@ Left out, and why:
 
 ## Theme
 
-`views/shared/theme.c` is the only file with colors and glyphs: a table of roles (text, muted, strong, accent,
-selected, success, warning, danger, border, thought, code) with a hex color for dark and for light backgrounds, an
-8-color fallback and the attributes used without color, and a table of glyphs. Colors are written as hex and mapped
-to the nearest of the 256 xterm colors at start, because the system ncurses (6.0) cannot address 24-bit color. 16-
-and 8-color terminals get the fallback (the accent is magenta), and `NO_COLOR` (or a terminal without color) gets
-attributes only: bold, dim, reverse.
+`views/shared/theme.c` is the only file with colors and glyphs: a table of named themes, each a list of roles
+(text, muted, strong, accent, selected, success, warning, danger, border, thought, code) with a color, an 8-color
+fallback and the attributes used without color, and a table of glyphs.
+
+- **`terminal`, the default,** uses the terminal's own palette by index: the 16 ANSI colors and the default
+  foreground and background. Whatever theme the terminal has (gruvbox, Solarized, a light one) is the chat's
+  theme, with no colors of ours to clash with it. Accent and selection are cyan (gruvbox's aqua), success green,
+  warning yellow, danger red, code magenta; muted text, borders and reasoning are bright black (gray); text and
+  strong text are the default foreground. Blue is not used.
+  8-color terminals lose bright black: muted text falls back to the default color with dim.
+- **`dark` and `light`** are fixed colors, written as hex and mapped to the nearest of the 256 xterm colors at start
+  (the system ncurses 6.0 cannot address 24-bit color), for terminals whose palette does not suit.
+- `/theme name`, the palette and the settings switch at once. Adding a theme is one entry in `themes[]` and its
+  name in `model/settings.c`.
+- `NO_COLOR`, or a terminal without color, gets attributes only: bold, dim, reverse.
+
+Reading the real palette with OSC 4/10/11 (`ESC ] 11 ; ? BEL` returns the background as `rgb:RRRR/GGGG/BBBB`) was
+weighed and left out: the indices already draw in the terminal's colors, so the replies would only help to pick
+`dark` or `light` automatically, at the cost of another query with a timeout. It is in IDEAS.md.
+
+## Plugins: what pi has, and a plan for ours
+
+pi extends itself with five kinds of resources (https://github.com/badlogic/pi-mono, `packages/coding-agent/docs`):
+
+| pi resource | What it is | Cost to read here |
+|---|---|---|
+| Skills | a folder with `SKILL.md`: frontmatter `name` (lowercase, digits, hyphens, ≤ 64) and `description` (≤ 1024), then instructions; pi lists name, description and path in the system prompt and the model reads the file when a task matches; `/skill:name args` loads it by hand | cheap: Markdown, **built** |
+| Prompt templates | a `.md` file whose name is the command: `review.md` is `/review`; frontmatter `description`, `argument-hint`; `$1`, `$@`, `$ARGUMENTS`, `${1:-default}`, `${@:N}`, `${@:N:L}` | cheap: Markdown, **built** |
+| Themes | JSON with ~50 color tokens; values are hex, OKLCH, a 256-color index or "" for the default | medium: a JSON reader and a mapping from pi's tokens to our 11 roles |
+| Extensions | TypeScript modules loaded with jiti in Node ≥ 22: register tools, commands, shortcuts, event hooks, providers and UI widgets | high: needs Node, and pi's API in process |
+| Packages | an npm or git package bundling the four above, with a `"pi"` key in `package.json` | follows from the others |
+
+**Built now: skills and prompt templates.** `session.py` reads them at start from the places pi reads, in pi's
+order, the first of a name winning: `.pi/skills` and `.agents/skills` in the workspace and every folder above it up
+to the repository root, then `~/.pi/agent/skills` and `~/.agents/skills`; `.pi/prompts` in the workspace, then
+`~/.pi/agent/prompts`. It sends them to the interface as one `COMMANDS` frame (`name<TAB>description` lines), and
+they join the `/` menu (groups "prompt" and "skill") and the palette. Typing one sends the line as typed; the backend
+expands it: a template with its arguments filled in, a skill as `<skill name=… location=…>` with its instructions
+(cut at 12,000 characters) followed by the arguments. Safe by construction: only Markdown is read, at most 64 KB a
+file and 256 skills a folder, nothing runs, a template named like an interface command is skipped, and the text
+reaches the model only when the user types the command, as if they had pasted it.
+
+Left out on purpose: pi's automatic skill list in the system prompt. 59 skills on this Mac would cost about 2,500
+tokens of an 8,192-token window in every turn, and the model's `read` tool cannot open files outside the workspace,
+so it could not load a skill it picked. A short list of project skills only (`.agents/skills` in the workspace) is
+the next step, once measured on the real model.
+
+**Extensions.** Running pi's own TypeScript extensions needs Node 22 and pi's runtime API in process: a heavy
+dependency for a C interface and a Python backend, so not planned. Two lighter ways, in order:
+
+1. **Tools as executables (in the backend).** A folder `.c2si/tools/name` with a small manifest (`name`,
+   `description`, parameters as strings) and an executable that reads the arguments as JSON on stdin and writes the
+   result on stdout. The backend offers it to the model like `read` and asks for confirmation before each run, as
+   for `edit`. Language-free, isolated in its own process, no ABI.
+2. **C plugins (in the interface)**, only if a view really needs native code: a `.dylib` with one exported
+   function, `const struct c2si_plugin *c2si_plugin(int abi)`, returning a version and a table:
+
+   ```c
+   struct c2si_plugin {
+       int abi;                                   // C2SI_PLUGIN_ABI, refused if different
+       const char *name;
+       size_t command_count;
+       const struct { const wchar_t *name, *description; void (*run)(void *host, const wchar_t *argument); } *commands;
+       void (*draw_panel)(void *host, int top, int left, int rows, int columns);  // optional view, NULL if none
+   };
+   ```
+
+   The host passes an opaque handle with a few calls (`notice`, `send_prompt`, `theme_attr`). Loaded with `dlopen`
+   from `~/.config/c2si/plugins` only, never from a project folder, since a `.dylib` runs with the interface's
+   rights.
+
+Order: skills and templates (done) → a measured project-skill list in the system prompt → tools as executables →
+pi themes (JSON → roles) → C plugins if a real case appears.
 
 ## Sizes
 
