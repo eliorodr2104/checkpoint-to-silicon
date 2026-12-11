@@ -6,8 +6,8 @@
 
 struct menu_row { const wchar_t *name, *description; };
 
-// Rows the list may use for count entries: up to the room above the divider.
-int menu_rows(size_t count);
+// Rows the list may use for count entries: up to the room above the divider, given a composer of composer_rows.
+int menu_rows(size_t count, int composer_rows);
 // Index of the first visible entry so that selected stays on screen.
 size_t first_choice(size_t selected, int rows);
 // Draws rows entries ending above the divider; row() fills in the text of one entry.

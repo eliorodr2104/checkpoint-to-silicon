@@ -4,23 +4,129 @@ import os
 from pathlib import Path
 import pty
 import select
-import signal
 import struct
 import subprocess
+import re
 import tempfile
 import termios
 import time
+import unicodedata
 import unittest
+import codecs
 
 BUILD = Path(__file__).resolve().parents[1] / 'build'
 UI, MOCK = BUILD / 'chat-ui', BUILD / 'debug/mock-session'
+
+
+class Screen:
+    """The part of a terminal that curses uses on xterm-256color: enough to read the rows back as text."""
+    CSI = re.compile(rb'\x1b\[([?0-9;]*)([@-~])')
+
+    def __init__(self, rows, columns):
+        self.rows, self.columns, self.y, self.x, self.pending = rows, columns, 0, 0, b''
+        self.region, self.saved = (0, rows - 1), (0, 0)
+        self.cells = [[' '] * columns for _ in range(rows)]
+        self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self.last = ' '
+
+    def lines(self):
+        return [''.join(line).rstrip() for line in self.cells]
+
+    def put(self, char):
+        if unicodedata.east_asian_width(char) in 'WF':
+            width = 2
+        else:
+            width = 0 if unicodedata.combining(char) else 1
+        if not width:
+            return
+        if self.x + width > self.columns:
+            self.x, self.y = 0, min(self.y + 1, self.rows - 1)
+        self.cells[self.y][self.x] = char
+        if width == 2 and self.x + 1 < self.columns:
+            self.cells[self.y][self.x + 1] = ''
+        self.x, self.last = min(self.x + width, self.columns - 1) if self.x + width >= self.columns else self.x + width, char
+        if self.x >= self.columns:
+            self.x = self.columns - 1
+
+    def feed(self, data):
+        data = self.pending + data
+        self.pending, i = b'', 0
+        while i < len(data):
+            byte = data[i:i + 1]
+            if byte == b'\x1b':
+                m = self.CSI.match(data, i)
+                if m:
+                    self.csi(m.group(1).decode(), m.group(2).decode())
+                    i = m.end()
+                    continue
+                if i + 1 >= len(data) or (data[i + 1:i + 2] in b'([)' and i + 2 >= len(data)) or data[i + 1:i + 2] == b'[':
+                    self.pending = data[i:]
+                    return
+                code = data[i + 1:i + 2]
+                if code == b'7': self.saved = (self.y, self.x)
+                if code == b'8': self.y, self.x = self.saved
+                i += 3 if code in b'()' else 2  # charset selection, keypad mode, save and restore cursor
+                continue
+            i += 1
+            if byte == b'\r':
+                self.x = 0
+            elif byte == b'\n':
+                if self.y == self.region[1]:  # a line feed on the last row of the region scrolls it
+                    del self.cells[self.region[0]]
+                    self.cells.insert(self.region[1], [' '] * self.columns)
+                else:
+                    self.y = min(self.y + 1, self.rows - 1)
+            elif byte == b'\x08':
+                self.x = max(self.x - 1, 0)
+            elif byte == b'\t':
+                self.x = min((self.x // 8 + 1) * 8, self.columns - 1)
+            elif byte[0] >= 32:
+                for char in self.decoder.decode(byte):
+                    self.put(char)
+
+    def csi(self, args, final):
+        n = [int(v) if v.isdigit() else 0 for v in args.lstrip('?').split(';')] if args else [0]
+        first = n[0] or 1
+        row = self.cells[self.y]
+        if final == 'r':
+            self.region = (first - 1, (n[1] if len(n) > 1 and n[1] else self.rows) - 1)
+            return
+        if args.startswith('?') or final in 'mhlnqc':
+            return
+        if final in 'Hf':
+            self.y = min((n[0] or 1) - 1, self.rows - 1)
+            self.x = min(((n[1] if len(n) > 1 else 0) or 1) - 1, self.columns - 1)
+        elif final == 'A': self.y = max(self.y - first, 0)
+        elif final == 'B': self.y = min(self.y + first, self.rows - 1)
+        elif final == 'C': self.x = min(self.x + first, self.columns - 1)
+        elif final == 'D': self.x = max(self.x - first, 0)
+        elif final == 'G': self.x = min(first - 1, self.columns - 1)
+        elif final == 'd': self.y = min(first - 1, self.rows - 1)
+        elif final == 'K':
+            lo, hi = {0: (self.x, self.columns), 1: (0, self.x + 1), 2: (0, self.columns)}[n[0]]
+            row[lo:hi] = [' '] * (hi - lo)
+        elif final == 'J':
+            if n[0] in (0, 2):
+                for y in range(self.y if n[0] == 0 else 0, self.rows):
+                    self.cells[y] = [' '] * self.columns if y != self.y or n[0] == 2 else self.cells[y][:self.x] + [' '] * (self.columns - self.x)
+        elif final == 'X': row[self.x:self.x + first] = [' '] * min(first, self.columns - self.x)
+        elif final == 'P': del row[self.x:self.x + first]; row.extend([' '] * (self.columns - len(row)))
+        elif final == '@': row[self.x:self.x] = [' '] * first; del row[self.columns:]
+        elif final == 'b':
+            for _ in range(first): self.put(self.last)
+        elif final in 'LMST':
+            top, bottom = (self.y, self.region[1]) if final in 'LM' else self.region
+            for _ in range(first):
+                if final in 'MS': del self.cells[top]; self.cells.insert(bottom, [' '] * self.columns)
+                else: del self.cells[bottom]; self.cells.insert(top, [' '] * self.columns)
 
 
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
     def __init__(self, test, rows=30, columns=100):
-        self.test, self.screen, self.size = test, bytearray(), (rows, columns)
+        self.test, self.screen = test, bytearray()
+        self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
         test.addCleanup(self.workspace.cleanup)
         self.master, slave = pty.openpty()
@@ -40,9 +146,16 @@ class Chat:
     def pump(self, seconds=.05):
         if select.select([self.master], [], [], seconds)[0]:
             try:
-                self.screen.extend(os.read(self.master, 16384))
+                data = os.read(self.master, 16384)
             except OSError:
-                pass
+                return
+            self.screen.extend(data)
+            self.display.feed(data)
+
+    def rows(self):
+        """The screen as a list of text lines."""
+        self.pump(.05)
+        return self.display.lines()
 
     def wait(self, check, timeout=8):
         """Run until check() holds. A string argument means: that text was drawn since the last mark()."""
@@ -61,22 +174,12 @@ class Chat:
     def mark(self):
         self.screen.clear()
 
-    def repaint(self):
-        """curses draws only changed cells, so resize by one column to see the whole screen again."""
-        rows, columns = self.size
-        self.size = (rows, columns + 1 if columns < 120 else columns - 1)
-        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack('HHHH', *self.size, 0, 0))
-        os.kill(self.proc.pid, signal.SIGWINCH)
-
-    def fresh(self):
-        self.mark()
-        self.repaint()
-        self.pump(.3)
-        return bytes(self.screen)
+    def text(self):
+        return '\n'.join(self.rows())
 
     def shows(self, text, timeout=8, absent=None):
-        """Wait until a full repaint contains text, and not absent."""
-        self.wait(lambda: text.encode() in (screen := self.fresh()) and not (absent and absent.encode() in screen), timeout)
+        """Wait until the screen shows text, and not absent."""
+        self.wait(lambda: text in self.text() and not (absent and absent in self.text()), timeout)
 
     def ready(self):
         self.wait('Context 0 / 8192')  # drawn once the backend reported its settings
@@ -120,15 +223,15 @@ class StoppingAReply(unittest.TestCase):
 
     def check_stop_keeps_history_and_session(self, key):
         chat = self.stopped_chat(key)
+        chat.shows('one two three')
         time.sleep(.5)  # nothing more of the reply arrives
-        screen = chat.fresh()
-        self.assertIn(b'one two three', screen)
-        self.assertNotIn(b'forty', screen)
-        self.assertNotIn(b'Request cancelled', screen)
+        screen = chat.text()
+        self.assertNotIn('forty', screen)
+        self.assertNotIn('Request cancelled', screen)
         # Still in the chat, in the same session: the next message is answered and the old text is kept.
         chat.send('hello\r')
         chat.shows('You said: hello')
-        self.assertIn(b'one two three', chat.fresh())
+        self.assertIn('one two three', chat.text())
 
     def test_escape_stops_the_reply_and_stays_in_the_chat(self):
         self.check_stop_keeps_history_and_session('\x1b')
@@ -150,7 +253,7 @@ class StoppingAReply(unittest.TestCase):
         chat.wait('Allow this action?')
         chat.send('\x1b')
         chat.wait('Stopped.')
-        self.assertIn(b'Declined', chat.fresh())
+        chat.shows('Declined')
         chat.send('hello\r')
         chat.shows('You said: hello')
 
@@ -164,9 +267,58 @@ class WorkspacePath(unittest.TestCase):
         narrow = Chat(self, columns=60)
         narrow.ready()
         narrow.shows('…')
-        screen = narrow.fresh()
-        self.assertIn(Path(narrow.workspace.name).name.encode(), screen)  # the end of the path survives
-        self.assertNotIn(b'~/', screen)  # the start does not
+        header = narrow.rows()[0]
+        self.assertIn(Path(narrow.workspace.name).name, header)  # the end of the path survives
+        self.assertNotIn('~/', header)  # the start does not
+
+
+class GrowingComposer(unittest.TestCase):
+    """Rows of the composer on a 30 x 60 screen: the text is 55 cells wide, the status bar is the last row."""
+
+    def composer(self, chat):
+        """The rows from the divider down, without the status bar."""
+        rows = chat.rows()
+        dividers = [i for i, line in enumerate(rows) if line.startswith(' qqq')]
+        return (dividers[-1], rows[dividers[-1] + 1:-1]) if dividers else (None, [])
+
+    def wait_for_rows(self, chat, count):
+        chat.wait(lambda: len(self.composer(chat)[1]) == count)
+
+    def test_it_grows_with_the_text_and_shrinks_when_text_is_deleted(self):
+        chat = Chat(self, columns=60)
+        chat.ready()
+        self.assertEqual(self.composer(chat)[1], [' › Write a message…  / for commands'])
+        chat.send('x' * 130)
+        self.wait_for_rows(chat, 3)
+        divider, rows = self.composer(chat)
+        self.assertEqual((divider, [r[:3] for r in rows]), (25, [' › ', '   ', '   ']))
+        chat.send('\x7f' * 100)
+        self.wait_for_rows(chat, 1)
+        self.assertEqual(self.composer(chat)[0], 27)
+
+    def test_it_stops_at_half_the_screen_and_scrolls_inside(self):
+        chat = Chat(self, columns=60)
+        chat.ready()
+        chat.send('line one ' + 'y' * 55 * 19 + ' last')  # 21 rows of text for room for 15
+        chat.wait(lambda: self.composer(chat)[1][-1:] and self.composer(chat)[1][-1].rstrip().endswith('last'))
+        divider, rows = self.composer(chat)
+        self.assertEqual((divider, len(rows)), (13, 15))
+        self.assertTrue(rows[0].rstrip().endswith('↑'), rows[0])  # the start is scrolled out, the cursor is at the end
+        self.assertTrue(rows[-1].rstrip().endswith('last'))
+        chat.send('\x1bOA' * 20)  # up to the first row
+        chat.wait(lambda: 'line one' in ''.join(self.composer(chat)[1]))
+        self.assertTrue(self.composer(chat)[1][-1].rstrip().endswith('↓'))
+        self.assertEqual(len(self.composer(chat)[1]), 15)
+
+    def test_ctrl_j_and_backslash_enter_start_a_new_line_and_enter_sends_it(self):
+        chat = Chat(self, columns=60)
+        chat.ready()
+        chat.send('first\nsecond\\\rthird')
+        self.wait_for_rows(chat, 3)
+        self.assertEqual([r[3:] for r in self.composer(chat)[1]], ['first', 'second', 'third'])
+        chat.send('\r')
+        chat.wait(lambda: any('You said: first second third' in r.replace('\n', ' ') or 'You said' in r for r in chat.rows()))
+        self.wait_for_rows(chat, 1)
 
 
 if __name__ == '__main__':

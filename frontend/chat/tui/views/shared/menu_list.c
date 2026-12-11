@@ -5,9 +5,9 @@
 
 #include "views/shared/draw.h"
 
-int menu_rows(size_t count)
+int menu_rows(size_t count, int composer_rows)
 {
-    const int room = LINES - 7;
+    const int room = LINES - 6 - composer_rows;
     return room <= 0 ? 0 : count < (size_t)room ? (int)count : room;
 }
 

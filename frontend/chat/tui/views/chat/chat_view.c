@@ -17,6 +17,12 @@
 #include "views/chat/status_bar.h"
 #include "views/transcript/transcript_view.h"
 
+// The line above the composer. The composer grows upward from the status bar.
+static int divider_row(const struct app *app)
+{
+    return LINES - 2 - composer_view_rows(app);
+}
+
 void chat_view_draw(struct app *app)
 {
     if (LINES < 8 || COLS < 12) {
@@ -26,10 +32,10 @@ void chat_view_draw(struct app *app)
     }
     const int width = COLS - 2;
     const int model_row = LINES - 1;
-    const int divider = LINES - 3;
+    const int divider = divider_row(app);
     size_t matches[COMMAND_COUNT];
     const size_t count = app->picker ? app->model_count : command_menu_matches(app, matches);
-    const int rows = menu_rows(count);
+    const int rows = menu_rows(count, composer_view_rows(app));
     const int menu_top = divider - rows;
     header_view_draw(app);
     transcript_view_draw(app, 2, menu_top > 2 ? menu_top - 2 : 0, width);
@@ -52,8 +58,8 @@ static bool chat_view_click(struct app *app, size_t suggestions, bool *enter)
     if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED) || app->confirm || LINES < 8 || COLS < 12)
         return false;
     if (status_bar_click(app, click.y, click.x)) return false;
-    const int rows = menu_rows(app->picker ? app->model_count : suggestions);
-    const int end = LINES - 3;
+    const int rows = menu_rows(app->picker ? app->model_count : suggestions, composer_view_rows(app));
+    const int end = divider_row(app);
     if (!rows || click.y < end - rows || click.y >= end) return false;
     size_t *choice = app->picker ? &app->selected : &app->suggestion;
     *choice = first_choice(*choice, rows) + (size_t)(click.y - end + rows);

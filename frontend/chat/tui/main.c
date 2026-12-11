@@ -26,6 +26,7 @@ int main(int argc, char **argv)
     if (!initscr()) return 1;
     (void)raw();
     (void)noecho();
+    (void)nonl();  // Enter arrives as CR and Ctrl-J as LF, so Ctrl-J can start a new line
     (void)keypad(stdscr, TRUE);
     (void)nodelay(stdscr, TRUE);
     (void)set_escdelay(25);
