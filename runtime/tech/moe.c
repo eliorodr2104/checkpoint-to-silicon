@@ -609,6 +609,29 @@ static void probe_successor_router(const struct moe_c *c, const struct moe_w *w,
 }
 #endif
 
+// MODEL_ROUTE_DUMP=FILE (research capture, decode only): per MoE application a record of u32 plan, layer, K, then K u16
+// experts, K f32 weights and the FFN input row as MODEL_WIDTH f16 values. It feeds offline expert-lookahead studies.
+static void route_dump_write(unsigned plan, unsigned layer, unsigned K, const struct route *r, const float *x)
+{
+    static FILE *file;
+    static bool opened;
+    if (!opened) {
+        opened = true;
+        const char *path = getenv("MODEL_ROUTE_DUMP");
+        if (path) check((file = fopen(path, "ab")) != NULL, "MODEL_ROUTE_DUMP: cannot open the file");
+    }
+    if (!file) return;
+    uint16_t ids[MOE_K];
+    __fp16 row[MODEL_WIDTH];
+    for (unsigned k = 0; k < K; ++k) ids[k] = (uint16_t)r->expert[k];
+    for (unsigned i = 0; i < MODEL_WIDTH; ++i) row[i] = (__fp16)x[i];
+    const uint32_t header[] = {plan, layer, K};
+    check(fwrite(header, sizeof(header), 1, file) == 1 && fwrite(ids, sizeof(*ids), K, file) == K &&
+          fwrite(r->weight, sizeof(*r->weight), K, file) == K && fwrite(row, sizeof(row[0]), MODEL_WIDTH, file) == MODEL_WIDTH,
+          "MODEL_ROUTE_DUMP: write failed");
+    fflush(file);
+}
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
@@ -670,6 +693,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             bench_route_write(chosen, K);
         }
     }
+    if (T == 1) route_dump_write(plan, layer, K, routes, x[0]);
     memset(out, 0, (size_t)T * MODEL_WIDTH * sizeof(float));
     unsigned tokens[MODEL_EXPERTS] = {0}, used[MODEL_EXPERTS], count = 0, loaded = 0;
     struct weight where[MODEL_EXPERTS];

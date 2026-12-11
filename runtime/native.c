@@ -5540,6 +5540,7 @@ int main(int argc, char **argv)
              "MODEL_BENCH_ROUTES=FILE: capture expert choices in a dedicated NEON bench, up to 512 tokens.\n"
              "MODEL_BENCH_DEMAND_TRACE=FILE: capture expert and QSA demand in up to 16 NEON/FP16 decode steps.\n"
              "MODEL_BENCH_ROUTER_PROBE=1: capture early successor-router predictions in a demand trace on scheduled MoE packages.\n"
+             "MODEL_ROUTE_DUMP=FILE: append each decode MoE application's experts, weights and FFN input (f16) for offline studies.\n"
              "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
              "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
              "\"generate MAX_TOKENS\" or \"bench PREFILL_TOKENS\" followed by its token count and IDs; every\n"
