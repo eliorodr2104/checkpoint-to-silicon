@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (21)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (22)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -26,6 +26,7 @@
 - [INK-MTP](inkling.md#ink-mtp) · P1 · DSpark native validation
 - [MODEL-ABLATION](models.md#model-ablation) · P0 · Attribute gains with matched, paired runs
 - [MODEL-COMPARE](models.md#model-compare) · P0 · Idle-machine energy and quality comparison
+- [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed) · P0 · Build and qualify Qwen4 with compiler-selected mixed precision
 - [MODEL-QWEN4](models.md#model-qwen4) · P0 · Generic Qwen4-35B-A3B composition
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
@@ -51,7 +52,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (10)
+## Planned · In programma · Previsto (9)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -59,7 +60,6 @@
 - [CMP-ROBUST-ALLOC](compiler.md#cmp-robust-alloc) · P1 · Account for sampling uncertainty when allocating bits
 - [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) · P0 · Fit ternary thresholds, rotations and sparse residuals
 - [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations
-- [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed) · P0 · Build and qualify Qwen4 with compiler-selected mixed precision
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
 - [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) · P0 · Use compact expert formats within the resident memory budget
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights

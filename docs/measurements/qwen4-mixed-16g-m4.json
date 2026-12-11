@@ -1,0 +1,331 @@
+{
+ "build": "Qwen4-35B-A3B, plan 16.0 GB experts, mixed per-projection widths, PLE mixed:3.6:4096:3",
+ "compiler_commit": "92daac4",
+ "plan": {
+  "expert_bytes_budget": 16000000000.0,
+  "expert_widths": {
+   "ternary": 1040,
+   "projection_v1": 2351,
+   "projection_v2": 507,
+   "2bit": 1,
+   "3bit": 482,
+   "4bit": 5859
+  },
+  "dense_matrices_4bit": 232,
+  "predicted_kl_nat": 0.12275,
+  "predicted_kl_nat_4bit_floor": 0.118739
+ },
+ "bytes": {
+  "new": {
+   "model": 2296394840,
+   "experts": 14775812096,
+   "ple": 9234180576
+  },
+  "old": {
+   "model": 2300000000.0,
+   "experts": 17270000000.0,
+   "ple": 10590000000.0
+  }
+ },
+ "quality_gate_vs_bf16": {
+  "z": 1.645,
+  "prefill": {
+   "rows": 64,
+   "en": {
+    "nll_reference": 2.111803,
+    "nll": 2.122162,
+    "tokens": 32704,
+    "delta_perplexity_pct": 1.041,
+    "standard_error_nat": 0.003516,
+    "bound_pct": 1.627,
+    "kl_nat": 0.08372,
+    "top1_agreement_pct": 86.858
+   },
+   "it": {
+    "nll_reference": 2.475793,
+    "nll": 2.478471,
+    "tokens": 32704,
+    "delta_perplexity_pct": 0.268,
+    "standard_error_nat": 0.003257,
+    "bound_pct": 0.807,
+    "kl_nat": 0.100413,
+    "top1_agreement_pct": 84.742
+   },
+   "code": {
+    "nll_reference": 0.873007,
+    "nll": 0.901478,
+    "tokens": 32704,
+    "delta_perplexity_pct": 2.888,
+    "standard_error_nat": 0.007816,
+    "bound_pct": 4.219,
+    "kl_nat": 0.122275,
+    "top1_agreement_pct": 91.659
+   },
+   "math": {
+    "nll_reference": 1.140611,
+    "nll": 1.156419,
+    "tokens": 32704,
+    "delta_perplexity_pct": 1.593,
+    "standard_error_nat": 0.004148,
+    "bound_pct": 2.289,
+    "kl_nat": 0.101125,
+    "top1_agreement_pct": 90.435
+   },
+   "reasoning": {
+    "nll_reference": 1.659779,
+    "nll": 1.657929,
+    "tokens": 32704,
+    "delta_perplexity_pct": -0.185,
+    "standard_error_nat": 0.002049,
+    "bound_pct": 0.152,
+    "kl_nat": 0.042527,
+    "top1_agreement_pct": 92.557
+   }
+  },
+  "decode": {
+   "rows": 16,
+   "en": {
+    "nll_reference": 2.104603,
+    "nll": 2.114809,
+    "tokens": 8176,
+    "delta_perplexity_pct": 1.026,
+    "standard_error_nat": 0.006351,
+    "bound_pct": 2.087,
+    "kl_nat": 0.085224,
+    "top1_agreement_pct": 87.121
+   },
+   "it": {
+    "nll_reference": 2.98681,
+    "nll": 2.990916,
+    "tokens": 8176,
+    "delta_perplexity_pct": 0.411,
+    "standard_error_nat": 0.007108,
+    "bound_pct": 1.592,
+    "kl_nat": 0.104642,
+    "top1_agreement_pct": 82.485
+   },
+   "code": {
+    "nll_reference": 0.790285,
+    "nll": 0.817184,
+    "tokens": 8176,
+    "delta_perplexity_pct": 2.726,
+    "standard_error_nat": 0.01194,
+    "bound_pct": 4.764,
+    "kl_nat": 0.103152,
+    "top1_agreement_pct": 92.857
+   },
+   "math": {
+    "nll_reference": 1.048714,
+    "nll": 1.072681,
+    "tokens": 8176,
+    "delta_perplexity_pct": 2.426,
+    "standard_error_nat": 0.008403,
+    "bound_pct": 3.851,
+    "kl_nat": 0.117123,
+    "top1_agreement_pct": 90.57
+   },
+   "reasoning": {
+    "nll_reference": 1.701578,
+    "nll": 1.704905,
+    "tokens": 8176,
+    "delta_perplexity_pct": 0.333,
+    "standard_error_nat": 0.00449,
+    "bound_pct": 1.077,
+    "kl_nat": 0.043687,
+    "top1_agreement_pct": 92.405
+   }
+  }
+ },
+ "gate_limit_pct": 5,
+ "speed_old_vs_new_m4_ssd": {
+  "8G/old-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    16.04,
+    16.3,
+    19.27,
+    20.63
+   ],
+   "decode_tok_s_warm_mean": 18.74,
+   "read_gb_per_request": [
+    9.9,
+    9.7,
+    6.3,
+    4.8
+   ],
+   "misses_per_request": [
+    5871,
+    5754,
+    3747,
+    2832
+   ],
+   "prefill_tok_s_693_prompt": 98.2
+  },
+  "8G/new-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    16.64,
+    17.02,
+    20.3,
+    21.5
+   ],
+   "decode_tok_s_warm_mean": 19.61,
+   "read_gb_per_request": [
+    8.1,
+    8.0,
+    4.9,
+    4.2
+   ],
+   "misses_per_request": [
+    5517,
+    5440,
+    3291,
+    2875
+   ],
+   "prefill_tok_s_693_prompt": 104.5
+  },
+  "8G/old-adaptive": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    14.54,
+    14.52,
+    17.7,
+    20.46
+   ],
+   "decode_tok_s_warm_mean": 17.56,
+   "read_gb_per_request": [
+    22.4,
+    22.3,
+    16.4,
+    12.1
+   ],
+   "misses_per_request": [
+    3545,
+    3474,
+    2306,
+    1678
+   ],
+   "prefill_tok_s_693_prompt": 98.8
+  },
+  "8G/new-adaptive": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    15.61,
+    15.77,
+    19.66,
+    20.92
+   ],
+   "decode_tok_s_warm_mean": 18.79,
+   "read_gb_per_request": [
+    18.7,
+    18.7,
+    12.9,
+    10.6
+   ],
+   "misses_per_request": [
+    3345,
+    3308,
+    1982,
+    1710
+   ],
+   "prefill_tok_s_693_prompt": 104.2
+  },
+  "6G/old-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    11.7,
+    11.93,
+    14.37,
+    16.14
+   ],
+   "decode_tok_s_warm_mean": 14.14,
+   "read_gb_per_request": [
+    19.0,
+    18.8,
+    13.2,
+    10.5
+   ],
+   "misses_per_request": [
+    11249,
+    11143,
+    7842,
+    6205
+   ],
+   "prefill_tok_s_693_prompt": 96.1
+  },
+  "6G/new-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    12.41,
+    12.44,
+    15.25,
+    15.95
+   ],
+   "decode_tok_s_warm_mean": 14.55,
+   "read_gb_per_request": [
+    16.5,
+    16.4,
+    10.8,
+    9.6
+   ],
+   "misses_per_request": [
+    11083,
+    10978,
+    7079,
+    6349
+   ],
+   "prefill_tok_s_693_prompt": 102.2
+  },
+  "3G/old-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    6.37,
+    6.34,
+    6.69,
+    6.83
+   ],
+   "decode_tok_s_warm_mean": 6.62,
+   "read_gb_per_request": [
+    48.8,
+    48.7,
+    45.2,
+    43.8
+   ],
+   "misses_per_request": [
+    28931,
+    28885,
+    26783,
+    25949
+   ],
+   "prefill_tok_s_693_prompt": 91.4
+  },
+  "3G/new-pf0": {
+   "runs": 2,
+   "decode_tok_s_per_request": [
+    6.54,
+    6.54,
+    6.87,
+    6.88
+   ],
+   "decode_tok_s_warm_mean": 6.76,
+   "read_gb_per_request": [
+    43.4,
+    43.4,
+    41.0,
+    41.1
+   ],
+   "misses_per_request": [
+    28935,
+    28893,
+    26344,
+    26268
+   ],
+   "prefill_tok_s_693_prompt": 91.6
+  }
+ },
+ "method": "serve generate 128 tokens, four requests (cold, same prompt warm, two other prompts) plus a 693-token prefill request, ABBA order, two runs per label, MODEL_DRAFT=0, MODEL_PREFETCH=0 or default adaptive",
+ "notes": [
+  "old build had no BF16 quality verdict; this is the first gate for Qwen4",
+  "new adaptive prefetch policy was slower than MODEL_PREFETCH=0 on both builds at 8G (18.79 vs 19.61, 17.56 vs 18.74 tok/s warm mean)"
+ ]
+}
