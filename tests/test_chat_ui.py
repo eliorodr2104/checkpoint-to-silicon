@@ -688,6 +688,38 @@ class Cards(unittest.TestCase):
         chat.shows('File tools')
 
 
+class Markdown(unittest.TestCase):
+    def test_answers_are_drawn_as_markdown_with_theme_colors(self):
+        chat = Chat(self, rows=40)
+        chat.ready()
+        chat.send('markdown\r')
+        chat.shows('beta')
+        chat.idle()
+        rows = [r[3:] for r in chat.rows()]
+        self.assertIn('Report', rows)                      # a heading, without its marks
+        self.assertIn('Some bold, italic, code and a link (https://example.com).', rows)
+        self.assertIn('• first item', rows)
+        self.assertIn('  • nested item', rows)
+        self.assertIn('1. numbered', rows)
+        self.assertIn('▏ a quoted line', rows)
+        self.assertIn('  python', rows)                    # the language labels the block
+        self.assertIn('      return 42', rows)
+        self.assertIn('name  │ value', rows)               # a table in columns
+        self.assertIn('alpha │ 1', rows)
+        self.assertIn('All tests passed and one failure, {bogus}not a color{/}.', rows)
+        self.assertIn(b'\x1b[38;5;77mAll tests passed', bytes(chat.screen))  # success, from the theme
+
+    def test_control_characters_from_the_model_never_reach_the_terminal(self):
+        chat = Chat(self, rows=40)
+        chat.ready()
+        chat.send('markdown\r')
+        chat.shows('done.')
+        screen = bytes(chat.screen)
+        for raw in (b'\x1b[31mRED', b'\x1b[0m C1', b'\xc2\x9b', b'\x07', b'\xe2\x80\xae', b'evil\r'):
+            self.assertNotIn(raw, screen)
+        self.assertIn('Escape: �[31mRED�[0m C1: �2J bell: � bidi: �evil� done.', chat.text())
+
+
 class LazyScroll(unittest.TestCase):
     def cpu_seconds(self, pid):
         out = subprocess.run(['ps', '-o', 'cputime=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()

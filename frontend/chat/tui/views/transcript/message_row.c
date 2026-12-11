@@ -8,6 +8,7 @@
 #include "views/shared/draw.h"
 #include "views/shared/theme.h"
 #include "views/shared/viewport.h"
+#include "views/transcript/markdown.h"
 #include "views/transcript/tool_row.h"
 
 // The first row of a turn: "● Model" for an answer, the role in its weight for the others.
@@ -49,7 +50,9 @@ void message_row_render(const struct app *app, struct viewport *view, size_t ind
         view->edge = glyphs.turn_line;
     }
     if (msg->has_thought) draw_reasoning(app, view, msg, app->busy && app->assistant == index);
-    viewport_wrap(view, msg->text.data, msg->text.len, theme[footnote ? ROLE_MUTED : ROLE_TEXT]);
+    // Answers are Markdown; what the user typed and the chat's own notes are shown as they are.
+    if (!wcscmp(msg->role, L"Assistant")) markdown_render(view, msg->text.data, msg->text.len, theme[ROLE_TEXT]);
+    else viewport_wrap(view, msg->text.data, msg->text.len, theme[footnote ? ROLE_MUTED : ROLE_TEXT]);
     for (size_t i = 0; i < msg->tool_count; i++) tool_row_render(app, view, &msg->tools[i]);
     if (msg->stats.len) viewport_wrap(view, msg->stats.data, msg->stats.len, theme[ROLE_MUTED]);
     if (!next_continues) {
