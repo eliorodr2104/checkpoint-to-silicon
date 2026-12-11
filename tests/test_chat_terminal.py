@@ -105,8 +105,8 @@ class ChatTerminal(unittest.TestCase):
                 path = root / 'events'
                 return [json.loads(v) for v in path.read_text().splitlines()] if path.exists() else []
 
-            def wait_for(check):
-                end = time.monotonic() + 5
+            def wait_for(check, timeout=5):
+                end = time.monotonic() + timeout
                 while time.monotonic() < end:
                     if check():
                         return
@@ -264,7 +264,9 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'cancellation-test\r')
                 wait_for(lambda: b'Visible partial before cancellation' in screen)
                 os.write(master, b'\x03')
-                wait_for(lambda: sum(e[:2] == ['open','first'] for e in events()) == 2)
+                # This backend never reads the STOP frame, so the interface gives up waiting and cancels hard.
+                wait_for(lambda: ['STOP', ''] in events() or sum(e[:2] == ['open','first'] for e in events()) == 2)
+                wait_for(lambda: sum(e[:2] == ['open','first'] for e in events()) == 2, timeout=10)
                 screen.clear()
                 resize(30, 101)
                 wait_for(lambda: b'Visible partial before cancellation' in screen and b'Request cancelled.' in screen)

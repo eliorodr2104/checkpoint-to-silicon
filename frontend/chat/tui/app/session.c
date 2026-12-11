@@ -8,6 +8,7 @@
 #include "app/app.h"
 #include "backend/child.h"
 #include "backend/wire.h"
+#include "core/sys.h"
 #include "core/text.h"
 #include "model/settings.h"
 
@@ -41,6 +42,7 @@ static bool receive_frame(struct app *app, char *line, size_t length)
         if (size) return false;
         app->assistant = SIZE_MAX;
         app->busy = app->applying = false;
+        app->stop = STOP_NONE;
         app_clear_confirmation(app);
         app->status = app->ready ? L"Ready" : L"Waiting for backend";
     } else if (!strcmp(verb, "TEXT")) {
@@ -115,6 +117,7 @@ void session_stop(struct app *app)
 {
     app_clear_confirmation(app);
     app->ready = app->busy = app->applying = false;
+    app->stop = STOP_NONE;
     if (child_request_close(&app->child)) {
         app->status = L"Closing session";
         app->redraw = true;
@@ -136,8 +139,41 @@ static void session_finish(struct app *app)
     app->redraw = true;
 }
 
+enum { STOP_GRACE_MS = 4000 };
+
+void session_stop_turn(struct app *app)
+{
+    if (app->stop != STOP_NONE || !app->busy || app->applying) return;
+    app->stop = STOP_WANTED;
+    app->stop_deadline = clock_ms() + STOP_GRACE_MS;
+    app->status = L"Stopping…";
+    app->redraw = true;
+}
+
+// Sends STOP once the pipe is free. A pending tool confirmation is declined first, so the backend is not left waiting.
+static void advance_stop(struct app *app)
+{
+    if (app->stop == STOP_NONE) return;
+    if (clock_ms() >= app->stop_deadline) {
+        session_cancel(app);
+        return;
+    }
+    if (app->stop != STOP_WANTED || app->child.send.len) return;
+    if (app->confirm) app_answer_confirmation(app, false);
+    else if (child_enqueue(&app->child, "STOP", "", 0)) app->stop = STOP_SENT;
+    app->status = L"Stopping…";
+}
+
+int session_timeout(const struct app *app)
+{
+    if (app->stop == STOP_NONE) return -1;
+    const int64_t left = app->stop_deadline - clock_ms();
+    return left < 0 ? 0 : (int)left;
+}
+
 void session_tick(struct app *app)
 {
+    advance_stop(app);
     app_flush_settings(app);
     if (app->child.pid > 0 && child_tick(&app->child)) session_finish(app);
     if (app->child.pid <= 0 && app->pending >= 0 && !app->quit) {

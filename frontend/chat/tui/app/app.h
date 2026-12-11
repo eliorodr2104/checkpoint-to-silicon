@@ -42,6 +42,10 @@ struct app {
     struct wide setting_error;
     uint64_t context_used, context_limit;
 
+    // Stopping the running reply: the STOP frame is queued, then the backend has STOP_GRACE_MS to end the turn
+    enum stop_state { STOP_NONE, STOP_WANTED, STOP_SENT } stop;
+    int64_t stop_deadline;
+
     // Screen and turn state
     bool picker, quit, ready, busy, follow, redraw, confirm, discard_input;
     bool show_reasoning, help, dismiss_suggestions;

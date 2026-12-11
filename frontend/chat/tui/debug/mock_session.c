@@ -3,12 +3,14 @@
 // Python interpreter, so it ignores its arguments.
 #include "core/platform.h"
 
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "backend/wire.h"
 
@@ -17,10 +19,40 @@ enum { MAX_GIB = 16, NATIVE_CONTEXT = 32768, THINK_MS = 400, WORD_MS = 60 };
 static char effort[16] = "low";
 static unsigned long long ram_gib = 4, context = 8192, output = 4096, used;
 
-static void sleep_ms(long ms)
+// What the interface asked for while a reply was streaming.
+static bool stop_requested, quit_requested;
+static char answer;  // 'Y' or 'N' once a confirmation was answered
+
+// Reads the frames that arrived during a reply. stdin is unbuffered, so poll() sees everything that is waiting.
+static void read_requests(void)
 {
-    const struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
-    nanosleep(&delay, NULL);
+    static char *line;
+    static size_t capacity;
+    struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+    while (poll(&input, 1, 0) > 0 && (input.revents & POLLIN)) {
+        ssize_t length = getline(&line, &capacity, stdin);
+        char *verb, *payload;
+        size_t size;
+        if (length <= 0) { quit_requested = true; return; }
+        if (line[length - 1] == '\n') line[--length] = '\0';
+        if (!wire_decode(line, (size_t)length, &verb, &payload, &size)) continue;
+        if (!strcmp(verb, "STOP")) stop_requested = true;
+        if (!strcmp(verb, "QUIT")) quit_requested = true;
+        if (!strcmp(verb, "YES") || !strcmp(verb, "NO")) answer = verb[0];
+    }
+}
+
+// Sleeps ms, in short steps so that a STOP ends the wait. Returns true if the reply must end. A QUIT is kept
+// for the main loop, so a reply that was already requested still finishes.
+static bool pause_ms(long ms)
+{
+    for (; ms > 0; ms -= 10) {
+        read_requests();
+        if (stop_requested) return true;
+        const struct timespec step = {0, 10 * 1000000L};
+        nanosleep(&step, NULL);
+    }
+    return false;
 }
 
 static void send_frame(const char *verb, const char *text, size_t size)
@@ -85,20 +117,42 @@ static size_t count_words(const char *text)
                    "twentyseven twentyeight twentynine thirty thirtyone thirtytwo thirtythree thirtyfour thirtyfive " \
                    "thirtysix thirtyseven thirtyeight thirtynine forty"
 
+// A stopped reply keeps what was sent and ends the turn, like the real backend does.
+static void end_stopped(void)
+{
+    send_text("NOTICE", "Stopped. Send “Continue” to resume from the visible answer.");
+    send_text("DONE", "");
+}
+
+// "confirm" asks to approve a write first, like a workspace tool does, then reports the answer.
+#define CONFIRM_PROMPT "confirm"
+
+static void confirm_then_answer(void)
+{
+    answer = 0;
+    send_text("CONFIRM", "mock-nonce\n--- a/file\n+++ b/file\n+hello");
+    while (!answer && !quit_requested && !pause_ms(10)) {}
+    send_text("TEXT", answer == 'Y' ? "Saved" : "Declined");
+    if (pause_ms(300)) { end_stopped(); return; }
+    send_text("DONE", "");
+}
+
 static void respond(const char *prompt)
 {
     if (!strcmp(prompt, LONG_PROMPT)) prompt = LONG_REPLY;
+    stop_requested = false;
+    if (!strcmp(prompt, CONFIRM_PROMPT)) { confirm_then_answer(); return; }
     const size_t words = count_words(prompt);
     if (strcmp(effort, "none")) {
         char thought[96];
         send_text("THINK", "");  // shows "Thinking…" before any text
         send_text("THINK", "Reading the message. ");
-        sleep_ms(THINK_MS);
+        if (pause_ms(THINK_MS)) { end_stopped(); return; }
         snprintf(thought, sizeof(thought), "It has %zu word%s. ", words, words == 1 ? "" : "s");
         send_text("THINK", thought);
-        sleep_ms(THINK_MS);
+        if (pause_ms(THINK_MS)) { end_stopped(); return; }
         send_text("THINK", "Nothing to compute, so I will repeat it back.");
-        sleep_ms(THINK_MS);
+        if (pause_ms(THINK_MS)) { end_stopped(); return; }
     }
     send_text("TEXT", "You said: ");
     for (const char *p = prompt; *p;) {
@@ -106,7 +160,7 @@ static void respond(const char *prompt)
         if (p[n] == ' ') n++;  // cut after spaces only, so UTF-8 sequences stay whole
         send_frame("TEXT", p, n);
         p += n;
-        sleep_ms(WORD_MS);
+        if (pause_ms(WORD_MS)) { end_stopped(); return; }
     }
     used += strlen(prompt) / 4 + 1 + words;
     if (used > context) used = context;
@@ -119,13 +173,14 @@ static void respond(const char *prompt)
 
 int main(void)
 {
+    setvbuf(stdin, NULL, _IONBF, 0);
     send_text("READY", "Mock model · debug build, no model");
     send_settings();
     send_context();
     char *line = NULL;
     size_t capacity = 0;
     ssize_t length;
-    while ((length = getline(&line, &capacity, stdin)) > 0) {
+    while (!quit_requested && (length = getline(&line, &capacity, stdin)) > 0) {
         if (line[length - 1] != '\n') break;
         line[--length] = '\0';
         char *verb, *payload;

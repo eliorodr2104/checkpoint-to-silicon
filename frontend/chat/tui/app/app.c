@@ -63,6 +63,7 @@ void app_clear_chat(struct app *app)
     app->top = 0;
     app->follow = true;
     app->busy = false;
+    app->stop = STOP_NONE;
     app->help = false;
     app->context_limit = 0;
     app_clear_prompt(app);

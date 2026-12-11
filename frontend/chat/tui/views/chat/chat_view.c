@@ -5,6 +5,7 @@
 
 #include "app/actions.h"
 #include "app/app.h"
+#include "app/session.h"
 #include "views/composer/command_menu.h"
 #include "views/composer/composer_view.h"
 #include "views/composer/prompt_editor.h"
@@ -82,6 +83,11 @@ void chat_view_handle_key(struct app *app, wint_t key, bool special)
             app->top += page;
             app->follow = app->top >= app->shown;
         }
+        return;
+    }
+    // Esc stops the running reply, unless it first closes the command menu
+    if (!special && key == 27 && !n && (app->busy || app->confirm)) {
+        session_stop_turn(app);
         return;
     }
     if (app->confirm) {

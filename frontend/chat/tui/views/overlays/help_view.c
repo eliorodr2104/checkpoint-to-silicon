@@ -19,8 +19,8 @@ static void help_lines(const struct app *app, struct viewport *view)
             L"PgUp / PgDn scrolls chat, a tool preview, or this help."},
         {L"Chat", L"Enter sends your prompt.\n"
             L"Ctrl-T or /think shows or hides model reasoning for all turns in this session.\n"
-            L"/reset starts a new session. Ctrl-C cancels a response, keeps the transcript and starts a new session.\n"
-            L"Ctrl-D or /quit exits. F1 or /help opens this help."},
+            L"Esc or Ctrl-C stops the reply and stays in the chat. What was printed is kept, and \"Continue\" resumes it. Ctrl-C again while it is stopping cancels hard and opens a new session without the history.\n"
+            L"/reset starts a new session. Ctrl-C with no reply running, Ctrl-D or /quit exits. F1 or /help opens this help."},
         {L"Workspace tools", L"When a tool asks to make a change, review the preview.\n"
             L"Press y to approve that action or n to decline it."},
     };

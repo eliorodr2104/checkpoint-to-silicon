@@ -43,6 +43,19 @@ static void redraw(struct app *app)
     app->redraw = false;
 }
 
+// How long poll() may sleep: until the backend must be closed, or the stop grace period ends.
+static int poll_timeout(const struct app *app)
+{
+    const struct child *child = &app->child;
+    int timeout = session_timeout(app);
+    if (child->closing || child->exited) {
+        const int64_t delay = child->deadline - clock_ms();
+        const int closing = delay < 0 ? 0 : (int)delay;
+        if (timeout < 0 || closing < timeout) timeout = closing;
+    }
+    return timeout;
+}
+
 void app_run(struct app *app)
 {
     bool buffered_keys = false;
@@ -60,8 +73,7 @@ void app_run(struct app *app)
         struct child *child = &app->child;
         struct pollfd fds[] = {{app->quit ? -1 : STDIN_FILENO, POLLIN, 0}, {signal_pipe[0], POLLIN, 0},
             {child->output, POLLIN, 0}, {child->error, POLLIN, 0}, {child->send.len ? child->input : -1, POLLOUT, 0}};
-        const int64_t delay = child->deadline - clock_ms();
-        const int timeout = buffered_keys ? 0 : child->closing || child->exited ? (delay < 0 ? 0 : (int)delay) : -1;
+        const int timeout = buffered_keys ? 0 : poll_timeout(app);
         const int count = poll(fds, sizeof(fds) / sizeof(*fds), timeout);
         if (count < 0) { if (errno != EINTR) app->quit = true; continue; }
         if (fds[1].revents) service_signals(app);

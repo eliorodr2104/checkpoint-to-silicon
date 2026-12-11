@@ -147,6 +147,9 @@ class Engine:
             raise SystemExit('the decoder process ended without a METRICS line')
         return Reply(tokens, answer, metrics, thinking, reasoning)
 
+    def abort(self):
+        """Ends the generation in progress. Called from another thread. The default engine cannot do that."""
+
     def close(self, timeout=None):
         if self.server is not None:
             server, self.server = self.server, None

@@ -108,5 +108,52 @@ class SettingsDuringReply(unittest.TestCase):
         chat.wait(lambda: chat.proc.poll() is not None)
 
 
+class StoppingAReply(unittest.TestCase):
+    def stopped_chat(self, key):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('long\r')
+        chat.wait('five')  # words are drawn one at a time
+        chat.send(key)
+        chat.wait('Stopped.')
+        return chat
+
+    def check_stop_keeps_history_and_session(self, key):
+        chat = self.stopped_chat(key)
+        time.sleep(.5)  # nothing more of the reply arrives
+        screen = chat.fresh()
+        self.assertIn(b'one two three', screen)
+        self.assertNotIn(b'forty', screen)
+        self.assertNotIn(b'Request cancelled', screen)
+        # Still in the chat, in the same session: the next message is answered and the old text is kept.
+        chat.send('hello\r')
+        chat.shows('You said: hello')
+        self.assertIn(b'one two three', chat.fresh())
+
+    def test_escape_stops_the_reply_and_stays_in_the_chat(self):
+        self.check_stop_keeps_history_and_session('\x1b')
+
+    def test_first_ctrl_c_stops_the_reply_and_stays_in_the_chat(self):
+        self.check_stop_keeps_history_and_session('\x03')
+
+    def test_second_ctrl_c_at_rest_exits(self):
+        chat = self.stopped_chat('\x03')
+        chat.shows('Write a message')
+        chat.send('\x03')
+        chat.wait(lambda: chat.proc.poll() is not None)
+        self.assertEqual(chat.proc.wait(timeout=5), 0)
+
+    def test_stopping_a_confirmation_declines_it_and_ends_the_turn(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('confirm\r')
+        chat.wait('Allow this action?')
+        chat.send('\x1b')
+        chat.wait('Stopped.')
+        self.assertIn(b'Declined', chat.fresh())
+        chat.send('hello\r')
+        chat.shows('You said: hello')
+
+
 if __name__ == '__main__':
     unittest.main()

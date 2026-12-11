@@ -147,6 +147,56 @@ class SessionTest(unittest.TestCase):
         self.telemetry = events(stdout, telemetry=True)
         return events(stdout), captured, chat.messages
 
+    def stopped_turn(self, wire_for, stop_after_first_token):
+        """Run one SEND whose reply is cut off by a STOP after the first token. Returns the events and the chat."""
+        stdout = StringIO()
+        body = self.codec.encode(session.TEXT + 'partial', add_special_tokens=False).ids
+        chat = session.Chat(Engine('mock-decoder', []), self.codec,
+                            lambda messages: encode_tool_messages(formatted, messages, self.codec, set(BY_TOKEN)),
+                            TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],)), 4096, controls=CONTROLS)
+        wire = wire_for(stdout)
+
+        def fake_request(engine, ids, max_tokens):
+            def lines():
+                for i, token in enumerate(body):
+                    yield f'TOKEN {token}\n'
+                    if i == 0:
+                        stop_after_first_token(wire)
+                # A killed decoder ends its output without METRICS.
+            return lines(), None
+        with patch.object(Engine, 'request', fake_request):
+            session.run(wire, chat)
+        return events(stdout), chat
+
+    def test_stop_keeps_the_partial_answer_and_ends_the_turn(self):
+        got, chat = self.stopped_turn(lambda out: session.Wire(BytesIO(frame('SEND', 'hello') + frame('QUIT')), out),
+                                      lambda wire: wire.stop.set())
+        self.assertEqual(got, [('TEXT', 'partial'),
+                               ('NOTICE', 'Stopped. Send “Continue” to resume from the visible answer.'), ('DONE', '')])
+        self.assertEqual([m['content'] for m in chat.messages], ['hello', 'partial'])
+        self.assertEqual(chat.partial_turn, 0)
+
+    def test_stop_frame_is_read_while_a_reply_streams_and_is_ignored_at_rest(self):
+        # The UI sends STOP on the same pipe. A watching wire sees it before the reply ends, and a stale one is dropped.
+        reader, writer = os.pipe()
+        source = os.fdopen(reader, 'rb')
+        self.addCleanup(source.close)
+        self.addCleanup(os.close, writer)
+        os.write(writer, frame('STOP') + frame('SEND', 'hello'))
+        killed = []
+
+        def make(out):
+            wire = session.Wire(source, out)
+            wire.watch(lambda: killed.append(True))
+            return wire
+
+        def send_stop(wire):
+            os.write(writer, frame('STOP') + frame('QUIT'))
+            self.assertTrue(wire.stop.wait(5))
+        got, chat = self.stopped_turn(make, send_stop)
+        self.assertEqual([kind for kind, _ in got], ['TEXT', 'NOTICE', 'DONE'])
+        self.assertTrue(killed)
+
     def test_native_tool_result_then_visible_answer(self):
         f = self.folder / 'note.txt'
         f.write_text('before\n')

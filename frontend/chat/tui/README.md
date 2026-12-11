@@ -29,6 +29,12 @@ The debug build uses `-O0 -g3` and the address and undefined-behavior sanitizers
 
 Zed: `.zed/tasks.json` here (open this folder) and at the repository root (open the whole project) define the same tasks. `compile_flags.txt` gives clangd the include path. `tests/test_chat_mock.py` checks the mock against the protocol.
 
+## Stopping a reply
+
+Esc or Ctrl-C while a reply streams sends a `STOP` frame (empty payload) and keeps the chat open. The backend must end the turn at once, keep what it has already sent, and finish with `DONE`, as it does after any reply. A pending tool confirmation is declined first (`NO`, then `STOP`). If `DONE` has not arrived after 4 seconds, or Ctrl-C is pressed again meanwhile, the interface falls back to the hard cancel: it closes the backend and opens a new session, which keeps the transcript but not the model's history. With no reply running, Ctrl-C exits.
+
+`session.py` reads `STOP` on a thread (`Wire.watch`). It kills the native decoder, since a running generation cannot be cancelled, keeps the partial reply so "Continue" works, and sends `NOTICE` then `DONE`. The decoder restarts on the next request and prefills the whole prompt again. `debug/mock_session.c` stops between words.
+
 ## Layout
 
 | Directory | Contents | Depends on |

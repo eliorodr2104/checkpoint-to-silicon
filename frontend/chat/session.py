@@ -12,7 +12,8 @@ import secrets
 import subprocess
 import sys
 import time
-from threading import Thread
+from queue import SimpleQueue
+from threading import Event, Thread
 
 ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ''):
@@ -48,13 +49,38 @@ MEMORY_VALUE = re.compile(r'\s*(\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]
 class Wire:
     def __init__(self, source, output):
         self.source, self.output, self.closed = source, output, False
+        self.stop, self.frames, self.on_stop = Event(), None, None
 
     def send(self, verb, payload=''):
         # Show terminal controls literally, including in an edit preview.
         clean = ''.join(c if c.isprintable() or c in '\n\t' else f'\\u{ord(c):04x}' for c in payload)
         print(f'{verb}\t{clean.encode("utf-8").hex()}', file=self.output, flush=True)
 
+    def watch(self, on_stop):
+        """Read frames on a thread, so a STOP is seen while a reply is being generated. A STOP sets `stop`, calls
+        on_stop() and is also queued, so a wait for an approval ends with a decline. QUIT calls on_stop() too."""
+        self.frames, self.on_stop = SimpleQueue(), on_stop
+
+        def pump():
+            while (request := self.read()) is not None:
+                if request[0] == b'STOP':
+                    self.stop.set()
+                    on_stop()
+                self.frames.put(request)
+            on_stop()
+            self.frames.put(None)
+
+        Thread(target=pump, daemon=True).start()
+
     def receive(self):
+        if self.frames is None:
+            return self.read()
+        request = self.frames.get()
+        if request is None:
+            self.frames.put(None)
+        return request
+
+    def read(self):
         while not self.closed:
             line = self.source.readline(MAX_INPUT + 1)
             if not line:
@@ -83,6 +109,8 @@ class Wire:
         self.send('CONFIRM', f'{nonce}\n{preview}')
         while (request := self.receive()) is not None:
             verb, payload = request
+            if verb == b'STOP':
+                return False
             if verb in (b'YES', b'NO') and payload == nonce:
                 return verb == b'YES'
             self.send('ERROR', 'Reply to the current write proposal with its confirmation ID.')
@@ -271,10 +299,18 @@ class ResponseStream:
         return ''.join(self.chunks['TEXT'])
 
 
+class TurnStopped(ValueError):
+    """The user stopped the turn (STOP frame)."""
+
+
 class ReplyInterrupted(ValueError):
     def __init__(self, message, output):
         super().__init__(message)
         self.output = output
+
+
+class ReplyStopped(ReplyInterrupted, TurnStopped):
+    """STOP arrived while tokens were streaming. The partial reply is kept like any interrupted one."""
 
 
 class TurnStats:
@@ -337,6 +373,7 @@ class SessionEngine(Engine):
         super().__init__(binary, [], env=env)
         self.errors = deque(maxlen=4)
         self.reader = None
+        self.streaming = False
 
     def request(self, ids, max_tokens):
         if self.server is None or self.server.poll() is not None:
@@ -360,12 +397,22 @@ class SessionEngine(Engine):
         return self.server.stdout, None
 
     def stream(self, *args, **kwargs):
+        self.streaming = True
         try:
             return super().stream(*args, **kwargs)
         except (BrokenPipeError, SystemExit) as error:
             self.close(timeout=3)
             lines = ''.join(self.errors).strip().splitlines()
             raise ValueError(lines[-1] if lines else str(error)) from error
+        finally:
+            self.streaming = False
+
+    def abort(self):
+        """Ends the running generation, from the wire thread. The native decoder cannot cancel one, so it is killed
+        like in a crash: stream() then fails, the next request starts it again and the prompt is prefilled anew."""
+        server = self.server
+        if self.streaming and server is not None and server.poll() is None:
+            server.kill()
 
     def close(self, timeout=None):
         server = self.server
@@ -604,6 +651,8 @@ class Chat:
                 raise ValueError('The decoder returned invalid metrics.')
         except (OSError, OverflowError, ValueError, SystemExit) as error:
             self.engine.close(timeout=3)
+            if wire.stop.is_set():
+                raise ReplyStopped('Stopped.', output) from error
             raise ReplyInterrupted(str(error), output) from error
         finally:
             output.context()
@@ -630,6 +679,8 @@ class Chat:
         auto, cap = False, self.output_limit
 
         while not wire.closed:
+            if wire.stop.is_set():
+                raise TurnStopped('Stopped.')
             try:
                 if projected is None:
                     reply, budget, output = self.generate(messages, wire, turn_start=turn_start, previous=previous,
@@ -643,7 +694,7 @@ class Chat:
                     thinking += ''.join(error.output.chunks['THINK'])
                     if answer.strip():
                         self.save_reply(messages, turn_start, answer, thinking, True)
-                if not auto or not answer.strip():
+                if isinstance(error, TurnStopped) or not auto or not answer.strip():
                     raise
                 notices.append(str(error))
                 break
@@ -892,6 +943,9 @@ def open_chat(binary, folder, workspace):
 def run(wire, chat):
     while (request := wire.receive()) is not None:
         verb, prompt = request
+        if verb == b'STOP':
+            continue  # nothing is running
+        wire.stop.clear()
         if verb == b'SET':
             try:
                 chat.set(prompt)
@@ -906,9 +960,12 @@ def run(wire, chat):
         if verb != b'SEND':
             wire.send('ERROR', 'No write proposal is waiting for this command.')
             continue
-        stats = TurnStats()
+        stats, turn = TurnStats(), len(chat.messages)
         try:
             chat.send(prompt, wire, stats)
+        except TurnStopped:
+            resume = ' Send “Continue” to resume from the visible answer.' if chat.partial_turn == turn else ''
+            wire.send('NOTICE', 'Stopped.' + resume)
         except (OSError, ValueError) as error:
             wire.send('ERROR', str(error))
         finally:
@@ -927,6 +984,7 @@ def main(argv=None):
     chat = None
     try:
         chat = open_chat(args.binary.resolve(), args.model, args.workspace)
+        wire.watch(chat.engine.abort)
         label = args.binary.parent.resolve().name if args.binary.name in ('bin', 'model') else args.binary.name
         mode = 'project tools' if chat.tools else 'text only'
         wire.send('READY', f'{label} · {mode}')
