@@ -1875,14 +1875,15 @@ static void kernel_report_decode(double us_per_tick)
             const struct kernel_total *t = &kernel_decode[c][b];
             if (!t->calls) continue;
             char name[48];
-            const double w = (double)t->wall * us_per_tick, u = (double)t->busy * us_per_tick, mb = t->bytes / 1e6 / profile_tokens;
+            const double w = (double)t->wall * us_per_tick / profile_tokens, u = (double)t->busy * us_per_tick / profile_tokens,
+                         mb = t->bytes / 1e6 / profile_tokens;
             fprintf(stderr, "profile: kernel name=%s calls=%.1f mb=%.3f wall_us=%.1f worker_us=%.1f gbps=%.1f gbps_worker=%.1f\n",
                     kernel_label(c, b, name, sizeof(name)), (double)t->calls / profile_tokens, mb, w, u,
                     w ? mb * 1e3 / w : 0.0, u ? mb * 1e3 / u : 0.0);
             wall += w, bytes += mb;
         }
     fprintf(stderr, "profile: kernel-total mb=%.3f wall_us=%.1f token_us=%.1f threads=%u\n", bytes, wall,
-            (double)profile_token_ticks * us_per_tick, workers + 1);
+            (double)profile_token_ticks * us_per_tick / profile_tokens, workers + 1);
 }
 
 // Multi-token passes, totals over the run: tokens, ms, and per class the effective rates (weights counted once per call).
