@@ -45,7 +45,8 @@ static int cells_of(const struct styled *s, size_t from, size_t to)
 
 // ---- Inline spans -------------------------------------------------------------------------------------------
 
-// The color markup: {name}text{/}, closed on the same line. Only these names, mapped to the theme.
+// The color markup: {name}text{/}, closed on the same line. These roles of the theme, or a color of the terminal's
+// palette by name (theme_named_color). Nothing else picks a color.
 static const struct { const wchar_t *name; enum theme_role role; } colors[] = {
     {L"accent", ROLE_ACCENT}, {L"success", ROLE_SUCCESS}, {L"warning", ROLE_WARNING}, {L"danger", ROLE_DANGER},
     {L"muted", ROLE_MUTED}, {L"strong", ROLE_STRONG}, {L"code", ROLE_CODE},
@@ -70,15 +71,18 @@ static void inline_spans(struct styled *out, const wchar_t *text, size_t from, s
 // A color span at text[at] == '{'. Returns the index after it, or at when it is not one.
 static size_t color_span(struct styled *out, const wchar_t *text, size_t at, size_t to, int attr)
 {
-    for (size_t c = 0; c < sizeof(colors) / sizeof(*colors); c++) {
-        const size_t n = wcslen(colors[c].name);
-        if (at + n + 2 > to || wcsncmp(text + at + 1, colors[c].name, n) || text[at + n + 1] != L'}') continue;
-        const size_t close = find(text, at + n + 2, to, L"{/}");
-        if (close == SIZE_MAX) return at;
-        inline_spans(out, text, at + n + 2, close, with_role(attr, colors[c].role) | (attr & A_BOLD));
-        return close + 3;
-    }
-    return at;
+    size_t end = at + 1;
+    while (end < to && end - at <= 8 && iswlower(text[end])) end++;
+    if (end >= to || text[end] != L'}' || end == at + 1) return at;
+    const size_t n = end - at - 1;
+    int color = theme_named_color(text + at + 1, n);
+    for (size_t c = 0; color < 0 && c < sizeof(colors) / sizeof(*colors); c++)
+        if (wcslen(colors[c].name) == n && !wcsncmp(text + at + 1, colors[c].name, n)) color = theme[colors[c].role];
+    if (color < 0) return at;
+    const size_t close = find(text, end + 1, to, L"{/}");
+    if (close == SIZE_MAX) return at;
+    inline_spans(out, text, end + 1, close, (attr & ~A_COLOR) | color | (attr & A_BOLD));
+    return close + 3;
 }
 
 // A link at text[at] == '[': [label](target). The label in the accent and underlined, the target muted after it

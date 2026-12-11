@@ -203,6 +203,7 @@ static const char *const MARKDOWN[] = {
     "```python\n", "def main():\n", "    return 42\n", "```\n",
     "| name | value |\n", "|---|---|\n", "| alpha | 1 |\n", "| beta | 22 |\n",
     "{success}All tests passed{/} and {danger}one failure{/}, {bogus}not a color{/}.\n",
+    "Palette names: {yellow}yellow{/} and {cyan}cyan{/}.\n",
     "Escape: \x1b[31mRED\x1b[0m C1: \xc2\x9b" "2J bell: \x07 bidi: \xe2\x80\xae" "evil\r done.",
 };
 

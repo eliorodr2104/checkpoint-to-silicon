@@ -14,7 +14,7 @@ const struct command commands[COMMAND_COUNT] = {
     {L"/status",      L"Memory, speed, context", CMD_STATUS, 0, L"view", NULL},
     {L"/think",       L"Show or hide reasoning", CMD_THINK, 0, L"view", L"Ctrl-T"},
     {L"/tools",       L"Show or hide tool output", CMD_TOOLS, 0, L"view", L"Ctrl-O"},
-    {L"/theme",       L"Theme: auto, dark, light", CMD_SETTING, THEME, L"view", NULL},
+    {L"/theme",       L"Theme: terminal, dark, light", CMD_SETTING, THEME, L"view", NULL},
     {L"/settings",    L"Model settings", CMD_SETTINGS, 0, L"model", L"Ctrl-S"},
     {L"/experiments", L"Decoder experiments", CMD_EXPERIMENTS, 0, L"model", NULL},
     // Aliases other agents use, and the commands this chat had before.

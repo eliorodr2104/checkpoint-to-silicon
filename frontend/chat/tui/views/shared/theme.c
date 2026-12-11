@@ -7,26 +7,66 @@
 
 // ---- Tokens: edit these to restyle the interface ------------------------------------------------------------
 
-// One accent, violet: it is the only hue the semantic colors (green, yellow, red) and the grays leave free, so focus
-// never reads as a state. No blue anywhere.
+// A color is the terminal's default (DEFAULT), an index of the terminal's own 16-color palette (0-15), or a fixed
+// RGB(0xRRGGBB) mapped to the nearest of the 256 xterm colors. Palette indices let the chat take the user's terminal
+// theme as it is: gruvbox looks like gruvbox, solarized like solarized.
+#define DEFAULT -1
+#define RGB(hex) (0x1000000 | (hex))
+enum { BLACK, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, WHITE, BRIGHT_BLACK };
 
-#define DEFAULT 0x1000000  // the terminal's own foreground
-
-// dark and light: 0xRRGGBB for dark and light backgrounds, mapped to the nearest of the 256 xterm colors.
-// basic: the color on 8- and 16-color terminals, or -1 to use the plain attributes there.
+// color: as above. basic: the color on 8-color terminals for an RGB or bright color, or -1 to use plain there.
 // attrs: added whenever colors are on. plain: used alone without color (NO_COLOR, monochrome terminals).
-static const struct { int dark, light; short basic; int attrs, plain; } styles[ROLE_COUNT] = {
-    [ROLE_TEXT]     = {DEFAULT,  DEFAULT,  -1,            A_NORMAL, A_NORMAL},
-    [ROLE_STRONG]   = {DEFAULT,  DEFAULT,  -1,            A_BOLD,   A_BOLD},
-    [ROLE_MUTED]    = {0x8e8e93, 0x6e6e73, -1,            A_NORMAL, A_DIM},
-    [ROLE_ACCENT]   = {0xbf5af2, 0x8944ab, COLOR_MAGENTA, A_NORMAL, A_BOLD},
-    [ROLE_SELECTED] = {0xbf5af2, 0x8944ab, COLOR_MAGENTA, A_BOLD,   A_REVERSE},
-    [ROLE_SUCCESS]  = {0x30d158, 0x248a3d, COLOR_GREEN,   A_NORMAL, A_NORMAL},
-    [ROLE_WARNING]  = {0xffd60a, 0xb25000, COLOR_YELLOW,  A_NORMAL, A_BOLD},
-    [ROLE_DANGER]   = {0xff453a, 0xd70015, COLOR_RED,     A_NORMAL, A_BOLD},
-    [ROLE_BORDER]   = {0x5a5a5e, 0xc7c7cc, -1,            A_NORMAL, A_DIM},
-    [ROLE_THOUGHT]  = {0xaeaeb2, 0x636366, -1,            A_NORMAL, A_DIM},
-    [ROLE_CODE]     = {0xe8b27d, 0x9a5b13, COLOR_YELLOW,  A_NORMAL, A_NORMAL},
+struct style { int color; short basic; int attrs, plain; };
+struct theme_def { const char *name, *label; const wchar_t *description; struct style roles[ROLE_COUNT]; };
+
+// One accent. In the terminal theme it is cyan (gruvbox's aqua): green, yellow and red mean states, and blue is
+// left out, so the accent never reads as a state. The fixed themes keep a violet accent for the same reason.
+static const struct theme_def themes[] = {
+    {"terminal", "From the terminal", L"The terminal's own 16 colors and its default text and background.", {
+        [ROLE_TEXT]     = {DEFAULT,      -1,            A_NORMAL, A_NORMAL},
+        [ROLE_STRONG]   = {DEFAULT,      -1,            A_BOLD,   A_BOLD},
+        [ROLE_MUTED]    = {BRIGHT_BLACK, -1,            A_NORMAL, A_DIM},
+        [ROLE_ACCENT]   = {CYAN,         CYAN,          A_NORMAL, A_BOLD},
+        [ROLE_SELECTED] = {CYAN,         CYAN,          A_BOLD,   A_REVERSE},
+        [ROLE_SUCCESS]  = {GREEN,        GREEN,         A_NORMAL, A_NORMAL},
+        [ROLE_WARNING]  = {YELLOW,       YELLOW,        A_NORMAL, A_BOLD},
+        [ROLE_DANGER]   = {RED,          RED,           A_NORMAL, A_BOLD},
+        [ROLE_BORDER]   = {BRIGHT_BLACK, -1,            A_NORMAL, A_DIM},
+        [ROLE_THOUGHT]  = {BRIGHT_BLACK, -1,            A_NORMAL, A_DIM},
+        [ROLE_CODE]     = {MAGENTA,      MAGENTA,       A_NORMAL, A_NORMAL},
+    }},
+    {"dark", "Dark", L"Fixed grays and violet for dark backgrounds, whatever the terminal's palette.", {
+        [ROLE_TEXT]     = {DEFAULT,        -1,            A_NORMAL, A_NORMAL},
+        [ROLE_STRONG]   = {DEFAULT,        -1,            A_BOLD,   A_BOLD},
+        [ROLE_MUTED]    = {RGB(0x8e8e93),  -1,            A_NORMAL, A_DIM},
+        [ROLE_ACCENT]   = {RGB(0xbf5af2),  COLOR_MAGENTA, A_NORMAL, A_BOLD},
+        [ROLE_SELECTED] = {RGB(0xbf5af2),  COLOR_MAGENTA, A_BOLD,   A_REVERSE},
+        [ROLE_SUCCESS]  = {RGB(0x30d158),  COLOR_GREEN,   A_NORMAL, A_NORMAL},
+        [ROLE_WARNING]  = {RGB(0xffd60a),  COLOR_YELLOW,  A_NORMAL, A_BOLD},
+        [ROLE_DANGER]   = {RGB(0xff453a),  COLOR_RED,     A_NORMAL, A_BOLD},
+        [ROLE_BORDER]   = {RGB(0x5a5a5e),  -1,            A_NORMAL, A_DIM},
+        [ROLE_THOUGHT]  = {RGB(0xaeaeb2),  -1,            A_NORMAL, A_DIM},
+        [ROLE_CODE]     = {RGB(0xe8b27d),  COLOR_YELLOW,  A_NORMAL, A_NORMAL},
+    }},
+    {"light", "Light", L"Fixed grays and deep violet for light backgrounds, whatever the terminal's palette.", {
+        [ROLE_TEXT]     = {DEFAULT,        -1,            A_NORMAL, A_NORMAL},
+        [ROLE_STRONG]   = {DEFAULT,        -1,            A_BOLD,   A_BOLD},
+        [ROLE_MUTED]    = {RGB(0x6e6e73),  -1,            A_NORMAL, A_DIM},
+        [ROLE_ACCENT]   = {RGB(0x8944ab),  COLOR_MAGENTA, A_NORMAL, A_BOLD},
+        [ROLE_SELECTED] = {RGB(0x8944ab),  COLOR_MAGENTA, A_BOLD,   A_REVERSE},
+        [ROLE_SUCCESS]  = {RGB(0x248a3d),  COLOR_GREEN,   A_NORMAL, A_NORMAL},
+        [ROLE_WARNING]  = {RGB(0xb25000),  COLOR_YELLOW,  A_NORMAL, A_BOLD},
+        [ROLE_DANGER]   = {RGB(0xd70015),  COLOR_RED,     A_NORMAL, A_BOLD},
+        [ROLE_BORDER]   = {RGB(0xc7c7cc),  -1,            A_NORMAL, A_DIM},
+        [ROLE_THOUGHT]  = {RGB(0x636366),  -1,            A_NORMAL, A_DIM},
+        [ROLE_CODE]     = {RGB(0x9a5b13),  COLOR_YELLOW,  A_NORMAL, A_NORMAL},
+    }},
+};
+#define THEME_COUNT (sizeof(themes) / sizeof(*themes))
+
+// The names an agent may color with: the eight colors of the terminal's palette, whatever theme is on.
+static const wchar_t *const palette_names[] = {
+    L"black", L"red", L"green", L"yellow", L"blue", L"magenta", L"cyan", L"white", L"gray",
 };
 
 const struct glyphs glyphs = {
@@ -44,6 +84,7 @@ const struct glyphs glyphs = {
 int theme[ROLE_COUNT];
 
 static bool colors_on;
+static int palette_attrs[sizeof(palette_names) / sizeof(*palette_names)];
 
 // The xterm 256-color palette: a 6x6x6 cube from 16 and a gray ramp from 232. Picks the closer of the two.
 static short nearest_256(int rgb)
@@ -64,31 +105,60 @@ static short nearest_256(int rgb)
     return gray < distance ? (short)(232 + step) : (short)(16 + 36 * cube[0] + 6 * cube[1] + cube[2]);
 }
 
-// COLORFGBG is "foreground;background" (sometimes with a middle field). Backgrounds 7 and 15 are light.
-static bool terminal_is_light(void)
+// The curses color for a token on this terminal, or -2 when it has none (use the plain attributes).
+static short terminal_color(int color, short basic)
 {
-    const char *value = getenv("COLORFGBG");
-    const char *background = value ? strrchr(value, ';') : NULL;
-    return background && (!strcmp(background + 1, "7") || !strcmp(background + 1, "15"));
+    if (color == DEFAULT) return -1;
+    if (color & 0x1000000) return COLORS >= 256 ? nearest_256(color & 0xffffff) : basic >= 0 ? basic : -2;
+    return color < COLORS ? (short)color : basic >= 0 ? basic : -2;  // bright colors need 16
+}
+
+// Pairs 1.. are the roles, the palette names follow.
+static int pair_attr(short pair, short color, int attrs, int plain)
+{
+    if (!colors_on || color == -2 || init_pair(pair, color, -1) != OK) return plain;
+    return COLOR_PAIR(pair) | attrs;
 }
 
 bool theme_apply(const char *name)
 {
-    if (strcmp(name, "auto") && strcmp(name, "dark") && strcmp(name, "light")) return false;
-    const bool light = !strcmp(name, "light") || (!strcmp(name, "auto") && terminal_is_light());
+    const struct theme_def *chosen = NULL;
+    for (size_t i = 0; i < THEME_COUNT; i++) if (!strcmp(name, themes[i].name)) chosen = &themes[i];
+    if (!strcmp(name, "auto")) chosen = &themes[0];  // the setting's name before the terminal theme existed
+    if (!chosen) return false;
     for (int role = 0; role < ROLE_COUNT; role++) {
-        const int rgb = light ? styles[role].light : styles[role].dark;
-        const short color = !colors_on || rgb == DEFAULT ? -1 : COLORS >= 256 ? nearest_256(rgb) : styles[role].basic;
-        const short pair = (short)(role + 1);
-        if (!colors_on || (color < 0 && rgb != DEFAULT) || init_pair(pair, color, -1) != OK) theme[role] = styles[role].plain;
-        else theme[role] = COLOR_PAIR(pair) | styles[role].attrs;
+        const struct style *style = &chosen->roles[role];
+        theme[role] = pair_attr((short)(role + 1), terminal_color(style->color, style->basic), style->attrs, style->plain);
+    }
+    for (size_t i = 0; i < sizeof(palette_names) / sizeof(*palette_names); i++) {
+        const int index = i == 8 ? BRIGHT_BLACK : (int)i;
+        palette_attrs[i] = pair_attr((short)(ROLE_COUNT + 1 + i), terminal_color(index, -1), A_NORMAL, A_NORMAL);
     }
     return true;
+}
+
+int theme_named_color(const wchar_t *name, size_t length)
+{
+    for (size_t i = 0; i < sizeof(palette_names) / sizeof(*palette_names); i++)
+        if (wcslen(palette_names[i]) == length && !wcsncmp(palette_names[i], name, length)) return palette_attrs[i];
+    return -1;
+}
+
+const char *theme_label(const char *name)
+{
+    for (size_t i = 0; i < THEME_COUNT; i++) if (!strcmp(name, themes[i].name)) return themes[i].label;
+    return NULL;
+}
+
+const wchar_t *theme_description(const char *name)
+{
+    for (size_t i = 0; i < THEME_COUNT; i++) if (!strcmp(name, themes[i].name)) return themes[i].description;
+    return NULL;
 }
 
 void theme_init(void)
 {
     const char *no_color = getenv("NO_COLOR");
     colors_on = !(no_color && *no_color) && has_colors() && start_color() == OK && use_default_colors() == OK;
-    (void)theme_apply("auto");
+    (void)theme_apply(themes[0].name);
 }

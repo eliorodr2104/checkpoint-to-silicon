@@ -41,8 +41,8 @@ static const char *mode_text(enum setting field, const char *value)
         if (!strcmp(value, "disk5")) return "disk5  Compact on disk";
     }
     if (field == THEME) {
-        if (!strcmp(value, "auto")) return "Auto · from the terminal";
-        return !strcmp(value, "dark") ? "Dark" : "Light";
+        const char *label = theme_label(value);
+        return label ? label : value;
     }
     if (field == REASONING) return !strcmp(value, "show") ? "Shown" : "Hidden";
     if (field == DRAFT) {
@@ -96,8 +96,7 @@ static const wchar_t *choice_detail(enum setting field, const char *value)
     }
     if (field == QSA_INDEX && !strcmp(value, "fixed-on")) return L"This build always uses the index.";
     if (field == THEME) {
-        if (!strcmp(value, "auto")) return L"Light if COLORFGBG says the background is light, dark otherwise.";
-        return !strcmp(value, "dark") ? L"Bright grays and violet, for dark backgrounds." : L"Dark grays and deep violet, for light backgrounds.";
+        return theme_description(value);
     }
     return NULL;
 }

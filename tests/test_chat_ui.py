@@ -622,12 +622,32 @@ class Colors(unittest.TestCase):
         self.assertFalse([p for p in params if p.startswith(b'3') and len(p) == 2], params)  # no foreground color
         self.assertIn(b'7', params)  # the selected row is reversed instead
 
-    def test_eight_color_terminals_get_the_basic_palette(self):
+    def test_the_default_theme_uses_the_terminal_palette_by_index(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/')
+        chat.shows('Esc close')
+        screen = bytes(chat.screen)
+        self.assertNotIn(b'38;5;', screen)  # no fixed RGB: the terminal's own colors
+        self.assertIn(b'\x1b[36m', screen)  # the accent is the palette's cyan
+        self.assertIn(b'\x1b[90m', screen)  # muted text is bright black
+        self.assertNotIn(b'\x1b[34m', screen)  # and nothing is blue
+
+    def test_eight_color_terminals_drop_the_bright_colors(self):
         chat = Chat(self, env={'TERM': 'xterm'})
         chat.ready()
         self.assertNotIn(b'38;5;', bytes(chat.screen))
-        self.assertIn(b'\x1b[35m', bytes(chat.screen))  # the accent falls back to magenta
-        self.assertNotIn(b'\x1b[34m', bytes(chat.screen))  # and nothing is blue
+        self.assertNotIn(b'\x1b[90m', bytes(chat.screen))
+        self.assertIn(b'\x1b[36m', bytes(chat.screen))
+
+    def test_a_named_theme_uses_fixed_colors(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/theme dark\r')
+        chat.mark()
+        chat.send('/')
+        chat.shows('Esc close')
+        self.assertIn(b'38;5;', bytes(chat.screen))
 
 
 class Palette(unittest.TestCase):
@@ -640,7 +660,7 @@ class Palette(unittest.TestCase):
         text = chat.text()
         self.assertRegex(text, r'Show or hide reasoning +/think +Ctrl-T')  # every entry names its shortcut
         chat.send('thm')  # letters in order, not next to each other
-        chat.wait(lambda: re.search(r'› Theme: auto, dark, light', chat.text()))
+        chat.wait(lambda: re.search(r'› Theme: terminal, dark, light', chat.text()))
         chat.send('\r')
         chat.shows('╭─ Theme')  # /theme opens the theme choices
         chat.escape()
@@ -707,7 +727,9 @@ class Markdown(unittest.TestCase):
         self.assertIn('name  │ value', rows)               # a table in columns
         self.assertIn('alpha │ 1', rows)
         self.assertIn('All tests passed and one failure, {bogus}not a color{/}.', rows)
-        self.assertIn(b'\x1b[38;5;77mAll tests passed', bytes(chat.screen))  # success, from the theme
+        self.assertIn(b'\x1b[32mAll tests passed', bytes(chat.screen))  # success: the palette's green
+        self.assertIn(b'\x1b[33myellow', bytes(chat.screen))  # a palette name
+        self.assertIn('Palette names: yellow and cyan.', rows)
 
     def test_control_characters_from_the_model_never_reach_the_terminal(self):
         chat = Chat(self, rows=40)

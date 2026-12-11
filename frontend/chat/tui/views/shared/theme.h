@@ -32,8 +32,13 @@ struct glyphs {
 };
 extern const struct glyphs glyphs;
 
-// Call once after initscr(). Honors NO_COLOR, and falls back from 256 to 8 colors.
+// Call once after initscr(). Honors NO_COLOR, and falls back from 256 or 16 to 8 colors. Starts on "terminal".
 void theme_init(void);
-// Switches the palette at once. name is "auto" (guess from COLORFGBG, dark if unknown), "dark" or "light".
-// False for any other name.
+// Switches the palette at once. False for a name that is not a theme. "terminal" uses the terminal's own palette.
 bool theme_apply(const char *name);
+// Each theme's label and explanation, NULL for an unknown name. model/settings.c lists the names.
+const char *theme_label(const char *name);
+const wchar_t *theme_description(const char *name);
+// The attribute for a color of the terminal's palette by name (red, green, yellow, blue, magenta, cyan, black,
+// white, gray), whatever theme is on; -1 for any other name.
+int theme_named_color(const wchar_t *name, size_t length);

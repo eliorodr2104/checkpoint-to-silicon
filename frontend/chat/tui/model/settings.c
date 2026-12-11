@@ -28,7 +28,7 @@ static void set_modes(struct setting_modes *m, const char *current, const char *
 
 void settings_init_local(struct settings *settings)
 {
-    set_modes(&settings->modes[THEME], "auto", "auto,dark,light");
+    set_modes(&settings->modes[THEME], "terminal", "terminal,dark,light");  // the themes in views/shared/theme.c
     set_modes(&settings->modes[REASONING], "hide", "hide,show");
     set_modes(&settings->modes[MOUSE], "on", "on,off");
 }
