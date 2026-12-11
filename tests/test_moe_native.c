@@ -158,27 +158,44 @@ int main(int argc, char **argv)
     snprintf(half, sizeof(half), "%lld", (long long)file.st_size / 2);
     const char *budgets[3] = {outer, "1", half};  // resident, or the caller's budget (15.5 GB > RAM)
     char *sme = strdup(score(binary, work, "cpu", NULL));
-    for (int b = 0; b < 3; ++b) {
-        if (budgets[b]) setenv("MODEL_BUDGET", budgets[b], 1);
-        else unsetenv("MODEL_BUDGET");
-        if (b) {
-            assert(!strcmp(score(binary, work, "neon", NULL), prefill) && !strcmp(score(binary, work, "neon", "1"), prefill));
-            assert(!strcmp(score(binary, work, "cpu", NULL), sme));
-            // The panel path reserves its panels while a bounded layer holds no experts: no SME row may change.
-            assert(!strcmp(sme_score(binary, work, "1"), sme_fused) && !strcmp(sme_score(binary, work, "0"), sme_fused));
+    // Slots of the experts' real sizes (MODEL_EXPERT_COMPACT=1, the default) and slots of the largest expert's size (0)
+    // give the same scores and tokens; the compact ones hold at least as many experts in the same bytes.
+    unsigned slots[2][3] = {{0}}, classes = 0;
+    for (int compact = 0; compact < 2; ++compact) {
+        setenv("MODEL_EXPERT_COMPACT", compact ? "1" : "0", 1);
+        for (int b = 0; b < 3; ++b) {
+            if (budgets[b]) setenv("MODEL_BUDGET", budgets[b], 1);
+            else unsetenv("MODEL_BUDGET");
+            if (b) {
+                assert(!strcmp(score(binary, work, "neon", NULL), prefill) && !strcmp(score(binary, work, "neon", "1"), prefill));
+                assert(!strcmp(score(binary, work, "cpu", NULL), sme));
+                // The panel path reserves its panels while a bounded layer holds no experts: no SME row may change.
+                assert(!strcmp(sme_score(binary, work, "1"), sme_fused) && !strcmp(sme_score(binary, work, "0"), sme_fused));
+            }
+            char *output;
+            unsetenv("MODEL_SCORE_STEP");
+            run_program((const char *const[]){binary, "generate", "16", NULL}, work, &output);
+            char *metrics = strstr(output, "METRICS");
+            assert(metrics);
+            if (b) {
+                const char *count = strstr(metrics, "\"expert_slots\":");
+                assert(count && sscanf(count, "\"expert_slots\":%u", &slots[compact][b]) == 1);
+                const char *kinds = strstr(metrics, "\"expert_slot_classes\":");
+                unsigned kind;
+                assert(kinds && sscanf(kinds, "\"expert_slot_classes\":%u", &kind) == 1);
+                if (compact) classes = kind;
+                else assert(kind == 1);
+                printf("test_moe_native: budget %s, compact %d: %s", budgets[b], compact, metrics);
+            }
+            *metrics = 0;
+            if (!compact) tokens[b] = output;
+            assert(!strcmp(output, tokens[b]) && (b == 0 || !strcmp(output, tokens[0])));
         }
-        char *output;
-        unsetenv("MODEL_SCORE_STEP");
-        run_program((const char *const[]){binary, "generate", "16", NULL}, work, &output);
-        char *metrics = strstr(output, "METRICS");
-        assert(metrics);
-        if (b) printf("test_moe_native: budget %s: %s", budgets[b], metrics);
-        *metrics = 0;
-        tokens[b] = output;
-        assert(!b || !strcmp(tokens[b], tokens[0]));
     }
-    unsetenv("MODEL_BUDGET");
-    printf("test_moe_native: budgets of 1 byte and %s bytes: scores and greedy tokens equal the resident run's\n", half);
+    for (int b = 1; b < 3; ++b) assert(slots[1][b] >= slots[0][b]);
+    unsetenv("MODEL_BUDGET"), unsetenv("MODEL_EXPERT_COMPACT");
+    printf("test_moe_native: budgets of 1 byte and %s bytes, fixed and compact slots (%u/%u at half, %u size classes): scores and greedy tokens equal the resident run's\n",
+           half, slots[0][2], slots[1][2], classes);
 
     char *lowered = path_join(dir, "weights.bin.experts"), *forward = path_join(dir, "forward.h");
     if (cut) printf("test_moe_native: binary kept in %s\n", dir);

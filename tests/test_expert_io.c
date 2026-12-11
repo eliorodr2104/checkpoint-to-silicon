@@ -655,6 +655,65 @@ static void check_decode_borrow(void)
     memory.total = 0;
 }
 
+// Slots of different sizes: the offset table, how many fit, which slot may take which expert, and a read at a slot's offset.
+static void check_compact_slots(void)
+{
+    struct expert_need need[12];
+    unsigned total = 0;
+    for (unsigned i = 0; i < 10; ++i) need[i] = (struct expert_need){(i + 1) * 16384, 10 - i};
+    unsigned n = expert_need_merge(need, 10);
+    static const unsigned kept[EXPERT_CLASSES] = {1, 2, 3, 4, 5, 6, 8, 10};  // the 9 and the 7 (fewest experts to widen) went up
+    assert(n == EXPERT_CLASSES);
+    for (unsigned i = 0; i < n; ++i) assert(need[i].bytes == kept[i] * 16384u), total += need[i].count;
+    assert(total == 55 && expert_need_merge(need, 3) == 3);
+
+    static const size_t offsets[] = {0, 2 * EXTENT, 3 * EXTENT, 5 * EXTENT};  // slots of 2, 1 and 2 extents
+    static unsigned char classes[] = {1, 0, 1};
+    unsigned char *const map = tier.slots, *const small = mmap(NULL, 3 * EXTENT, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    assert(small != MAP_FAILED);
+    tier.slot_off = (size_t *)offsets, tier.slot_class = classes, tier.slot_n = 3, tier.slots = small;
+    assert(slot_at(1) == 2 * EXTENT && slot_bytes(0) == 2 * EXTENT && slot_bytes(1) == EXTENT);
+    assert(expert_slots_fit(2 * EXTENT - 1, 3) == 0 && expert_slots_fit(2 * EXTENT, 3) == 1 && expert_slots_fit(3 * EXTENT, 3) == 2);
+    assert(expert_slots_fit(5 * EXTENT, 3) == 3 && expert_slots_fit(100 * EXTENT, 99) == 3 && expert_slots_fit(5 * EXTENT, 2) == 2);
+    assert(expert_slot_limit(6 * EXTENT, EXTENT, 3) == 3 && expert_slot_limit(4 * EXTENT, EXTENT, 3) == 2 && expert_slot_limit(EXTENT, EXTENT, 3) == 0);
+
+    // Two slots, the first of 2 extents (class 1), the second of 1 (class 0). A class 1 expert takes only the first.
+    static const size_t two[] = {0, 2 * EXTENT, 3 * EXTENT};
+    tier.slot_off = (size_t *)two, tier.slot_n = 2;
+    reset_slots(2, 0);
+    tier.entry_class[1] = 1, tier.entry_class[3] = 0;
+    ++tier.stamp;
+    assert(victim_slot_for(&collection, true, true, 1) == 0);
+    assert(victim_slot_for(&collection, true, true, 0) == 1);  // both empty: the smaller slot
+    assign_slot(0, &collection, 0, 1), assign_slot(1, &collection, 1, 1);
+    ++tier.stamp;  // a new batch holds neither
+    tier.score[1] = 5, tier.score[3] = 1;  // the small slot holds the less used expert
+    assert(victim_slot_for(&collection, true, true, 0) == 1 && victim_slot_for(&collection, true, true, 1) == 0);
+    tier.score[1] = 1, tier.score[3] = 5;
+    assert(victim_slot_for(&collection, true, true, 0) == 0 && victim_slot_for(&collection, true, true, 1) == 0);
+    tier.used[0] = tier.stamp;  // held by the batch: no slot is big enough for a class 1 expert
+    assert(victim_slot_for(&collection, true, true, 1) < 0 && victim_slot_for(&collection, true, true, 0) == 1);
+    tier.used[0] = 0;
+
+    // Reads land at the slot's offset, in a slot larger than the expert as well as in one of its size.
+    for (unsigned s = 0; s < 2; ++s) {
+        read_slot(s, &collection, extents[1], false, NULL);
+        expert_wait(tier.ready + s);
+        assert(!memcmp(tier.slots + two[s], packed + EXTENT, EXTENT));
+    }
+    // Growing and shrinking the active slots moves by the table's offsets.
+    tier.count = 2, tier.active = 1;
+    expert_fit();
+    assert(tier.active == 2 && expert_effective_bytes() == tier.prefix_bytes + 3 * EXTENT);
+    tier.count = 1;
+    expert_fit();
+    assert(tier.active == 1 && tier.slot_of[3] < 0 && tier.slot_of[1] == 0);
+
+    tier.slot_off = NULL, tier.slot_class = NULL, tier.slot_n = 0, tier.slots = map;
+    memset(tier.entry_class, 0, sizeof(tier.entry_class));
+    assert(!munmap(small, 3 * EXTENT));
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
@@ -680,6 +739,7 @@ int main(int argc, char **argv)
     check_speculation();
     check_scheduler();
     check_decode_borrow();
+    check_compact_slots();
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
     puts("Expert reads: exact streamed output, priority, pressure, rewind, adaptive and deadline prefetch");
 }

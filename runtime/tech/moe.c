@@ -334,7 +334,7 @@ static void reserve_expert_forecasts(void)
     // expert_fit has already activated slots if other work needed room from a fully mapped prefix.
     if (!forecast.history || !tier.active || forecast.rows) return;
     if (adaptive_experts.enabled && !adaptive_experts.explicit_depth && !expert_tuning.depth
-        && expert_prefetch_basis(&expert_tuning, expert_effective_bytes(), tier.active, false) == EXPERT_PREFETCH_TUNED) return;
+        && expert_prefetch_basis(&expert_tuning, expert_effective_bytes(), expert_active_equivalent(), false) == EXPERT_PREFETCH_TUNED) return;
     const size_t bytes = MODEL_PLAN * sizeof(*forecast.rows), floor = MOE_K * (size_t)MODEL_EXPERT_SLOT_BYTES;
     if (memory.bounded) {
         const size_t room = memory_room();
@@ -493,23 +493,27 @@ static void expert_scheduler_end(const struct expert_collection *experts, const 
     if (busy) { ++expert_scheduler.metrics.denied_busy; goto done; }
     if (!samples || !per_byte || !expert_scheduler.ticks_per_run) goto done;
 
-    const int slot = victim_slot(experts, true, false);
-    if (slot < 0) goto done;
-    const double evict = expert_slot_cost(experts, (unsigned)slot) * per_byte;
     const double due = r->arrival_ticks > 0 ? r->arrival_ticks :
                        expert_scheduler.ticks_per_run * expert_visit_distance(visit, next);
     const double window = due - (mach_absolute_time() - end);
     unsigned best = UINT_MAX;
+    int slot = -1;
     double value = 0;
+    int victim[EXPERT_CLASSES];  // the replacement slot per class of candidate (-2: not looked up yet)
+    for (unsigned i = 0; i < EXPERT_CLASSES; ++i) victim[i] = -2;
     for (unsigned i = 0; i < candidates; ++i) {
         const unsigned e = predicted[i];
         if (expert_resident(experts, layer, e)) continue;
+        const unsigned class = tier.entry_class[expert_entry(experts, layer, e)];
+        if (victim[class] == -2) victim[class] = victim_slot_for(experts, true, false, class);
+        if (victim[class] < 0) continue;  // no slot to read it into
         ++expert_scheduler.metrics.considered;
+        const double evict = expert_slot_cost(experts, (unsigned)victim[class]) * per_byte;
         const double service = expert_transfer_bytes(experts, expert_extent(experts, layer, e)) * per_byte;
         // Beta(1,1) prior per predictor and rank. Router mixing weights are not probabilities of future use.
         const double probability = (1 + r->hits[r->method][i]) / (2 + r->trials[r->method][i]);
         const double gain = expert_prefetch_value(probability, service, window, dispatch, evict);
-        if (gain > value) best = e, value = gain;
+        if (gain > value) best = e, value = gain, slot = victim[class];
         else if (gain <= 0) ++expert_scheduler.metrics.denied_value;
     }
     if (best != UINT_MAX) {
