@@ -132,6 +132,12 @@ struct matrix_entry { char label[16]; int layer; const struct binding *binding; 
 // How the frontend validated the source tensors for readers that still widen a checkpoint directly.
 enum checkpoint_layout { CHECKPOINT_ROLE_TAGGED, CHECKPOINT_LOOPED_TEXT_V1, CHECKPOINT_BOUND_TEXT_V1 };
 
+// The checkpoint's own speculative drafter (multi-token-prediction head): one more layer of a block's kind, bound as
+// bindings[layers] (op_binding with layer == layers), after a fusion of the previous hidden carry and the next token's
+// embedding, and its own final merge. present: false when the checkpoint has none.
+enum draft_role { DRAFT_FC_EMBEDDING, DRAFT_FC_HIDDEN, DRAFT_NORM_EMBEDDING, DRAFT_NORM_HIDDEN, DRAFT_MIX_NORM,
+                  DRAFT_MIX_DOWN, DRAFT_MIX_UP, DRAFT_ROLES };
+
 struct composition {
     const char *model_type;
     enum checkpoint_layout checkpoint_layout;
@@ -145,7 +151,9 @@ struct composition {
     unsigned *block_of;                                // per stored layer, its block outside loop passes >= 2
     struct application *run;       unsigned run_count;
     bool *ngram_layer;                                // stored layers with a PLE injection, or NULL
-    struct binding **bindings;                         // [stored layer][its block's bindings]; looped blocks share
+    struct binding **bindings;                         // [stored layer][its block's bindings]; looped blocks share;
+                                                       // row [layers] is the draft layer's when draft.present
+    struct { bool present; unsigned block; struct binding model[DRAFT_ROLES]; } draft;
     struct { enum residual kind; unsigned block, streams; } residual;
     struct { unsigned start, end, passes; } loop;      // passes 0: no loop
     struct matrix_entry *matrices; size_t matrix_count;

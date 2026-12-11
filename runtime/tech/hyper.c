@@ -42,6 +42,8 @@ static void hyper_read(const struct hyper_p *p, const float *Hn, const float *m,
     }
 }
 
+static void (*hyper_after_write)(const float *H, unsigned T);  // tech/draft.c sets it: keeps the final streams of every row
+
 static void hyper_write(const struct hyper_p *p, float *H, const float *y, const float *weights, unsigned T)
 {
     for (unsigned t = 0; t < T; ++t)
@@ -51,4 +53,5 @@ static void hyper_write(const struct hyper_p *p, float *H, const float *y, const
             for (unsigned i = 0; i < p->width; i += 4)
                 vst1q_f32(h + i, vfmaq_n_f32(vld1q_f32(h + i), vld1q_f32(y + (size_t)t * p->width + i), w));
         }
+    if (hyper_after_write) hyper_after_write(H, T);
 }

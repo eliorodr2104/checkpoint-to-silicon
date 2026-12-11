@@ -10,8 +10,10 @@
 #include "compile.h"
 #include "common/json.h"
 #include "common/util.h"
+#include "emit/draft_pack.h"
 #include "emit/link.h"
 #include "eval/eval.h"
+#include "eval/mtp_accept.h"
 #include "lower/lower.h"
 #include "frontend/corpus.h"
 #include "frontend/ple.h"
@@ -63,6 +65,8 @@ static int usage(bool help)
           "       c2si tokenize TOKENIZER_DIR_OR_JSON --segments FILE|-\n"
           "       c2si score MODEL_DIR < IDS\n"
           "       c2si hidden MODEL_DIR FILE < IDS\n"
+          "       c2si draft-pack MODEL_DIR OUTPUT [4|8]\n"
+          "       c2si mtp-accept MODEL_DIR [VARIANT[,VARIANT]...] < 'LABEL PROMPT COUNT ID...' rows\n"
           "       c2si route MODEL_DIR [--corpora DIR] [--tokens N] [--split train|valid|test] [--trace FILE [--trace-ids ROWS]]\n"
           "       c2si bits MODEL_DIR [--reduction PCT | --budget BYTES] [--corpora DIR] [--sensitivity FILE] [--loop-passes N]\n"
           "                  [--domain-alloc on|off|candidates] [--projection-candidates on|off] [--require-pooled on|off] [--memory GIB]\n"
@@ -901,6 +905,16 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && !strcmp(argv[1], "score")) {
         score(argv[2]);
+        return 0;
+    }
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "draft-pack")) {
+        draft_pack(argv[2], argv[3], argc == 5 ? (unsigned)atoi(argv[4]) : 4);
+        return 0;
+    }
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "mtp-accept")) {
+        unsigned variants[8], n = 0;
+        for (const char *p = argc == 4 ? argv[3] : "0"; *p && n < 8; ++n, p += *p == ',') variants[n] = (unsigned)strtoul(p, (char **)&p, 10);
+        mtp_accept(argv[2], variants, n);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "hidden")) {

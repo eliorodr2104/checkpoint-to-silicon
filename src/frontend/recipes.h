@@ -41,6 +41,8 @@ struct recipe_tensor {
     int layer_offset;
     unsigned loop_stride, loop_row;
 };
+// A tensor of the draft head outside its layer (the fusion, its norms, its final merge).
+struct recipe_draft_tensor { const char *pattern; enum draft_role role; };
 // A quantizable matrix of each layer, in the widths JSON order.
 struct recipe_matrix { const char *name, *label; enum slot slot; };
 
@@ -55,6 +57,10 @@ struct recipe {
     struct recipe_block blocks[RECIPE_BLOCKS];
     struct recipe_op prologue[2], epilogue[3];
     struct recipe_tensor tensors[RECIPE_TENSORS];
+    // The draft head: its layer's tensors are the layer_prefix ones with draft_prefix in their place; draft_kinds_key
+    // lists its layer kind (as kind_key does). NULL draft_prefix: none.
+    const char *layer_prefix, *draft_prefix, *draft_kinds_key;
+    struct recipe_draft_tensor draft_tensors[8];
     const char *ignored[4];                 // name prefixes no op binds (a vision tower)
     const char *external[8];                // named metadata, table parts or weights outside the bounded forward
     const char *companions[4];              // suffixes of tensors stored with a bound one (block scales)

@@ -3829,8 +3829,10 @@ static unsigned restart_position(unsigned position, unsigned format, unsigned ma
     if (position < state_written && state_written - position > margin) return 0;
     return position;
 }
+static void draft_block(unsigned position, unsigned T);  // tech/draft.c
 static void state_wrote(unsigned position, unsigned T)
 {
+    draft_block(position, T);
     if (!position) state_written = 0;
     state_written = position + T > state_written ? position + T : state_written;
 }
@@ -5009,6 +5011,7 @@ static void profile_vm(const char *phase, unsigned tokens, const struct rusage *
     putchar('}');
 }
 
+#include "tech/draft.c"
 #if defined(MODEL_RUN) && MODEL_DELTANET_STATES && MODEL_HYPER_STREAMS && !MODEL_RING_STATES && MODEL_CONV_FLOATS == 1
 #define FORWARD_LOOKUP_AVAILABLE 1
 #include "tech/forward_lookup.h"
@@ -5038,9 +5041,12 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     const unsigned forward_wanted = MODEL_FORWARD_ONLY && drafts && strcmp(drafts, "0")
                                    ? number(drafts, DRAFT_MAX, "MODEL_DRAFT: 0..7") : 0;
     unsigned forward_depth = 0;
+    bool head_drafts = false;
 #if FORWARD_LOOKUP_AVAILABLE
     struct forward_lookup_stats forward_stats = {0};
     if (forward_wanted) forward_depth = forward_lookup_depth(model, sampler, forward_wanted);
+    // The head reads the streams every pass leaves: open it before the prompt's prefill.
+    head_drafts = forward_depth && SETTING("MTP") && draft_open();
 #endif
     bool using_mtp = false;
     if (mtp_dir && *mtp_dir) {
@@ -5212,7 +5218,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
             if (using_mtp) available = mtp_capture_active() ? mtp_depth(at, room) : 0;
             else
 #endif
-            if (room) available = lookup_draft(ids, at + 1, draft, room, &match);
+            if (room) available = head_drafts ? draft_propose(ids, at, room, draft) : lookup_draft(ids, at + 1, draft, room, &match);
             unsigned k = drafts ? available : choose_depth(match, available, at);
 #if MODEL_DSPARK
             const bool mtp_declined = using_mtp && available && !drafts && !k && pass_seen[1] && mtp_step_ms > 0;
@@ -5357,6 +5363,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                "\"forward_lookup_replays\":%u,\"forward_lookup_declined\":%u,\"forward_lookup_kv_crossings\":%u",
                forward_stats.trials, forward_stats.rejected, forward_stats.replays, forward_stats.declined,
                forward_stats.compact_crossings);
+        if (head_drafts)
+            printf(",\"head_steps\":%lu,\"head_proposed\":%lu,\"head_ms\":%.6f,\"head_commit_rows\":%lu,\"head_phase_ms\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]",
+                   dr.steps, dr.proposed, dr.ms, dr.commit_rows, dr.phase[0], dr.phase[1], dr.phase[2], dr.phase[3], dr.phase[4], dr.phase[5], dr.phase[6], dr.phase[7], dr.phase[8]);
 #endif
     }
     if (kv_spill_enabled && !MODEL_FORWARD_ONLY && drafts)

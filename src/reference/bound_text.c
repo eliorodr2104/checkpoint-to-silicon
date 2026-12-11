@@ -18,7 +18,7 @@ const struct tensor *bound_text_head(const struct model *m)
     return op_binding(c, c->epilogue + c->epilogue_count - 1, -1, SLOT_UNEMBED_WEIGHT)->tensor;
 }
 
-static struct matrix read_weight(const struct tensor *t, float **owned)
+struct matrix bound_text_read_weight(const struct tensor *t, float **owned)
 {
     if (!t) return (struct matrix){0};
     float *view;
@@ -127,7 +127,7 @@ struct bound_text_layer {
 static struct matrix bound_weight(const struct reference *r, const struct binding *binding, size_t i, float **owned)
 {
     const struct tensor *t = binding->tensor;
-    if (!r->packed || !r->packed[i]) return read_weight(t, owned);
+    if (!r->packed || !r->packed[i]) return bound_text_read_weight(t, owned);
     check(t && t->rank == 2, "reference: expected a bound matrix");
     const size_t rows = t->shape[0], columns = t->shape[1];
     struct rotation rotation = rotation_make(columns);
@@ -178,7 +178,7 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
                 size_t k = first;
                 while (k < end && c->matrices[k].binding != binding) ++k;
                 layer->slot[at] = k < end ? bound_weight(r, binding, k, layer->owned + at)
-                                         : read_weight(binding->tensor, layer->owned + at);
+                                         : bound_text_read_weight(binding->tensor, layer->owned + at);
             }
         }
     }
@@ -205,7 +205,7 @@ static void apply_row(const struct bound_text_layer *layer, const uint32_t *ids,
     const struct composition *c = m->composition;
     const unsigned l = layer->application->layer;
     float *embedding = NULL;
-    if (c->ngram_layer && c->ngram_layer[l]) {
+    if (c->ngram_layer && l < c->layers && c->ngram_layer[l]) {
         struct ple_bundle_reader *bundle = layer->ple_bundle;
         embedding = bundle ? ple_bundle_features(bundle, m, l, ids, tokens) : bound_text_ple_inputs(m, l, ids, tokens);
     }
@@ -305,7 +305,7 @@ void bound_text_merge(const struct model *m, unsigned tokens, const float *carry
     float *owned[4] = {0};
     for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
         const unsigned at = slot - SLOT_HYPER_NORM;
-        weights[at] = read_weight(op_binding(c, merge, -1, slot)->tensor, owned + at);
+        weights[at] = bound_text_read_weight(op_binding(c, merge, -1, slot)->tensor, owned + at);
     }
     interpret_hyper_read(&merge->p.hyper, weights, carry, c->width, tokens, merged, NULL);
     for (unsigned i = 0; i < 4; ++i) free(owned[i]);
@@ -314,11 +314,19 @@ void bound_text_merge(const struct model *m, unsigned tokens, const float *carry
 void bound_text_reference_forward(const struct reference *r, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)
 {
     const struct composition *c = r->model->composition;
+    float *carry = checked_malloc((size_t)tokens * c->width * c->residual.streams * sizeof(float));
+    bound_text_reference_carry(r, ids, tokens, carry, merged, trace);
+    free(carry);
+}
+
+void bound_text_reference_carry(const struct reference *r, const uint32_t *ids, unsigned tokens, float *carry, float *merged,
+                                FILE *trace)
+{
+    const struct composition *c = r->model->composition;
     check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER && !c->loop.passes,
           "reference: unsupported bound decoder");
     check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position scope", tokens, c->context);
     const size_t floats = (size_t)tokens * c->width * c->residual.streams;
-    float *carry = checked_malloc(floats * sizeof(float));
     bound_text_embed(r, ids, tokens, carry, merged);
     for (unsigned j = 0; j < c->run_count; ++j) {
         struct bound_text_layer *layer = bound_text_layer_open(r, c->run + j);
@@ -333,7 +341,6 @@ void bound_text_reference_forward(const struct reference *r, const uint32_t *ids
         check(!trace || fwrite(carry, sizeof(float), floats, trace) == floats, "reference: cannot write hyper carry");
     }
     bound_text_merge(r->model, tokens, carry, merged);
-    free(carry);
 }
 
 // Route counts of rows of `length` tokens, the first one rows[0]: row j's into counts + (groups[j] layers + layer) E.
