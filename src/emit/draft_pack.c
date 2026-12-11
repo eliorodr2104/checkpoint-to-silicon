@@ -1,0 +1,217 @@
+#include "draft_pack.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../common/util.h"
+#include "../ir/model.h"
+#include "../reference/reference.h"
+
+enum { GROUP = 32, PAGE = 16384, MAX_TENSORS = 64 };
+
+struct entry { char name[64]; const char *dtype; size_t rows, columns, bytes, offset; void *data; };
+struct pack { struct entry entry[MAX_TENSORS]; unsigned count; };
+
+static struct entry *add(struct pack *p, const char *name, const char *dtype, size_t rows, size_t columns, size_t bytes, void *data)
+{
+    check(p->count < MAX_TENSORS, "draft-pack: too many tensors");
+    struct entry *e = p->entry + p->count++;
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    *e = (struct entry){.dtype = dtype, .rows = rows, .columns = columns, .bytes = bytes, .data = data};
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    return e;
+}
+
+static uint16_t half_bits(float x)
+{
+    _Float16 h = (_Float16)x;
+    uint16_t bits;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+// The tensor as stored (BF16 words), or as FP32 with `offset` added (norm weights: stored 1 + w).
+static void add_tensor(struct pack *p, const char *name, const struct tensor *t, float offset, bool force_float)
+{
+    const size_t n = tensor_elements(t), columns = t->rank > 1 ? t->shape[1] : 1;
+    if (!force_float && offset == 0 && t->dtype == DTYPE_BF16) {
+        add(p, name, "bf16", t->shape[0], columns, n * sizeof(uint16_t), (void *)t->data);
+        return;
+    }
+    float *f = checked_malloc(n * sizeof(float));
+    reference_widen(t, 0, n, f);
+    for (size_t i = 0; i < n; ++i) f[i] += offset;
+    add(p, name, "f32", t->shape[0], columns, n * sizeof(float), f);
+}
+
+// Rows x columns floats to group-wise symmetric integers: per row and group of 32 an FP16 scale, then the codes (4 bits:
+// 16 bytes per group, byte j holding element j in its low nibble and element j + 16 in its high one).
+static void *quantize(const float *w, size_t rows, size_t columns, unsigned bits, size_t *bytes)
+{
+    check(columns % GROUP == 0, "draft-pack: columns must be a multiple of %d", GROUP);
+    const size_t groups = columns / GROUP, scales = rows * groups * sizeof(uint16_t), codes = rows * columns * bits / 8;
+    uint8_t *out = checked_malloc(scales + codes);
+    uint16_t *scale = (uint16_t *)out;
+    uint8_t *q = out + scales;
+    const int top = bits == 4 ? 7 : 127;
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t g = 0; g < groups; ++g) {
+            const float *x = w + r * columns + g * GROUP;
+            float peak = 0;
+            for (int i = 0; i < GROUP; ++i) peak = fmaxf(peak, fabsf(x[i]));
+            const uint16_t sb = half_bits(peak ? peak / top : 1);
+            _Float16 h;
+            memcpy(&h, &sb, sizeof(h));
+            const float s = (float)h;
+            scale[r * groups + g] = sb;
+            for (int i = 0; i < GROUP; ++i) {
+                int v = (int)lrintf(x[i] / s);
+                v = v > top ? top : v < -top ? -top : v;
+                const size_t at = r * columns + g * GROUP + i;
+                if (bits == 8) q[at] = (uint8_t)(int8_t)v;
+                else if (i < GROUP / 2) q[(at - i) / 2 + i] = (uint8_t)(v & 15);  // a group's byte j: element j low, j + 16 high
+                else q[(at - i) / 2 + i - GROUP / 2] |= (uint8_t)((v & 15) << 4);
+            }
+        }
+    *bytes = scales + codes;
+    return out;
+}
+
+static void add_experts(struct pack *p, const char *prefix, const struct tensor *gate_up, const struct tensor *down, unsigned bits)
+{
+    const size_t E = gate_up->shape[0], F = gate_up->shape[1] / 2, W = gate_up->shape[2];
+    check(down->shape[0] == E && down->shape[1] == W && down->shape[2] == F, "draft-pack: expert shapes");
+    const char *dtype = bits == 4 ? "q4g32" : "q8g32";
+    float *w = checked_malloc(F * W * sizeof(float));
+    // One tensor per projection, the experts one after the other (each expert's matrix bytes alike).
+    for (int which = 0; which < 3; ++which) {
+        const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
+        size_t each = 0, total = 0;
+        uint8_t *all = NULL;
+        for (size_t e = 0; e < E; ++e) {
+            const size_t first = (which == 2 ? e : 2 * e + (size_t)which) * rows * columns;
+            reference_widen(which == 2 ? down : gate_up, first, rows * columns, w);
+            size_t bytes;
+            void *q = quantize(w, rows, columns, bits, &bytes);
+            if (!all) each = bytes, all = checked_malloc(each * E);
+            check(bytes == each, "draft-pack: uneven expert bytes");
+            memcpy(all + total, q, bytes), total += bytes;
+            free(q);
+        }
+        char name[64];
+        snprintf(name, sizeof(name), "%s.%s", prefix, which == 0 ? "gate" : which == 1 ? "up" : "down");
+        add(p, name, dtype, rows * E, columns, total, all);
+    }
+    free(w);
+}
+
+void draft_pack(const char *directory, const char *output, unsigned bits)
+{
+    check(bits == 4 || bits == 8, "draft-pack: expert bits must be 4 or 8");
+    struct model m;
+    model_open(&m, directory);
+    const struct composition *c = m.composition;
+    check(c->draft.present && c->residual.kind == RESIDUAL_HYPER, "draft-pack: the checkpoint has no draft head");
+    struct pack p = {0};
+    char params[2048];
+    size_t n = 0;
+#define PARAM(...) n += (size_t)snprintf(params + n, sizeof(params) - n, __VA_ARGS__)
+    PARAM("param width %u\nparam vocab %u\nparam streams %u\nparam norm_eps %.9g\nparam expert_bits %u\n", c->width, c->vocab,
+          c->residual.streams, m.norm_eps, bits);
+    const struct block *b = c->blocks + c->draft.block;
+    for (unsigned i = 0; i < b->count; ++i) {
+        const struct op *o = b->ops + i;
+        if (o->tech == TECH_HYPER_READ)
+            PARAM("param %s.rank %u\nparam %s.eps %.9g\n", o->label, o->p.hyper.rank, o->label, o->p.hyper.eps);
+        else if (o->tech == TECH_ATTENTION) {
+            const struct attention_p *a = &o->p.attention;
+            check(a->rope == ROPE_PLAIN && a->inputs == 1 && !a->window && a->q_gate_packed && a->qk_norm_offset
+                      && !a->taps && !a->d_rel && !a->log_floor && !a->qk_clip && !a->value_norm,
+                  "draft-pack: unsupported draft attention");
+            PARAM("param %s.heads %u\nparam %s.kv_heads %u\nparam %s.head_dim %u\nparam %s.rotary %u\nparam %s.eps %.9g\n"
+                  "param %s.dense_limit %u\n",
+                  o->label, a->heads, o->label, a->kv_heads, o->label, a->head_dim, o->label, rotary_dimensions(a), o->label, a->eps,
+                  o->label, a->index_heads ? a->index_budget : 0);
+            for (unsigned k = 0; k < rotary_dimensions(a) / 2; ++k) PARAM("param %s.freq%u %.9g\n", o->label, k, rope_frequency(a, k));
+        } else if (o->tech == TECH_MOE) {
+            const struct moe_p *e = &o->p.moe;
+            check(e->score == SCORE_SOFTMAX && e->renormalize && !e->gate_cap && !e->up_cap && e->scale == 1 && e->shared_hidden
+                      && e->shared_gate_required,
+                  "draft-pack: unsupported draft MoE");
+            PARAM("param %s.experts %u\nparam %s.top_k %u\nparam %s.hidden %u\nparam %s.shared_hidden %u\n", o->label, e->experts,
+                  o->label, e->top_k, o->label, e->hidden, o->label, e->shared_hidden);
+        }
+    }
+    check(n < sizeof(params), "draft-pack: parameter text overflow");
+    // Fusion and merge.
+    static const char *const roles[DRAFT_ROLES] = {"fc_embedding", "fc_hidden", "norm_embedding", "norm_hidden", "mix.norm",
+                                                  "mix.down", "mix.up"};
+    for (int r = 0; r < DRAFT_ROLES; ++r) {
+        const struct tensor *t = c->draft.model[r].tensor;
+        const bool norm = r == DRAFT_NORM_EMBEDDING || r == DRAFT_NORM_HIDDEN || r == DRAFT_MIX_NORM;
+        add_tensor(&p, roles[r], t, norm ? 1.f : 0.f, norm);
+    }
+    for (unsigned i = 0; i < b->count; ++i) {
+        const struct op *o = b->ops + i;
+        if (o->tech != TECH_HYPER_READ && o->tech != TECH_ATTENTION && o->tech != TECH_MOE) continue;
+        for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
+            const struct binding *bind = op_binding(c, o, (int)c->layers, s);
+            if (!bind->tensor || (s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM)) continue;
+            char name[64];
+            snprintf(name, sizeof(name), "%s.%s", o->label, slot_label(s));
+            if (s == SLOT_EXPERT_GATE_UP || s == SLOT_EXPERT_DOWN) continue;
+            const bool norm = s == SLOT_HYPER_NORM || (o->tech == TECH_ATTENTION && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
+            add_tensor(&p, name, bind->tensor, norm ? 1.f : 0.f, norm);
+        }
+        if (o->tech == TECH_MOE) {
+            const struct tensor *gu = op_binding(c, o, (int)c->layers, SLOT_EXPERT_GATE_UP)->tensor;
+            const struct tensor *down = op_binding(c, o, (int)c->layers, SLOT_EXPERT_DOWN)->tensor;
+            check(gu && down && gu->dtype == DTYPE_BF16, "draft-pack: expected stacked BF16 experts");
+            add_experts(&p, o->label, gu, down, bits);
+        }
+    }
+    // Layout, header and file.
+    char *header = checked_malloc(PAGE * 4);
+    size_t h = (size_t)snprintf(header, PAGE * 4, "c2si-draft-v1\n%s", params);
+    size_t offset = 0;
+    for (unsigned i = 0; i < p.count; ++i) offset += 0;  // offsets after the header size is known
+    char *lines = checked_malloc(PAGE * 4);
+    size_t header_bytes = PAGE;
+    for (;;) {  // the header length depends on the offsets and the offsets on its length
+        size_t at = header_bytes, l = 0;
+        for (unsigned i = 0; i < p.count; ++i) {
+            struct entry *e = p.entry + i;
+            e->offset = at;
+            l += (size_t)snprintf(lines + l, PAGE * 4 - l, "tensor %s %s %zu %zu %zu %zu\n", e->name, e->dtype, e->rows, e->columns,
+                                  e->offset, e->bytes);
+            at += (e->bytes + PAGE - 1) / PAGE * PAGE;
+        }
+        const size_t need = (h + l + 4 + PAGE - 1) / PAGE * PAGE;
+        if (need == header_bytes) {
+            memcpy(header + h, lines, l), h += l;
+            memcpy(header + h, "end\n", 4), h += 4;
+            break;
+        }
+        header_bytes = need;
+    }
+    (void)offset;
+    FILE *f = fopen(output, "wb");
+    check(f, "draft-pack: cannot write %s", output);
+    char *page = calloc(1, PAGE);
+    check(page, "out of memory");
+    check(fwrite(header, 1, h, f) == h, "draft-pack: write failed");
+    for (size_t i = h; i < header_bytes; ++i) check(fputc(0, f) != EOF, "draft-pack: write failed");
+    for (unsigned i = 0; i < p.count; ++i) {
+        const struct entry *e = p.entry + i;
+        check(fwrite(e->data, 1, e->bytes, f) == e->bytes, "draft-pack: write failed");
+        const size_t pad = (PAGE - e->bytes % PAGE) % PAGE;
+        check(fwrite(page, 1, pad, f) == pad, "draft-pack: write failed");
+    }
+    check(fclose(f) == 0, "draft-pack: cannot close %s", output);
+    fprintf(stderr, "draft-pack: %u tensors, experts at %u bits\n", p.count, bits);
+    free(page), free(lines), free(header);
+    model_close(&m);
+}

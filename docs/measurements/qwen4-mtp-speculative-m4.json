@@ -1,0 +1,291 @@
+{
+ "scope": "Speculative decoding with the checkpoint's own MTP head on the mixed Qwen4 16 GB build (Apple M4, 16 GB), runtime/tech/draft.c, MODEL_MTP=1 MODEL_DRAFT=k. Greedy; the same binary and payload for every arm.",
+ "method": "tools/mtp_bench.py: one `serve` process per arm and round, a discarded warm-up request, then 8 prompts (en, it, code, math, reasoning, plus en2, code9, math13 of the acceptance set) x 128 tokens, FP16 KV (MODEL_KV=0), MODEL_PREFILL=neon MODEL_DECODE=cpu MODEL_GENERATED_Q4=0 MODEL_SKIP=0 MODEL_REUSE=0, MODEL_DRAFT=0 for the base arm. Order base,1,2,3,3,2,1,base (ABBA). tok/s = emitted tokens after the first / decode_ms, pooled over both rounds. The head's file (557 MB, int4 experts) is copied to anonymous memory and charged to MODEL_MEMORY.",
+ "machine_state": "The Mac was in use (browser, the Claude app and other sessions); one-minute load before each arm was 3 to 9, partly the previous arm's own teardown. 6G and 8G were stable between rounds; 10G was not (base 16.6 then 12.3 tok/s in the same ABBA pair on run 1) so its numbers are inconclusive.",
+ "results": {
+  "6G": {
+   "order": [
+    "base",
+    "mtp1",
+    "mtp2",
+    "mtp3",
+    "mtp3",
+    "mtp2",
+    "mtp1",
+    "base"
+   ],
+   "arms": {
+    "base": {
+     "tok_per_s": 11.916,
+     "vs_base_pct": 0.0,
+     "tok_per_s_by_round_abba": [
+      12.127,
+      11.712
+     ],
+     "tokens_per_step": 1.0,
+     "blocks": 0,
+     "rejected_blocks_replayed": 0,
+     "head_ms_per_draft_step": 0.0,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp1": {
+     "tok_per_s": 11.618,
+     "vs_base_pct": -2.5,
+     "tok_per_s_by_round_abba": [
+      11.5,
+      11.737
+     ],
+     "tokens_per_step": 1.851,
+     "blocks": 1098,
+     "rejected_blocks_replayed": 164,
+     "head_ms_per_draft_step": 4.861,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp2": {
+     "tok_per_s": 11.012,
+     "vs_base_pct": -7.6,
+     "tok_per_s_by_round_abba": [
+      10.956,
+      11.069
+     ],
+     "tokens_per_step": 2.54,
+     "blocks": 800,
+     "rejected_blocks_replayed": 250,
+     "head_ms_per_draft_step": 9.483,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp3": {
+     "tok_per_s": 9.632,
+     "vs_base_pct": -19.2,
+     "tok_per_s_by_round_abba": [
+      9.737,
+      9.529
+     ],
+     "tokens_per_step": 3.024,
+     "blocks": 672,
+     "rejected_blocks_replayed": 326,
+     "head_ms_per_draft_step": 13.742,
+     "output_identical_to_plain_decode": true
+    }
+   }
+  },
+  "8G": {
+   "order": [
+    "base",
+    "mtp1",
+    "mtp2",
+    "mtp3",
+    "mtp3",
+    "mtp2",
+    "mtp1",
+    "base"
+   ],
+   "arms": {
+    "base": {
+     "tok_per_s": 16.23,
+     "vs_base_pct": 0.0,
+     "tok_per_s_by_round_abba": [
+      16.538,
+      15.933
+     ],
+     "tokens_per_step": 1.0,
+     "blocks": 0,
+     "rejected_blocks_replayed": 0,
+     "head_ms_per_draft_step": 0.0,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp1": {
+     "tok_per_s": 16.845,
+     "vs_base_pct": 3.8,
+     "tok_per_s_by_round_abba": [
+      17.287,
+      16.425
+     ],
+     "tokens_per_step": 1.851,
+     "blocks": 1098,
+     "rejected_blocks_replayed": 164,
+     "head_ms_per_draft_step": 5.165,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp2": {
+     "tok_per_s": 16.841,
+     "vs_base_pct": 3.8,
+     "tok_per_s_by_round_abba": [
+      16.813,
+      16.868
+     ],
+     "tokens_per_step": 2.54,
+     "blocks": 800,
+     "rejected_blocks_replayed": 250,
+     "head_ms_per_draft_step": 9.888,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp3": {
+     "tok_per_s": 15.271,
+     "vs_base_pct": -5.9,
+     "tok_per_s_by_round_abba": [
+      15.308,
+      15.234
+     ],
+     "tokens_per_step": 3.024,
+     "blocks": 672,
+     "rejected_blocks_replayed": 326,
+     "head_ms_per_draft_step": 14.328,
+     "output_identical_to_plain_decode": true
+    }
+   }
+  },
+  "10G_run1": {
+   "order": [
+    "base",
+    "mtp1",
+    "mtp2",
+    "mtp3",
+    "mtp3",
+    "mtp2",
+    "mtp1",
+    "base"
+   ],
+   "arms": {
+    "base": {
+     "tok_per_s": 14.148,
+     "vs_base_pct": 0.0,
+     "tok_per_s_by_round_abba": [
+      16.616,
+      12.318
+     ],
+     "tokens_per_step": 1.0,
+     "blocks": 0,
+     "rejected_blocks_replayed": 0,
+     "head_ms_per_draft_step": 0.0,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp1": {
+     "tok_per_s": 12.865,
+     "vs_base_pct": -9.1,
+     "tok_per_s_by_round_abba": [
+      17.875,
+      10.049
+     ],
+     "tokens_per_step": 1.851,
+     "blocks": 1098,
+     "rejected_blocks_replayed": 164,
+     "head_ms_per_draft_step": 6.715,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp2": {
+     "tok_per_s": 11.947,
+     "vs_base_pct": -15.6,
+     "tok_per_s_by_round_abba": [
+      12.189,
+      11.715
+     ],
+     "tokens_per_step": 2.54,
+     "blocks": 800,
+     "rejected_blocks_replayed": 250,
+     "head_ms_per_draft_step": 12.498,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp3": {
+     "tok_per_s": 11.572,
+     "vs_base_pct": -18.2,
+     "tok_per_s_by_round_abba": [
+      11.455,
+      11.691
+     ],
+     "tokens_per_step": 3.024,
+     "blocks": 672,
+     "rejected_blocks_replayed": 326,
+     "head_ms_per_draft_step": 17.548,
+     "output_identical_to_plain_decode": true
+    }
+   }
+  },
+  "10G_run2_depths_1_2": {
+   "order": [
+    "base",
+    "mtp1",
+    "mtp2",
+    "mtp2",
+    "mtp1",
+    "base"
+   ],
+   "arms": {
+    "base": {
+     "tok_per_s": 11.659,
+     "vs_base_pct": 0.0,
+     "tok_per_s_by_round_abba": [
+      12.306,
+      11.077
+     ],
+     "tokens_per_step": 1.0,
+     "blocks": 0,
+     "rejected_blocks_replayed": 0,
+     "head_ms_per_draft_step": 0.0,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp1": {
+     "tok_per_s": 12.411,
+     "vs_base_pct": 6.4,
+     "tok_per_s_by_round_abba": [
+      10.499,
+      15.176
+     ],
+     "tokens_per_step": 1.851,
+     "blocks": 1098,
+     "rejected_blocks_replayed": 164,
+     "head_ms_per_draft_step": 7.032,
+     "output_identical_to_plain_decode": true
+    },
+    "mtp2": {
+     "tok_per_s": 13.704,
+     "vs_base_pct": 17.5,
+     "tok_per_s_by_round_abba": [
+      13.667,
+      13.742
+     ],
+     "tokens_per_step": 2.54,
+     "blocks": 800,
+     "rejected_blocks_replayed": 250,
+     "head_ms_per_draft_step": 12.085,
+     "output_identical_to_plain_decode": true
+    }
+   }
+  }
+ },
+ "quality": "Every drafted arm emitted exactly the tokens of plain decoding for all 8 prompts x 2 rounds at every memory size (identical_to_base).",
+ "cost_decomposition_8G": {
+  "ms_per_step": {
+   "plain": 61.6,
+   "k1": 109.9,
+   "k2": 150.8,
+   "k3": 198.0
+  },
+  "head_ms_per_step": {
+   "k1": 5.2,
+   "k2": 9.9,
+   "k3": 14.3
+  },
+  "block_plus_replay_ms": {
+   "k1": 104.7,
+   "k2": 140.9,
+   "k3": 183.7
+  },
+  "block_plus_replay_over_plain_step": {
+   "k1": 1.7,
+   "k2": 2.29,
+   "k3": 2.98
+  },
+  "tokens_per_step": {
+   "k1": 1.851,
+   "k2": 2.54,
+   "k3": 3.024
+  },
+  "note": "A verification block of k+1 rows costs about 1.7, 2.3 and 3.0 plain steps: the 44% of a step that waits on cold experts grows slowly, but the other 56% (DeltaNet, attention, hyper-connections and the routed experts' arithmetic) grows with the rows. Rejected blocks replay their committed tokens one by one (forward_lookup_trial): 15%, 31% and 49% of the blocks at k=1,2,3. If replays and the head were free, the same numbers give about +15%, +32% and +33% (estimate with an assumed 45 ms per replayed token, not measured)."
+ },
+ "verdict": "No-go as a default. At 8G k=1 and k=2 gain 3.8% (16.23 to 16.84 tok/s), k=3 loses 5.9%; at 6G every depth loses (-2.5%, -7.6%, -19.2%); 10G inconclusive. The offline +25 to +35% needed a verification block that costs little more than one step and a head that costs nothing; the first holds only for the stalled share of the step.",
+ "head_cost": {
+  "per_draft_ms_8G": "4.9 to 5.2 for the first draft, about 4.7 more for each deeper one: lm_head readout 3.2, MoE 1.3 (routed experts 1.0), attention 0.9, fusion and K/V 0.4, committing the settled positions' K/V 0.5 per step",
+  "resident_bytes": "557 MB file (BF16 dense 104 MB, 256 int4 experts 453 MB) plus about 10 MB of rings, charged against MODEL_MEMORY"
+ }
+}

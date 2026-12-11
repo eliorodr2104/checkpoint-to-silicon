@@ -335,7 +335,7 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
     }
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
         const struct binding *b = op_binding(c, o, layer, s);
-        if (o->tech == TECH_NGRAM && !(layer >= 0 && c->ngram_layer && c->ngram_layer[layer])) {
+        if (o->tech == TECH_NGRAM && !(layer >= 0 && (unsigned)layer < c->layers && c->ngram_layer && c->ngram_layer[layer])) {
             check(!b->tensor, "layer %d: unexpected n-gram injection tensor %s", layer, b->tensor->name);
             continue;
         }
@@ -446,6 +446,45 @@ static void bind(struct binding *b, const struct tensor *t, const struct recipe_
 {
     check(!b->tensor, "tensor %s: a second tensor for one slot (%s)", t->name, b->tensor->name);
     *b = (struct binding){t, NULL, row0, p->stride, t->dtype == DTYPE_U8 ? SRC_NVFP4 : t->dtype == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_PLAIN};
+}
+
+// A tensor of the draft head: its model-level ones bind into draft.model, its layer's into the row bindings[layers]
+// under the name the same tensor has in a stored layer (draft_prefix swapped for layer_prefix).
+static bool bind_draft(struct composition *c, const struct recipe *r, const struct tensor *t, const struct labels *labels,
+                       bool indexed)
+{
+    if (!r->draft_prefix) return false;
+    int numbers[2], found;
+    for (const struct recipe_draft_tensor *d = r->draft_tensors; d < r->draft_tensors + 8 && d->pattern; ++d) {
+        if (!match(d->pattern, t->name, numbers, &found)) continue;
+        struct binding *b = c->draft.model + d->role;
+        check(!b->tensor, "tensor %s: a second tensor for one draft slot (%s)", t->name, b->tensor->name);
+        *b = (struct binding){t, NULL, 0, 0, SRC_PLAIN};
+        return true;
+    }
+    const char *at = strstr(r->draft_prefix, "%d"), *layer_at = strstr(r->layer_prefix, "%d");
+    check(at && layer_at, "compose: draft prefixes need a layer number");
+    const size_t head = (size_t)(at - r->draft_prefix), tail = strlen(at + 2);
+    if (strncmp(t->name, r->draft_prefix, head) || t->name[head] < '0' || t->name[head] > '9') return false;
+    const char *digits = t->name + head;
+    unsigned n = 0;
+    for (; *digits >= '0' && *digits <= '9'; ++digits) n = n * 10 + (unsigned)(*digits - '0');
+    if (strncmp(digits, at + 2, tail)) return false;
+    check(n == 0, "tensor %s: only one draft layer is supported", t->name);
+    char name[256];
+    const int length = snprintf(name, sizeof(name), "%.*s%u%s%s", (int)(layer_at - r->layer_prefix), r->layer_prefix, n,
+                                layer_at + 2, digits + tail);
+    check(length > 0 && (size_t)length < sizeof(name), "tensor %s: name too long", t->name);
+    for (const struct recipe_tensor *p = r->tensors; p < r->tensors + RECIPE_TENSORS && p->pattern; ++p) {
+        if (!match(p->pattern, name, numbers, &found) || found != 1 || numbers[0] != (int)n) continue;
+        if (p->slot >= SLOT_QSA_QK && p->slot <= SLOT_QSA_K_NORM && !indexed) return true;
+        unsigned j = 0;
+        while (j < labels->count && strcmp(labels->name[j], p->label)) ++j;
+        check(j < labels->count, "compose: no op %s", p->label);
+        bind(c->bindings[c->layers] + labels->first[j] + (p->slot - slot_first[labels->tech[j]]), t, p, 0);
+        return true;
+    }
+    fail("tensor %s: unknown draft layer tensor", t->name);
 }
 
 struct composition *compose(struct model *m, const struct recipe *r, const struct json *config, const char *path)
@@ -562,8 +601,8 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
     }
 
     // Bindings: every tensor bound by the recipe's names, a companion of a bound one, or ignored.
-    c->bindings = checked_malloc(c->layers * sizeof(*c->bindings));
-    for (unsigned l = 0; l < c->layers; ++l) {
+    c->bindings = checked_malloc((c->layers + 1) * sizeof(*c->bindings));  // the last row: the draft layer
+    for (unsigned l = 0; l <= c->layers; ++l) {
         c->bindings[l] = calloc(layer_labels.bindings ? layer_labels.bindings : 1, sizeof(struct binding));
         check(c->bindings[l], "out of memory");
     }
@@ -571,6 +610,10 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
     for (size_t i = 0; i < m->tensor_count; ++i) {
         const struct tensor *t = m->tensors + i;
         bool ignored = false, bound = false;
+        if (bind_draft(c, r, t, &layer_labels, v[F_QSA_CONTEXT] != 0)) {
+            ++c->tensors_bound;
+            continue;
+        }
         for (int k = 0; k < 4 && r->ignored[k]; ++k) ignored |= !strncmp(t->name, r->ignored[k], strlen(r->ignored[k]));
         for (size_t j = 0; j < sizeof(r->external) / sizeof(*r->external) && r->external[j]; ++j) {
             int numbers[2], found;
@@ -648,6 +691,24 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         for (unsigned i = 0; i < k->count; ++i) check_op(c, k->ops + i, c->run[a].layer, m);
     }
 
+    // The draft head, when the checkpoint has one: complete, and its layer of the kind its config names.
+    c->draft.present = false;
+    for (unsigned k = 0; k < DRAFT_ROLES; ++k) c->draft.present |= c->draft.model[k].tensor != NULL;
+    if (c->draft.present) {
+        for (unsigned k = 0; k < DRAFT_ROLES; ++k) check(c->draft.model[k].tensor, "compose: the draft head lacks tensor %u", k);
+        const struct json *kinds = r->draft_kinds_key ? member(root, r->draft_kinds_key) : NULL;
+        check(kinds && kinds->type == JSON_ARRAY && kinds->count == 1 && kinds->items->type == JSON_STRING,
+              "%s: bad %s", path, r->draft_kinds_key);
+        int kind = -1;
+        for (int k = 0; k < 2; ++k)
+            if (r->kind_values[k] && !strcmp(kinds->items->string, r->kind_values[k])) kind = k;
+        check(kind >= 0, "%s: draft layer type", path);
+        c->draft.block = (unsigned)r->block_of[kind][0];
+        check(c->draft.block < c->block_count, "compose: the draft layer has no block");
+        const struct block *k = c->blocks + c->draft.block;
+        for (unsigned i = 0; i < k->count; ++i) check_op(c, k->ops + i, (int)c->layers, m);
+    }
+
     if (v[F_QSA_CONTEXT]) {
         bool indexed = false;
         for (unsigned a = 0; a < c->run_count; ++a) {
@@ -709,10 +770,13 @@ void composition_cut(struct composition *c, unsigned layers)
     unsigned a = 0;
     while (a < c->run_count && c->run[a].layer < layers) ++a;
     c->run_count = a;
-    for (unsigned l = layers; l < c->layers; ++l) {
+    for (unsigned l = layers; l <= c->layers; ++l) {  // the last row is the draft layer's: a cut model has no draft
         for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
         free(c->bindings[l]);
     }
+    c->bindings[layers] = calloc(c->blocks[0].bindings ? c->blocks[0].bindings : 1, sizeof(struct binding));
+    check(c->bindings[layers], "out of memory");
+    memset(&c->draft, 0, sizeof(c->draft));
     c->layers = layers;
 }
 
@@ -775,7 +839,7 @@ void composition_free(struct composition *c)
 {
     if (!c) return;
     for (unsigned b = 0; b < c->block_count; ++b) free(c->blocks[b].ops);
-    for (unsigned l = 0; l < c->layers; ++l) {
+    for (unsigned l = 0; l <= c->layers; ++l) {
         for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
         free(c->bindings[l]);
     }

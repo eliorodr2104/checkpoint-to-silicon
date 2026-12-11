@@ -20,6 +20,11 @@ const struct tensor *bound_text_head(const struct model *model);
 void bound_text_forward(const struct model *model, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace);
 void bound_text_reference_forward(const struct reference *reference, const uint32_t *ids, unsigned tokens,
                                    float *merged, FILE *trace);
+// The same, keeping the final hyper streams: carry (tokens x streams x width floats) after the last layer.
+void bound_text_reference_carry(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry,
+                                float *merged, FILE *trace);
+struct matrix;
+struct matrix bound_text_read_weight(const struct tensor *tensor, float **owned);  // owned: free() when done, or NULL
 void bound_text_embed(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry, float *row);
 // PLE's actual fetched features, before its projected key/value, for a single row.
 float *bound_text_ple_inputs(const struct model *model, unsigned layer, const uint32_t *ids, unsigned tokens);

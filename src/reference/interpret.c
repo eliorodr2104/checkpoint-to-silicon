@@ -165,7 +165,7 @@ static void interpret_block(const struct composition *c, const struct applicatio
             break;
         }
         case TECH_NGRAM:
-            if (c->ngram_layer && c->ngram_layer[a->layer]) {
+            if (c->ngram_layer && a->layer < c->layers && c->ngram_layer[a->layer]) {
                 check(hyper && in == s->h && out == s->h, "reference: PLE injection requires the hyper carry");
                 interpret_ngram(o, x, c, s, w->ngram_embeddings);
             }

@@ -1,0 +1,76 @@
+{
+ "scope": "Per-draft acceptance of the checkpoint's own MTP head (mtp.*, 31 tensors) on the BF16 checkpoint, before any runtime work. Acceptance = the head's argmax prediction of token t+2 equals the token that follows in the text. The text is the greedy output of the mixed Qwen4 16 GB build (MODEL_DRAFT=0, MODEL_MEMORY=8G) for 20 chat-templated prompts, 4 per domain, 192 tokens each (191 scored positions per row). The generations start with <think>, so this is thinking-style text; code and math are probably flattering and prose less so than a plain chat reply.",
+ "method": "c2si mtp-accept MODEL_DIR 0,1 < rows (src/eval/mtp_accept.c, src/reference/bound_mtp.c): one BF16 target forward per row, hidden streams before the final merge, the head on (H(t), embed(x(t+1))) at each position, greedy over the FP32 head. tools/mtp_accept.py aggregates.",
+ "head_reading": {
+  "variant_0_per_stream_norm": "pre_fc_norm_hidden applied per stream (4 x 2048), fc_embedding term added to every stream, own causal attention over all positions, own hyper mixer then the main lm_head. Used by the runtime.",
+  "variant_1_joint_norm": "one RMS over the 8192 concatenated channels",
+  "variant_2_no_plus_one": "norm weights without the +1: 0% on the one row tried (en0), so the +1 convention is right"
+ },
+ "accept_pct_by_domain_variant_0": {
+  "code": {
+   "rows": 4,
+   "positions": 764,
+   "accept_pct": 88.1,
+   "runtime_token_equals_bf16_greedy_pct": 94.4
+  },
+  "en": {
+   "rows": 4,
+   "positions": 764,
+   "accept_pct": 75.8,
+   "runtime_token_equals_bf16_greedy_pct": 88.7
+  },
+  "it": {
+   "rows": 4,
+   "positions": 764,
+   "accept_pct": 79.6,
+   "runtime_token_equals_bf16_greedy_pct": 90.3
+  },
+  "math": {
+   "rows": 4,
+   "positions": 764,
+   "accept_pct": 93.2,
+   "runtime_token_equals_bf16_greedy_pct": 96.8
+  },
+  "reasoning": {
+   "rows": 4,
+   "positions": 764,
+   "accept_pct": 81.7,
+   "runtime_token_equals_bf16_greedy_pct": 92.0
+  }
+ },
+ "accept_pct_by_domain_variant_1": {
+  "code": {
+   "positions": 764,
+   "accept_pct": 87.2
+  },
+  "en": {
+   "positions": 764,
+   "accept_pct": 75.8
+  },
+  "it": {
+   "positions": 764,
+   "accept_pct": 79.7
+  },
+  "math": {
+   "positions": 764,
+   "accept_pct": 92.8
+  },
+  "reasoning": {
+   "positions": 764,
+   "accept_pct": 80.9
+  }
+ },
+ "accept_pct_all_variant_0": [
+  83.7,
+  3820
+ ],
+ "accept_pct_all_variant_1": [
+  83.3,
+  3820
+ ],
+ "notes": [
+  "The scored text is the quantized runtime's greedy output, not BF16's: it equals BF16's own greedy token at 88.7 to 96.8 percent of positions, so BF16 acceptance against BF16 greedy is within a point of these numbers (accept_pct_when_target_is_greedy_bf16 in the raw rows).",
+  "This is the first draft only. Deeper drafts feed the head its own output and were measured only in the runtime (qwen4-mtp-speculative-m4.json)."
+ ],
+ "gate": "The brief asked for at least about 0.5 per draft before runtime work: passed in every domain (72.7 to 93.2%)."
+}

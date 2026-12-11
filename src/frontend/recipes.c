@@ -138,6 +138,14 @@ static const struct recipe qwen4_text_mixers = {
         {Q4L "self_attn.indexer.q_layernorm.weight", "attn", SLOT_QSA_Q_NORM},
         {Q4L "self_attn.indexer.k_layernorm.weight", "attn", SLOT_QSA_K_NORM},
     },
+    .layer_prefix = Q4L, .draft_prefix = "mtp.layers.%d.", .draft_kinds_key = "mtp.layer_types",
+    .draft_tensors = {
+        {"mtp.fc_embedding.weight", DRAFT_FC_EMBEDDING}, {"mtp.fc_hidden.weight", DRAFT_FC_HIDDEN},
+        {"mtp.pre_fc_norm_embedding.weight", DRAFT_NORM_EMBEDDING}, {"mtp.pre_fc_norm_hidden.weight", DRAFT_NORM_HIDDEN},
+        {"mtp.hyper_connection_mixer.hc_norm.weight", DRAFT_MIX_NORM},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", DRAFT_MIX_DOWN},
+        {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", DRAFT_MIX_UP},
+    },
     .ignored = {"model.visual.", "mtp."},
     .external = {
         Q4L "ple.ple_embedding.layer_multipliers", Q4L "ple.ple_embedding.ngram_heads_offsets",
