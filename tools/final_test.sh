@@ -163,8 +163,12 @@ def matrix():
     for mem in ('8G', '6G', '10G'):
         log(f'--- {mem}: lettura di budget e dimensione slot')
         r, *_ = run_serve(dict(BASE, MODEL_MEMORY=mem), request([0], 2), f'probe {mem}')
-        m = parse(r.stdout)[0]['m']
-        budget, slot = m['expert_budget_bytes'], m.get('expert_slot_bytes') or 1687552
+        probe = parse(r.stdout)
+        if not probe:
+            log(f'    ERRORE: la lettura del budget a {mem} non ha dato METRICS, salto {mem}. stderr: {r.stderr[-300:]}')
+            continue
+        # expert_slot_bytes in METRICS is the whole slot region, not one slot: the largest slot is 1687552 B.
+        budget, slot = probe[0]['m']['expert_budget_bytes'], 1687552
         half = int(budget / 2 / slot)
         log(f'    budget {budget / 1e9:.2f} GB, slot {slot} B, meta = {half} slot')
         order = [a[0] for a in arms]
@@ -185,10 +189,12 @@ def matrix():
             s.update(noisy=noisy, secs=secs, sys_before=s0, sys_after=s1, slots=reqs[0]['m'].get('expert_slots'),
                      prefix_gb=reqs[0]['m'].get('expert_prefix_bytes', 0) / 1e9)
             res[key].append(s)
+            with open(f'{OUT}/matrix_runs.jsonl', 'a') as f:  # kept run by run: a crash later must not lose finished runs
+                f.write(json.dumps(dict(mem=mem, arm=key, **{x: y for x, y in s.items() if x != 'tokens'})) + '\n')
             log(f'    {s["warm_tok_s"]:.2f} tok/s (tutte: {s["all_tok_s"]:.2f}) | miss/token {s["misses_per_token"]:.1f} | '
                 f'slot {s["slots"]} | picco RSS {s["peak_rss_gb"]:.1f} GB | {fmt(s1)}{"  <-- RUMOROSA" if noisy else ""}')
         allres[mem] = {k: [{x: y for x, y in v.items() if x != 'tokens'} for v in vs] for k, vs in res.items()}
-        ref = res['A'][0]['tokens'] if res.get('A') else None
+        ref = next((res[k][0]['tokens'] for k in 'ABCE' if res.get(k)), None)
         same_abc = all(v['tokens'] == ref for k in 'ABCE' for v in res.get(k, []))
         same_de = all(v['tokens'] == res['E'][0]['tokens'] for v in res.get('D', [])) if res.get('E') and res.get('D') else None
         base = sum(v['warm_tok_s'] for v in res['A']) / max(1, len(res['A'])) if res.get('A') else 0
@@ -201,7 +207,7 @@ def matrix():
             avg = lambda f: sum(f(v) for v in vs) / len(vs)
             t = avg(lambda v: v['warm_tok_s'])
             spread = max(v['warm_tok_s'] for v in vs) - min(v['warm_tok_s'] for v in vs)
-            report(f'| {key} {name} | {t:.2f} (±{spread / 2:.2f}) | {100 * (t / base - 1):+.1f}% | {avg(lambda v: v["misses_per_token"]):.1f} | '
+            report(f'| {key} {name} | {t:.2f} (±{spread / 2:.2f}) | {f"{100 * (t / base - 1):+.1f}%" if base else "n/d"} | {avg(lambda v: v["misses_per_token"]):.1f} | '
                    f'{avg(lambda v: v["wait_ms_per_token"]):.1f} | {vs[0]["slots"]} | {vs[0]["prefix_gb"]:.2f} | {max(v["peak_rss_gb"] for v in vs):.1f} | '
                    f'{sum(v["noisy"] for v in vs)}/{len(vs)} |')
         report(f'\nToken identici: A=B=C=E {same_abc}; D=E {same_de}. "vs vecchio" confronta con A; D va confrontata con E (stesse impostazioni).\n')
