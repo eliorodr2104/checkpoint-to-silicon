@@ -166,6 +166,8 @@ bool terminal_csi_key(const char *params, char final, wint_t *key, bool *special
     while (*end == ':') (void)strtoul(end + 1, &end, 10);  // alternate keys, not asked for
     unsigned long modifiers = 1;
     if (*end == ';') modifiers = strtoul(end + 1, &end, 10);
+    // ":event" is reported only with flag 2, which is not asked for; still, a release (3) must not act twice.
+    if (*end == ':' && strtoul(end + 1, &end, 10) == 3) return false;
     const unsigned bits = modifiers ? (unsigned)(modifiers - 1) & 15 : 0;  // shift 1, alt 2, ctrl 4, super 8; not locks
     const bool shift = bits & 1, alt = bits & 2, ctrl = bits & 4, super = bits & 8;
     *special = true;

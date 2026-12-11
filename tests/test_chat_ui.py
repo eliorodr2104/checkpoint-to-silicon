@@ -816,7 +816,7 @@ class KittyKeyboard(unittest.TestCase):
         screen = bytes(chat.screen)
         self.assertLess(screen.index(b'\x1b[?1049h'), screen.index(b'\x1b[>1u'))  # pushed on the alternate screen
         chat.shows('Cmd-P palette')
-        chat.send('some text\x1b[112;9u')  # Cmd-P
+        chat.send('some text\x1b[112;73u')  # Cmd-P, with Caps Lock on
         chat.shows('Commands and keys')
         chat.send('select')
         chat.wait(lambda: re.search(r'Select the whole prompt +Cmd-A', chat.text()))
@@ -876,6 +876,11 @@ class ArrowKeys(unittest.TestCase):
         'normal mode, and the kitty protocol (CSI)': ('\x1b[A', '\x1b[B'),
         'with an empty modifier (CSI 1;1)': ('\x1b[1;1A', '\x1b[1;1B'),
         'keypad, kitty protocol (CSI u)': ('\x1b[57419u', '\x1b[57420u'),
+        # What Ghostty, and so Rex, sends with Caps Lock or Num Lock on: the lock bits (64, 128) in the modifiers.
+        'with Caps Lock (CSI 1;65)': ('\x1b[1;65A', '\x1b[1;65B'),
+        'with Num Lock (CSI 1;129)': ('\x1b[1;129A', '\x1b[1;129B'),
+        # With event types: a press (1) moves, the release (3) after it does not move again, so one Up undoes it.
+        'press and release events (CSI 1;1:1, 1;1:3)': ('\x1bOA', '\x1b[1;1:1B\x1b[1;1:3B'),
     }
     POPUPS = {'palette': ('\x10', 'Commands and keys'), 'commands': ('/', '/model'), 'settings': ('\x13', 'RAM budget')}
 
