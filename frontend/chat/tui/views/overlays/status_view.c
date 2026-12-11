@@ -30,6 +30,13 @@ static const wchar_t *status_row(const struct app *app, int i, wchar_t value[VAL
     case 0:
         swprintf(value, VALUE_SIZE, L"%ls", app->label.len ? app->label.data : L"n/d");
         return L"Model";
+    case 12: {
+        // What READY says the session can do in the workspace.
+        const wchar_t *mode = app->label.data ? wcsstr(app->label.data, L"file tools") : NULL;
+        if (mode) swprintf(value, VALUE_SIZE, L"ls, read, edit, write in the folder · edits ask first");
+        else swprintf(value, VALUE_SIZE, app->label.len ? L"none: this model only chats" : L"n/d");
+        return L"Tools";
+    }
     case 1:
         format_gib(a, 16, app->settings.ram_bytes);
         if (app->settings.ram_bytes) swprintf(value, VALUE_SIZE, L"%ls GiB", a);
@@ -85,26 +92,37 @@ static const wchar_t *status_row(const struct app *app, int i, wchar_t value[VAL
     }
 }
 
+enum { ROWS = 13 };
+
 void status_view_draw(const struct app *app)
 {
-    const struct rect r = popup_centered(17, 72), in = popup_inside(r);
+    wchar_t value[VALUE_SIZE];
+    bool missing = false;
+    int widest = 0;
+    for (int i = 0; i < ROWS; i++) {
+        (void)status_row(app, i, value);
+        missing |= wcsstr(value, MISSING) != NULL;
+        if (text_cells(value) > widest) widest = text_cells(value);
+    }
+    static const wchar_t note[] = L"¹ the runtime does not report it yet";
+    int content = LABEL_WIDTH + widest;
+    if (missing && text_cells(note) > content) content = text_cells(note);
+    // The note sits at the bottom, under a rule, so it reads as a remark about the rows and not as one of them.
+    const struct rect r = popup_centered(ROWS + (missing ? 2 : 0), content), in = popup_inside(r);
     static const struct hint hints[] = {{L"Esc", L"close"}};
     popup_frame(r, L"Status", hints, 1);
-    wchar_t value[VALUE_SIZE];
-    const int label = in.width >= 40 ? LABEL_WIDTH : 9;
-    bool missing = false;
-    int y = in.y;
-    for (int i = 0; y < in.y + in.height - 2; i++, y++) {
+    const int label = in.width >= 40 ? LABEL_WIDTH : 9, rows = in.height - (missing ? 2 : 0);
+    for (int i = 0; i < ROWS && i < rows; i++) {
         const wchar_t *name = status_row(app, i, value);
-        if (!name) break;
-        missing |= wcsstr(value, MISSING) != NULL;
-        (void)draw_styled(y, in.x, name, theme[ROLE_MUTED], label - 1);
-        (void)draw_styled(y, in.x + label, value, theme[ROLE_TEXT], in.width - label);
+        (void)draw_styled(in.y + i, in.x, name, theme[ROLE_MUTED], label - 1);
+        (void)draw_styled(in.y + i, in.x + label, value, theme[ROLE_TEXT], in.width - label);
     }
-    if (missing) (void)draw_styled(in.y + in.height - 1, in.x, L"¹ the runtime does not report it yet", theme[ROLE_MUTED], in.width);
+    if (!missing || in.height < 3) return;
+    popup_rule(in, in.y + in.height - 2, NULL);
+    (void)draw_styled(in.y + in.height - 1, in.x, note, theme[ROLE_MUTED] | A_ITALIC, in.width);
 }
 
 void status_view_handle_key(struct app *app, wint_t key, bool special)
 {
-    if ((special && key == KEY_F(4)) || (!special && key == 27)) app->status_open = false;
+    if (!special && key == 27) app->status_open = false;
 }

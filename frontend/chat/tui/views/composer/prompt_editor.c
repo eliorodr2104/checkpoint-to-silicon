@@ -12,20 +12,22 @@
 
 enum action {
     NONE, LEFT, RIGHT, UP, DOWN, LINE_START, LINE_END, WORD_LEFT, WORD_RIGHT, BACKSPACE, DELETE, KILL_TO_START,
-    KILL_TO_END, KILL_WORD_BACK, KILL_WORD_FORWARD, YANK, NEWLINE, SUBMIT, SELECT_ALL
+    KILL_TO_END, KILL_WORD_BACK, KILL_WORD_FORWARD, YANK, NEWLINE, SUBMIT, SELECT_ALL, START_OR_ALL
 };
 
 // Terminals send Ctrl-letters as control codes and Alt-letters as Escape then the letter (KEY_META | letter).
-// Select all is Ctrl-S, the one key every terminal delivers: Cmd never reaches a program, and Cmd-A selects the
-// terminal's own screen. Alt-A and the kitty keyboard protocol's Cmd-A are aliases.
+// Select all is Ctrl-A pressed twice: the first goes to the start of the line, as in every shell, and a Ctrl-A
+// there selects the whole prompt. Cmd never reaches a program (Cmd-A selects the terminal's own screen), and Alt-A
+// arrives only where Option is set to send Meta, so it is an alias, with the kitty keyboard protocol's Cmd-A.
+// Up and Down recall history on the first and last row; Ctrl-P is the palette, so Ctrl-P and Ctrl-N do not.
 static const struct { wint_t key; bool special; enum action action; } bindings[] = {
     {KEY_LEFT, true, LEFT}, {KEY_RIGHT, true, RIGHT}, {KEY_UP, true, UP}, {KEY_DOWN, true, DOWN},
     {KEY_HOME, true, LINE_START}, {KEY_END, true, LINE_END}, {KEY_LINE_START, true, LINE_START},
     {KEY_LINE_END, true, LINE_END}, {KEY_WORD_LEFT, true, WORD_LEFT}, {KEY_WORD_RIGHT, true, WORD_RIGHT},
     {KEY_BACKSPACE, true, BACKSPACE}, {KEY_DC, true, DELETE}, {KEY_ENTER, true, SUBMIT}, {KEY_SELECT_ALL, true, SELECT_ALL},
-    {1, false, LINE_START}, {2, false, LEFT}, {4, false, DELETE}, {5, false, LINE_END}, {6, false, RIGHT},
+    {1, false, START_OR_ALL}, {2, false, LEFT}, {4, false, DELETE}, {5, false, LINE_END}, {6, false, RIGHT},
     {8, false, BACKSPACE}, {127, false, BACKSPACE}, {10, false, NEWLINE}, {11, false, KILL_TO_END}, {13, false, SUBMIT},
-    {14, false, DOWN}, {16, false, UP}, {19, false, SELECT_ALL}, {21, false, KILL_TO_START}, {23, false, KILL_WORD_BACK}, {25, false, YANK},
+    {21, false, KILL_TO_START}, {23, false, KILL_WORD_BACK}, {25, false, YANK},
     {KEY_META | 'b', false, WORD_LEFT}, {KEY_META | 'f', false, WORD_RIGHT}, {KEY_META | 'd', false, KILL_WORD_FORWARD},
     {KEY_META | 127, false, KILL_WORD_BACK}, {KEY_META | 8, false, KILL_WORD_BACK}, {KEY_META | '\r', false, NEWLINE},
     {KEY_META | '\n', false, NEWLINE}, {KEY_META | 'a', false, SELECT_ALL},
@@ -185,6 +187,10 @@ static void perform(struct app *app, enum action action)
         enter(app);
         break;
     case SELECT_ALL: app->prompt_selected = app->prompt.len > 0; break;
+    case START_OR_ALL:
+        if (!app->prompt_selected && app->cursor == line_start(&app->prompt, app->cursor)) app->prompt_selected = app->prompt.len > 0;
+        else move_cursor(app, LINE_START);
+        break;
     }
 }
 

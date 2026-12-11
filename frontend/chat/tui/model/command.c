@@ -2,42 +2,52 @@
 #include "model/command.h"
 #include "model/settings.h"
 
+// The set other terminal agents share (Claude Code, Codex CLI, OpenCode, pi): new, model, compact, copy, help,
+// status, settings, theme, exit. Then what is ours: reasoning and tool output, and the decoder experiments.
 const struct command commands[COMMAND_COUNT] = {
-    {L"/models",      L"Choose a model", CMD_MODELS, 0, L"session"},
-    {L"/reset",       L"Start a new conversation", CMD_RESET, 0, L"session"},
-    {L"/copy",        L"Copy the last answer", CMD_COPY, 0, L"session"},
-    {L"/status",      L"Memory, CPU, GPU, speed and context", CMD_STATUS, 0, L"session"},
-    {L"/help",        L"Show shortcuts", CMD_HELP, 0, L"session"},
-    {L"/quit",        L"Exit chat", CMD_QUIT, 0, L"session"},
-    {L"/settings",    L"Local model settings", CMD_SETTINGS, 0, L"model"},
-    {L"/effort",      L"Change reasoning effort", CMD_SETTING, EFFORT, L"model"},
-    {L"/ram",         L"Change the RAM budget", CMD_SETTING, RAM, L"model"},
-    {L"/context",     L"Change the context window", CMD_SETTING, CONTEXT, L"model"},
-    {L"/output",      L"Set the maximum tokens per generation", CMD_SETTING, OUTPUT, L"model"},
-    {L"/experiments", L"Decoder experiments and KV storage", CMD_EXPERIMENTS, 0, L"decoder"},
-    {L"/qsa",         L"Choose sparse or dense attention", CMD_SETTING, QSA_INDEX, L"decoder"},
-    {L"/kv",          L"Choose the KV format and storage", CMD_SETTING, KV_CACHE, L"decoder"},
-    {L"/interface",   L"Theme, reasoning view and mouse", CMD_INTERFACE, 0, L"view"},
-    {L"/think",       L"Show or hide reasoning", CMD_THINK, 0, L"view"},
-    {L"/tools",       L"Show or hide tool output", CMD_TOOLS, 0, L"view"},
-    {L"/theme",       L"Auto, dark or light colors", CMD_SETTING, THEME, L"view"},
-    {L"/mouse",       L"Mouse on, or off to select text", CMD_SETTING, MOUSE, L"view"},
-    {L"/borrow",      NULL, CMD_SETTING, EXPERT_BORROW, NULL},
-    {L"/scheduler",   NULL, CMD_SETTING, EXPERT_SCHEDULER, NULL},
-    {L"/ple",         NULL, CMD_SETTING, PLE_PREFETCH, NULL},
-    {L"/draft",       NULL, CMD_SETTING, DRAFT, NULL},
-    {L"/reasoning",   NULL, CMD_SETTING, REASONING, NULL},
+    {L"/new",         L"New conversation", CMD_NEW, 0, L"session", NULL},
+    {L"/model",       L"Switch model", CMD_MODELS, 0, L"session", L"Tab"},
+    {L"/compact",     L"Summarize to free context", CMD_COMPACT, 0, L"session", NULL},
+    {L"/copy",        L"Copy the last answer", CMD_COPY, 0, L"session", NULL},
+    {L"/exit",        L"Quit", CMD_QUIT, 0, L"session", L"Ctrl-D"},
+    {L"/help",        L"Keys and commands", CMD_HELP, 0, L"view", L"Ctrl-G"},
+    {L"/status",      L"Memory, speed, context", CMD_STATUS, 0, L"view", NULL},
+    {L"/think",       L"Show or hide reasoning", CMD_THINK, 0, L"view", L"Ctrl-T"},
+    {L"/tools",       L"Show or hide tool output", CMD_TOOLS, 0, L"view", L"Ctrl-O"},
+    {L"/theme",       L"Theme: auto, dark, light", CMD_SETTING, THEME, L"view", NULL},
+    {L"/settings",    L"Model settings", CMD_SETTINGS, 0, L"model", L"Ctrl-S"},
+    {L"/experiments", L"Decoder experiments", CMD_EXPERIMENTS, 0, L"model", NULL},
+    // Aliases other agents use, and the commands this chat had before.
+    {L"/models",      NULL, CMD_MODELS, 0, NULL, NULL},
+    {L"/clear",       NULL, CMD_NEW, 0, NULL, NULL},
+    {L"/reset",       NULL, CMD_NEW, 0, NULL, NULL},
+    {L"/quit",        NULL, CMD_QUIT, 0, NULL, NULL},
+    {L"/interface",   NULL, CMD_INTERFACE, 0, NULL, NULL},
+    // One setting each, with an optional value: "/effort high". Also on the settings pages.
+    {L"/effort",      NULL, CMD_SETTING, EFFORT, NULL, NULL},
+    {L"/ram",         NULL, CMD_SETTING, RAM, NULL, NULL},
+    {L"/context",     NULL, CMD_SETTING, CONTEXT, NULL, NULL},
+    {L"/output",      NULL, CMD_SETTING, OUTPUT, NULL, NULL},
+    {L"/qsa",         NULL, CMD_SETTING, QSA_INDEX, NULL, NULL},
+    {L"/kv",          NULL, CMD_SETTING, KV_CACHE, NULL, NULL},
+    {L"/mouse",       NULL, CMD_SETTING, MOUSE, NULL, NULL},
+    {L"/borrow",      NULL, CMD_SETTING, EXPERT_BORROW, NULL, NULL},
+    {L"/scheduler",   NULL, CMD_SETTING, EXPERT_SCHEDULER, NULL, NULL},
+    {L"/ple",         NULL, CMD_SETTING, PLE_PREFETCH, NULL, NULL},
+    {L"/draft",       NULL, CMD_SETTING, DRAFT, NULL, NULL},
+    {L"/reasoning",   NULL, CMD_SETTING, REASONING, NULL, NULL},
 };
+
+bool command_offered(const struct command *command, const struct settings *settings)
+{
+    return command->description && (command->kind != CMD_SETTING || setting_available(settings, command->setting));
+}
 
 size_t command_match(const wchar_t *prefix, size_t length, const struct settings *settings, size_t matches[COMMAND_COUNT])
 {
     size_t n = 0;
-    for (size_t i = 0; i < COMMAND_COUNT; i++) {
-        const struct command *command = &commands[i];
-        if (!command->description || wcsncmp(command->name, prefix, length)) continue;
-        if (command->kind == CMD_SETTING && !setting_available(settings, command->setting)) continue;
-        matches[n++] = i;
-    }
+    for (size_t i = 0; i < COMMAND_COUNT; i++)
+        if (command_offered(&commands[i], settings) && !wcsncmp(commands[i].name, prefix, length)) matches[n++] = i;
     return n;
 }
 

@@ -51,7 +51,7 @@ class MockSession(unittest.TestCase):
     def test_tools_prompt_makes_calls_with_output_and_ends(self):
         out = converse(frame('SEND', 'tools'), frame('YES', 'mock-nonce'))
         calls = [t.split('\t')[0] for v, t in out if v == 'TOOL']
-        self.assertEqual(calls, ['list_files', 'read_file', 'run_tests', 'write_file'])
+        self.assertEqual(calls, ['ls', 'read', 'edit', 'write'])
         self.assertEqual([t for v, t in out if v == 'TOOLEND'], ['ok', 'error'])
         self.assertIn('line 30 of src/main.c', ''.join(t for v, t in out if v == 'TOOLOUT'))
         self.assertEqual([v for v, _ in out][-3:], ['TEXT', 'STATS', 'DONE'])

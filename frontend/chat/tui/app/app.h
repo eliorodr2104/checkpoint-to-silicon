@@ -36,7 +36,6 @@ struct app {
     bool prompt_selected;    // select all: the whole prompt, replaced by the next key typed
     size_t cursor, top, shown, history_rows, prompt_top;  // prompt_top: first visible composer row
     size_t help_top, suggestion;
-    int model_hit_start, model_hit_end, settings_hit_start, settings_hit_end;  // click regions, written when drawn
 
     // Settings sheet
     struct settings settings;
@@ -59,6 +58,11 @@ struct app {
     // Screen and turn state
     bool picker, quit, ready, busy, follow, redraw, confirm, discard_input;
     bool show_reasoning, show_tools, help, status_open, dismiss_suggestions;
+
+    // Command palette (Ctrl-P): what was typed into it and the highlighted entry
+    bool palette;
+    struct wide palette_query;
+    size_t palette_selected;
     char nonce[NONCE_MAX + 1];
     const wchar_t *status;
 };

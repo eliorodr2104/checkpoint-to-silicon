@@ -12,6 +12,8 @@ struct app;
 
 // Fills matches with the commands to suggest now and returns how many. Zero when the menu is hidden.
 size_t command_menu_matches(const struct app *app, size_t matches[COMMAND_COUNT]);
+// Cells the popup's content needs for these matches.
+int command_menu_width(const struct app *app, const size_t *matches, size_t n);
 // Draws the popup in r: grouped commands, the group named on its first row.
 void command_menu_draw(const struct app *app, struct rect r, const size_t *matches, size_t n);
 // Up/Down select, Esc dismisses, Tab or Enter complete (Enter also runs). False if the key is not for the menu.

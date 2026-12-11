@@ -7,6 +7,7 @@
 #include "app/session.h"
 #include "views/chat/chat_view.h"
 #include "views/overlays/help_view.h"
+#include "views/overlays/palette.h"
 #include "views/overlays/settings_sheet.h"
 #include "views/overlays/status_view.h"
 #include "views/shared/terminal.h"
@@ -29,6 +30,7 @@ void app_handle_key(struct app *app, wint_t key, bool special)
     if (!special && key == 12) { clearok(stdscr, TRUE); return; }              // Ctrl-L: repaint
     if (!special && key == 3) { interrupt(app); return; }   // Ctrl-C
     if (app->panel) { settings_sheet_handle_key(app, key, special); return; }
+    if (app->palette) { palette_handle_key(app, key, special); return; }
     if (app->help) { help_view_handle_key(app, key, special); return; }
     if (app->status_open) { status_view_handle_key(app, key, special); return; }
     chat_view_handle_key(app, key, special);

@@ -23,6 +23,14 @@ static void command_row(const void *context, size_t choice, struct menu_row *out
     if (!choice || commands[matches[choice - 1]].group != command->group) out->tag = command->group;
 }
 
+int command_menu_width(const struct app *app, const size_t *matches, size_t n)
+{
+    (void)app;
+    static const struct hint hints[] = {{L"↑↓", L"choose"}, {L"Tab", L"complete"}, {L"Enter", L"run"}, {L"Esc", L"close"}};
+    const int list = menu_list_width(n, command_row, matches), chrome = popup_chrome_width(L"Commands", hints, 4);
+    return list > chrome ? list : chrome;
+}
+
 void command_menu_draw(const struct app *app, struct rect r, const size_t *matches, size_t n)
 {
     static const struct hint hints[] = {{L"↑↓", L"choose"}, {L"Tab", L"complete"}, {L"Enter", L"run"}, {L"Esc", L"close"}};

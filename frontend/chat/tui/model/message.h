@@ -23,6 +23,9 @@ struct message {
     size_t tool_count, tool_capacity;
     bool has_thought;
     bool continued;  // the same turn as the message above: drawn under its gutter, without a second header
+    // The transcript's layout cache: rows this message took when it last had this key (see transcript_view).
+    uint64_t layout_key;
+    size_t layout_rows;
 };
 
 // Adds a running tool call started at now. NULL when memory runs out.

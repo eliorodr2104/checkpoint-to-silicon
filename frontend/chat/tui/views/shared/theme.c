@@ -7,6 +7,9 @@
 
 // ---- Tokens: edit these to restyle the interface ------------------------------------------------------------
 
+// One accent, violet: it is the only hue the semantic colors (green, yellow, red) and the grays leave free, so focus
+// never reads as a state. No blue anywhere.
+
 #define DEFAULT 0x1000000  // the terminal's own foreground
 
 // dark and light: 0xRRGGBB for dark and light backgrounds, mapped to the nearest of the 256 xterm colors.
@@ -16,22 +19,24 @@ static const struct { int dark, light; short basic; int attrs, plain; } styles[R
     [ROLE_TEXT]     = {DEFAULT,  DEFAULT,  -1,            A_NORMAL, A_NORMAL},
     [ROLE_STRONG]   = {DEFAULT,  DEFAULT,  -1,            A_BOLD,   A_BOLD},
     [ROLE_MUTED]    = {0x8e8e93, 0x6e6e73, -1,            A_NORMAL, A_DIM},
-    [ROLE_ACCENT]   = {0x0a84ff, 0x0064d2, COLOR_BLUE,    A_NORMAL, A_BOLD},
-    [ROLE_SELECTED] = {0x0a84ff, 0x0064d2, COLOR_BLUE,    A_BOLD,   A_REVERSE},
+    [ROLE_ACCENT]   = {0xbf5af2, 0x8944ab, COLOR_MAGENTA, A_NORMAL, A_BOLD},
+    [ROLE_SELECTED] = {0xbf5af2, 0x8944ab, COLOR_MAGENTA, A_BOLD,   A_REVERSE},
     [ROLE_SUCCESS]  = {0x30d158, 0x248a3d, COLOR_GREEN,   A_NORMAL, A_NORMAL},
     [ROLE_WARNING]  = {0xffd60a, 0xb25000, COLOR_YELLOW,  A_NORMAL, A_BOLD},
     [ROLE_DANGER]   = {0xff453a, 0xd70015, COLOR_RED,     A_NORMAL, A_BOLD},
     [ROLE_BORDER]   = {0x5a5a5e, 0xc7c7cc, -1,            A_NORMAL, A_DIM},
     [ROLE_THOUGHT]  = {0xaeaeb2, 0x636366, -1,            A_NORMAL, A_DIM},
+    [ROLE_CODE]     = {0xe8b27d, 0x9a5b13, COLOR_YELLOW,  A_NORMAL, A_NORMAL},
 };
 
 const struct glyphs glyphs = {
     .spinner = L"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
     .ok = L"✓", .failed = L"✗", .declined = L"–", .waiting = L"?",
     .folded = L"▸", .unfolded = L"▾",
-    .prompt = L"›", .select = L"›", .chip = L"▾", .agent = L"●", .ellipsis = L"…", .separator = L" · ",
+    .prompt = L"›", .select = L"›", .agent = L"●", .ellipsis = L"…", .separator = L" · ",
     .turn_start = L"╭", .turn_line = L"│", .turn_end = L"╰", .output_line = L"│",
     .top_left = L"╭", .top_right = L"╮", .bottom_left = L"╰", .bottom_right = L"╯", .horizontal = L"─", .vertical = L"│",
+    .scroll_thumb = L"┃", .current = L"●", .quote = L"▏ ", .bullet = L"•", .jump = L"↓",
 };
 
 // ---- Mapping the tokens to the terminal ---------------------------------------------------------------------

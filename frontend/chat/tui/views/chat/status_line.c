@@ -11,10 +11,22 @@
 #include "views/shared/theme.h"
 #include "views/shared/units.h"
 
-// Left side, within limit cells where it can choose. Returns the cells used.
+// The model in use (or being opened), at most a third of the row. Returns the cells used, with the gap after it.
+static int draw_model(const struct app *app, int row)
+{
+    const int model = app->pending >= 0 ? app->pending : app->active;
+    if (model < 0) return 0;
+    const struct wide *label = &app->models[model].label;
+    attron(theme[ROLE_STRONG]);
+    const int used = draw_text_cut(row, 1, label->data, label->len, COLS / 3);
+    attroff(theme[ROLE_STRONG]);
+    return used ? used + 2 : 0;
+}
+
+// Left side: the model, then its state, within limit cells where it can choose. Returns the cells used.
 static int draw_activity(const struct app *app, int row, int limit)
 {
-    int x = 1;
+    int x = 1 + draw_model(app, row);
     const int width = COLS - 2;
     wchar_t text[64];
     if (app->confirm) {

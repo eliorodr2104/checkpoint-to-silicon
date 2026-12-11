@@ -7,5 +7,5 @@
 struct app;
 
 void settings_sheet_draw(struct app *app);
-// Arrows and Enter select, edit and apply. Tab changes sheets. Esc or F3 go back or close.
+// Arrows and Enter select, edit and apply. Tab changes sheets. Esc goes back, Ctrl-S closes.
 void settings_sheet_handle_key(struct app *app, wint_t key, bool special);

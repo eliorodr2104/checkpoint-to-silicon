@@ -41,12 +41,58 @@ void popup_frame(struct rect r, const wchar_t *title, const struct hint *hints, 
 
 struct rect popup_inside(struct rect r)
 {
-    return (struct rect){r.y + 1, r.x + 2, r.height - 2, r.width - 4};
+    return (struct rect){r.y + 1, r.x + POPUP_PAD, r.height - 2, r.width - 2 * POPUP_PAD};
 }
 
-struct rect popup_centered(int height, int width)
+static int clamp(int value, int low, int high)
 {
-    if (height > LINES - 2) height = LINES - 2;
-    if (width > COLS - 2) width = COLS - 2;
-    return (struct rect){(LINES - height) / 2, (COLS - width) / 2, height, width};
+    return value < low ? low : value > high ? high : value;
+}
+
+struct rect popup_sized(int y, int x, int rows, int content_width)
+{
+    const int most = COLS - 2 < POPUP_MAX_WIDTH ? COLS - 2 : POPUP_MAX_WIDTH;
+    const int width = clamp(content_width + 2 * POPUP_PAD, POPUP_MIN_WIDTH < most ? POPUP_MIN_WIDTH : most, most);
+    const int height = clamp(rows + 2, 3, LINES - 2 > 3 ? LINES - 2 : 3);
+    if (y + height > LINES) y = LINES - height;
+    return (struct rect){y < 0 ? 0 : y, x, height, width};
+}
+
+struct rect popup_centered(int rows, int content_width)
+{
+    struct rect r = popup_sized(0, 0, rows, content_width);
+    r.y = (LINES - r.height) / 2;
+    r.x = (COLS - r.width) / 2;
+    return r;
+}
+
+void popup_scrollbar(struct rect r, size_t first, size_t visible, size_t total)
+{
+    const int rows = r.height - 2;
+    if (rows < 1 || total <= visible || !visible) return;
+    int size = (int)((double)rows * (double)visible / (double)total + 0.5);
+    size = clamp(size, 1, rows);
+    const size_t last = total - visible;
+    const int top = (int)((double)(rows - size) * (double)(first > last ? last : first) / (double)last + 0.5);
+    attron(theme[ROLE_MUTED]);
+    for (int i = 0; i < size; i++) draw_text(r.y + 1 + top + i, r.x + r.width - 1, glyphs.scroll_thumb, 1, 1);
+    attroff(theme[ROLE_MUTED]);
+}
+
+void popup_rule(struct rect inside, int y, const wchar_t *label)
+{
+    attron(theme[ROLE_BORDER]);
+    for (int x = inside.x; x < inside.x + inside.width; x++) draw_text(y, x, glyphs.horizontal, 1, 1);
+    attroff(theme[ROLE_BORDER]);
+    if (label) {
+        const int used = draw_styled(y, inside.x + 2, L" ", A_NORMAL, 1);
+        const int cells = draw_styled(y, inside.x + 2 + used, label, theme[ROLE_MUTED], inside.width - 6);
+        (void)draw_styled(y, inside.x + 2 + used + cells, L" ", A_NORMAL, 1);
+    }
+}
+
+int popup_chrome_width(const wchar_t *title, const struct hint *hints, size_t count)
+{
+    const int top = title ? text_cells(title) + 4 : 0, bottom = count ? hints_width(hints, count) + 4 : 0;
+    return (top > bottom ? top : bottom) - 2 * POPUP_PAD + 2;
 }

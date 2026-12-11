@@ -30,22 +30,6 @@ static struct overview overview(const struct app *app)
     return view;
 }
 
-static struct rect panel_bounds(const struct app *app)
-{
-    int height = app->editing && setting_has_modes(app->field) ? 8 + (int)app->settings.modes[app->field].count
-               : app->page == PAGE_EXPERIMENTS ? 15 : 11;
-    if (height < 8) height = 8;
-    if (height > LINES) height = LINES;
-    int width = COLS < 62 ? COLS : 62;
-    return (struct rect){(LINES - height) / 2, (COLS - width) / 2, height, width};
-}
-
-// Rows under the choice list for the highlighted choice's description. Dropped when the panel is cramped.
-static int detail_rows(const struct app *app, const struct rect *b)
-{
-    return b->height >= 8 + (int)app->settings.modes[app->field].count ? 3 : 0;
-}
-
 static const char *mode_text(enum setting field, const char *value)
 {
     if (!value[0] || !strcmp(value, "-")) return "Unavailable";
@@ -87,7 +71,7 @@ static const wchar_t *field_detail(const struct app *app)
     case DRAFT: return L"Propose up to two tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
     case THEME: return L"Colors for dark or light terminal backgrounds. Auto reads COLORFGBG and assumes dark when it is not set. Takes effect at once.";
     case REASONING: return L"Show the model's reasoning in the transcript. Same as Ctrl-T and /think. Takes effect at once.";
-    case MOUSE: return L"On: click the status bar and menus. Off: the terminal selects and copies text. Takes effect at once.";
+    case MOUSE: return L"On: the wheel scrolls the chat and clicks choose in menus. Off: the terminal selects and copies text. Takes effect at once.";
     default: return L"";
     }
 }
@@ -113,7 +97,7 @@ static const wchar_t *choice_detail(enum setting field, const char *value)
     if (field == QSA_INDEX && !strcmp(value, "fixed-on")) return L"This build always uses the index.";
     if (field == THEME) {
         if (!strcmp(value, "auto")) return L"Light if COLORFGBG says the background is light, dark otherwise.";
-        return !strcmp(value, "dark") ? L"Bright grays and cyan, for dark backgrounds." : L"Dark grays and blue, for light backgrounds.";
+        return !strcmp(value, "dark") ? L"Bright grays and violet, for dark backgrounds." : L"Dark grays and deep violet, for light backgrounds.";
     }
     return NULL;
 }
@@ -176,47 +160,134 @@ static void draw_choice(int row, int left, int room, const wchar_t *text, bool c
     (void)draw_styled(row, left + 2, text, theme[current ? ROLE_SELECTED : ROLE_TEXT], room - 2);
 }
 
+enum { LIST_ROWS = 10, NAME_PAD = 22, CONTENT_WIDTH = 56 };
+
+// The explanation under the list: what the field or the highlighted choice does, and which experiments this
+// build lacks. Written into out; empty when there is none.
+static void explanation(const struct app *app, wchar_t *out, size_t size)
+{
+    out[0] = L'\0';
+    if (app->setting_error.len) return;
+    if (app->editing) {
+        const wchar_t *detail = setting_has_modes(app->field)
+            ? choice_detail(app->field, app->settings.modes[app->field].levels[app->level]) : NULL;
+        if (detail) swprintf(out, size, L"%ls", detail);
+        return;
+    }
+    if (app->page == PAGE_EXPERIMENTS && !app->settings.modes[app->field].current[0]) return;
+    size_t used = (size_t)swprintf(out, size, L"%ls", field_detail(app));
+    // Name the experiments this decoder lacks, so a missing row reads as "not built in", not "hidden".
+    size_t absent = 0;
+    for (enum setting i = QSA_INDEX; app->page == PAGE_EXPERIMENTS && i < BACKEND_SETTING_COUNT; i++) {
+        if (app->settings.modes[i].current[0] || used + wcslen(setting_names[i]) + 24 >= size) continue;
+        used += (size_t)swprintf(out + used, size - used, L"%ls%ls", absent++ ? L", " : L"\nNot in this build: ", setting_names[i]);
+    }
+}
+
+// Rows of the list, or of the value being typed, and their count.
+static size_t list_count(const struct app *app, const struct overview *view)
+{
+    if (!app->editing) return view->count ? view->count : 2;
+    return setting_has_modes(app->field) ? app->settings.modes[app->field].count : 2;
+}
+
+static size_t list_selected(const struct app *app, const struct overview *view)
+{
+    return !app->editing ? view->selected : setting_has_modes(app->field) ? app->level : 0;
+}
+
+// Rows a text takes wrapped to width.
+static int wrapped_rows(const wchar_t *text, int width)
+{
+    struct viewport view = {.width = width};
+    viewport_wrap(&view, text, wcslen(text), A_NORMAL);
+    return (int)view.line;
+}
+
+// Cells the list needs: the widest row, the title and the hints, and room for a readable explanation.
+static int list_width(const struct app *app, const struct overview *view)
+{
+    struct hint hints[4];
+    const size_t hint_count = panel_hints(app, hints);
+    int widest = popup_chrome_width(app->editing ? setting_names[app->field] : page_title(app->page), hints, hint_count);
+    if (widest < 52) widest = 52;  // room for the explanation to read as prose
+    wchar_t line[112];
+    for (size_t i = 0; i < list_count(app, view); i++) {
+        if (!app->editing && view->count) {
+            wchar_t value[64];
+            field_value(app, view->fields[i], value, 64);
+            swprintf(line, 112, L"%-*ls %ls", NAME_PAD, setting_names[view->fields[i]], value);
+        } else if (app->editing && setting_has_modes(app->field)) {
+            swprintf(line, 112, L"%hs", mode_text(app->field, app->settings.modes[app->field].levels[i]));
+        } else swprintf(line, 112, L"This build has no optional runtime features to switch.");
+        if (2 + text_cells(line) > widest) widest = 2 + text_cells(line);
+    }
+    return widest;
+}
+
+struct sheet { struct rect frame, list; int explanation; };  // explanation: first row of the text under the rule
+
+// The panel sized to what it shows now: the list (scrolling past LIST_ROWS), then a rule and the explanation or
+// the error at the bottom.
+static struct sheet sheet_layout(const struct app *app, const wchar_t *note)
+{
+    const struct overview view = overview(app);
+    const int list = list_count(app, &view) < LIST_ROWS ? (int)list_count(app, &view) : LIST_ROWS;
+    int width = list_width(app, &view);
+    if (width > CONTENT_WIDTH) width = CONTENT_WIDTH;
+    if (width > COLS - 2 - 2 * POPUP_PAD) width = COLS - 2 - 2 * POPUP_PAD;
+    const int below = *note ? 1 + wrapped_rows(note, width) : 0;
+    struct sheet sheet = {.frame = popup_centered(1 + list + 1 + below, width)};
+    const struct rect in = popup_inside(sheet.frame);
+    // When the screen is short the explanation gives way first, then the list scrolls.
+    int list_rows = in.height - 2 - (below && in.height - 2 - list >= 2 ? below : 0);
+    if (list_rows > list) list_rows = list;
+    if (list_rows < 1) list_rows = in.height > 1 ? in.height - 1 : 1;
+    sheet.list = (struct rect){in.y + 1, in.x, list_rows, in.width};
+    sheet.explanation = below && in.height - 2 - list_rows >= 2 ? sheet.list.y + list_rows + 2 : -1;
+    return sheet;
+}
+
+static void note_text(const struct app *app, wchar_t *out, size_t size)
+{
+    if (app->setting_error.len) swprintf(out, size, L"%ls", app->setting_error.data);
+    else explanation(app, out, size);
+}
+
 void settings_sheet_draw(struct app *app)
 {
     if (LINES < 8 || COLS < 12) return;
-    const struct rect b = panel_bounds(app);
+    wchar_t note[640];
+    note_text(app, note, 640);
+    const struct sheet sheet = sheet_layout(app, note);
     struct hint hints[4];
     const size_t hint_count = panel_hints(app, hints);
-    popup_frame(b, app->editing ? setting_names[app->field] : page_title(app->page), hints, hint_count);
-    const int left = b.x + 2, room = b.width - 4;
-    int row = b.y + 2;
-    if (!app->editing) {
-        const struct overview view = overview(app);
-        const int area = b.height - 6;
-        const size_t first = first_choice(view.selected, area);
-        for (size_t j = first; j < view.count && j < first + (size_t)area; j++) {
+    popup_frame(sheet.frame, app->editing ? setting_names[app->field] : page_title(app->page), hints, hint_count);
+    const struct rect area = sheet.list;
+    const int left = area.x, room = area.width;
+    const struct overview view = overview(app);
+    const size_t count = list_count(app, &view), selected = list_selected(app, &view);
+    const size_t first = first_choice(selected, area.height);
+    int row = area.y;
+    if (!app->editing && view.count) {
+        for (size_t j = first; j < view.count && row < area.y + area.height; j++) {
             const enum setting i = view.fields[j];
             wchar_t value[64], line[112];
             field_value(app, i, value, 64);
-            const int pad = room >= 36 ? 22 : 10;
+            const int pad = room >= 36 ? NAME_PAD : 10;
             const wchar_t *name = room >= 36 ? setting_names[i] :
                 i == EFFORT ? L"Effort" : i == RAM ? L"RAM" : i == OUTPUT ? L"Output" : i == CONTEXT ? L"Context" : setting_names[i];
             swprintf(line, 112, L"%-*ls %ls", pad, name, value);
             draw_choice(row++, left, room, line, j == view.selected);
         }
-        if (!view.count) {
-            const wchar_t *empty = L"No experiments are available for this decoder.";
-            draw_text(row++, left, empty, wcslen(empty), room);
-            const wchar_t *why = L"This build has no optional runtime features to switch.";
-            draw_text(row++, left, why, wcslen(why), room);
-        }
+    } else if (!app->editing) {
+        (void)draw_styled(row++, left, L"No experiments are available for this decoder.", theme[ROLE_TEXT], room);
+        (void)draw_styled(row, left, L"This build has no optional runtime features to switch.", theme[ROLE_MUTED], room);
     } else if (setting_has_modes(app->field)) {
-        const int reserved = detail_rows(app, &b), area = b.height - 4 - reserved;
-        const size_t first = first_choice(app->level, area);
-        for (size_t i = first; i < app->settings.modes[app->field].count && row < b.y + b.height - 2 - reserved; i++) {
+        for (size_t i = first; i < count && row < area.y + area.height; i++) {
             wchar_t name[64];
             swprintf(name, 64, L"%hs", mode_text(app->field, app->settings.modes[app->field].levels[i]));
             draw_choice(row++, left, room, name, i == app->level);
-        }
-        const wchar_t *detail = reserved ? choice_detail(app->field, app->settings.modes[app->field].levels[app->level]) : NULL;
-        if (detail) {
-            struct viewport view = {.row=b.y + b.height - 2 - reserved, .rows=reserved, .width=room, .x=left, .paint=true};
-            viewport_wrap(&view, detail, wcslen(detail), theme[ROLE_MUTED]);
         }
     } else {
         wchar_t value[96], bounds[96];
@@ -227,29 +298,17 @@ void settings_sheet_draw(struct app *app)
         swprintf(bounds, 96, format, max);
         (void)draw_styled(row, left, glyphs.prompt, theme[ROLE_ACCENT], 1);
         (void)draw_styled(row++, left + 2, value, theme[ROLE_TEXT], room - 2);
-        (void)draw_styled(row, left, bounds, theme[ROLE_MUTED], room);
+        if (row < area.y + area.height) (void)draw_styled(row, left, bounds, theme[ROLE_MUTED], room);
     }
-    if (!app->editing && !app->setting_error.len && (app->page != PAGE_EXPERIMENTS || app->settings.modes[app->field].current[0])) {
-        const wchar_t *detail = field_detail(app);
-        struct viewport view = {.row=row + 1, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
-        if (view.rows > 0) viewport_wrap(&view, detail, wcslen(detail), theme[ROLE_MUTED]);
-        // Name the experiments this decoder lacks, so a missing row reads as "not built in", not "hidden".
-        wchar_t missing[160] = L"Not in this build: ";
-        size_t used = wcslen(missing), absent = 0;
-        for (enum setting i = QSA_INDEX; app->page == PAGE_EXPERIMENTS && app->settings.modes[app->field].current[0] && i < BACKEND_SETTING_COUNT; i++) {
-            if (app->settings.modes[i].current[0] || used + wcslen(setting_names[i]) + 3 >= 160) continue;
-            used += (size_t)swprintf(missing + used, 160 - used, L"%ls%ls", absent++ ? L", " : L"", setting_names[i]);
-        }
-        if (absent && view.rows > 0) {
-            viewport_line(&view, L"", 0, A_NORMAL);
-            viewport_wrap(&view, missing, wcslen(missing), theme[ROLE_MUTED]);
-        }
+    popup_scrollbar(sheet.frame, first, (size_t)area.height, count);
+    if (sheet.explanation < 0) {
+        if (app->setting_error.len) (void)draw_styled(area.y + area.height, left, note, theme[ROLE_DANGER], room);
+        return;
     }
-    if (!app->editing && app->setting_error.len) {
-        struct viewport view = {.row=row + 1, .rows=b.y + b.height - 2 - row, .width=room, .x=left, .paint=true};
-        if (view.rows > 0) viewport_wrap(&view, app->setting_error.data, app->setting_error.len, theme[ROLE_DANGER]);
-        else (void)draw_styled(b.y + b.height - 2, left, app->setting_error.data, theme[ROLE_DANGER], room);
-    }
+    popup_rule(popup_inside(sheet.frame), sheet.explanation - 1, NULL);
+    const int bottom = sheet.frame.y + sheet.frame.height - 1;
+    struct viewport text = {.row = sheet.explanation, .rows = bottom - sheet.explanation, .width = room, .x = left, .paint = true};
+    viewport_wrap(&text, note, wcslen(note), app->setting_error.len ? theme[ROLE_DANGER] : theme[ROLE_MUTED] | A_ITALIC);
 }
 
 static int next_page_overview(const struct app *app)
@@ -260,8 +319,8 @@ static int next_page_overview(const struct app *app)
 
 void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
 {
-    if ((!special && key == 27) || (special && key == KEY_F(3))) {
-        if (app->editing && key != KEY_F(3)) app->editing = false;
+    if (!special && (key == 27 || key == 19)) {  // Esc steps back, Ctrl-S closes
+        if (app->editing && key == 27) app->editing = false;
         else app->panel = false;
         return;
     }
@@ -273,22 +332,16 @@ void settings_sheet_handle_key(struct app *app, wint_t key, bool special)
     bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));
     if (special && key == KEY_MOUSE) {
         MEVENT click;
-        const struct rect b = panel_bounds(app);
-        if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED)) return;
-        int choice = click.y - b.y - 2;
-        if (click.x <= b.x || click.x >= b.x + b.width - 1 || choice < 0 ||
-            click.y >= b.y + b.height - 2) return;
+        wchar_t note[640];
+        note_text(app, note, 640);
+        const struct sheet sheet = sheet_layout(app, note);
+        size_t choice;
+        if (getmouse(&click) == ERR || !(click.bstate & BUTTON1_CLICKED) || (app->editing && !setting_has_modes(app->field)) ||
+            !menu_list_hit(sheet.list, list_count(app, &view), list_selected(app, &view), click.y, &choice)) return;
         if (!app->editing) {
-            if (choice >= b.height - 6) return;
-            choice += (int)first_choice(view.selected, b.height - 6);
-            if ((size_t)choice >= view.count) return;
+            if (!view.count) return;
             app->field = view.fields[choice];
-        }
-        else if (app->editing && setting_has_modes(app->field)) {
-            size_t i = first_choice(app->level, b.height - 4 - detail_rows(app, &b)) + (size_t)choice;
-            if (i >= app->settings.modes[app->field].count) return;
-            app->level = i;
-        } else return;
+        } else app->level = choice;
         enter = true;
     }
     const int delta = !special ? 0 : key == KEY_UP ? -1 : key == KEY_DOWN ? 1 : 0;

@@ -14,6 +14,7 @@
 #include "core/sys.h"
 #include "views/chat/chat_view.h"
 #include "views/overlays/help_view.h"
+#include "views/overlays/palette.h"
 #include "views/overlays/settings_sheet.h"
 #include "views/overlays/status_view.h"
 
@@ -40,8 +41,9 @@ static void redraw(struct app *app)
     if (app->status_open) status_view_draw(app);
     if (app->help) help_view_draw(app);
     if (app->panel) settings_sheet_draw(app);
+    if (app->palette) palette_draw(app);  // last: it leaves the cursor in its query
     // Set once per frame, so the cursor never blinks on and off between the views.
-    curs_set(typing && !app->status_open && !app->help && !app->panel);
+    curs_set(app->palette || (typing && !app->status_open && !app->help && !app->panel));
     refresh();
     app->redraw = false;
 }

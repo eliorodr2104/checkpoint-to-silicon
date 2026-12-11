@@ -20,5 +20,8 @@ void app_flush_settings(struct app *app);
 void app_toggle_reasoning(struct app *app);
 // Answers the pending tool confirmation with the stored nonce. Does nothing if the pipe is busy.
 void app_answer_confirmation(struct app *app, bool yes);
+struct command;
+// Runs a command with argument ("" for none). The prompt is left as it is.
+void app_run_command(struct app *app, const struct command *command, const wchar_t *argument);
 // Runs the prompt as a slash command or sends it to the model.
 void app_submit_prompt(struct app *app);

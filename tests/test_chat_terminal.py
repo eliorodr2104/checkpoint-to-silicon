@@ -34,7 +34,7 @@ def settings():
     if a.binary == 'second':
         experiments = ''
     send('SETTINGS', f'effort {effort} none,low,high\\nram {ram << 30} 16\\ncontext {context} 32768\\noutput {output}{experiments}')
-send('READY', a.binary + ' · project tools')
+send('READY', a.binary + ' · file tools')
 settings()
 for raw in sys.stdin:
     verb, payload = raw.rstrip('\\n').split('\\t')
@@ -136,26 +136,23 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Alpha' in screen)
                 wait_for(lambda: any(e[:2] == ['open','first'] for e in events()))
                 wait_for(lambda: b'tools' in screen.lower())
-                wait_for(lambda: b'settings' in screen)
-                # Click the model chip at the right of the header using the mouse protocol enabled by curses.
-                click = (b'\x1b[<0;96;1M\x1b[<0;96;1m' if b'1006' in screen
-                         else b'\x1b[M' + bytes([32, 128, 33]) + b'\x1b[M' + bytes([35, 128, 33]))
-                os.write(master, click)
+                wait_for(lambda: b'palette' in screen)
+                os.write(master, b'/model\r')
                 wait_for(lambda: b'Beta' in screen)
                 escape()
                 wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
                 os.write(master, b'/')
-                wait_for(lambda: b'Show shortcuts' in screen and b'Choose a model' in screen)
+                wait_for(lambda: b'Keys and commands' in screen and b'Switch model' in screen)
                 screen.clear()
                 os.write(master, b'mo\t')
-                wait_for(lambda: b'/models' in screen or b'dels' in screen)
+                wait_for(lambda: b'/model' in screen or b'del' in screen)
                 os.write(master, b'\r')
                 wait_for(lambda: b'Beta' in screen)
                 escape()
                 wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
-                os.write(master, b'draft\x1bOR')  # F3 with a draft in the composer
+                os.write(master, b'draft\x13')  # Ctrl-S with a draft in the composer
                 wait_for(lambda: b'Local model settings' in screen)
                 os.write(master, b'\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'effort low'] in events())
@@ -192,7 +189,7 @@ class ChatTerminal(unittest.TestCase):
                     resize(30, 101)
                     wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
-                os.write(master, b'/ex')
+                os.write(master, b'/exp')
                 wait_for(lambda: b'/experiments' in screen)
                 os.write(master, b'\t\r')
                 wait_for(lambda: b'Decoder experiments' in screen and b'Expert borrowing' in screen)
@@ -237,7 +234,7 @@ class ChatTerminal(unittest.TestCase):
                 screen.clear()
                 resize(16, 28)
                 wait_for(lambda: b'25%' in screen)
-                self.assertIn(b'commands', screen)
+                self.assertIn(b'Write a message', screen)
                 self.assertNotIn(b'internal', screen)
                 screen.clear()
                 resize(30, 100)
@@ -254,8 +251,8 @@ class ChatTerminal(unittest.TestCase):
                 # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
                 screen.clear()
                 resize(30, 100)
-                wait_for(lambda: str(root.parent.parent).encode() in screen and b'Workspace tools' in screen)
-                os.write(master, b'\x1bOP')  # xterm F1 closes help
+                wait_for(lambda: str(root.parent.parent).encode() in screen and b'File tools' in screen)
+                os.write(master, b'\x07')  # Ctrl-G closes help
                 wait_for(lambda: b'a message' in screen)
                 screen.clear()
                 resize(30, 101)
@@ -265,10 +262,12 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'+hello' in screen)
                 self.assertIn(['SEND', 'caffè'], events())
                 screen.clear()
-                os.write(master, b'\x1bOP')
+                os.write(master, b'\x07')
                 wait_for(lambda: b'Navigation' in screen)
                 screen.clear()
-                os.write(master, b'y\x1bOPy')  # Approval in help and input queued at close are ignored.
+                os.write(master, b'y\x07y')  # Approval in help and input queued at close are ignored.
+                wait_for(lambda: b'Navigation' not in screen[-200:])
+                resize(30, 100)  # repaint whole rows: the help covered only part of them
                 wait_for(lambda: b'+hello' in screen)
                 self.assertFalse(any(e[0] == 'YES' for e in events()))
                 os.write(master, b'n')
@@ -293,7 +292,7 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Beta' in screen)
                 os.write(master, b'\x1bOB\r')  # xterm application-cursor Down, then Enter
                 wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
-                wait_for(lambda: b'project tools' in screen)
+                wait_for(lambda: b'file tools' in screen)
                 self.assertNotIn(reasoning, screen)
                 # The draft survives the model switch, so remove it before the command and type it again after.
                 os.write(master, b'\x7f' * len('unsent draft'))

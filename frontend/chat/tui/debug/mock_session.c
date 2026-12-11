@@ -4,7 +4,9 @@
 //
 // Prompts with a special answer: "long" (a reply long enough to stop), "confirm" (a write that asks first),
 // "tools" (a turn with several tool calls, long output, a failure and an approval), "status" (reports every
-// value of the optional STATUS frame, including the ones the real runtime does not send yet).
+// value of the optional STATUS frame, including the ones the real runtime does not send yet), "markdown" (an
+// answer with every Markdown element, the color markup and terminal escape sequences that must not get through),
+// "many" (3000 lines, to scroll). COMPACT answers with a notice and a smaller context.
 #include "core/platform.h"
 
 #include <poll.h>
@@ -135,7 +137,7 @@ static void end_stopped(void)
 static bool ask_to_write(void)
 {
     answer = 0;
-    send_text("TOOL", "write_file\tnotes.md");
+    send_text("TOOL", "write\tnotes.md");
     send_text("CONFIRM", "mock-nonce\n--- a/notes.md\n+++ b/notes.md\n-teh\n+hello");
     while (!answer && !quit_requested && !pause_ms(10)) {}
     return !stop_requested;
@@ -170,9 +172,9 @@ static void use_tools(void)
         strcat(listing, line);
     }
     send_text("TEXT", "I will look at the project first.");
-    if (run_tool("list_files\t.", "README.md\nnotes.md\nsrc/", "ok", 300) ||
-        run_tool("read_file\tsrc/main.c", listing, NULL, 500) ||  // ends when the next frame arrives
-        run_tool("run_tests\tmake test --quiet", "1 test failed: test_notes", "error", 700) || !ask_to_write()) {
+    if (run_tool("ls\t.", "README.md\nnotes.md\nsrc/", "ok", 300) ||
+        run_tool("read\tsrc/main.c", listing, NULL, 500) ||  // ends when the next frame arrives
+        run_tool("edit\tsrc/main.c", "Error: oldText was not found in src/main.c.", "error", 700) || !ask_to_write()) {
         end_stopped();
         return;
     }
@@ -193,12 +195,54 @@ static void send_speed(size_t words)
     send_text("STATUS", speed);
 }
 
+// Every Markdown element the transcript draws, then text that tries to drive the terminal: an SGR sequence, a
+// C1 CSI, a bell, a bidi override and a carriage return. All of it must reach the screen as plain characters.
+static const char *const MARKDOWN[] = {
+    "# Report\n", "Some **bold**, *italic*, `code` and a [link](https://example.com).\n",
+    "## Steps\n", "- first item\n", "  - nested item\n", "1. numbered\n", "> a quoted line\n", "---\n",
+    "```python\n", "def main():\n", "    return 42\n", "```\n",
+    "| name | value |\n", "|---|---|\n", "| alpha | 1 |\n", "| beta | 22 |\n",
+    "{success}All tests passed{/} and {danger}one failure{/}, {bogus}not a color{/}.\n",
+    "Escape: \x1b[31mRED\x1b[0m C1: \xc2\x9b" "2J bell: \x07 bidi: \xe2\x80\xae" "evil\r done.",
+};
+
+static void send_markdown(void)
+{
+    for (size_t i = 0; i < sizeof(MARKDOWN) / sizeof(*MARKDOWN); i++) {
+        send_text("TEXT", MARKDOWN[i]);
+        if (pause_ms(WORD_MS)) { end_stopped(); return; }
+    }
+    send_text("DONE", "");
+}
+
+static void send_many(void)
+{
+    char line[64];
+    for (int i = 1; i <= 3000; i++) {
+        snprintf(line, sizeof(line), "line %d of many\n", i);
+        send_text("TEXT", line);
+    }
+    send_text("DONE", "");
+}
+
+// /compact: the real session summarizes the conversation with the model; this one only shrinks the count.
+static void compact(void)
+{
+    if (pause_ms(300)) { end_stopped(); return; }
+    used /= 4;
+    send_text("NOTICE", "Summarized the earlier conversation to free context.");
+    send_context();
+    send_text("DONE", "");
+}
+
 static void respond(const char *prompt)
 {
     if (!strcmp(prompt, LONG_PROMPT)) prompt = LONG_REPLY;
     stop_requested = false;
     if (!strcmp(prompt, CONFIRM_PROMPT)) { confirm_then_answer(); return; }
     if (!strcmp(prompt, TOOLS_PROMPT)) { use_tools(); return; }
+    if (!strcmp(prompt, "markdown")) { send_markdown(); return; }
+    if (!strcmp(prompt, "many")) { send_many(); return; }
     if (!strcmp(prompt, STATUS_PROMPT)) send_text("STATUS", STATUS_ALL);
     const size_t words = count_words(prompt);
     if (strcmp(effort, "none")) {
@@ -234,7 +278,7 @@ static void respond(const char *prompt)
 int main(void)
 {
     setvbuf(stdin, NULL, _IONBF, 0);
-    send_text("READY", "Mock model · debug build, no model");
+    send_text("READY", "Mock model · file tools (mock)");
     send_settings();
     send_context();
     char *line = NULL;
@@ -250,6 +294,7 @@ int main(void)
         if (!strcmp(verb, "QUIT")) break;
         if (!strcmp(verb, "SEND")) respond(payload);
         else if (!strcmp(verb, "SET")) apply_setting(payload);
+        else if (!strcmp(verb, "COMPACT")) { stop_requested = false; compact(); }
     }
     free(line);
     return 0;

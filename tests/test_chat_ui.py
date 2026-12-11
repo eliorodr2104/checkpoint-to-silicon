@@ -198,13 +198,18 @@ class Chat:
 
     def idle(self):
         """Wait until the reply that is running has ended: the status line says Ready."""
-        self.wait(lambda: self.status_line().startswith(' ✓ Ready'))
+        self.wait(lambda: ' ✓ Ready' in self.status_line())
+
+    def box(self):
+        """Index of the top border of the composer box: the last row that is a whole rounded edge."""
+        rows = self.rows()
+        tops = [i for i, line in enumerate(rows) if line.startswith(' ╭─') and line.endswith('╮')]
+        return tops[-1] if tops else None
 
     def status_line(self):
-        """The row above the rule over the composer."""
-        rows = self.rows()
-        rules = [i for i, line in enumerate(rows) if line.startswith(' ───')]
-        return rows[rules[-1] - 1] if rules else ''
+        """The row above the composer box."""
+        top = self.box()
+        return self.rows()[top - 1] if top else ''
 
     def ready(self):
         self.wait(lambda: 'ctx 0/8192' in self.text())  # drawn once the backend reported its settings
@@ -275,7 +280,7 @@ class StoppingAReply(unittest.TestCase):
         chat = Chat(self)
         chat.ready()
         chat.send('confirm\r')
-        chat.wait('Allow write_file?')
+        chat.wait('Allow write?')
         chat.escape()
         chat.wait('Stopped.')
         chat.shows('Declined')
@@ -298,13 +303,13 @@ class WorkspacePath(unittest.TestCase):
 
 
 class GrowingComposer(unittest.TestCase):
-    """Rows of the composer on a 30 x 60 screen: the text is 55 cells wide, the footer is the last row."""
+    """Rows of the composer box on a 30 x 60 screen: the text is 51 cells wide, the box ends on the last row."""
 
     def composer(self, chat):
-        """The rows from the divider down, without the status bar."""
+        """The box's top border and the text rows inside it, without the borders."""
+        top = chat.box()
         rows = chat.rows()
-        dividers = [i for i, line in enumerate(rows) if line.startswith(' ───')]
-        return (dividers[-1], rows[dividers[-1] + 1:-1]) if dividers else (None, [])
+        return (top, [r[2:-1].rstrip() for r in rows[top + 1:-1]]) if top else (None, [])
 
     def wait_for_rows(self, chat, count):
         chat.wait(lambda: len(self.composer(chat)[1]) == count)
@@ -312,7 +317,7 @@ class GrowingComposer(unittest.TestCase):
     def test_it_grows_with_the_text_and_shrinks_when_text_is_deleted(self):
         chat = Chat(self, columns=60)
         chat.ready()
-        self.assertEqual(self.composer(chat)[1], [' › Write a message…  / for commands'])
+        self.assertEqual(self.composer(chat)[1], [' › Write a message…   / commands · Ctrl-P palette'])
         chat.send('x' * 130)
         self.wait_for_rows(chat, 3)
         divider, rows = self.composer(chat)
@@ -324,16 +329,16 @@ class GrowingComposer(unittest.TestCase):
     def test_it_stops_at_half_the_screen_and_scrolls_inside(self):
         chat = Chat(self, columns=60)
         chat.ready()
-        chat.send('line one ' + 'y' * 55 * 19 + ' last')  # 21 rows of text for room for 15
+        chat.send('line one ' + 'y' * 51 * 19 + ' last')  # 21 rows of text for room for 13
         chat.wait(lambda: self.composer(chat)[1][-1:] and self.composer(chat)[1][-1].rstrip().endswith('last'))
         divider, rows = self.composer(chat)
-        self.assertEqual((divider, len(rows)), (13, 15))
+        self.assertEqual((divider, len(rows)), (15, 13))
         self.assertTrue(rows[0].rstrip().endswith('↑'), rows[0])  # the start is scrolled out, the cursor is at the end
         self.assertTrue(rows[-1].rstrip().endswith('last'))
         chat.send('\x1bOA' * 20)  # up to the first row
         chat.wait(lambda: 'line one' in ''.join(self.composer(chat)[1]))
         self.assertTrue(self.composer(chat)[1][-1].rstrip().endswith('↓'))
-        self.assertEqual(len(self.composer(chat)[1]), 15)
+        self.assertEqual(len(self.composer(chat)[1]), 13)
 
     def test_ctrl_j_and_backslash_enter_start_a_new_line_and_enter_sends_it(self):
         chat = Chat(self, columns=60)
@@ -356,8 +361,8 @@ class EditingShortcuts(unittest.TestCase):
             time.sleep(.08)  # a lone Escape is only Escape once curses has waited for the rest of a sequence
         chat.send('\x1b[1;5C\x1b[1;5D')  # a marker the screen shows only when every key above was read
         time.sleep(.2)
-        rows = [r for r in chat.rows() if r.startswith(' › ')]
-        return rows[-1][3:].rstrip() if rows else ''
+        rows = [r for r in chat.rows() if r.startswith(' │ › ')]
+        return rows[-1][5:-1].rstrip() if rows else ''
 
     def test_line_and_word_movement(self):
         self.assertEqual(self.edit('hello world', '\x01', 'X'), 'Xhello world')       # Ctrl-A
@@ -379,21 +384,30 @@ class EditingShortcuts(unittest.TestCase):
         self.assertEqual(self.edit('ab', '\x01', '\x04'), 'b')                       # Ctrl-D deletes a character
 
     def test_select_all_is_replaced_by_the_next_character_or_removed_by_delete(self):
-        self.assertEqual(self.edit('some text', '\x13', 'X'), 'X')                    # Ctrl-S: reaches every terminal
+        self.assertEqual(self.edit('some text', '\x01', '\x01', 'X'), 'X')            # Ctrl-A twice: start, then all
+        self.assertEqual(self.edit('some text', '\x01', 'X'), 'Xsome text')            # once: the start of the line
         self.assertEqual(self.edit('some text', '\x1ba', 'X'), 'X')                    # Alt-A
         self.assertEqual(self.edit('some text', '\x1b[97;9u', 'X'), 'X')               # Cmd-A as a CSI u key
         self.assertTrue(self.edit('some text', '\x1ba', '\x7f').startswith('Write a message'))  # emptied
         self.assertEqual(self.edit('some text', '\x1ba', '\x1bOD', 'X'), 'Xsome text')  # Left ends the selection at its start
 
     def test_escape_ends_a_selection_without_stopping_anything(self):
-        self.assertEqual(self.edit('some text', '\x13', '\x1b', 'X'), 'some textX')
+        self.assertEqual(self.edit('some text', '\x01', '\x01', '\x1b', 'X'), 'Xsome text')
+        self.assertEqual(self.edit('some text', '\x01', '\x01', 'X', '\x19'), 'Xsome text')  # Ctrl-Y brings it back
 
-    def test_help_documents_ctrl_s_and_does_not_promise_cmd_a(self):
-        chat = Chat(self, rows=50)
+    def test_help_documents_the_keys_that_arrive_and_no_function_keys(self):
+        chat = Chat(self, rows=60)
         chat.ready()
-        chat.send('\x1bOP')
-        chat.shows('Ctrl-S')
-        self.assertNotIn('Cmd-A', chat.text())
+        chat.send('\x07')  # Ctrl-G
+        chat.shows('Ctrl-A Ctrl-A')
+        text = chat.text()
+        chat.send('\x1b[6~' * 3)  # the help scrolls: read the rest
+        chat.shows('File tools')
+        text += chat.text()
+        self.assertNotIn('Cmd-A', text)
+        self.assertFalse(re.search(r'\bF[1-9]\b', text), text)
+        for key in ('Ctrl-P', 'Ctrl-S, /settings', 'Ctrl-G, /help'):
+            self.assertIn(key, text)
 
     def test_alt_enter_starts_a_new_line_and_ctrl_d_quits_only_when_empty(self):
         chat = Chat(self)
@@ -401,7 +415,7 @@ class EditingShortcuts(unittest.TestCase):
         chat.send('a')
         chat.send('\x1b\r')
         chat.send('b')
-        chat.wait(lambda: any(r.startswith('   b') for r in chat.rows()))
+        chat.wait(lambda: any(r.startswith(' │   b') for r in chat.rows()))
         chat.send('\x04')
         time.sleep(.2)
         self.assertIsNone(chat.proc.poll())  # text before the cursor: Ctrl-D deletes nothing and does not quit
@@ -449,7 +463,7 @@ class Conveniences(unittest.TestCase):
         chat = Chat(self)
         chat.ready()
         chat.send('long\r')
-        chat.wait(lambda: re.search(r'^ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] .*\d+s', chat.status_line()))
+        chat.wait(lambda: re.search(r'^ Mock model  [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] .*\d+s', chat.status_line()))
         chat.escape()
         chat.idle()
 
@@ -461,10 +475,10 @@ class ToolCalls(unittest.TestCase):
         chat = Chat(self, rows=40)
         chat.ready()
         chat.send('tools\r')
-        chat.shows('Allow write_file?')
+        chat.shows('Allow write?')
         rows = chat.rows()
-        waiting = next(r for r in rows if 'write_file' in r)
-        self.assertRegex(waiting, r'^ │ ▾ \? write_file  notes\.md +waiting for you$')
+        waiting = next(r for r in rows if '? write' in r)
+        self.assertRegex(waiting, r'^ │ ▾ \? write  notes\.md +waiting for you$')
         self.assertIn(' │   │ +hello', rows)  # the preview of a call waiting for approval is always open
         chat.send('y')
         chat.shows('Fixed the typo in notes.md.')
@@ -475,10 +489,10 @@ class ToolCalls(unittest.TestCase):
         turn = rows[start + 1:end]
         self.assertTrue(all(r.startswith(' │ ') for r in turn), turn)  # one gutter from the header to the end
         order = [next(i for i, r in enumerate(turn) if text in r)
-                 for text in ('I will look', 'list_files', 'read_file', 'run_tests', 'write_file', 'Fixed the typo', 'tok/s')]
+                 for text in ('I will look', ' ls  .', ' read  src', ' edit  src', ' write  notes', 'Fixed the typo', 'tok/s')]
         self.assertEqual(order, sorted(order))
-        self.assertRegex(turn[order[1]], r'^ │ ▸ ✓ list_files  \. +\d+\.\ds$')
-        self.assertRegex(turn[order[3]], r'^ │ ▸ ✗ run_tests  make test --quiet +\d+\.\ds$')
+        self.assertRegex(turn[order[1]], r'^ │ ▸ ✓ ls  \. +\d+\.\ds$')
+        self.assertRegex(turn[order[3]], r'^ │ ▸ ✗ edit  src/main\.c +\d+\.\ds$')
         self.assertNotIn('Tool', [r.strip() for r in rows])  # no separate tool message
         self.assertNotIn('line 1 of src/main.c', chat.text())  # output is folded
 
@@ -486,13 +500,13 @@ class ToolCalls(unittest.TestCase):
         chat = Chat(self, rows=50)
         chat.ready()
         chat.send('tools\r')
-        chat.shows('Allow write_file?')
+        chat.shows('Allow write?')
         chat.send('y')
         chat.idle()
         chat.send('\x0f')
         chat.shows('line 11 of src/main.c')
         text = chat.text()
-        self.assertIn(' │ ▾ ✓ read_file', text)
+        self.assertIn(' │ ▾ ✓ read', text)
         self.assertIn(' │   │ README.md', text)
         self.assertNotIn('line 12 of src/main.c', text)
         self.assertIn('… 19 more lines', text)
@@ -505,7 +519,7 @@ class StatusArea(unittest.TestCase):
         chat = Chat(self)
         chat.ready()
         line = chat.status_line()
-        self.assertRegex(line, r'^ ✓ Ready +RAM \d+\.\d/4\.0G  CPU \d+%  (GPU \d+%  )?ctx 0/8192$')
+        self.assertRegex(line, r'^ Mock model  ✓ Ready +RAM \d+\.\d/4\.0G  CPU \d+%  (GPU \d+%  )?ctx 0/8192$')
         chat.send('long\r')
         chat.wait(lambda: re.search(r'Responding \d+s · 1\d\.\d tok/s', chat.status_line()))  # live, from STATUS
         chat.idle()
@@ -517,7 +531,7 @@ class StatusArea(unittest.TestCase):
         chat.send('/status\r')
         chat.shows('Status')
         text = chat.text()
-        for label in ('Model', 'RAM budget', 'Backend RAM', 'System RAM', 'CPU', 'GPU', 'SME', 'Speed', 'SSD wait', 'Context'):
+        for label in ('Model', 'RAM budget', 'Backend RAM', 'System RAM', 'CPU', 'GPU', 'SME', 'Speed', 'SSD wait', 'Context', 'Tools'):
             self.assertIn(label, text)
         self.assertRegex(text, r'SSD wait +n/d ¹')
         self.assertIn('¹ the runtime does not report it yet', text)
@@ -525,7 +539,7 @@ class StatusArea(unittest.TestCase):
         chat.wait(lambda: 'SSD wait' not in chat.text())
         chat.send('status\r')  # the mock reports every optional value for this prompt
         chat.idle()
-        chat.send('\x1bOS')  # F4
+        chat.send('/status\r')
         chat.shows('420 ms this reply')
         text = chat.text()
         self.assertIn('in use yes', text)
@@ -540,25 +554,29 @@ class Popups(unittest.TestCase):
         chat.shows('Esc close')
         rows = chat.rows()
         top = next(i for i, r in enumerate(rows) if r.startswith(' ╭─ Commands'))
-        self.assertRegex(rows[top + 1], r'^ │ › /models +Choose a model +session │$')
-        self.assertTrue(any(re.search(r'/settings .* model │$', r) for r in rows))
+        self.assertRegex(rows[top + 1], r'^ │ › /new +New conversation +session [│┃]$')
         bottom = next(i for i in range(top, len(rows)) if rows[i].startswith(' ╰'))
         self.assertIn('Enter run', rows[bottom])
-        self.assertTrue(chat.status_line())  # the popup stops above the status line
+        self.assertEqual(bottom - top - 1, 8)  # at most 8 rows, then it scrolls
+        self.assertIn('┃', ''.join(r[-1] for r in rows[top + 1:bottom]))  # the scroll position on the border
+        self.assertEqual(rows[bottom + 1].strip(), '')  # a free row between the popup and the status line
+        self.assertEqual(chat.box() - 1, bottom + 2)
         chat.send('\x1bOB')
-        chat.wait(lambda: re.search(r'› /reset', chat.text()))
+        chat.wait(lambda: re.search(r'› /model ', chat.text()))
+        chat.send('\x1bOB' * 9)
+        chat.wait(lambda: any(re.search(r'› /settings +Model settings +model', r) for r in chat.rows()))
         chat.escape()
         chat.wait(lambda: 'Commands' not in chat.text())
 
     def test_help_and_settings_are_popups_over_the_chat(self):
         chat = Chat(self)
         chat.ready()
-        chat.send('\x1bOP')
+        chat.send('\x07')
         chat.shows('╭─ Help')
         self.assertIn('C2Si', chat.rows()[0])  # the chat stays behind it
         chat.escape()
         chat.wait(lambda: 'Help' not in chat.text())
-        chat.send('\x1bOR')
+        chat.send('\x13')
         chat.shows('╭─ Local model settings')
         self.assertRegex(chat.text(), r'│ › Reasoning effort +low')
         chat.escape()
@@ -574,23 +592,23 @@ class Sizes(unittest.TestCase):
         chat = Chat(self, rows=20, columns=60)
         chat.ready()
         chat.send('tools\r')
-        chat.shows('Allow write_file?')
+        chat.shows('Allow write?')
         rows = chat.rows()
-        self.assertIn('▾ Mock model', rows[0])
-        self.assertIn('Esc stop', rows[-1])
+        self.assertIn('Mock model', chat.status_line())
+        self.assertIn('Esc stop', rows[-1])  # the keys of the question sit in the box's bottom border
         self.assertRegex(chat.status_line(), r'Waiting for you .*ctx')
         self.check_rows(chat, 60)
 
-    def test_resize_to_a_short_screen_drops_the_footer_then_asks_to_resize(self):
+    def test_resize_to_a_short_screen_keeps_the_box_then_asks_to_resize(self):
         chat = Chat(self)
         chat.ready()
-        chat.resize(11, 40)
-        chat.wait(lambda: chat.rows()[-1].startswith(' › '))  # the composer is the last row: no footer
+        chat.resize(9, 40)
+        chat.wait(lambda: chat.rows()[-2].startswith(' │ › ') and chat.rows()[-1].startswith(' ╰'))
         self.assertIn('ctx', chat.status_line())
         chat.resize(7, 40)
         chat.shows('Resize terminal')
         chat.resize(30, 100)
-        chat.wait(lambda: 'F1 help' in chat.rows()[-1])
+        chat.wait(lambda: 'Ctrl-P palette' in chat.rows()[-2])
 
 
 class Colors(unittest.TestCase):
@@ -608,7 +626,120 @@ class Colors(unittest.TestCase):
         chat = Chat(self, env={'TERM': 'xterm'})
         chat.ready()
         self.assertNotIn(b'38;5;', bytes(chat.screen))
-        self.assertIn(b'\x1b[34m', bytes(chat.screen))  # the accent falls back to blue
+        self.assertIn(b'\x1b[35m', bytes(chat.screen))  # the accent falls back to magenta
+        self.assertNotIn(b'\x1b[34m', bytes(chat.screen))  # and nothing is blue
+
+
+class Palette(unittest.TestCase):
+    def test_ctrl_p_finds_commands_and_keys_by_fuzzy_search(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('draft')
+        chat.send('\x10')  # Ctrl-P
+        chat.shows('Commands and keys')
+        text = chat.text()
+        self.assertRegex(text, r'Show or hide reasoning +/think +Ctrl-T')  # every entry names its shortcut
+        chat.send('thm')  # letters in order, not next to each other
+        chat.wait(lambda: re.search(r'› Theme: auto, dark, light', chat.text()))
+        chat.send('\r')
+        chat.shows('╭─ Theme')  # /theme opens the theme choices
+        chat.escape()
+        chat.escape()
+        chat.wait(lambda: '╭─ ' not in chat.text())  # no popup title left
+        self.assertIn('│ › draft', chat.text())  # the palette leaves the prompt as it was
+        chat.send('\x10')
+        chat.shows('Commands and keys')
+        chat.send('select')  # actions that are only keys are there too
+        chat.wait(lambda: re.search(r'Select the whole prompt +Ctrl-A Ctrl-A', chat.text()))
+        chat.send('\x15zzzz')
+        chat.shows('Nothing matches')
+        chat.escape()
+        chat.wait(lambda: 'Commands and keys' not in chat.text())
+
+    def test_the_palette_runs_an_action_and_closes(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('\x10help\r')
+        chat.shows('╭─ Help')
+
+
+class Cards(unittest.TestCase):
+    def test_the_model_card_marks_the_model_in_use_without_words(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/model\r')
+        chat.shows('╭─ Models')
+        row = next(r for r in chat.rows() if 'Mock model ●' in r)
+        self.assertNotIn('open', row)
+        left, right = row.index('│'), row.rindex('│')
+        self.assertLessEqual(abs(left - (99 - right)), 1, row)  # centered
+        chat.escape()
+        chat.wait(lambda: 'Models' not in chat.text())
+
+    def test_a_tall_popup_keeps_its_maximum_height_and_scrolls(self):
+        chat = Chat(self, rows=16, columns=80)
+        chat.ready()
+        chat.send('\x07')
+        chat.shows('╭─ Help')
+        rows = chat.rows()
+        self.assertTrue(rows[1].startswith(' ╭─ Help') and rows[-2].startswith(' ╰'), rows)  # one row free above and below
+        self.assertIn('┃', ''.join(rows))  # the scroll position
+        chat.send('\x1b[6~' * 20)
+        chat.shows('File tools')
+
+
+class LazyScroll(unittest.TestCase):
+    def cpu_seconds(self, pid):
+        out = subprocess.run(['ps', '-o', 'cputime=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        minutes, seconds = out.split(':')
+        return int(minutes) * 60 + float(seconds)
+
+    def test_thousands_of_lines_scroll_with_pages_wheel_home_and_end(self):
+        chat = Chat(self, rows=30)
+        chat.ready()
+        for _ in range(3):  # 9000 lines
+            chat.send('many\r')
+            chat.idle()
+        chat.shows('line 3000 of many')
+        before = self.cpu_seconds(chat.proc.pid)
+        chat.mark()
+        chat.send('\x1b[5~')  # PgUp: the view stays where the user put it, with a way back
+        chat.shows('Latest  End')
+        chat.send('\x1b[M`!!')  # wheel up, as xterm reports it
+        chat.send('\x1b[5~' * 40)
+        chat.send('\x1b[Ma!!' * 2)  # wheel down
+        chat.send('/think\r')  # a toggle lays every message out again
+        chat.send('\x1bOH')  # Home on an empty prompt: the top
+        chat.shows('╭ You')
+        self.assertIn('│ many', chat.text())
+        chat.send('\x1bOF')  # End: the latest message, following again
+        chat.wait(lambda: 'line 3000 of many' in chat.text() and 'Latest' not in chat.text())
+        self.assertLess(self.cpu_seconds(chat.proc.pid) - before, 1.5)  # cached heights: no full relayout per key
+
+    def test_new_text_does_not_pull_the_view_down_while_scrolled_up(self):
+        chat = Chat(self, rows=20)
+        chat.ready()
+        chat.send('many\r')
+        chat.idle()
+        chat.send('long\r')
+        chat.wait(lambda: '⠋' in chat.status_line() or 'Responding' in chat.status_line())
+        chat.send('\x1b[5~\x1b[5~')
+        chat.shows('Latest')
+        top = chat.rows()[2]
+        time.sleep(1.5)  # the reply keeps streaming below
+        self.assertEqual(chat.rows()[2], top)
+        chat.escape()
+
+
+class Compact(unittest.TestCase):
+    def test_compact_asks_the_backend_and_reports_the_new_context(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('hello there\r')
+        chat.idle()
+        chat.send('/compact\r')
+        chat.shows('Summarized the earlier conversation')
+        chat.idle()
 
 
 if __name__ == '__main__':

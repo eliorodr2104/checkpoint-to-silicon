@@ -128,24 +128,16 @@ void app_answer_confirmation(struct app *app, bool yes)
     app->status = L"Waiting for backend";
 }
 
-static void open_overview(struct app *app, int overview)
+static void run_setting_command(struct app *app, enum setting field, const wchar_t *argument)
 {
-    app_clear_prompt(app);
-    app_open_settings(app, overview);
-}
-
-static void run_setting_command(struct app *app, const struct command_call *call)
-{
-    const enum setting field = (enum setting)call->command->setting;
     app_open_settings(app, field);
-    if (*call->argument && app->panel) {
+    if (*argument && app->panel) {
         char value[32];
-        size_t length = wcstombs(value, call->argument, sizeof(value));
+        size_t length = wcstombs(value, argument, sizeof(value));
         while (length < sizeof(value) && length && value[length - 1] == ' ') value[--length] = '\0';
         if (length >= sizeof(value) || !setting_editable(&app->settings, field)) reject_setting(app);
         else (void)app_apply_setting(app, field, value);
     }
-    app_clear_prompt(app);
 }
 
 // Puts the text of the latest assistant message on the clipboard and says so.
@@ -161,40 +153,55 @@ static void copy_last_answer(struct app *app)
     app_notice(app, copied ? L"Copied the last answer." : L"Could not copy the answer.");
 }
 
-static void run_command(struct app *app, const struct command_call *call)
+// Asks the backend to summarize the conversation so far, with optional instructions for the summary.
+static void compact(struct app *app, const wchar_t *instructions)
 {
-    switch (call->command->kind) {
-    case CMD_SETTINGS: open_overview(app, SETTINGS_OVERVIEW); break;
-    case CMD_EXPERIMENTS: open_overview(app, EXPERIMENTS_OVERVIEW); break;
-    case CMD_INTERFACE: open_overview(app, INTERFACE_OVERVIEW); break;
-    case CMD_SETTING: run_setting_command(app, call); break;
+    if (!app->ready || app->busy) {
+        app_notice(app, app->busy ? L"Wait for the reply to end, then /compact." : L"There is no session to compact.");
+        return;
+    }
+    size_t bytes = 0;
+    char *encoded = wide_to_utf8(instructions, wcslen(instructions), &bytes);
+    const bool queued = child_enqueue(&app->child, "COMPACT", encoded ? encoded : "", encoded ? bytes : 0);
+    free(encoded);
+    if (!queued) return;
+    app->assistant = SIZE_MAX;
+    app->turn_first = app->count;
+    app->busy = true;
+    app->turn_start = clock_ms();
+    app->status = L"Compacting…";
+}
+
+void app_run_command(struct app *app, const struct command *command, const wchar_t *argument)
+{
+    switch (command->kind) {
+    case CMD_SETTINGS: app_open_settings(app, SETTINGS_OVERVIEW); break;
+    case CMD_EXPERIMENTS: app_open_settings(app, EXPERIMENTS_OVERVIEW); break;
+    case CMD_INTERFACE: app_open_settings(app, INTERFACE_OVERVIEW); break;
+    case CMD_SETTING: run_setting_command(app, (enum setting)command->setting, argument); break;
     case CMD_MODELS:
-        app->selected = (size_t)app->active;
+        app->selected = app->active >= 0 ? (size_t)app->active : 0;
         app->picker = true;
-        app_clear_prompt(app);
         break;
-    case CMD_COPY:
-        copy_last_answer(app);
+    case CMD_COPY: copy_last_answer(app); break;
+    case CMD_COMPACT: compact(app, argument); break;
+    case CMD_NEW: {
+        // A new session clears the chat; a draft in the prompt (from the palette) stays.
+        struct wide draft = app->prompt;
+        const size_t cursor = app->cursor;
+        app->prompt = (struct wide){0};
+        session_select_model(app, app->active, L"New conversation.");
         app_clear_prompt(app);
+        free(app->prompt.data);
+        app->prompt = draft;
+        app->cursor = cursor;
         break;
-    case CMD_RESET: session_select_model(app, app->active, L"Reset opened a new session."); break;
+    }
     case CMD_QUIT: app->quit = true; break;
-    case CMD_THINK:
-        app_toggle_reasoning(app);
-        app_clear_prompt(app);
-        break;
-    case CMD_TOOLS:
-        app->show_tools = !app->show_tools;
-        app_clear_prompt(app);
-        break;
-    case CMD_STATUS:
-        app->status_open = true;
-        app_clear_prompt(app);
-        break;
-    case CMD_HELP:
-        app_open_help(app);
-        app_clear_prompt(app);
-        break;
+    case CMD_THINK: app_toggle_reasoning(app); break;
+    case CMD_TOOLS: app->show_tools = !app->show_tools; break;
+    case CMD_STATUS: app->status_open = true; break;
+    case CMD_HELP: app_open_help(app); break;
     }
 }
 
@@ -223,7 +230,13 @@ void app_submit_prompt(struct app *app)
     struct command_call call;
     if (command_parse(app->prompt.data, &call)) {
         (void)history_add(&app->history, &app->prompt);
-        run_command(app, &call);
+        // The argument points into the prompt, which the command may clear: run it on a copy.
+        struct wide line = {0};
+        if (!wide_append(&line, app->prompt.data, app->prompt.len)) return;
+        app_clear_prompt(app);
+        (void)command_parse(line.data, &call);
+        app_run_command(app, call.command, call.argument);
+        free(line.data);
         return;
     }
     if (!app->ready || app->busy) return;

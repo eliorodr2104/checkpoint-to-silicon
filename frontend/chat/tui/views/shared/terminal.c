@@ -5,7 +5,8 @@
 
 void terminal_set_mouse(bool on)
 {
-    (void)mousemask(on ? BUTTON1_CLICKED : 0, NULL);
+    // Clicks, and the wheel: up is button 4; down is button 5, which the macOS ncurses cannot name (see chat_view).
+    (void)mousemask(on ? BUTTON1_CLICKED | BUTTON4_PRESSED : 0, NULL);
 }
 
 void terminal_bind_keys(void)

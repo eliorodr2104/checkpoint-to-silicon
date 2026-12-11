@@ -16,26 +16,26 @@ static const struct { const wchar_t *keys, *text; } rows[] = {
     {L"Ctrl-J, Alt-Enter, \\ Enter", L"New line. The prompt grows up to half the screen, then scrolls."},
     {L"Up / Down", L"On the first or last row: the prompts you sent. Down past the newest brings back the draft."},
     {L"Esc, Ctrl-C", L"Stop the reply and stay in the chat. What was printed is kept; \"Continue\" resumes it. Ctrl-C again while it stops cancels hard and opens a new session."},
-    {L"Ctrl-T, /think", L"Show or hide the model's reasoning."},
-    {L"Ctrl-O, /tools", L"Show or hide the output of tool calls."},
-    {L"/copy", L"Put the last answer on the clipboard."},
-    {L"/reset, /quit", L"Start a new conversation. Exit (also Ctrl-D on an empty prompt, Ctrl-C at rest)."},
+    {L"Ctrl-T", L"Show or hide the model's reasoning."},
+    {L"Ctrl-O", L"Show or hide the output of tool calls."},
+    {L"Ctrl-D", L"Quit, on an empty prompt. Also Ctrl-C at rest, and /exit."},
     {NULL, L"Editing"},
-    {L"Ctrl-S, Alt-A", L"Select the whole prompt: the next key replaces it, Esc or an arrow cancels."},
-    {L"Ctrl-A / Ctrl-E", L"Start / end of the line."},
+    {L"Ctrl-A Ctrl-A, Alt-A", L"Select the whole prompt: the next key replaces it, Esc or an arrow cancels, Ctrl-Y brings it back. The first Ctrl-A goes to the start of the line."},
+    {L"Ctrl-A / Ctrl-E", L"Start / end of the line (also Home / End)."},
     {L"Alt-B / Alt-F", L"Word left / right (also Alt or Ctrl with the arrows)."},
     {L"Ctrl-U / Ctrl-K", L"Cut to the start / end of the line."},
     {L"Ctrl-W / Alt-D", L"Cut the word before / after the cursor."},
     {L"Ctrl-Y", L"Paste what was cut."},
     {NULL, L"Navigation"},
-    {L"/", L"Commands. ↑↓ choose, Tab completes, Enter runs, Esc closes."},
-    {L"Tab, F2", L"Choose a model. A click on the model at the top right does the same."},
-    {L"F3, /settings", L"Effort, memory, context and output. Tab moves to /experiments and /interface. Model settings chosen during a reply are queued; interface settings apply at once."},
-    {L"F4, /status", L"Memory, CPU, GPU, speed and context in detail."},
-    {L"PgUp / PgDn", L"Scroll the chat, or this help."},
-    {L"F1, /help", L"This help. Esc closes any popup."},
-    {NULL, L"Workspace tools"},
-    {L"y / n", L"A tool asks before it changes a file: review the preview under the call, then allow or decline."},
+    {L"Ctrl-P", L"Palette: every command and key, found by typing part of its name."},
+    {L"/", L"Commands. Up/Down choose, Tab completes, Enter runs, Esc closes."},
+    {L"Tab, /model", L"Switch model."},
+    {L"Ctrl-S, /settings", L"Effort, memory, context and output. Tab moves to the experiments and the interface. Model settings chosen during a reply are queued; interface settings apply at once."},
+    {L"/status", L"Memory, CPU, GPU, speed and context in detail."},
+    {L"PgUp / PgDn, wheel", L"Scroll the chat. On an empty prompt Home goes to the top and End to the latest message."},
+    {L"Ctrl-G, /help", L"This help. Esc closes any popup."},
+    {NULL, L"File tools"},
+    {L"y / n", L"A tool asks before it changes a file: review the diff under the call, then allow or decline."},
 };
 
 enum { KEYS_WIDTH = 24 };
@@ -65,32 +65,43 @@ static void help_lines(const struct app *app, struct viewport *view)
     viewport_wrap(view, app->workspace_label.data, app->workspace_label.len, theme[ROLE_MUTED]);
 }
 
-static struct rect help_rect(void)
+// Inner width: the widest popup, or the screen.
+static int help_width(void)
 {
-    return popup_centered(LINES - 2, 92);
+    return (COLS - 2 < POPUP_MAX_WIDTH ? COLS - 2 : POPUP_MAX_WIDTH) - 2 * POPUP_PAD;
+}
+
+static size_t help_rows(const struct app *app)
+{
+    struct viewport view = {.width = help_width()};
+    help_lines(app, &view);
+    return view.line;
+}
+
+static struct rect help_rect(const struct app *app)
+{
+    return popup_centered((int)help_rows(app), help_width());
 }
 
 void help_view_draw(struct app *app)
 {
-    const struct rect r = help_rect();
+    const struct rect r = help_rect(app);
     static const struct hint hints[] = {{L"↑↓", L"scroll"}, {L"Esc", L"close"}};
     popup_frame(r, L"Help", hints, 2);
     const struct rect in = popup_inside(r);
     if (in.height < 1 || in.width < 8) return;
-    struct viewport view = {.row = in.y, .rows = in.height, .width = in.width, .x = in.x};
-    help_lines(app, &view);
-    const size_t bottom = view.line > (size_t)view.rows ? view.line - (size_t)view.rows : 0;
+    const size_t total = help_rows(app), bottom = total > (size_t)in.height ? total - (size_t)in.height : 0;
     if (app->help_top > bottom) app->help_top = bottom;
-    view.line = 0;
-    view.start = app->help_top;
-    view.paint = true;
+    struct viewport view = {.row = in.y, .rows = in.height, .width = in.width, .x = in.x, .start = app->help_top, .paint = true};
     help_lines(app, &view);
+    popup_scrollbar(r, app->help_top, (size_t)in.height, total);
 }
 
 void help_view_handle_key(struct app *app, wint_t key, bool special)
 {
-    const size_t page = help_rect().height > 3 ? (size_t)(help_rect().height - 3) : 1;
-    if ((special && key == KEY_F(1)) || (!special && key == 27)) {
+    const int height = help_rect(app).height;
+    const size_t page = height > 3 ? (size_t)(height - 3) : 1;
+    if (!special && (key == 7 || key == 27)) {  // Ctrl-G, Esc
         app->help = false;
         if (app->confirm) app->discard_input = true;
     } else if (special && (key == KEY_UP || key == KEY_PPAGE)) {
