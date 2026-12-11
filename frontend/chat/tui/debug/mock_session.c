@@ -1,6 +1,10 @@
 // Debug backend for the terminal chat. It speaks the same wire protocol as frontend/chat/session.py but runs
 // no model: it thinks for a moment, then answers with what you typed. Started by the TUI in place of the
 // Python interpreter, so it ignores its arguments.
+//
+// Prompts with a special answer: "long" (a reply long enough to stop), "confirm" (a write that asks first),
+// "tools" (a turn with several tool calls, long output, a failure and an approval), "status" (reports every
+// value of the optional STATUS frame, including the ones the real runtime does not send yet).
 #include "core/platform.h"
 
 #include <poll.h>
@@ -127,14 +131,66 @@ static void end_stopped(void)
 // "confirm" asks to approve a write first, like a workspace tool does, then reports the answer.
 #define CONFIRM_PROMPT "confirm"
 
-static void confirm_then_answer(void)
+// Asks to approve a write, like a workspace tool does. Returns false if the reply was stopped meanwhile.
+static bool ask_to_write(void)
 {
     answer = 0;
-    send_text("CONFIRM", "mock-nonce\n--- a/file\n+++ b/file\n+hello");
+    send_text("TOOL", "write_file\tnotes.md");
+    send_text("CONFIRM", "mock-nonce\n--- a/notes.md\n+++ b/notes.md\n-teh\n+hello");
     while (!answer && !quit_requested && !pause_ms(10)) {}
+    return !stop_requested;
+}
+
+static void confirm_then_answer(void)
+{
+    (void)ask_to_write();  // a stop declines first, so the answer is known either way
     send_text("TEXT", answer == 'Y' ? "Saved" : "Declined");
     if (pause_ms(300)) { end_stopped(); return; }
     send_text("DONE", "");
+}
+
+#define TOOLS_PROMPT "tools"
+
+// A tool call with its output. Returns true if the reply must end.
+static bool run_tool(const char *call, const char *output, const char *end, long ms)
+{
+    send_text("TOOL", call);
+    if (pause_ms(ms)) return true;
+    if (output) send_text("TOOLOUT", output);
+    if (end) send_text("TOOLEND", end);
+    return false;
+}
+
+static void use_tools(void)
+{
+    char listing[2048] = "";
+    for (int i = 1; i <= 30; i++) {
+        char line[64];
+        snprintf(line, sizeof(line), "%sline %d of src/main.c", i > 1 ? "\n" : "", i);
+        strcat(listing, line);
+    }
+    send_text("TEXT", "I will look at the project first.");
+    if (run_tool("list_files\t.", "README.md\nnotes.md\nsrc/", "ok", 300) ||
+        run_tool("read_file\tsrc/main.c", listing, NULL, 500) ||  // ends when the next frame arrives
+        run_tool("run_tests\tmake test --quiet", "1 test failed: test_notes", "error", 700) || !ask_to_write()) {
+        end_stopped();
+        return;
+    }
+    send_text("TEXT", answer == 'Y' ? "Fixed the typo in notes.md." : "Left notes.md as it was.");
+    send_text("STATS", "Prefill 120 tok · 128.0 tok/s   Decode 24 tok · 16.0 tok/s");
+    send_text("DONE", "");
+}
+
+#define STATUS_PROMPT "status"
+#define STATUS_ALL "decode_tps 15.8\nprefill_tps 131.0\nsme on\nssd_wait_ms 420\ncache_hit_pct 87"
+
+// The speed while the reply streams, as the optional STATUS frame reports it. A real backend may send it a few
+// times a second.
+static void send_speed(size_t words)
+{
+    char speed[64];
+    snprintf(speed, sizeof(speed), "decode_tps %.1f", 14.0 + (double)(words % 5) / 2);
+    send_text("STATUS", speed);
 }
 
 static void respond(const char *prompt)
@@ -142,6 +198,8 @@ static void respond(const char *prompt)
     if (!strcmp(prompt, LONG_PROMPT)) prompt = LONG_REPLY;
     stop_requested = false;
     if (!strcmp(prompt, CONFIRM_PROMPT)) { confirm_then_answer(); return; }
+    if (!strcmp(prompt, TOOLS_PROMPT)) { use_tools(); return; }
+    if (!strcmp(prompt, STATUS_PROMPT)) send_text("STATUS", STATUS_ALL);
     const size_t words = count_words(prompt);
     if (strcmp(effort, "none")) {
         char thought[96];
@@ -155,11 +213,13 @@ static void respond(const char *prompt)
         if (pause_ms(THINK_MS)) { end_stopped(); return; }
     }
     send_text("TEXT", "You said: ");
+    size_t sent = 0;
     for (const char *p = prompt; *p;) {
         size_t n = strcspn(p, " ");
         if (p[n] == ' ') n++;  // cut after spaces only, so UTF-8 sequences stay whole
         send_frame("TEXT", p, n);
         p += n;
+        if (++sent % 8 == 0) send_speed(sent);
         if (pause_ms(WORD_MS)) { end_stopped(); return; }
     }
     used += strlen(prompt) / 4 + 1 + words;

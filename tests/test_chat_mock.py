@@ -43,6 +43,19 @@ class MockSession(unittest.TestCase):
         self.assertEqual([t for v, t in out if v == 'ERROR'], ['Invalid local setting'])
         self.assertEqual([v for v, _ in out].count('DONE'), 2)
 
+    def test_long_replies_report_their_speed_while_they_stream(self):
+        out = converse(frame('SEND', 'long'))
+        status = [t for v, t in out if v == 'STATUS']
+        self.assertTrue(status and all(t.startswith('decode_tps ') for t in status))
+
+    def test_tools_prompt_makes_calls_with_output_and_ends(self):
+        out = converse(frame('SEND', 'tools'), frame('YES', 'mock-nonce'))
+        calls = [t.split('\t')[0] for v, t in out if v == 'TOOL']
+        self.assertEqual(calls, ['list_files', 'read_file', 'run_tests', 'write_file'])
+        self.assertEqual([t for v, t in out if v == 'TOOLEND'], ['ok', 'error'])
+        self.assertIn('line 30 of src/main.c', ''.join(t for v, t in out if v == 'TOOLOUT'))
+        self.assertEqual([v for v, _ in out][-3:], ['TEXT', 'STATS', 'DONE'])
+
 
 if __name__ == '__main__':
     unittest.main()
