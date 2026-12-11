@@ -1,11 +1,11 @@
 # Test finale su Qwen4-Mixed-16G (M4, 16 GB)
 
-Tre corse dello script `tools/final_test.sh` l'11 dicembre 2026: profilo, energia, cattura delle rotte e analisi offline (commit d76859d); matrice di slot e MTP (97e7cc6); controllo dei token e prefill NEON (321e349). Dati grezzi della matrice in [qwen4-final-test-matrix-m4.jsonl](qwen4-final-test-matrix-m4.jsonl). Il Mac non era del tutto libero a 10 GiB: quelle corse sono rumorose e non vanno usate per ordinare le configurazioni.
+Tre corse dello script `tools/final_test.sh` l'11 dicembre 2026: profilo, energia, cattura delle rotte e analisi offline (commit d76859d); matrice di slot e MTP (97e7cc6); controllo dei token e prefill NEON (321e349). Dati grezzi della matrice in [qwen4-final-test-matrix-m4.jsonl](qwen4-final-test-matrix-m4.jsonl). A 10 GiB le corse sono rumorose (alcune molto più lente delle altre, due con crescita dello swap): usale solo come indicazione.
 
 ## Esito in breve
 
 - Tre quarti del budget in slot invece di metà: +8,5% a 8 GiB e +9,8% a 6 GiB. Gli slot di taglia variabile aggiungono +1,4% e +2,2%. In tutto +10,0% e +12,2%, con token identici in ogni layout.
-- MTP: a parità di token (D contro E) perde il 5,6% a 8 GiB e l'11% a 6 GiB; a 10 GiB i dati sono rumorosi.
+- MTP: a parità di token (D contro E) perde il 5,6% a 8 GiB e l'11% a 6 GiB; a 10 GiB, sulle corse senza intoppi, è neutro (26,4 contro 26,2 tok/s). Non conviene accenderlo a nessuna delle tre memorie.
 - Il prefill NEON cambia il testo generato (primo token diverso al terzo), e il +8% di velocità osservato con NEON viene da meno miss sul nuovo testo (13,9 contro 17,8 per token), non da codice più veloce. Il default SME non è lento.
 - Prefisso scelto da una traccia e cache per layer: non valgono il lavoro.
 
@@ -160,3 +160,23 @@ Scelta del prefisso: addestro sulle fette pari di 128 token (1536 token), misuro
 | 2000 | miss evitate (miss in LRU nel training) | 22.1 | 15.0 |
 
 Se "miss evitate" non batte "frequenza" di almeno il 5%, la scelta del prefisso da traccia non vale il lavoro.
+
+
+# Parte 4: 10 GiB ripetuto, due giri ABBA (19e2b27)
+
+Dati grezzi in [qwen4-final-test-matrix-10g-m4.jsonl](qwen4-final-test-matrix-10g-m4.jsonl). Quattro corse su venti sono molto più lente delle altre (C 18,3 e 13,6; E 7,8; D 5,8 tok/s); E e D mostrano anche crescita dello swap (+811 e +356 MB), le due C no. Le medie della tabella sotto sono quindi trascinate dai valori anomali. Sulle altre 16 corse: A 23,8, B 24,9, C 25,6 (+7% su A), E 26,2, D 26,4 tok/s (mediane).
+
+## Matrice: slot e prefisso, taglia variabile, MTP (4 richieste da 128 token per corsa; tok/s sulle ultime 3, cache calda)
+
+### 10G  (budget 8.18 GB, meta = 2424 slot di 1.69 MB)
+
+| configurazione | tok/s | vs vecchio | miss/token | attesa SSD ms/token | slot | prefisso GB | picco RSS GB | corse rumorose |
+|---|---|---|---|---|---|---|---|---|
+| A vecchio: meta slot, slot fissi | 23.76 (±0.72) | +0.0% | 11.9 | 8.2 | 2424 | 4.09 | 9.9 | 0/4 |
+| B 3/4 slot, slot fissi | 24.62 (±1.56) | +3.6% | 9.8 | 6.3 | 3637 | 2.05 | 9.9 | 0/4 |
+| C 3/4 slot, taglia variabile (nuovo default) | 20.75 (±6.62) | -12.6% | 7.8 | 5.2 | 4021 | 2.05 | 9.9 | 0/4 |
+| E C con le impostazioni MTP, senza bozze (controllo) | 21.82 (±10.20) | -8.2% | 6.0 | 4.2 | 4021 | 2.05 | 9.9 | 1/4 |
+| D C + MTP, 1 bozza | 21.06 (±10.33) | -11.4% | 9.5 | 4.7 | 4021 | 2.05 | 10.0 | 1/4 |
+
+Token identici: A=B=C=E False; D=E True. "vs vecchio" confronta con A; D va confrontata con E (stesse impostazioni).
+
