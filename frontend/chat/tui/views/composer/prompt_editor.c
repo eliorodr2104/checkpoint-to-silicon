@@ -92,6 +92,7 @@ static bool insert(struct app *app, const wchar_t *text, size_t size)
     wmemmove(p + app->cursor + size, p + app->cursor, prompt->len - app->cursor + 1);
     wmemcpy(p + app->cursor, text, size);
     prompt->len += size;
+    p[prompt->len] = L'\0';  // a fresh buffer had no terminator for the move above to carry
     app->cursor += size;
     return true;
 }

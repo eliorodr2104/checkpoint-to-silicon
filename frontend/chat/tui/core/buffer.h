@@ -15,6 +15,6 @@ bool wide_append(struct wide *out, const wchar_t *text, size_t size);
 // Appends UTF-8. Invalid bytes and control characters become U+FFFD, tabs become spaces.
 bool wide_append_utf8(struct wide *out, const char *text, size_t size);
 void wide_clear(struct wide *text);
-// Returns text as a malloc'd UTF-8 string and its length in *size. NULL if it is empty or not encodable (*size is 0)
-// or memory ran out (*size is the length it needed).
-char *wide_to_utf8(const wchar_t *text, size_t *size);
+// Returns length characters of text as a malloc'd, NUL-terminated UTF-8 string and its length in *size. NULL if it is
+// empty or not encodable (*size is 0) or memory ran out (*size is the most it could need).
+char *wide_to_utf8(const wchar_t *text, size_t length, size_t *size);

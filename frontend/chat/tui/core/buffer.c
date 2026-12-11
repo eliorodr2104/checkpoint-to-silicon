@@ -63,17 +63,22 @@ void wide_clear(struct wide *text)
     if (text->data) text->data[0] = L'\0';
 }
 
-char *wide_to_utf8(const wchar_t *text, size_t *size)
+// Takes the length rather than relying on a terminator: a buffer filled by wmemmove is not always terminated.
+char *wide_to_utf8(const wchar_t *text, size_t length, size_t *size)
 {
+    *size = 0;
+    if (!text || !length) return NULL;
+    if (length > (SIZE_MAX - 1) / MB_CUR_MAX) return NULL;
+    char *encoded = malloc(length * MB_CUR_MAX + 1);
+    if (!encoded) { *size = length * MB_CUR_MAX; return NULL; }
     mbstate_t state = {0};
-    const wchar_t *source = text;
-    const size_t bytes = wcsrtombs(NULL, &source, 0, &state);
-    *size = bytes == (size_t)-1 ? 0 : bytes;
-    if (!*size) return NULL;
-    char *encoded = malloc(bytes + 1);
-    if (!encoded) return NULL;
-    memset(&state, 0, sizeof(state));
-    source = text;
-    if (wcsrtombs(encoded, &source, bytes + 1, &state) != bytes) { free(encoded); *size = 0; return NULL; }
+    size_t bytes = 0;
+    for (size_t i = 0; i < length; i++) {
+        const size_t n = wcrtomb(encoded + bytes, text[i], &state);
+        if (n == (size_t)-1) { free(encoded); return NULL; }
+        bytes += n;
+    }
+    encoded[bytes] = '\0';
+    *size = bytes;
     return encoded;
 }

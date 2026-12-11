@@ -150,7 +150,7 @@ static void copy_last_answer(struct app *app)
     size_t at = app->count;
     while (at && wcscmp(app->messages[at - 1].role, L"Assistant")) at--;
     size_t bytes = 0;
-    char *encoded = at ? wide_to_utf8(app->messages[at - 1].text.data, &bytes) : NULL;
+    char *encoded = at ? wide_to_utf8(app->messages[at - 1].text.data, app->messages[at - 1].text.len, &bytes) : NULL;
     if (!bytes) { app_notice(app, L"There is no answer to copy yet."); return; }
     const bool copied = encoded && clipboard_copy(encoded, bytes);
     free(encoded);
@@ -192,7 +192,7 @@ enum send_result { SEND_SKIPPED, SEND_QUEUED, SEND_FAILED };
 static enum send_result send_prompt(struct app *app)
 {
     size_t bytes;
-    char *encoded = wide_to_utf8(app->prompt.data, &bytes);
+    char *encoded = wide_to_utf8(app->prompt.data, app->prompt.len, &bytes);
     if (!encoded && !bytes) return SEND_SKIPPED;
     if (bytes > MAX_PROMPT) {
         free(encoded);
