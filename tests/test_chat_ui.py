@@ -851,5 +851,22 @@ class KittyKeyboard(unittest.TestCase):
         chat.shows('Ctrl-P palette')
 
 
+class PiCommands(unittest.TestCase):
+    def test_templates_and_skills_from_the_backend_are_commands(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/rev')
+        chat.wait(lambda: re.search(r'/review +Review the staged changes \[focus\] +prompt', chat.text()))
+        chat.send('\r')  # Enter waits for the arguments instead of sending
+        chat.wait(lambda: '│ › /review ' in chat.text())
+        chat.send('API\r')
+        chat.shows('You said: /review API')  # sent as typed: the backend expands it
+        chat.idle()
+        chat.send('\x10pdf')
+        chat.wait(lambda: re.search(r'Extract text and tables from PDF files +/skill:pdf-tools', chat.text()))
+        chat.send('\r')
+        chat.wait(lambda: '│ › /skill:pdf-tools ' in chat.text())
+
+
 if __name__ == '__main__':
     unittest.main()

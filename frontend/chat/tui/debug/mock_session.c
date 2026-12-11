@@ -282,6 +282,8 @@ int main(void)
     send_text("READY", "Mock model · file tools (mock)");
     send_settings();
     send_context();
+    // What session.py finds in pi's folders: a prompt template and a skill. Typed, they come back as "You said".
+    send_text("COMMANDS", "review\tReview the staged changes [focus]\nskill:pdf-tools\tExtract text and tables from PDF files");
     char *line = NULL;
     size_t capacity = 0;
     ssize_t length;

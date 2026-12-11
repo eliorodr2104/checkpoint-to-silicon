@@ -6,6 +6,7 @@
 
 #include "app/actions.h"
 #include "app/app.h"
+#include "model/command.h"
 #include "backend/child.h"
 #include "backend/wire.h"
 #include "core/sys.h"
@@ -92,7 +93,7 @@ static bool record_stats(struct app *app, const char *wire, size_t size)
 static bool is_report(const char *verb)
 {
     return !strcmp(verb, "SETTINGS") || !strcmp(verb, "CONTEXT") || !strcmp(verb, "STATUS") || !strcmp(verb, "CONFIRM") ||
-           !strcmp(verb, "TOOLOUT") || !strcmp(verb, "TOOLEND");
+           !strcmp(verb, "TOOLOUT") || !strcmp(verb, "TOOLEND") || !strcmp(verb, "COMMANDS");
 }
 
 // Applies one frame to the app state. Returns false if it is malformed or arrives in the wrong state.
@@ -107,6 +108,9 @@ static bool receive_frame(struct app *app, char *line, size_t length)
         if (!wide_append_utf8(&app->label, wire, size)) return false;
         app->ready = true;
         app->status = L"Ready";
+        (void)command_set_plugins("", 0);  // a new backend sends its own
+    } else if (!strcmp(verb, "COMMANDS")) {
+        if (!command_set_plugins(wire, size)) return false;
     } else if (!strcmp(verb, "SETTINGS")) {
         if (!settings_parse(&app->settings, wire, size)) return false;
     } else if (!strcmp(verb, "CONTEXT")) {

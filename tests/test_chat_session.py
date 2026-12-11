@@ -874,6 +874,7 @@ class SessionTest(unittest.TestCase):
             args = ['--binary', str(self.folder / filename), '--model', str(self.folder / 'chat-metadata'),
                     '--workspace', str(self.folder)]
             with (patch.object(session, 'open_chat', return_value=chat),
+                  patch.object(session, 'pi_resources', return_value={}),  # not the skills in this machine's home
                   patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(frame('QUIT')))), redirect_stdout(output)):
                 self.assertEqual(session.main(args), 0)
             mode = 'file tools' if tools else 'chat only'
@@ -974,6 +975,48 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(log.read_text().splitlines(), ['2G', '1G', '4G'])
         self.assertIn(('ERROR', 'MODEL_MEMORY: decoder workspace needs more'), events(out))
         self.assertEqual([m['content'] for m in chat.messages], ['first', 'A', 'second', 'A'])
+
+
+class PiResources(unittest.TestCase):
+    """pi's skills and prompt templates: Markdown with frontmatter, read from the same folders pi reads."""
+
+    def test_skills_and_templates_are_found_first_name_wins(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            home, repo = root / 'home', root / 'repo'
+            (repo / '.git').mkdir(parents=True)
+            work = repo / 'app'
+            for base, description in ((repo / '.agents/skills/pdf', 'Project PDF tools'),
+                                      (home / '.agents/skills/pdf', 'Global PDF tools'),
+                                      (home / '.pi/agent/skills/x/bad', 'Bad name')):
+                base.mkdir(parents=True)
+                name = 'Bad_Name' if 'bad' in str(base) else 'pdf'
+                (base / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: >\n  {description}\n---\nUse pdftotext.\n')
+            prompts = home / '.pi/agent/prompts'
+            prompts.mkdir(parents=True)
+            (prompts / 'review.md').write_text('---\ndescription: Review code\nargument-hint: "[focus]"\n---\nReview $1 with care; also ${@:2}.\n')
+            (prompts / 'help.md').write_text('Shadowed by the interface.\n')
+            (prompts / 'plain.md').write_text('\nFirst line is the description.\n')
+            work.mkdir()
+            found = session.pi_resources(work, home=home)
+            self.assertEqual(sorted(found), ['plain', 'review', 'skill:pdf'])
+            self.assertEqual(found['skill:pdf'][1], 'Project PDF tools')  # the nearer folder wins
+            self.assertEqual(found['review'][1], 'Review code [focus]')
+            self.assertEqual(found['plain'][1], 'First line is the description.')
+            self.assertEqual(session.expand_command('/review "the parser" a b', found),
+                             'Review the parser with care; also a b.\n')
+            skill = session.expand_command('/skill:pdf read report.pdf', found)
+            self.assertTrue(skill.startswith('<skill name="pdf" location="'))
+            self.assertIn('Use pdftotext.', skill)
+            self.assertTrue(skill.endswith('</skill>\n\nread report.pdf'))
+            self.assertEqual(session.expand_command('/unknown x', found), '/unknown x')
+            self.assertEqual(session.expand_command('plain text', found), 'plain text')
+
+    def test_template_arguments_follow_pi(self):
+        fill = session.fill_template
+        self.assertEqual(fill('$1|$2|$@|$ARGUMENTS', '"a b" c'), 'a b|c|a b c|a b c')
+        self.assertEqual(fill('${2:-none}|${@:-all}|${@:2}|${@:1:1}', ''), 'none|all||')
+        self.assertEqual(fill('$3', 'unbalanced "quote'), '')
 
 
 if __name__ == '__main__':

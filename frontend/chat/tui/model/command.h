@@ -6,13 +6,16 @@
 #include <stddef.h>
 #include <wchar.h>
 
-#define COMMAND_COUNT 29
+#define COMMAND_BUILTIN 29                      // the interface's own commands
+#define COMMAND_PLUGINS 128                     // room for the backend's: pi prompt templates and skills
+#define COMMAND_COUNT (COMMAND_BUILTIN + COMMAND_PLUGINS)
 
 enum command_kind {
     CMD_NEW, CMD_MODELS, CMD_COMPACT, CMD_COPY, CMD_QUIT,
     CMD_HELP, CMD_STATUS, CMD_THINK, CMD_TOOLS,
     CMD_SETTINGS, CMD_EXPERIMENTS, CMD_INTERFACE,
-    CMD_SETTING  // /<setting> [value], see command.setting
+    CMD_SETTING,  // /<setting> [value], see command.setting
+    CMD_PROMPT    // from the backend's COMMANDS frame: the line is sent as typed and the backend expands it
 };
 
 // description: a few words for the popup and the palette. A command without one is an alias or a shortcut to one
@@ -25,7 +28,11 @@ struct command {
     const wchar_t *group, *keys;
 };
 struct settings;
-extern const struct command commands[COMMAND_COUNT];
+extern struct command commands[COMMAND_COUNT];  // empty slots have no name
+
+// Replaces the backend's commands with the lines of a COMMANDS frame, "name<TAB>description" in UTF-8. A name in
+// use by the interface is skipped. False if a line has no tab.
+bool command_set_plugins(const char *lines, size_t size);
 
 // Whether a command is offered now: it has a description, and a setting it changes exists in this decoder.
 bool command_offered(const struct command *command, const struct settings *settings);

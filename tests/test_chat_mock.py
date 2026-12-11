@@ -23,10 +23,10 @@ class MockSession(unittest.TestCase):
     def test_thinks_then_echoes_the_prompt(self):
         out = converse(frame('SEND', 'héllo big world'))
         verbs = [v for v, _ in out]
-        self.assertEqual(verbs[:3], ['READY', 'SETTINGS', 'CONTEXT'])
+        self.assertEqual(verbs[:4], ['READY', 'SETTINGS', 'CONTEXT', 'COMMANDS'])
         self.assertEqual(verbs[-2:], ['STATS', 'DONE'])
         first_text = verbs.index('TEXT')
-        self.assertTrue(all(v == 'THINK' for v in verbs[3:first_text]) and first_text > 3)
+        self.assertTrue(all(v == 'THINK' for v in verbs[4:first_text]) and first_text > 4)
         self.assertEqual(''.join(t for v, t in out if v == 'TEXT'), 'You said: héllo big world')
         self.assertIn('3 words', ''.join(t for v, t in out if v == 'THINK'))
 

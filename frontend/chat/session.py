@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -865,6 +866,132 @@ class Chat:
             wire.send('NOTICE', ' '.join(notices))
 
 
+SKILL_NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+TEMPLATE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+MAX_RESOURCE_BYTES = 64 * 1024
+MAX_SKILL_CHARS = 12000  # a skill shares the 8K-token window with the chat
+# Typed in the interface these run its own commands, so a template with one of these names would never be reached.
+INTERFACE_COMMANDS = {'new', 'clear', 'reset', 'model', 'models', 'compact', 'copy', 'exit', 'quit', 'help', 'status',
+                      'think', 'reasoning', 'tools', 'output', 'theme', 'interface', 'settings', 'experiments',
+                      'effort', 'ram', 'context', 'qsa', 'kv', 'mouse', 'borrow', 'scheduler', 'ple', 'draft'}
+
+
+def frontmatter(text):
+    """The `key: value` lines between --- fences, and the text after them. Enough of YAML for pi's resources."""
+    fields = {}
+    if not text.startswith('---\n'):
+        return fields, text
+    end = text.find('\n---', 3)
+    if end < 0:
+        return fields, text
+    key = None
+    for line in text[4:end].splitlines():
+        if key and line[:1] in (' ', '\t'):  # a folded or literal block (description: >) continues indented
+            fields[key] = f'{fields[key]} {line.strip()}'.strip()
+            continue
+        name, colon, value = line.partition(':')
+        key = None
+        if colon and name.strip() and not name.startswith((' ', '\t')):
+            value = value.strip()
+            key = name.strip() if value in ('', '|', '>', '|-', '>-') else None
+            fields[name.strip()] = '' if key else value.strip('"\'')
+    return fields, text[text.find('\n', end + 1) + 1:] if text.find('\n', end + 1) >= 0 else ''
+
+
+def read_resource(path):
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()[:MAX_RESOURCE_BYTES]
+    except OSError:
+        return None
+    return raw.decode('utf-8', errors='replace')
+
+
+def pi_resources(workspace, home=None):
+    """pi's skills and prompt templates (Markdown with frontmatter): {command: (kind, description, path, body)}.
+
+    Skills: SKILL.md under .pi/skills or .agents/skills in the workspace and the folders above it up to the
+    repository root, then ~/.pi/agent/skills and ~/.agents/skills. Prompt templates: the .md files directly in
+    .pi/prompts of the workspace, then ~/.pi/agent/prompts. The first of a name wins, as in pi."""
+    home = Path.home() if home is None else home
+    project = []
+    for folder in (workspace, *workspace.parents):
+        project.append(folder)
+        if (folder / '.git').exists() or folder == home:
+            break
+    found = {}
+    skill_roots = [f / sub for f in project for sub in ('.pi/skills', '.agents/skills')]
+    skill_roots += [home / '.pi/agent/skills', home / '.agents/skills']
+    for root in skill_roots:
+        try:
+            paths = sorted(root.rglob('SKILL.md'))[:256] if root.is_dir() else []
+        except OSError:
+            paths = []
+        for path in paths:
+            fields, body = frontmatter(read_resource(path) or '')
+            name, description = fields.get('name', ''), fields.get('description', '')
+            if len(name) <= 64 and SKILL_NAME.fullmatch(name) and description and f'skill:{name}' not in found:
+                found[f'skill:{name}'] = ('skill', description[:1024], path, body)
+    for root in (workspace / '.pi/prompts', home / '.pi/agent/prompts'):
+        try:
+            paths = sorted(root.glob('*.md')) if root.is_dir() else []
+        except OSError:
+            paths = []
+        for path in paths:
+            name = path.stem
+            if not TEMPLATE_NAME.fullmatch(name) or name in INTERFACE_COMMANDS or name in found:
+                continue
+            fields, body = frontmatter(read_resource(path) or '')
+            first = next((line.strip() for line in body.splitlines() if line.strip()), '')
+            hint = fields.get('argument-hint', '')
+            found[name] = ('prompt', (fields.get('description') or first)[:200] + (f' {hint}' if hint else ''),
+                           path, body)
+    return found
+
+
+TEMPLATE_ARGUMENT = re.compile(r'\$\{@:(\d+)(?::(\d+))?\}|\$\{@:-([^}]*)\}|\$\{(\d+):-([^}]*)\}|\$(@|ARGUMENTS)|\$(\d+)')
+
+
+def fill_template(body, arguments):
+    """pi's argument syntax: $1, $@ and $ARGUMENTS, ${1:-default}, ${@:-default}, ${@:N} and ${@:N:L}."""
+    try:
+        args = shlex.split(arguments)
+    except ValueError:
+        args = arguments.split()
+
+    def value(match):
+        start, length, all_default, index, default, everything, number = match.groups()
+        if start:
+            first = max(int(start) - 1, 0)
+            return ' '.join(args[first:first + int(length)] if length else args[first:])
+        if all_default is not None:
+            return ' '.join(args) or all_default
+        if index:
+            return args[int(index) - 1] if 0 < int(index) <= len(args) else default
+        if everything:
+            return ' '.join(args)
+        return args[int(number) - 1] if 0 < int(number) <= len(args) else ''
+    return TEMPLATE_ARGUMENT.sub(value, body)
+
+
+def expand_command(prompt, resources):
+    """/name args runs a prompt template and /skill:name args loads a skill, as in pi. Anything else is unchanged."""
+    if not prompt.startswith('/'):
+        return prompt
+    name, _, arguments = prompt[1:].partition(' ')
+    entry = resources.get(name)
+    if entry is None:
+        return prompt
+    kind, _, path, body = entry
+    if kind == 'prompt':
+        return fill_template(body, arguments.strip())
+    if len(body) > MAX_SKILL_CHARS:
+        body = body[:MAX_SKILL_CHARS] + '\n[Cut to fit the context window.]'
+    request = f'\n\n{arguments.strip()}' if arguments.strip() else ''
+    return f'<skill name="{name[6:]}" location="{path}">\n{body.strip()}\n</skill>{request}'
+
+
 def project_context(workspace):
     """AGENTS.md or CLAUDE.md from the workspace and the folders above it, outermost first, as pi reads them."""
     blocks, size = [], 0
@@ -1031,7 +1158,8 @@ def open_chat(binary, folder, workspace):
                 qwen_tools=qwen_tools, decoder=decoder)
 
 
-def run(wire, chat):
+def run(wire, chat, resources=None):
+    resources = resources or {}
     while (request := wire.receive()) is not None:
         verb, prompt = request
         if verb == b'STOP':
@@ -1053,7 +1181,10 @@ def run(wire, chat):
             continue
         stats, turn = TurnStats(), len(chat.messages)
         try:
-            (chat.send if verb == b'SEND' else chat.compact)(prompt, wire, stats)
+            if verb == b'SEND':
+                chat.send(expand_command(prompt, resources), wire, stats)
+            else:
+                chat.compact(prompt, wire, stats)
         except TurnStopped:
             resume = ' Send “Continue” to resume from the visible answer.' if chat.partial_turn == turn else ''
             wire.send('NOTICE', 'Stopped.' + resume)
@@ -1083,7 +1214,10 @@ def main(argv=None):
             wire.send('NOTICE', notice)
         chat.settings(wire)
         wire.send('CONTEXT', f'0 {chat.context}')
-        run(wire, chat)
+        resources = pi_resources(args.workspace.resolve())
+        if resources:
+            wire.send('COMMANDS', '\n'.join(f'{name}\t{" ".join(entry[1].split())}' for name, entry in resources.items()))
+        run(wire, chat, resources)
         return 0
     except BrokenPipeError:
         return 0

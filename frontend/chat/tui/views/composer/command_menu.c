@@ -47,14 +47,15 @@ bool command_menu_handle_key(struct app *app, wint_t key, bool special, bool ent
         const struct command *command = &commands[matches[app->suggestion]];
         wide_clear(&app->prompt);
         // Tab leaves room for the value of a setting. Enter runs the command as it is.
-        const bool value = !enter && command->kind == CMD_SETTING;
+        // A template or skill always waits for its arguments.
+        const bool value = (!enter && command->kind == CMD_SETTING) || command->kind == CMD_PROMPT;
         if (!wide_append(&app->prompt, command->name, wcslen(command->name)) || (value && !wide_append(&app->prompt, L" ", 1))) {
             app->cursor = 0;
             return true;
         }
         app->cursor = app->prompt.len;
         app->suggestion = 0;
-        if (enter) app_submit_prompt(app);
+        if (enter && command->kind != CMD_PROMPT) app_submit_prompt(app);
         return true;
     }
     return false;

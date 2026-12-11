@@ -185,6 +185,12 @@ void app_run_command(struct app *app, const struct command *command, const wchar
         break;
     case CMD_COPY: copy_last_answer(app); break;
     case CMD_COMPACT: compact(app, argument); break;
+    case CMD_PROMPT:  // from the palette: put it in the prompt, so its arguments can follow
+        wide_clear(&app->prompt);
+        if (wide_append(&app->prompt, command->name, wcslen(command->name)) && wide_append(&app->prompt, L" ", 1))
+            app->cursor = app->prompt.len;
+        else app->cursor = app->prompt.len = 0;
+        break;
     case CMD_NEW: {
         // A new session clears the chat; a draft in the prompt (from the palette) stays.
         struct wide draft = app->prompt;
@@ -228,7 +234,7 @@ void app_submit_prompt(struct app *app)
 {
     if (!app->prompt.data || !app->prompt.len) return;
     struct command_call call;
-    if (command_parse(app->prompt.data, &call)) {
+    if (command_parse(app->prompt.data, &call) && call.command->kind != CMD_PROMPT) {
         (void)history_add(&app->history, &app->prompt);
         // The argument points into the prompt, which the command may clear: run it on a copy.
         struct wide line = {0};
