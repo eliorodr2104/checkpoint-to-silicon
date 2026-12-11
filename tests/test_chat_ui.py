@@ -22,7 +22,7 @@ UI, MOCK = BUILD / 'chat-ui', BUILD / 'debug/mock-session'
 
 class Screen:
     """The part of a terminal that curses uses on xterm-256color: enough to read the rows back as text."""
-    CSI = re.compile(rb'\x1b\[([?0-9;]*)([@-~])')
+    CSI = re.compile(rb'\x1b\[([?<=>0-9;:]*)([@-~])')
 
     def __init__(self, rows, columns):
         self.rows, self.columns, self.y, self.x, self.pending = rows, columns, 0, 0, b''
@@ -93,7 +93,7 @@ class Screen:
         if final == 'r':
             self.region = (first - 1, (n[1] if len(n) > 1 and n[1] else self.rows) - 1)
             return
-        if args.startswith('?') or final in 'mhlnqc':
+        if args[:1] in ('?', '<', '=', '>') or final in 'mhlnqcu':  # modes, replies, the keyboard protocol
             return
         if final in 'Hf':
             self.y = min((n[0] or 1) - 1, self.rows - 1)
@@ -126,8 +126,9 @@ class Screen:
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
-    def __init__(self, test, rows=30, columns=100, path=None, env=None):
-        self.test, self.screen = test, bytearray()
+    def __init__(self, test, rows=30, columns=100, path=None, env=None, kitty=False):
+        """kitty: answer the keyboard query as a terminal with the kitty keyboard protocol; otherwise as one without."""
+        self.test, self.screen, self.kitty, self.queried = test, bytearray(), kitty, False
         self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
         test.addCleanup(self.workspace.cleanup)
@@ -154,6 +155,9 @@ class Chat:
                 return
             self.screen.extend(data)
             self.display.feed(data)
+            if not self.queried and b'\x1b[?u\x1b[c' in self.screen:  # answer like a terminal: flags, then attributes
+                self.queried = True
+                self.send((b'\x1b[?0u' if self.kitty else b'') + b'\x1b[?62;22c')
 
     def rows(self):
         """The screen as a list of text lines."""
@@ -794,6 +798,57 @@ class Compact(unittest.TestCase):
         chat.send('/compact\r')
         chat.shows('Summarized the earlier conversation')
         chat.idle()
+
+
+class KittyKeyboard(unittest.TestCase):
+    """Terminals with the kitty keyboard protocol report Cmd; the interface asks, then turns it on and off."""
+
+    def test_without_the_protocol_nothing_is_pushed_and_hints_name_ctrl(self):
+        chat = Chat(self)
+        chat.ready()
+        self.assertIn(b'\x1b[?u\x1b[c', bytes(chat.screen))  # it asked
+        self.assertNotIn(b'\x1b[>1u', bytes(chat.screen))
+        chat.shows('Ctrl-P palette')
+
+    def test_with_the_protocol_cmd_keys_work_and_hints_name_them(self):
+        chat = Chat(self, kitty=True)
+        chat.ready()
+        screen = bytes(chat.screen)
+        self.assertLess(screen.index(b'\x1b[?1049h'), screen.index(b'\x1b[>1u'))  # pushed on the alternate screen
+        chat.shows('Cmd-P palette')
+        chat.send('some text\x1b[112;9u')  # Cmd-P
+        chat.shows('Commands and keys')
+        chat.send('select')
+        chat.wait(lambda: re.search(r'Select the whole prompt +Cmd-A', chat.text()))
+        chat.send('\x1b[27u')  # Escape, as the protocol reports it: no wait for a sequence
+        chat.wait(lambda: 'Commands and keys' not in chat.text())
+        chat.send('\x1b[97;9uX')  # Cmd-A, then a key that replaces the selection
+        chat.wait(lambda: '│ › X ' in chat.text())
+        chat.send('\x1b[97;5u\x1b[107;5u')  # Ctrl-A, Ctrl-K: the control keys still work
+        chat.wait(lambda: '│ › Write a message' in chat.text())
+        chat.send('a\x1b[13;2ub')  # Shift-Enter: a new line
+        chat.wait(lambda: any(r.startswith(' │   b') for r in chat.rows()))
+        chat.send('\x1b[127;9u\x7f\x1b[127;9u')  # Cmd-Backspace cuts to the start of the line
+        chat.send('\x1b[98;3u')  # Alt-B: still a word move, not a stray character
+        chat.send('\x1b[57399u')  # a keypad key the interface does not use: ignored
+        chat.resize(30, 101)  # repaint every row: the box shrank
+        chat.wait(lambda: '│ › Write a message' in chat.text())
+        chat.send('\x1b[103;5u')  # Ctrl-G
+        chat.shows('Cmd-P, Ctrl-P')
+        chat.escape()
+        chat.mark()
+        chat.send('\x1b[100;5u')  # Ctrl-D on an empty prompt quits, and the protocol is popped on the way out
+        chat.wait(lambda: chat.proc.poll() is not None)  # reading the output, which the exit waits to drain
+        chat.pump(.2)
+        self.assertIn(b'\x1b[<u', bytes(chat.screen))
+        screen = bytes(chat.screen)
+        self.assertLess(screen.index(b'\x1b[<u'), screen.index(b'\x1b[?1049l'))  # before leaving the screen
+
+    def test_c2si_kitty_keys_0_does_not_ask(self):
+        chat = Chat(self, env={'C2SI_KITTY_KEYS': '0'}, kitty=True)
+        chat.ready()
+        self.assertNotIn(b'\x1b[?u', bytes(chat.screen))
+        chat.shows('Ctrl-P palette')
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@
 #include "core/wrap.h"
 #include "views/chat/layout.h"
 #include "views/shared/draw.h"
+#include "views/shared/terminal.h"
 #include "views/shared/theme.h"
 
 // The box spans columns 1 .. COLS-2. Inside: a space, the prompt glyph, a space, the text, a space for the
@@ -106,7 +107,8 @@ void composer_view_draw(struct app *app, const struct layout *layout)
     const size_t top = scroll_to_cursor(app, total, cursor_row, rows);
     (void)draw_styled(first_row, 3, glyphs.prompt, theme[ROLE_ACCENT], 1);
     if (!length && !app->picker) {
-        const wchar_t *placeholder = width >= 44 ? L"Write a message…   / commands · Ctrl-P palette" : L"Write a message…";
+        const wchar_t *placeholder = width < 44 ? L"Write a message…" : terminal_cmd_keys()
+            ? L"Write a message…   / commands · Cmd-P palette" : L"Write a message…   / commands · Ctrl-P palette";
         (void)draw_styled(first_row, TEXT_X, placeholder, theme[ROLE_MUTED], width);
     }
     const int style = app->prompt_selected ? theme[ROLE_SELECTED] | A_REVERSE : A_NORMAL;

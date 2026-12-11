@@ -23,6 +23,7 @@ int main(int argc, char **argv)
     if (!setlocale(LC_CTYPE, "") || MB_CUR_MAX == 1) (void)setlocale(LC_CTYPE, "en_US.UTF-8");
     struct app app;
     if (!app_init(&app, argc, argv) || !signals_open()) return 1;
+    (void)terminal_query_keyboard();  // before curses reads the input
     if (!initscr()) return 1;
     (void)raw();
     (void)noecho();
@@ -33,8 +34,10 @@ int main(int argc, char **argv)
     (void)set_escdelay(25);
     terminal_set_mouse(true);
     theme_init();
+    terminal_keyboard_on();
     const bool signals_ok = signals_install();
     if (signals_ok) app_run(&app);
+    terminal_keyboard_off();
     endwin();
     app_free(&app);
     signals_close();

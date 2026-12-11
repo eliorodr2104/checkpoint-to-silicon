@@ -56,6 +56,18 @@ static bool read_key(wint_t *key, bool *special)
     if (*special || *key != 27) return true;
     wint_t next;
     code = get_wch(&next);
+    if (code == OK && next == '[') {
+        // A sequence curses does not know: a kitty key report "CSI params u", or a terminal reply.
+        char params[32];
+        size_t n = 0;
+        while ((code = get_wch(&next)) == OK && n < sizeof(params) - 1 &&
+               ((next >= '0' && next <= '9') || next == ';' || next == ':' || next == '?')) params[n++] = (char)next;
+        params[n] = 0;
+        if (code == ERR && !n) { *key = '[' | KEY_META; return true; }  // Alt-[
+        if (code == KEY_CODE_YES) { ahead.key = next; ahead.special = ahead.held = true; }
+        if (code == OK && next == 'u' && terminal_kitty_key(params, key, special)) return true;
+        return read_key(key, special);  // anything else is dropped
+    }
     if (code == OK) *key = next | KEY_META;
     else if (code == KEY_CODE_YES) {
         ahead.key = next;

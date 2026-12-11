@@ -16,6 +16,7 @@
 #include "views/overlays/palette.h"
 #include "views/shared/draw.h"
 #include "views/shared/menu_list.h"
+#include "views/shared/terminal.h"
 #include "views/shared/theme.h"
 #include "views/transcript/transcript_view.h"
 
@@ -82,7 +83,7 @@ static bool chat_view_mouse(struct app *app, const size_t *matches, size_t count
 
 void chat_view_handle_key(struct app *app, wint_t key, bool special)
 {
-    if (!special && key == 16) { palette_open(app); return; }  // Ctrl-P
+    if (!special && (key == 16 || key == (KEY_SUPER | 'p'))) { palette_open(app); return; }  // Ctrl-P, Cmd-P
     if (!special && key == 7) { app_open_help(app); return; }  // Ctrl-G
     if (!special && key == 19 && !app->confirm) { app_open_settings(app, -1); return; }  // Ctrl-S
     bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));

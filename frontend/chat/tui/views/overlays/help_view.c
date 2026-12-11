@@ -6,6 +6,7 @@
 #include "app/app.h"
 #include "views/shared/draw.h"
 #include "views/shared/popup.h"
+#include "views/shared/terminal.h"
 #include "views/shared/theme.h"
 #include "views/shared/viewport.h"
 
@@ -38,6 +39,14 @@ static const struct { const wchar_t *keys, *text; } rows[] = {
     {L"y / n", L"A tool asks before it changes a file: review the diff under the call, then allow or decline."},
 };
 
+// Where the terminal reports Cmd (kitty keyboard protocol), its keys come first. Elsewhere they are not shown.
+static const wchar_t *keys_of(size_t i)
+{
+    if (terminal_cmd_keys() && !wcscmp(rows[i].keys, L"Ctrl-P")) return L"Cmd-P, Ctrl-P";
+    if (terminal_cmd_keys() && !wcscmp(rows[i].keys, L"Ctrl-A Ctrl-A, Alt-A")) return L"Cmd-A, Ctrl-A Ctrl-A";
+    return rows[i].keys;
+}
+
 enum { KEYS_WIDTH = 24 };
 
 static void help_lines(const struct app *app, struct viewport *view)
@@ -51,14 +60,14 @@ static void help_lines(const struct app *app, struct viewport *view)
             continue;
         }
         const size_t first = view->line;
-        if (!columns) viewport_line(view, rows[i].keys, wcslen(rows[i].keys), theme[ROLE_ACCENT]);
+        if (!columns) viewport_line(view, keys_of(i), wcslen(keys_of(i)), theme[ROLE_ACCENT]);
         view->x = x + (columns ? KEYS_WIDTH : 2);
         view->width = width - (columns ? KEYS_WIDTH : 2);
         viewport_wrap(view, rows[i].text, wcslen(rows[i].text), theme[ROLE_TEXT]);
         view->x = x;
         view->width = width;
         if (columns && view->paint && first >= view->start && first - view->start < (size_t)view->rows)
-            (void)draw_styled(view->row + (int)(first - view->start), x, rows[i].keys, theme[ROLE_ACCENT], KEYS_WIDTH - 2);
+            (void)draw_styled(view->row + (int)(first - view->start), x, keys_of(i), theme[ROLE_ACCENT], KEYS_WIDTH - 2);
     }
     viewport_line(view, NULL, 0, A_NORMAL);
     viewport_line(view, L"Project folder", wcslen(L"Project folder"), theme[ROLE_STRONG]);

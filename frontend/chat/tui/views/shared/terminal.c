@@ -2,6 +2,13 @@
 #include "views/shared/terminal.h"
 
 #include <curses.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
 
 void terminal_set_mouse(bool on)
 {
@@ -15,7 +22,136 @@ void terminal_bind_keys(void)
         {"\033[1;3D", KEY_WORD_LEFT}, {"\033[1;3C", KEY_WORD_RIGHT},  // Alt-arrows: xterm, kitty, Ghostty, WezTerm, iTerm2
         {"\033[1;5D", KEY_WORD_LEFT}, {"\033[1;5C", KEY_WORD_RIGHT},  // Ctrl-arrows
         {"\033[1;9D", KEY_LINE_START}, {"\033[1;9C", KEY_LINE_END},   // Cmd-arrows when the terminal sends them
-        {"\033[97;9u", KEY_SELECT_ALL},                              // Cmd-A as kitty's keyboard protocol writes it
     };
     for (size_t i = 0; i < sizeof(bindings) / sizeof(*bindings); i++) (void)define_key(bindings[i].sequence, bindings[i].key);
+}
+
+// ---- kitty keyboard protocol --------------------------------------------------------------------------------
+
+static bool kitty_supported;
+static volatile sig_atomic_t kitty_on;
+
+static long milliseconds(void)
+{
+    struct timespec now;
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// True if buffer holds "ESC [ ? digits final".
+static bool has_reply(const char *buffer, size_t size, char final)
+{
+    for (size_t i = 0; i + 3 < size; i++) {
+        if (buffer[i] != '\033' || buffer[i + 1] != '[' || buffer[i + 2] != '?') continue;
+        size_t j = i + 3;
+        while (j < size && ((buffer[j] >= '0' && buffer[j] <= '9') || buffer[j] == ';')) j++;
+        if (j < size && buffer[j] == final) return true;
+    }
+    return false;
+}
+
+bool terminal_query_keyboard(void)
+{
+    const char *setting = getenv("C2SI_KITTY_KEYS");
+    if (setting && !strcmp(setting, "0")) return false;
+    struct termios saved, quiet;
+    if (tcgetattr(STDIN_FILENO, &saved)) return false;
+    quiet = saved;
+    quiet.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    quiet.c_cc[VMIN] = 0;
+    quiet.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &quiet)) return false;
+    static const char query[] = "\033[?u\033[c";
+    char reply[512];
+    size_t size = 0;
+    if (write(STDOUT_FILENO, query, sizeof(query) - 1) == (ssize_t)sizeof(query) - 1) {
+        // Every terminal answers the device-attributes request, so its reply ends the wait. One that answers
+        // nothing costs 300 ms once.
+        for (const long end = milliseconds() + 300; size < sizeof(reply) && !has_reply(reply, size, 'c');) {
+            const long left = end - milliseconds();
+            struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+            if (left <= 0 || poll(&input, 1, (int)left) <= 0) break;
+            const ssize_t got = read(STDIN_FILENO, reply + size, sizeof(reply) - size);
+            if (got <= 0) break;
+            size += (size_t)got;
+        }
+    }
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    kitty_supported = has_reply(reply, size, 'u');
+    return kitty_supported;
+}
+
+static void write_all(const char *text)
+{
+    for (size_t size = strlen(text); size;) {
+        const ssize_t written = write(STDOUT_FILENO, text, size);
+        if (written <= 0) return;
+        text += written;
+        size -= (size_t)written;
+    }
+}
+
+// A fatal signal leaves curses' modes behind, as before, but gives the keyboard mode back first.
+static void on_fatal(int number)
+{
+    if (kitty_on) (void)!write(STDOUT_FILENO, "\033[<u", 4);
+    (void)signal(number, SIG_DFL);
+    (void)raise(number);
+}
+
+void terminal_keyboard_on(void)
+{
+    if (!kitty_supported || kitty_on) return;
+    (void)refresh();  // curses switches to the alternate screen on its first update: push on that screen's stack
+    write_all("\033[>1u");
+    kitty_on = 1;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define C2SI_SANITIZED 1
+#endif
+#endif
+#ifndef C2SI_SANITIZED  // the sanitizers report crashes from their own handlers
+    static const int fatal[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
+    for (size_t i = 0; i < sizeof(fatal) / sizeof(*fatal); i++) (void)signal(fatal[i], on_fatal);
+#else
+    (void)on_fatal;
+#endif
+}
+
+void terminal_keyboard_off(void)
+{
+    if (!kitty_on) return;
+    write_all("\033[<u");
+    kitty_on = 0;
+}
+
+bool terminal_cmd_keys(void)
+{
+    return kitty_on;
+}
+
+bool terminal_kitty_key(const char *params, wint_t *key, bool *special)
+{
+    if (!params[0] || params[0] < '0' || params[0] > '9') return false;  // "?flags" is the reply to the query
+    char *end;
+    const unsigned long code = strtoul(params, &end, 10);
+    while (*end == ':') (void)strtoul(end + 1, &end, 10);  // alternate keys, not asked for
+    unsigned long modifiers = 1;
+    if (*end == ';') modifiers = strtoul(end + 1, &end, 10);
+    const unsigned bits = modifiers ? (unsigned)(modifiers - 1) & 15 : 0;  // shift 1, alt 2, ctrl 4, super 8; not locks
+    const bool shift = bits & 1, alt = bits & 2, ctrl = bits & 4, super = bits & 8;
+    *special = false;
+    if (code > 0x10ffff || (code >= 0xe000 && code <= 0xf8ff)) return false;  // keypad and other private-use keys
+    wint_t value = (wint_t)code;
+    if (code == 27) { *key = 27; return true; }  // a lone Escape, now told apart without waiting
+    if (code == 9 && shift) { *key = KEY_BTAB; *special = true; return true; }
+    if (code == 13 && (shift || ctrl)) value = '\n';  // Shift-Enter starts a new line
+    else if (code == 127 && super) value = 21;  // Cmd-Backspace cuts to the start of the line, as on a Mac
+    else if (ctrl && !super && ((code >= 'a' && code <= 'z') || (code >= '@' && code <= '_') || code == ' '))
+        value = code == ' ' ? 0 : (wint_t)(code & 0x1f);
+    else if (shift && code >= 'a' && code <= 'z' && !super) value = (wint_t)(code - 32);
+    if (super && !(code == 127)) value |= KEY_SUPER;
+    if (alt) value |= KEY_META;
+    *key = value;
+    return true;
 }

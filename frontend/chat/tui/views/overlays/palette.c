@@ -11,6 +11,7 @@
 #include "views/shared/draw.h"
 #include "views/shared/menu_list.h"
 #include "views/shared/popup.h"
+#include "views/shared/terminal.h"
 #include "views/shared/theme.h"
 
 // Actions that are keys, not commands. They run from here too.
@@ -98,6 +99,7 @@ static void entry_row(const void *context, size_t choice, struct menu_row *out)
     out->name = entry_title(entry);
     out->description = entry < COMMAND_COUNT ? commands[entry].name : NULL;
     out->tag = entry < COMMAND_COUNT ? commands[entry].keys : actions[entry - COMMAND_COUNT].keys;
+    if (entry == COMMAND_COUNT + ACT_SELECT && terminal_cmd_keys()) out->tag = L"Cmd-A";
 }
 
 static const struct hint hints[] = {{L"↑↓", L"choose"}, {L"Enter", L"run"}, {L"Esc", L"close"}};
@@ -163,7 +165,7 @@ void palette_handle_key(struct app *app, wint_t key, bool special)
 {
     const struct entries list = matching(app);
     const bool enter = (special && key == KEY_ENTER) || (!special && (key == '\n' || key == '\r'));
-    if (!special && (key == 27 || key == 16)) { app->palette = false; return; }  // Esc, Ctrl-P
+    if (!special && (key == 27 || key == 16 || key == (KEY_SUPER | 'p'))) { app->palette = false; return; }  // Esc, Ctrl-P, Cmd-P
     if (special && key == KEY_UP) { if (app->palette_selected) app->palette_selected--; return; }
     if (special && key == KEY_DOWN) { if (app->palette_selected + 1 < list.count) app->palette_selected++; return; }
     if (special && key == KEY_MOUSE) {

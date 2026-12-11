@@ -16,15 +16,15 @@ enum action {
 };
 
 // Terminals send Ctrl-letters as control codes and Alt-letters as Escape then the letter (KEY_META | letter).
-// Select all is Ctrl-A pressed twice: the first goes to the start of the line, as in every shell, and a Ctrl-A
-// there selects the whole prompt. Cmd never reaches a program (Cmd-A selects the terminal's own screen), and Alt-A
-// arrives only where Option is set to send Meta, so it is an alias, with the kitty keyboard protocol's Cmd-A.
+// Select all is Cmd-A where the terminal reports Cmd (kitty keyboard protocol, KEY_SUPER), and Ctrl-A pressed twice
+// everywhere: the first goes to the start of the line, as in every shell, and a Ctrl-A there selects the whole
+// prompt. Alt-A arrives only where Option is set to send Meta, so it is an alias.
 // Up and Down recall history on the first and last row; Ctrl-P is the palette, so Ctrl-P and Ctrl-N do not.
 static const struct { wint_t key; bool special; enum action action; } bindings[] = {
     {KEY_LEFT, true, LEFT}, {KEY_RIGHT, true, RIGHT}, {KEY_UP, true, UP}, {KEY_DOWN, true, DOWN},
     {KEY_HOME, true, LINE_START}, {KEY_END, true, LINE_END}, {KEY_LINE_START, true, LINE_START},
     {KEY_LINE_END, true, LINE_END}, {KEY_WORD_LEFT, true, WORD_LEFT}, {KEY_WORD_RIGHT, true, WORD_RIGHT},
-    {KEY_BACKSPACE, true, BACKSPACE}, {KEY_DC, true, DELETE}, {KEY_ENTER, true, SUBMIT}, {KEY_SELECT_ALL, true, SELECT_ALL},
+    {KEY_BACKSPACE, true, BACKSPACE}, {KEY_DC, true, DELETE}, {KEY_ENTER, true, SUBMIT}, {KEY_SUPER | 'a', false, SELECT_ALL},
     {1, false, START_OR_ALL}, {2, false, LEFT}, {4, false, DELETE}, {5, false, LINE_END}, {6, false, RIGHT},
     {8, false, BACKSPACE}, {127, false, BACKSPACE}, {10, false, NEWLINE}, {11, false, KILL_TO_END}, {13, false, SUBMIT},
     {21, false, KILL_TO_START}, {23, false, KILL_WORD_BACK}, {25, false, YANK},
