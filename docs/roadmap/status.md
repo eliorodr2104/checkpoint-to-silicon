@@ -78,9 +78,8 @@
 - [RUN-PERSISTENT-SCHED](runtime.md#run-persistent-sched) · P1 · Reduce synchronization in one measured decode region
 - [RUN-SME](runtime.md#run-sme) · P2 · SME operand precision and long-context attention
 
-## Conditional · Condizionale · Condicional (4)
+## Conditional · Condizionale · Condicional (3)
 
-- [CMP-PREFIX-TRACE](compiler.md#cmp-prefix-trace) · P2 · Choose the resident prefix from a decode trace
 - [MODEL-OPTIONS](models.md#model-options) · P3 · Optional MoE and Qwen4 runtime features
 - [RUN-EXPERT-PREDICTOR](runtime.md#run-expert-predictor) · P3 · Learn next-layer expert prefetch from captured routes
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
@@ -91,8 +90,9 @@
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 
-## Complete · Concluso · Terminado (6)
+## Complete · Concluso · Terminado (7)
 
+- [CMP-PREFIX-TRACE](compiler.md#cmp-prefix-trace) · P2 · Choose the resident prefix from a decode trace
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
 - [INK-LOOP](inkling.md#ink-loop) · P1 · Loop visits versus expert widths
 - [INK-MTP-DATA](inkling.md#ink-mtp-data) · P1 · Official DSpark weights

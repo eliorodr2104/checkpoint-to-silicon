@@ -3,6 +3,7 @@
 #
 #   tools/final_test.sh                       tutto (circa 50-60 minuti, RAM del modello mai oltre 10 GiB)
 #   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,capture,energy,analyze)
+#   tools/final_test.sh --steps link,matrix --mem 10G --rounds 2   solo il matrix a 10G, ABBA ripetuto due volte (circa 15 minuti)
 #   tools/final_test.sh --keep                non cancella il build linkato alla fine
 #   tools/final_test.sh --selftest            prova l'analisi su dati sintetici (nessun modello, pochi secondi)
 #
@@ -28,6 +29,8 @@ while [ $# -gt 0 ]; do
   case $1 in
     --steps) STEPS=$2; shift ;;
     --keep) KEEP=1 ;;
+    --mem) FT_MEMS=$2; shift ;;       # solo queste memorie per il passo matrix, es. --mem 10G
+    --rounds) FT_ROUNDS=$2; shift ;;  # quante volte ripetere l'ordine ABBA (default 1)
     --selftest) SELFTEST=1 ;;
     -h|--help) sed -n 2,15p "$0"; exit 0 ;;
     *) echo "opzione sconosciuta: $1"; exit 2 ;;
@@ -160,7 +163,7 @@ def matrix():
             ('D', 'C + MTP, 1 bozza', dict(MTPBASE, MODEL_MTP='1', MODEL_DRAFT='1'))]
     report('\n## Matrice: slot e prefisso, taglia variabile, MTP (4 richieste da 128 token per corsa; tok/s sulle ultime 3, cache calda)\n')
     allres = {}
-    for mem in ('8G', '6G', '10G'):
+    for mem in os.environ.get('FT_MEMS', '8G,6G,10G').split(','):
         log(f'--- {mem}: lettura di budget e dimensione slot')
         r, *_ = run_serve(dict(BASE, MODEL_MEMORY=mem), request([0], 2), f'probe {mem}')
         probe = parse(r.stdout)
@@ -172,7 +175,7 @@ def matrix():
         half = int(budget / 2 / slot)
         log(f'    budget {budget / 1e9:.2f} GB, slot {slot} B, meta = {half} slot')
         order = [a[0] for a in arms]
-        order = order + order[::-1]
+        order = (order + order[::-1]) * int(os.environ.get('FT_ROUNDS', '1'))
         by = {a[0]: a for a in arms}
         res = collections.defaultdict(list)
         for i, key in enumerate(order, 1):
@@ -411,6 +414,7 @@ def selftest():
 if __name__ == '__main__':
     {'matrix': matrix, 'check': check, 'profile': profile, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
 PY
+export FT_MEMS=${FT_MEMS:-8G,6G,10G} FT_ROUNDS=${FT_ROUNDS:-1}
 export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy
 
 if [ $SELFTEST = 1 ]; then
