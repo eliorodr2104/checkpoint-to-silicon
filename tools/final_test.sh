@@ -1,13 +1,16 @@
 #!/bin/bash
 # final_test.sh: il test unico su Qwen4-Mixed-16G (M4, 16 GB). Lancialo quando il Mac e' libero.
 #
-#   tools/final_test.sh                       tutto (circa 50-60 minuti, RAM del modello mai oltre 10 GiB)
-#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,capture,energy,analyze)
+#   tools/final_test.sh                       tutto (circa 60-75 minuti, RAM del modello mai oltre 10 GiB)
+#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,membw,kernels,capture,energy,analyze)
+#   tools/final_test.sh --steps link,membw,kernels   tetto di banda della CPU e profilo per kernel (circa 15 minuti)
 #   tools/final_test.sh --steps link,matrix --mem 10G --rounds 2   solo il matrix a 10G, ABBA ripetuto due volte (circa 15 minuti)
 #   tools/final_test.sh --keep                non cancella il build linkato alla fine
-#   tools/final_test.sh --selftest            prova l'analisi su dati sintetici (nessun modello, pochi secondi)
+#   tools/final_test.sh --selftest            prova analisi, membw e kernels su dati sintetici e binari finti (nessun modello, pochi secondi)
 #
 # Passi: link (binario fuso) > matrix (6/8/10 GiB, 5 configurazioni in ABBA) > profile (dove vanno i 35 ms di calcolo)
+#        > membw (tetto di lettura della CPU in GB/s, tools/membw.c, circa 2 minuti, nessun modello)
+#        > kernels (per classe di kernel: ms/token, MB/token, GB/s, % del tetto; prefill SME contro NEON a 64/512/2000 token)
 #        > capture (rotte degli esperti per gli studi offline) > energy (NEON/SME e thread, joule per token, senza sudo)
 #        > analyze (prefisso su traccia e miss per profondita' di layer, dal file di rotte)
 # Risultati: build/final-test/<data>/ (report.md, *.json, routes.bin). build/ e' ignorata da git.
@@ -22,7 +25,7 @@ CORPORA=$MC/data/corpora
 BF16=$MC/data/models/qwen4-35b-a3b
 STAMP=$(date +%Y%m%d-%H%M)
 OUT=$REPO/build/final-test/$STAMP
-STEPS=link,matrix,profile,capture,energy,analyze
+STEPS=link,matrix,profile,membw,kernels,capture,energy,analyze
 KEEP=0
 SELFTEST=0
 while [ $# -gt 0 ]; do
@@ -32,7 +35,7 @@ while [ $# -gt 0 ]; do
     --mem) FT_MEMS=$2; shift ;;       # solo queste memorie per il passo matrix, es. --mem 10G
     --rounds) FT_ROUNDS=$2; shift ;;  # quante volte ripetere l'ordine ABBA (default 1)
     --selftest) SELFTEST=1 ;;
-    -h|--help) sed -n 2,15p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,17p "$0"; exit 0 ;;
     *) echo "opzione sconosciuta: $1"; exit 2 ;;
   esac
   shift
@@ -51,6 +54,7 @@ BIN = os.environ.get('FT_BIN', '')
 OUT = os.environ['FT_OUT']
 WORK = os.environ.get('FT_WORK', '')
 ENERGY = os.environ.get('FT_ENERGY', '')
+MEMBW = os.environ.get('FT_MEMBW', '')
 PRESSURE = {1: 'normale', 2: 'AVVISO', 4: 'CRITICA'}
 BASE = dict(MODEL_PREFETCH='0', MODEL_DRAFT='0', MODEL_LOCK='0')
 MTPBASE = dict(MODEL_PREFILL='neon', MODEL_DECODE='cpu', MODEL_GENERATED_Q4='0', MODEL_SKIP='0', MODEL_REUSE='0', MODEL_KV='0')
@@ -230,6 +234,171 @@ def profile():
         report('```\n' + '\n'.join(keep[:40]) + '\n```')
 
 
+# ------------------------------------------------------------------ membw
+def membw():
+    """tools/membw.c: read-only DRAM bandwidth of the CPU for 1..N threads, sequential and in 1.44 MB chunks. Writes membw.json."""
+    report('\n## Tetto di lettura della CPU (tools/membw.c, nessun modello, regione di 1 GiB)\n')
+    s0, noisy = calm()
+    log('membw: circa 2 minuti, 1..N thread, seq e chunked da 1.44 MB')
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(30): log(f'   ... membw in corso | {fmt(sysinfo())}')
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        r = subprocess.run([MEMBW, '--seconds', '1.5', '--reps', '3'], capture_output=True, text=True, timeout=900)
+    finally:
+        stop.set()
+    s1 = sysinfo()
+    noisy = noisy or s1['level'] >= 2
+    open(f'{OUT}/membw.txt', 'w').write(r.stdout)
+    cells = collections.defaultdict(dict)
+    for m in re.finditer(r'^MEMBW mode=(\w+) threads=(\d+) gbps=([\d.]+)$', r.stdout, re.M):
+        cells[m.group(1)][int(m.group(2))] = float(m.group(3))
+    top = re.search(r'^MEMBW_CEILING gbps=([\d.]+) mode=(\w+) threads=(\d+)$', r.stdout, re.M)
+    if not cells or not top:
+        report(f'ERRORE: membw non ha dato risultati ({r.stderr[-200:]})')
+        return
+    out = dict(ceiling=float(top.group(1)), mode=top.group(2), threads=int(top.group(3)), cells=cells, noisy=noisy)
+    json.dump(out, open(f'{OUT}/membw.json', 'w'), indent=1)
+    report('| thread | seq GB/s | chunked 1.44 MB GB/s |\n|---|---|---|')
+    for t in sorted(cells['seq']): report(f'| {t} | {cells["seq"][t]:.1f} | {cells["chunked"].get(t, 0):.1f} |')
+    report(f'\n**Tetto: {out["ceiling"]:.1f} GB/s** ({out["mode"]}, {out["threads"]} thread){"  (CORSA RUMOROSA: il tetto vero e piu alto)" if noisy else ""}. '
+           'Il teorico della DRAM e 120 GB/s; questo e quanto le CPU riescono a leggere davvero (sola lettura, NEON). '
+           f'Dati grezzi in membw.txt. {fmt(s1)}')
+
+
+def ceilings(threads):
+    """(absolute ceiling, best at `threads` threads) in GB/s from this invocation's membw step, or (None, None)."""
+    try: m = json.load(open(f'{OUT}/membw.json'))
+    except OSError: return None, None
+    at = [v[str(threads)] for v in m['cells'].values() if str(threads) in v]
+    return m['ceiling'], max(at) if at else m['ceiling']
+
+
+# ------------------------------------------------------------------ kernels
+KLENS = (64, 512, 2000)
+KSTEPS = 96
+
+
+def kernel_prompt(n):
+    """A prompt line (count, then ids) of n tokens: the start of a wiki test slice, tokenized with the model's tokenizer."""
+    if os.environ.get('FT_FAKE'): return f'{n} ' + ' '.join(str(1000 + i * 17 % 5000) for i in range(n))
+    text = open(f'{os.environ["FT_CORPORA"]}/wiki-test.txt', errors='ignore').read()[20000:20000 + 24000]
+    out = subprocess.run([os.environ['FT_C2SI'], 'tokenize', f'{WORK}/model.tokenizer.json', '--segments', '-'],
+                         input=json.dumps([{'text': text, 'control': False}]), capture_output=True, text=True, check=True).stdout.split()
+    ids = out[1:1 + int(out[0])]
+    if len(ids) < n: sys.exit(f'kernels: il testo da {len(text)} caratteri da solo {len(ids)} token, ne servono {n}')
+    return f'{n} ' + ' '.join(ids[:n])
+
+
+def parse_profile(stderr):
+    """The new profile lines: per-token decode kernels, their total, and the multi-token (prefill) kernels and total."""
+    num = lambda l: {k: (float(v) if re.fullmatch(r'[-\d.e+]+', v) else v) for k, v in re.findall(r'(\w+)=(\S+)', l)}
+    p = dict(decode={}, prefill={}, total=None, prefill_total=None)
+    for l in stderr.split('\n'):
+        if l.startswith('profile: kernel name='): d = num(l); p['decode'][d['name']] = d
+        elif l.startswith('profile: kernel-total '): p['total'] = num(l)
+        elif l.startswith('profile: prefill-kernel name='): d = num(l); p['prefill'][d['name']] = d
+        elif l.startswith('profile: prefill-total '): p['prefill_total'] = num(l)
+    return p
+
+
+def mean_of(dicts, keys):
+    return {k: sum(d.get(k, 0) for d in dicts) / len(dicts) for k in keys}
+
+
+def kernels():
+    DECODE = ('calls', 'mb', 'wall_us', 'worker_us')
+    PREFILL = ('calls', 'mb', 'ms', 'worker_ms', 'gflops')
+    arms = [('S', 'default (prefill SME)', {}), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon'))]
+    report(f'\n## Profilo per kernel a 8G (MODEL_PROFILE=kernels, {KSTEPS} token generati per corsa; ABBA: S N N S per ogni lunghezza)\n')
+    report('Il profilo rallenta un po la corsa: i tok/s qui non vanno confrontati con quelli delle altre tabelle. '
+           'ms/token e il tempo di parete delle fasi del pool della classe (la vista del thread principale); '
+           '"thread attivi" = tempo occupato sommato dei thread / tempo di parete (10 thread al massimo); '
+           'GB/s = MB letti dai pesi / tempo di parete. "fuori dai kernel" = il resto del token (attesa esperti dall SSD, parti seriali, '
+           'norme, RoPE, ...). % tetto = GB/s sul tetto assoluto di membw (e, tra parentesi, su quello alla stessa conta di thread).\n')
+    for n in KLENS:
+        line = kernel_prompt(n)
+        runs = collections.defaultdict(list)
+        for i, key in enumerate(['S', 'N', 'N', 'S'], 1):
+            _, name, extra = next(a for a in arms if a[0] == key)
+            log(f'kernels prompt {n} corsa {i}/4: {key} {name}')
+            env = dict(BASE, MODEL_MEMORY='8G', MODEL_PROFILE='kernels', **extra)
+            r, secs, s0, s1, noisy = run_serve(env, f'generate {KSTEPS}\n{line}\n', f'kernels {n} {key}')
+            reqs, prof = parse(r.stdout), parse_profile(r.stderr)
+            if len(reqs) != 1 or not prof['decode'] or not prof['total']:
+                log(f'    ERRORE: {len(reqs)} risposte, righe kernel {len(prof["decode"])}; stderr: {r.stderr[-300:]}')
+                continue
+            lines = [l for l in r.stderr.split('\n') if l.startswith('profile: kernel') or l.startswith('profile: prefill')]
+            open(f'{OUT}/kernels_{n}_{key}{len(runs[key]) + 1}.txt', 'w').write('\n'.join(lines))
+            m = reqs[0]['m']
+            runs[key].append(dict(prof=prof, noisy=noisy, tok_s=1000 * len(reqs[0]['tokens']) / m['decode_ms'], prefill_ms=m.get('prefill_ms')))
+            log(f'    token {prof["total"]["token_us"] / 1000:.1f} ms | prefill {m.get("prefill_ms")} ms | {fmt(s1)}{"  <-- RUMOROSA" if noisy else ""}')
+        with open(f'{OUT}/kernels_runs.jsonl', 'a') as f:
+            for key, vs in runs.items():
+                for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'])) + '\n')
+        render_kernels(n, runs, DECODE, PREFILL)
+
+
+def render_kernels(n, runs, DECODE, PREFILL):
+    if not runs.get('S'):
+        report(f'### Prompt di {n} token\n\nNessuna corsa valida.\n')
+        return
+    S = runs['S']
+    noisy = {k: f'{sum(v["noisy"] for v in vs)}/{len(vs)}' for k, vs in runs.items()}
+    threads = int(S[0]['prof']['total'].get('threads', 0))
+    top, top_here = ceilings(threads)
+    token_us = sum(v['prof']['total']['token_us'] for v in S) / len(S)
+    names = sorted({k for v in S for k in v['prof']['decode']})
+    rows = {k: mean_of([v['prof']['decode'][k] for v in S if k in v['prof']['decode']], DECODE) for k in names}
+    report(f'### Prompt di {n} token: decode (default, {len(S)} corse, {threads} thread, corse rumorose {noisy["S"]})\n')
+    report('| kernel | ms/token | quota del token | MB/token | GB/s | thread attivi | % tetto |')
+    report('|---|---|---|---|---|---|---|')
+    tot_wall = tot_mb = 0.0
+    pct = lambda g: f'{100 * g / top:.0f}% ({100 * g / top_here:.0f}%)' if top else '-'
+    for k in sorted(names, key=lambda k: -rows[k]['wall_us']):
+        d = rows[k]
+        gbps = d['mb'] * 1e3 / d['wall_us'] if d['wall_us'] else 0
+        weights = d['mb'] > 0.01
+        report(f'| {k} | {d["wall_us"] / 1000:.2f} | {100 * d["wall_us"] / token_us:.1f}% | {d["mb"]:.1f} | {f"{gbps:.1f}" if weights else "-"} | '
+               f'{d["worker_us"] / d["wall_us"] if d["wall_us"] else 0:.1f} | {pct(gbps) if weights else "-"} |')
+        tot_wall += d['wall_us']
+        tot_mb += d['mb']
+    rest = token_us - tot_wall
+    gbps = tot_mb * 1e3 / tot_wall if tot_wall else 0
+    report(f'| **somma dei kernel** | {tot_wall / 1000:.2f} | {100 * tot_wall / token_us:.1f}% | {tot_mb:.1f} | {gbps:.1f} | | '
+           f'{pct(gbps)} |')
+    report(f'| fuori dai kernel | {rest / 1000:.2f} | {100 * rest / token_us:.1f}% | | | | |')
+    report(f'| **token** | {token_us / 1000:.2f} | 100% | {tot_mb:.1f} | {tot_mb * 1e3 / token_us:.1f} | | '
+           f'{f"{100 * tot_mb * 1e3 / token_us / top:.0f}%" if top else "-"} |')
+    report('\nTetto membw: ' + (f'{top:.1f} GB/s assoluto, {top_here:.1f} GB/s con {threads} thread.\n' if top else
+                               'n/d (il passo membw non e stato eseguito in questa invocazione).\n'))
+    if not runs.get('N'):
+        return
+    pre = {}
+    for key in ('S', 'N'):
+        vs = runs[key]
+        tot = mean_of([v['prof']['prefill_total'] for v in vs if v['prof']['prefill_total']] or [dict(ms=0, tokens=0)], ('ms', 'tokens'))
+        pk = sorted({k for v in vs for k in v['prof']['prefill']})
+        pre[key] = dict(total=tot, rows={k: mean_of([v['prof']['prefill'][k] for v in vs if k in v['prof']['prefill']], PREFILL) for k in pk})
+    report(f'#### Prompt di {n} token: prefill, SME (S, {len(runs["S"])} corse, rumorose {noisy["S"]}) contro NEON (N, {len(runs["N"])} corse, rumorose {noisy["N"]})\n')
+    report(f'Prefill totale: S {pre["S"]["total"]["ms"]:.0f} ms ({pre["S"]["total"]["tokens"]:.0f} token), N {pre["N"]["total"]["ms"]:.0f} ms '
+           f'({pre["N"]["total"]["tokens"]:.0f} token). GFLOP/s = multiply-add x2 sul tempo di parete; GB/s = pesi letti una volta per chiamata.\n')
+    report('| kernel | S ms | S quota | S GFLOP/s | S GB/s | N ms | N quota | N GFLOP/s | N GB/s |')
+    report('|---|---|---|---|---|---|---|---|---|')
+    allnames = sorted({k for key in pre for k in pre[key]['rows']}, key=lambda k: -pre['S']['rows'].get(k, {}).get('ms', 0))
+    for k in allnames:
+        cells = []
+        for key in ('S', 'N'):
+            d, t = pre[key]['rows'].get(k), pre[key]['total']['ms']
+            if not d: cells += ['-'] * 4; continue
+            cells += [f'{d["ms"]:.1f}', f'{100 * d["ms"] / t:.1f}%' if t else '-',
+                      f'{d["gflops"]:.0f}' if d['gflops'] else '-', f'{d["mb"] / d["ms"]:.1f}' if d['mb'] > 0.05 and d['ms'] else '-']
+        report(f'| {k} | ' + ' | '.join(cells) + ' |')
+    report('')
+
+
 # ------------------------------------------------------------------ capture
 def capture():
     path = f'{OUT}/routes.bin'
@@ -396,6 +565,63 @@ def analyze(path=None, label='rotte catturate'):
     report('\nSe "miss evitate" non batte "frequenza" di almeno il 5%, la scelta del prefisso da traccia non vale il lavoro.')
 
 
+# Fake binaries for the selftest: the lines are the ones runtime/native.c prints (same format strings).
+FAKE_MODEL = r'''#!/usr/bin/env python3
+import os, sys
+lines = sys.stdin.read().split('\n')
+steps, n = int(lines[0].split()[1]), int(lines[1].split()[0])
+neon = os.environ.get('MODEL_PREFILL') == 'neon'
+k = 2.0 if neon else 1.0  # NEON prefill: twice the time of SME
+for i in range(steps): print('TOKEN', 1000 + i)
+print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d}' % (25 * steps, 0.5 * n * k, n))
+e = sys.stderr
+e.write('profile: kernel name=expert_gate_up:4b calls=48.0 mb=800.000 wall_us=10000.0 worker_us=50000.0 gbps=80.0 gbps_worker=16.0\n')
+e.write('profile: kernel name=attn_qkv:4b calls=12.0 mb=200.000 wall_us=4000.0 worker_us=16000.0 gbps=50.0 gbps_worker=12.5\n')
+e.write('profile: kernel name=other calls=100.0 mb=0.000 wall_us=2000.0 worker_us=4000.0 gbps=0.0 gbps_worker=0.0\n')
+e.write('profile: kernel-total mb=1000.000 wall_us=16000.0 token_us=40000.0 threads=4\n')
+e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, 0.5 * n * k))
+e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.4 * n * k, 1.6 * n * k, 1000 / k))
+e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
+'''
+FAKE_MEMBW = r'''#!/usr/bin/env python3
+for t in range(1, 5):
+    print('MEMBW mode=seq threads=%d gbps=%.2f' % (t, 25.0 * t))
+    print('MEMBW mode=chunked threads=%d gbps=%.2f' % (t, 22.5 * t))
+print('MEMBW_BEST mode=seq gbps=100.00 threads=4')
+print('MEMBW_CEILING gbps=100.00 mode=seq threads=4')
+'''
+
+
+def selftest_kernels():
+    global BIN, MEMBW
+    os.environ['FT_FAKE'] = '1'
+    for name, body in (('fakemodel', FAKE_MODEL), ('fakemembw', FAKE_MEMBW)):
+        with open(f'{OUT}/{name}', 'w') as f: f.write(body)
+        os.chmod(f'{OUT}/{name}', 0o755)
+    BIN, MEMBW = f'{OUT}/fakemodel', f'{OUT}/fakemembw'
+    membw()
+    kernels()
+    text = open(f'{OUT}/report.md').read()
+    want = ['**Tetto: 100.0 GB/s** (seq, 4 thread)',
+            '| expert_gate_up:4b | 10.00 | 25.0% | 800.0 | 80.0 | 5.0 | 80% (80%) |',
+            '| attn_qkv:4b | 4.00 | 10.0% | 200.0 | 50.0 | 4.0 | 50% (50%) |',
+            '| other | 2.00 | 5.0% | 0.0 | - | 2.0 | - |',
+            '| fuori dai kernel | 24.00 | 60.0% | | | | |',
+            '| **token** | 40.00 | 100% | 1000.0 | 25.0 | | 25% |',
+            '| expert_gate_up:4b | 25.6 | 80.0% | 1000 | 27.3 | 51.2 | 80.0% | 500 | 13.7 |',
+            '| lm_head:4b | 6.4 | 20.0% | 100 | 2.2 | 12.8 | 20.0% | 50 | 1.1 |',
+            'Prefill totale: S 32 ms (64 token), N 64 ms (64 token)',
+            'Prefill totale: S 1000 ms (2000 token), N 2000 ms (2000 token)']
+    missing = [w for w in want if w not in text]
+    if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-3000:])
+    assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt')
+    log('selftest kernels: report e tabelle come previsti')
+    os.remove(f'{OUT}/membw.json')  # no membw in the invocation: the ceiling columns say so
+    open(f'{OUT}/report.md', 'w').close()
+    kernels()
+    assert 'n/d (il passo membw non e stato eseguito' in open(f'{OUT}/report.md').read()
+
+
 def selftest():
     import random
     random.seed(1)
@@ -409,13 +635,14 @@ def selftest():
                 f.write(struct.pack('<III', 0, layer, 8) + struct.pack('<8H', *es) + struct.pack('<8f', *([0.1] * 8)) + bytes(4096))
     analyze(path, 'dati sintetici (autotest)')
     os.remove(path)
+    selftest_kernels()
 
 
 if __name__ == '__main__':
-    {'matrix': matrix, 'check': check, 'profile': profile, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
+    {'matrix': matrix, 'check': check, 'profile': profile, 'membw': membw, 'kernels': kernels, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
 PY
 export FT_MEMS=${FT_MEMS:-8G,6G,10G} FT_ROUNDS=${FT_ROUNDS:-1}
-export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy
+export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy FT_MEMBW=$WORK/membw FT_C2SI=$REPO/build/c2si FT_CORPORA=$CORPORA
 
 if [ $SELFTEST = 1 ]; then
   say "Autotest dell'analisi (dati sintetici, nessun modello)"
@@ -463,14 +690,23 @@ if has link; then
   "$REPO/build/c2si" draft-pack "$BF16" "$WORK/model.draft" 4 2>&1 | tail -1
   python3 "$REPO/tools/route_study/prompts.py" "$CORPORA" "$WORK/model.tokenizer.json" "$REPO/build/c2si" "$WORK/prompts.in" 128
   xcrun clang -O2 "$REPO/tools/energy.c" -o "$WORK/energy" -lIOReport -framework CoreFoundation
-  ls -la "$WORK/model" "$WORK/model.draft" "$WORK/energy" | awk '{print "   ", $5, $NF}'
+  xcrun clang -O2 -mcpu=native "$REPO/tools/membw.c" -o "$WORK/membw" -pthread
+  ls -la "$WORK/model" "$WORK/model.draft" "$WORK/energy" "$WORK/membw" | awk '{print "   ", $5, $NF}'
   echo "link ok"
 fi
-[ -x "$WORK/model" ] || { echo "manca $WORK/model: lancia anche il passo link"; exit 1; }
+NEEDS_MODEL=0
+for st in matrix check profile kernels capture energy; do has $st && NEEDS_MODEL=1; done
+[ $NEEDS_MODEL = 0 ] || [ -x "$WORK/model" ] || { echo "manca $WORK/model: lancia anche il passo link"; exit 1; }
 
 has matrix  && { step "matrix: 5 configurazioni x 3 memorie x ABBA (circa 25 minuti)"; python3 "$OUT/ft.py" matrix; }
 has check   && { step "check: token identici e prefill NEON, 8G (circa 10 minuti)"; python3 "$OUT/ft.py" check; }
 has profile && { step "profile: dove vanno i 35 ms di calcolo (circa 3 minuti)"; python3 "$OUT/ft.py" profile; }
+has membw   && { step "membw: tetto di lettura della CPU, 1..N thread (circa 2 minuti, senza modello)"
+                 [ -x "$WORK/membw" ] || xcrun clang -O2 -mcpu=native "$REPO/tools/membw.c" -o "$WORK/membw" -pthread || exit 1
+                 python3 "$OUT/ft.py" membw; }
+has kernels && { step "kernels: profilo per kernel a 8G, prefill SME contro NEON a 64/512/2000 token, ABBA (circa 12 minuti)"
+                 make -C "$REPO" build/c2si 2>&1 | tail -1
+                 python3 "$OUT/ft.py" kernels; }
 has capture && { step "capture: rotte degli esperti per gli studi offline (circa 6 minuti)"; python3 "$OUT/ft.py" capture; }
 has energy  && { step "energy: NEON/SME e thread, joule per token (circa 10 minuti)"; python3 "$OUT/ft.py" energy; }
 has analyze && [ -f "$OUT/routes.bin" ] && { step "analyze: prefisso su traccia e miss per layer (circa 3 minuti)"; python3 "$OUT/ft.py" analyze; }
