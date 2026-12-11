@@ -11,3 +11,5 @@ Capture: run any MoE package with `MODEL_ROUTE_DUMP=routes.bin` through `serve` 
 - `rd.c`: latency of one expert-sized read split into 1 to 4 concurrent chunks.
 
 Results: [qwen4-expert-lookahead-m4.json](../../docs/measurements/qwen4-expert-lookahead-m4.json).
+- `size.c` (with `sizes.py`, which reads the per-expert sizes from a lowered `schedule.h`): the expert cache at equal bytes with experts of their real sizes: fixed slots of the largest expert against one pool per size, mixed slots (an expert takes any slot at least as large) and a 16 KiB page arena. `size routes.bin sizes.txt PREFIX_BYTES SLOT_BYTES...`.
+- `prompts.py` (serve input for a capture or a timed run) and `abba_compact.py` (fixed against compact slots, ABBA on one binary, tokens compared across arms).

@@ -2602,8 +2602,10 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 // and slots for on-demand pread with F_NOCACHE. MODEL_BUDGET accepts bytes or K, M or G suffixes (powers of 1,024).
 // Misses can be read in parallel. The kernels wait for the bytes they use to give identical output across budgets
 // with all selected experts enabled. MODEL_EXPERT_FILE overrides the file path.
-// MODEL_SLOTS overrides the slot count. Without tuning it uses three quarters of the budget (TUNE_EXPERT_SLOT_SHARE), with at least one token's experts
-// when slots are needed. Replacement uses decayed routing counts and recency, excluding slots held by the current
+// MODEL_SLOTS overrides the slot count (in slots of the largest expert's size). Without tuning the slots take three quarters
+// of the budget (TUNE_EXPERT_SLOT_SHARE), with at least one token's experts when slots are needed. The slots take the
+// experts' real sizes (expert_slots_open; MODEL_EXPERT_COMPACT=0: all of the largest's), so the same bytes hold more
+// experts when sizes differ. Replacement uses decayed routing counts and recency, excluding slots held by the current
 // batch. MODEL_DECAY=0 selects LRU. The LRU scan took about 10 us at 6,000 slots on the measured full model.
 // On an 8-layer Qwen3-30B-A3B cut (EN, 256 decode tokens), at 0.48 / 0.8 / 1.2 GB the hit rate was 51 / 76 / 91%
 // with one tenth in slots and 61 / 79 / 93% with half. At 0.8 GB and 94% in slots it was still 79% (IT: equal or
@@ -2694,6 +2696,11 @@ static struct {
     const unsigned char *prefix;
     size_t prefix_bytes, budget;
     unsigned char *slots;
+    // Slot s is bytes [slot_off[s], slot_off[s + 1]) of slots; NULL: every slot is MODEL_EXPERT_SLOT_BYTES (fixed). A slot
+    // takes an expert of its class or a smaller one (class: index of the size among the experts' distinct slot needs).
+    size_t *slot_off;
+    unsigned slot_n, classes;                  // the slots slot_off describes; size classes (1: fixed slots)
+    unsigned char *slot_class, entry_class[MODEL_EXPERT_ENTRIES];
     unsigned count, active;                    // normal slot ceiling; slots in use now (expert_fit)
     bool locked;                               // serve wired the slots (keep_weights)
     uint64_t evicted, *ghost;                  // bytes evicted so far; per entry: evicted at its eviction + 1, 0: none
@@ -2722,10 +2729,34 @@ static struct {
     } metrics;
 } expert_borrow;
 
+// Where slot s is in tier.slots and how many bytes it has.
+static size_t slot_at(unsigned s) { return tier.slot_off ? tier.slot_off[s] : (size_t)s * MODEL_EXPERT_SLOT_BYTES; }
+static size_t slot_bytes(unsigned s) { return slot_at(s + 1) - slot_at(s); }
+// The active slots in slots of the largest expert's size, rounded up (the unit of MODEL_SLOTS and the tuned slot count).
+static unsigned expert_active_equivalent(void)
+{
+    return (unsigned)((slot_at(tier.active) + MODEL_EXPERT_SLOT_BYTES - 1) / MODEL_EXPERT_SLOT_BYTES);
+}
+
+// The most slots (up to limit) that fit in `bytes`: the first n slots take slot_at(n) bytes.
+static unsigned expert_slots_fit(size_t bytes, unsigned limit)
+{
+    if (!tier.slot_off) {
+        const size_t fit = bytes / MODEL_EXPERT_SLOT_BYTES;
+        return fit < limit ? (unsigned)fit : limit;
+    }
+    unsigned low = 0, high = limit < tier.slot_n ? limit : tier.slot_n;  // slot_at(low) <= bytes
+    while (low < high) {
+        const unsigned mid = low + (high - low + 1) / 2;
+        if (slot_at(mid) <= bytes) low = mid;
+        else high = mid - 1;
+    }
+    return low;
+}
+
 static unsigned expert_slot_limit(size_t room, size_t prefix, unsigned limit)
 {
-    const size_t fit = room > prefix ? (room - prefix) / MODEL_EXPERT_SLOT_BYTES : 0;
-    return fit < limit ? (unsigned)fit : limit;
+    return expert_slots_fit(room > prefix ? room - prefix : 0, limit);
 }
 
 // Per expert use: in the prefix (hits), in a slot (slot_hits), read on demand (misses); prefetches: reads of predicted
@@ -2842,14 +2873,14 @@ static const struct expert_prefetch_tuning expert_tuning = {
 
 static size_t expert_effective_bytes(void)
 {
-    return tier.prefix_bytes + (size_t)tier.active * MODEL_EXPERT_SLOT_BYTES;
+    return tier.prefix_bytes + slot_at(tier.active);
 }
 
 static unsigned expert_prefetch_limit(unsigned spare_slots)
 {
     if (!adaptive_experts.enabled) return tier.prefetch;
     const size_t bytes = expert_effective_bytes();
-    const enum expert_prefetch_basis basis = expert_prefetch_basis(&expert_tuning, bytes, tier.active, adaptive_experts.explicit_depth);
+    const enum expert_prefetch_basis basis = expert_prefetch_basis(&expert_tuning, bytes, expert_active_equivalent(), adaptive_experts.explicit_depth);
     if (basis != adaptive_experts.basis) {
         expert_prefetch_rebase(&adaptive_experts.policy, basis);
         adaptive_experts.basis = basis;
@@ -2880,11 +2911,16 @@ static void expert_prefetch_outcome(unsigned slot, bool useful)
     expert_prefetch_observe(&adaptive_experts.policy, useful);
 }
 
-static bool in_prefix(const struct expert_collection *c, unsigned layer, unsigned e)
+static bool in_prefix_of(const struct expert_collection *c, unsigned layer, unsigned e, size_t prefix_bytes)
 {
     const struct weight w = expert_extent(c, layer, e);
     // pruned experts never, and none with a ternary matrix (T1 is unpacked into a slot)
-    return w.bits >= 2 && !expert_has_ternary(w.bits) && w.offset + expert_size(c, w.bits) <= tier.prefix_bytes;
+    return w.bits >= 2 && !expert_has_ternary(w.bits) && w.offset + expert_size(c, w.bits) <= prefix_bytes;
+}
+
+static bool in_prefix(const struct expert_collection *c, unsigned layer, unsigned e)
+{
+    return in_prefix_of(c, layer, e, tier.prefix_bytes);
 }
 
 // In memory now: mapped in the prefix or held by a slot (MODEL_SKIP keeps those, prefetch skips them).
@@ -2906,6 +2942,131 @@ static void expert_calibration(void)
             }
     }
     tier.calibration_hit = total ? inside / total : 0;
+}
+
+// The bytes a slot needs for an expert: its resident layout (expert_size). An expert with a ternary matrix is read into
+// the slot's end and unpacked forward, so the slot also holds its extent plus the unpacking's growth (the compiler's
+// MODEL_EXPERT_SLOT_BYTES is the largest of these).
+static size_t expert_slot_need(const struct expert_collection *c, unsigned bits)
+{
+    size_t need = expert_size(c, bits);
+#ifdef MODEL_EXPERT_LOW_WIDTHS
+    if (expert_has_ternary(bits)) {
+        const size_t unpack = (t1_extent(c, bits) + t1_growth(c, bits) + 16383) / 16384 * 16384;
+        need = unpack > need ? unpack : need;
+    }
+#endif
+    return need;
+}
+
+// Compact slots: experts differ in size (widths per projection, ternary matrices), so a slot of the largest size wastes
+// the difference. Every expert gets a class, the smallest of at most EXPERT_CLASSES distinct slot sizes that holds its
+// need (more distinct needs merge into the next larger size, the cheapest first), and the slots come in the classes'
+// proportions of the demand of the experts outside the prefix (the root of calibration uses + 1), interleaved so that any run of
+// slots from the first has about that mix. An expert takes any slot of its class or a larger one (victim_slot_for).
+// The first MOE_K slots are of the largest class: a batch of the largest experts always fits.
+enum { EXPERT_CLASSES = 8 };
+
+struct expert_need { size_t bytes; unsigned count; };
+
+static int expert_need_order(const void *a, const void *b)
+{
+    const size_t x = ((const struct expert_need *)a)->bytes, y = ((const struct expert_need *)b)->bytes;
+    return (x > y) - (x < y);
+}
+
+// Distinct needs ascending with their counts: while more than EXPERT_CLASSES remain, merge the class whose experts waste
+// the least in the next larger slot into it. Returns the number left.
+static unsigned expert_need_merge(struct expert_need *need, unsigned n)
+{
+    while (n > EXPERT_CLASSES) {
+        unsigned cheapest = 0;
+        double least = INFINITY;
+        for (unsigned i = 0; i + 1 < n; ++i) {
+            const double waste = (double)need[i].count * (double)(need[i + 1].bytes - need[i].bytes);
+            if (waste < least) least = waste, cheapest = i;
+        }
+        need[cheapest + 1].count += need[cheapest].count;
+        memmove(need + cheapest, need + cheapest + 1, (n - cheapest - 1) * sizeof(*need));
+        --n;
+    }
+    return n;
+}
+
+// Fills tier.entry_class and class_bytes[0..n) ascending; returns n.
+static unsigned expert_classes_open(size_t class_bytes[EXPERT_CLASSES])
+{
+    struct expert_need *need = malloc(MODEL_EXPERT_ENTRIES * sizeof(*need));
+    check(need != NULL, "expert class allocation failed");
+    unsigned n = 0, all = 0;
+    for (unsigned k = 0; k < MODEL_EXPERT_COLLECTIONS; ++k) {
+        const struct expert_collection *c = model_collections + k;
+        for (unsigned l = 0; l < c->layers; ++l)
+            for (unsigned e = 0; e < c->count; ++e) {
+                const struct weight w = expert_extent(c, l, e);
+                if (w.bits) need[all++] = (struct expert_need){expert_slot_need(c, w.bits), 1};
+            }
+    }
+    qsort(need, all, sizeof(*need), expert_need_order);
+    for (unsigned i = 0; i < all; ++i) {  // distinct sizes with their counts
+        if (n && need[n - 1].bytes == need[i].bytes) ++need[n - 1].count;
+        else need[n++] = need[i];
+    }
+    n = expert_need_merge(need, n);
+    if (!n) n = 1, need[0].bytes = MODEL_EXPERT_SLOT_BYTES;
+    for (unsigned i = 0; i < n; ++i) class_bytes[i] = need[i].bytes;
+    free(need);
+    memset(tier.entry_class, 0, sizeof(tier.entry_class));
+    for (unsigned k = 0; k < MODEL_EXPERT_COLLECTIONS; ++k) {
+        const struct expert_collection *c = model_collections + k;
+        for (unsigned l = 0; l < c->layers; ++l)
+            for (unsigned e = 0; e < c->count; ++e) {
+                const struct weight w = expert_extent(c, l, e);
+                if (!w.bits) continue;
+                const size_t bytes = expert_slot_need(c, w.bits);
+                unsigned cls = 0;
+                while (class_bytes[cls] < bytes) ++cls;
+                tier.entry_class[expert_entry(c, l, e)] = (unsigned char)cls;
+            }
+    }
+    return n;
+}
+
+// Compact slots for the experts outside a prefix of prefix_bytes. A uniform package keeps the fixed slots.
+static void expert_slots_open(size_t prefix_bytes)
+{
+    size_t class_bytes[EXPERT_CLASSES];
+    const unsigned classes = expert_classes_open(class_bytes);
+    tier.classes = classes;
+    if (classes == 1 && class_bytes[0] == MODEL_EXPERT_SLOT_BYTES) return;
+    double demand[EXPERT_CLASSES] = {0}, total = 0;
+    for (unsigned k = 0; k < MODEL_EXPERT_COLLECTIONS; ++k) {
+        const struct expert_collection *c = model_collections + k;
+        for (unsigned l = 0; l < c->layers; ++l)
+            for (unsigned e = 0; e < c->count; ++e)
+                if (expert_extent(c, l, e).bits && !in_prefix_of(c, l, e, prefix_bytes)) {
+                    const double uses = sqrt(1.0 + c->uses[(size_t)l * c->count + e]);  // replayed on captured decode streams: better than 1 or the plain count
+                    demand[tier.entry_class[expert_entry(c, l, e)]] += uses, total += uses;
+                }
+    }
+    if (!total) demand[classes - 1] = total = 1;
+    const unsigned n = MODEL_EXPERT_ENTRIES;
+    tier.slot_off = malloc((n + 1) * sizeof(*tier.slot_off)), tier.slot_class = malloc(n);
+    check(tier.slot_off && tier.slot_class, "expert slot allocation failed");
+    unsigned placed[EXPERT_CLASSES] = {0};
+    tier.slot_off[0] = 0;
+    for (unsigned s = 0; s < n; ++s) {
+        unsigned pick = classes - 1;
+        if (s >= MOE_K) {  // the class furthest behind its share
+            double behind = -INFINITY;
+            for (unsigned i = 0; i < classes; ++i) {
+                const double lag = demand[i] / total * (s + 1) - placed[i];
+                if (demand[i] > 0 && lag > behind) behind = lag, pick = i;
+            }
+        }
+        ++placed[pick], tier.slot_class[s] = (unsigned char)pick, tier.slot_off[s + 1] = tier.slot_off[s] + class_bytes[pick];
+    }
+    tier.slot_n = n;
 }
 
 static void open_experts(const struct compiled_model *model, bool borrow)
@@ -2977,8 +3138,14 @@ static void open_experts(const struct compiled_model *model, bool borrow)
     if (!slotless || (memory.bounded && memory_room() >= floor)) {
         const unsigned slot_limit = SETTING("SLOTS") ? number(SETTING("SLOTS"), MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: 1 to every expert")
                                                      : MODEL_EXPERT_ENTRIES;
-        tier.count = SETTING("SLOTS") ? slot_limit : slots_default ? slots_default
-                                                                                    : (unsigned)(budget / 4 * TUNE_EXPERT_SLOT_SHARE / slot);
+        // The slot half in bytes. MODEL_SLOTS and the tuned count are slots of the largest expert's size.
+        size_t target = SETTING("SLOTS") ? (size_t)slot_limit * slot : slots_default ? (size_t)slots_default * slot
+                                                                                                    : budget / 4 * TUNE_EXPERT_SLOT_SHARE;
+        if (memory.bounded && target > budget) target = budget;
+        // Slots of the experts' real sizes (MODEL_EXPERT_COMPACT=0: every slot the largest expert's size).
+        if (!slotless && setting("EXPERT_COMPACT", 1, 1))
+            expert_slots_open(budget > target ? (budget - target) / 16384 * 16384 : 0);
+        tier.count = expert_slots_fit(target, MODEL_EXPERT_ENTRIES);
         tier.count = tier.count < MOE_K ? MOE_K : tier.count > MODEL_EXPERT_ENTRIES ? MODEL_EXPERT_ENTRIES : tier.count;
         if (slotless) tier.count = MOE_K;  // dormant until the growing KV needs the prefix's space
         else {
@@ -2986,18 +3153,17 @@ static void open_experts(const struct compiled_model *model, bool borrow)
                 const size_t room = memory_room();
                 if (room < floor) memory_limit_error("core and one token's expert slots", memory.total - room + floor);
             }
-            if (memory.bounded && tier.count > budget / slot) tier.count = budget / slot < MOE_K ? MOE_K : (unsigned)(budget / slot);
-            tier.prefix_bytes = budget > tier.count * slot ? (budget - tier.count * slot) / 16384 * 16384 : 0;
+            tier.prefix_bytes = budget > slot_at(tier.count) ? (budget - slot_at(tier.count)) / 16384 * 16384 : 0;
             if (tier.prefix_bytes > MODEL_EXPERT_FILE_BYTES) tier.prefix_bytes = MODEL_EXPERT_FILE_BYTES;
         }
         unsigned reserve = tier.count;
         if (borrow && memory.bounded && !slotless && !tier.skip) {
             const size_t room = memory_room();
-            const unsigned fit = expert_slot_limit(room < cap ? room : cap, tier.prefix_bytes, slot_limit);
+            const unsigned fit = expert_slot_limit(room < cap ? room : cap, tier.prefix_bytes, expert_slots_fit((size_t)slot_limit * slot, MODEL_EXPERT_ENTRIES));
             if (fit > reserve) reserve = fit;
             expert_borrow.capacity = reserve;
         }
-        void *slots = mmap(NULL, reserve * slot, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        void *slots = mmap(NULL, slot_at(reserve), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         tier.owner = malloc(reserve * sizeof(*tier.owner)), tier.used = calloc(reserve, sizeof(*tier.used));
         tier.ready = malloc(reserve * sizeof(*tier.ready)), tier.fetched = calloc(reserve, sizeof(*tier.fetched));
         check(slots != MAP_FAILED && tier.owner && tier.used && tier.ready && tier.fetched, "expert slot allocation failed");
@@ -3068,18 +3234,19 @@ static double expert_slot_cost(const struct expert_collection *c, unsigned s)
 static void read_slot(unsigned s, const struct expert_collection *c, struct weight w, bool speculative, struct demand_expert *demand)
 {
     if (demand) demand->submit = demand_tick();
-    unsigned char *slot = tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES;
+    unsigned char *slot = tier.slots + slot_at(s);
     const off_t offset = (off_t)w.offset;
     const unsigned F = c->hidden;
 #ifdef MODEL_EXPERT_LOW_WIDTHS
     const bool ternary = expert_has_ternary(w.bits);
-    const size_t bytes = ternary ? t1_extent(c, w.bits) : expert_size(c, w.bits), at = ternary ? MODEL_EXPERT_SLOT_BYTES - bytes : 0;
-    const size_t growth = ternary ? t1_growth(c, w.bits) : 0;
-    check(!ternary || (MODEL_EXPERT_SLOT_BYTES >= bytes && at >= growth), "expert slots too small to unpack T1 in place");
+    const size_t room = slot_bytes(s), bytes = ternary ? t1_extent(c, w.bits) : expert_size(c, w.bits);
+    const size_t at = ternary && room >= bytes ? room - bytes : 0, growth = ternary ? t1_growth(c, w.bits) : 0;
+    check(!ternary || (room >= bytes && at >= growth), "expert slots too small to unpack T1 in place");
 #else
-    const size_t bytes = expert_size(c, w.bits), at = 0;
+    const size_t room = slot_bytes(s), bytes = expert_size(c, w.bits), at = 0;
     (void)F;
 #endif
+    check(room >= expert_size(c, w.bits), "expert slot too small for its expert");
     atomic_store_explicit(tier.ready + s, 0, memory_order_relaxed);
 #ifdef MODEL_EXPERT_SCHEDULE_V1
     const bool sample = expert_scheduler.enabled;
@@ -3174,7 +3341,7 @@ static void expert_wait(_Atomic uint32_t *ready) { expert_wait_record(ready, NUL
 // included (the seed), older uses fading by MODEL_DECAY per token (default 0.95; 0: plain LRU). Replayed on 8,192
 // tokens per language (tools/simulate_tiers.py --policy lfu), it reads 3 / 7 / 25% fewer bytes per EN token than LRU at
 // 4.7 / 6 / 8 GiB, 12 / 17 / 52% fewer IT (decay 0.9-0.99 within 1-2 points of each other).
-static int victim_slot(const struct expert_collection *c, bool ready_only, bool demand)
+static int victim_slot_for(const struct expert_collection *c, bool ready_only, bool demand, unsigned class)
 {
     int s = -1;
 #ifdef MODEL_EXPERT_SCHEDULE_V1
@@ -3185,6 +3352,7 @@ static int victim_slot(const struct expert_collection *c, bool ready_only, bool 
 #endif
     for (unsigned i = 0; i < tier.active; ++i) {
         if (tier.used[i] == tier.stamp || (ready_only && !atomic_load_explicit(tier.ready + i, memory_order_relaxed))) continue;
+        if (tier.slot_class && tier.slot_class[i] < class) continue;  // too small for the expert
         const double a = tier.owner[i] < 0 ? -1 : tier.score[tier.owner[i]];
 #ifdef MODEL_EXPERT_SCHEDULE_V1
         if (expert_scheduler.visit) {
@@ -3196,7 +3364,9 @@ static int victim_slot(const struct expert_collection *c, bool ready_only, bool 
         }
 #endif
         const double b = s < 0 || tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
-        if (s < 0 || a < b || (a == b && tier.used[i] < tier.used[s])) s = (int)i;
+        // equal scores: the least recently used; between empty slots the smaller one
+        const bool smaller = s >= 0 && a < 0 && tier.slot_class && tier.slot_class[i] != tier.slot_class[s];
+        if (s < 0 || a < b || (a == b && (smaller ? tier.slot_class[i] < tier.slot_class[s] : tier.used[i] < tier.used[s]))) s = (int)i;
     }
 #ifdef MODEL_EXPERT_SCHEDULE_V1
     if (scheduled >= 0) {
@@ -3205,6 +3375,12 @@ static int victim_slot(const struct expert_collection *c, bool ready_only, bool 
     }
 #endif
     return s;
+}
+
+// Any slot (the smallest class): the victim for experts of every size.
+__attribute__((unused)) static int victim_slot(const struct expert_collection *c, bool ready_only, bool demand)
+{
+    return victim_slot_for(c, ready_only, demand, 0);
 }
 
 // tokens[e]: uses of the collection's expert e in layer. The decay advances once per token, at the first layer of the
@@ -3228,7 +3404,7 @@ static void evict_slot(unsigned s)
     if (tier.owner[s] < 0) return;
     if (tier.fetched[s]) expert_prefetch_outcome(s, false);
     tier.slot_of[tier.owner[s]] = -1;
-    tier.evicted += MODEL_EXPERT_SLOT_BYTES, tier.ghost[tier.owner[s]] = tier.evicted + 1;
+    tier.evicted += slot_bytes(s), tier.ghost[tier.owner[s]] = tier.evicted + 1;
     tier.owner[s] = -1, tier.fetched[s] = false;
 }
 
@@ -3263,7 +3439,7 @@ static void expert_fit(void)
             tier.prefix_bytes = prefix;
             expert_calibration();
         }
-        slots = (room - tier.prefix_bytes) / MODEL_EXPERT_SLOT_BYTES;
+        slots = expert_slots_fit(room - tier.prefix_bytes, UINT_MAX);
     }
     const unsigned level = atomic_load_explicit(&memory.level, memory_order_relaxed);
     const bool pressure = level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL);
@@ -3278,8 +3454,8 @@ static void expert_fit(void)
     if (shrink) expert_scheduler_flush(false);
 #endif
     const unsigned from = shrink ? want : tier.active, to = shrink ? tier.active : want;
-    unsigned char *const at = tier.slots + (size_t)from * MODEL_EXPERT_SLOT_BYTES;
-    const size_t bytes = (size_t)(to - from) * MODEL_EXPERT_SLOT_BYTES;
+    unsigned char *const at = tier.slots + slot_at(from);
+    const size_t bytes = slot_at(to) - slot_at(from);
     for (unsigned s = from; shrink && s < to; ++s) expert_wait(tier.ready + s), evict_slot(s);
     if (shrink && tier.locked) munlock(at, bytes);  // wired pages (serve) are not released otherwise
     if (shrink) release_pages(at, bytes);
@@ -3384,20 +3560,21 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
             }
             tier.used[s] = tier.stamp;
         } else {
-            s = victim_slot(c, true, true);
+            const unsigned class = tier.entry_class[expert_entry(c, layer, e)];
+            s = victim_slot_for(c, true, true, class);
             if (s < 0) {
                 // Every unheld slot is being filled. Wait for the normal replacement victim and leave other reads running.
-                s = victim_slot(c, false, true);
+                s = victim_slot_for(c, false, true, class);
                 check(s >= 0, "expert batch has no unheld slot");
                 expert_wait(tier.ready + s);
             }
             const uint64_t ghost = tier.ghost[expert_entry(c, layer, e)];  // a miss GHOST_BYTES more slots would have saved
             // Evicted by a speculative read and demanded again within one cache turnover: that read cost this miss.
             if (adaptive_experts.displaced[expert_entry(c, layer, e)] && ghost &&
-                tier.evicted + 1 - ghost <= (uint64_t)tier.active * MODEL_EXPERT_SLOT_BYTES)
+                tier.evicted + 1 - ghost <= slot_at(tier.active))
                 expert_speculation_regret(&adaptive_experts.spec);
             if (ghost && tier.evicted + 1 - ghost < GHOST_BYTES)
-                memory.ghost_ms[0] += 0.35 + MODEL_EXPERT_SLOT_BYTES / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
+                memory.ghost_ms[0] += 0.35 + expert_transfer_bytes(c, w) / 3.4e6;  // a read round + the bytes at 3.4 GB/s from the SSD probe
             assign_slot((unsigned)s, c, layer, e);
             read_slot((unsigned)s, c, w, false, demand);
             ++expert_stats.misses, ++missed;
@@ -3408,7 +3585,7 @@ static struct expert_batch issue_experts(const struct expert_collection *c, unsi
         }
         ++held;
         pending[taken] = tier.ready + s;
-        where[taken] = at_address(tier.slots + (size_t)s * MODEL_EXPERT_SLOT_BYTES, expert_layout(w.bits));
+        where[taken] = at_address(tier.slots + slot_at((unsigned)s), expert_layout(w.bits));
     }
     expert_stats.rounds += missed > 0;
     if (mark) {
@@ -3483,7 +3660,7 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
     for (unsigned k = 0; k < n; ++k) {
         const unsigned e = list[k];
         if (expert_resident(c, layer, e)) continue;
-        const int s = victim_slot(c, true, false);
+        const int s = victim_slot_for(c, true, false, tier.entry_class[expert_entry(c, layer, e)]);
         if (s < 0) return;
         bool displaces = false;
         if (gated) {
@@ -4912,7 +5089,7 @@ static void keep_weights(void)
     keep_range(weight_start, weight_end, "weights");
 #ifdef MODEL_EXPERTS
     if (tier.prefix_bytes) keep_range(tier.prefix, tier.prefix + tier.prefix_bytes, "resident experts");
-    if (tier.active) keep_range(tier.slots, tier.slots + (size_t)tier.active * MODEL_EXPERT_SLOT_BYTES, "expert slots");
+    if (tier.active) keep_range(tier.slots, tier.slots + slot_at(tier.active), "expert slots");
     tier.locked = !(SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0"));
 #endif
 }
@@ -5444,14 +5621,15 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                                            b->rounds - a->rounds, b->bytes - a->bytes, b->prefetches - a->prefetches,
                                            b->prefetch_hits - a->prefetch_hits, b->skipped - a->skipped, b->wait_ms - a->wait_ms}};
     printf(",\"expert_budget_bytes\":%zu,\"expert_prefix_bytes\":%zu,\"expert_slots\":%u,\"expert_slots_active\":%u,"
-           "\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes, tier.count, tier.active, tier.calibration_hit);
+           "\"expert_slot_bytes\":%zu,\"expert_slot_classes\":%u,\"expert_calibration_hit\":%.4f", tier.budget, tier.prefix_bytes,
+           tier.count, tier.active, slot_at(tier.count), tier.slot_off ? tier.classes : 1u, tier.calibration_hit);
     if (expert_borrow.capacity) {
         const typeof(expert_borrow.metrics) *m = &expert_borrow.metrics;
         const unsigned peak = m->peak_slots > tier.count ? m->peak_slots - tier.count : 0;
         printf(",\"expert_borrow\":{\"slot_ceiling\":%u,\"prefill_slots\":%u,\"decode_peak_slots\":%u,"
                "\"peak_loan_bytes\":%zu,\"released_scratch_bytes\":%zu,\"revoked_slots\":%llu,\"pressure_revoked_slots\":%llu,"
                "\"loan_slot_uses\":%llu,\"loan_slot_ready_hits\":%llu,\"end_revoke_ms\":%.3f}",
-               expert_borrow.capacity, m->prefill_slots, m->peak_slots, (size_t)peak * MODEL_EXPERT_SLOT_BYTES,
+               expert_borrow.capacity, m->prefill_slots, m->peak_slots, slot_at(peak + tier.count) - slot_at(tier.count),
                m->scratch_bytes, (unsigned long long)m->revoked, (unsigned long long)m->pressure_revoked,
                (unsigned long long)m->uses, (unsigned long long)m->ready_hits, m->revoke_ms);
     }
