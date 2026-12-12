@@ -1179,7 +1179,8 @@ static void shared_compute(void)
 static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
                            float (*out)[MODEL_WIDTH])
 {
-    const bool match = shared_job.c == c && shared_job.w == w && shared_job.x == x && shared_job.T == T;
+    const bool match = shared_job.state != SHARED_NONE && shared_job.c == c && shared_job.w == w
+                    && shared_job.x == x && shared_job.T == T;
     bool weighted = false;
 #if MODEL_GPU_HYBRID
     // Even an obsolete submission must drain before its scratch can be reused.
@@ -1188,8 +1189,7 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
         shared_job.state = weighted ? SHARED_DONE : SHARED_ARMED;
     }
 #endif
-    if (shared_job.state == SHARED_NONE || !match)
-        shared_prepare(c, w, x, T);
+    if (!match) shared_prepare(c, w, x, T);
     if (shared_job.state == SHARED_ARMED) shared_compute();
     const bool gated = w->mix != SIZE_MAX;
     const float *down = shared_job.down, *mix = shared_job.mix;

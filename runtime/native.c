@@ -6490,6 +6490,7 @@ int main(int argc, char **argv)
     if (hybrid_requested) {
         metal_request.mask = setting("HYBRID_OPS", 0, 255);
         if (setting("METAL_SHARED", 0, 1)) metal_request.mask |= HYBRID_SHARED;
+        if (setting("METAL_HYPER", 0, 1)) metal_request.mask |= HYBRID_HYPER;
 #if MODEL_GPU_HYBRID
 #if MODEL_METAL_PLAN_VERSION == 1
         const unsigned supported = MODEL_METAL_OP_MASK;
@@ -6528,6 +6529,10 @@ int main(int argc, char **argv)
             .attention = hybrid_ops & HYBRID_ATTENTION, .attention_full = hybrid_ops & HYBRID_ATTENTION_FULL,
 #if MODEL_MOE_SHARED_HIDDEN
             .shared_hidden = hybrid_ops & HYBRID_SHARED ? MODEL_MOE_SHARED_HIDDEN : 0,
+#endif
+#if MODEL_HYPER_STREAMS
+            .hyper_streams = hybrid_ops & HYBRID_HYPER ? MODEL_HYPER_STREAMS : 0,
+            .hyper_rank = MODEL_HYPER_RANK_MAX,
 #endif
             .experts = hybrid_ops & HYBRID_EXPERT,
         };

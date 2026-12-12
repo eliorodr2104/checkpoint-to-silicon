@@ -17,6 +17,9 @@ struct read_weights {
 static struct {
     struct read_weights read[3];
     uint16_t head[L * W];
+#ifdef TEST_METAL_DEVICE
+    uint16_t zero_up[N * R];
+#endif
 } payload __attribute__((used, section("__MODEL,__weights"))) = {.read = {{.norm = {1}}}};
 static float reference_head[L * W];
 
@@ -57,6 +60,30 @@ static float gap(const float *got, const float *expected, size_t count)
     assert(magnitude > .0001f && difference <= magnitude * .0001f);
     return difference / magnitude;
 }
+
+#ifdef TEST_METAL_DEVICE
+// Project an odd number of rows through several heads in one command, using the
+// runtime's NEON path as an independent oracle for each output slice.
+static void projection_sets(const struct hyper_w *w)
+{
+    enum { B = 35, M = 33 };
+    float x[B * R], cpu[3][B * M], gpu[3][B * M];
+    const unsigned rows[] = {M, 1, 3};
+    const size_t offsets[] = {w[1].up, w[1].inject, w[0].down};
+    float *out[] = {gpu[0], gpu[1], gpu[2]};
+    struct bf16_job jobs[3];
+    for (unsigned i = 0; i < B * R; ++i) x[i] = fixture(i, 7);
+    for (unsigned i = 0; i < 3; ++i) jobs[i] = (struct bf16_job){bf16_rows(offsets[i]), x, cpu[i], rows[i]};
+    bf16_neon(3, jobs, R, B);
+    for (unsigned count = 1; count <= 3; ++count) {
+        memset(gpu, 0, sizeof gpu);
+        assert(gpu_hybrid_bf16(x, R, B, count, offsets, rows, out, false));
+        for (unsigned i = 0; i < count; ++i) gap(gpu[i], cpu[i], B * rows[i]);
+        const struct gpu_hybrid_metrics m = gpu_hybrid_take_metrics();
+        assert(m.commands == 1 && m.dispatch[M_BF16] == count && !m.rejected[M_BF16]);
+    }
+}
+#endif
 
 static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
 
@@ -155,6 +182,62 @@ int main(void)
         printf("test_hyper_native %s: relative logit error %.2g full, %.2g replay%s\n", pass ? "SME" : "NEON", relative,
                replay_error, pass ? "" : "; final row byte-identical");
     }
+#ifdef TEST_METAL_DEVICE
+    {
+        const struct gpu_hybrid_config cfg = {.weights=weight_start, .weight_bytes=sizeof payload, .budget=1 << 20,
+                                              .width=W, .capacity=T - 1, .hyper_streams=S, .hyper_rank=R,
+                                              .bf16=true, .bf16_tiled=true};
+        const bool available = gpu_hybrid_open(&cfg) != 0;
+        hybrid_ops = HYBRID_HYPER;
+        hybrid_prefill = true;
+        // The entire prompt exceeds the admitted capacity. Recompute on CPU, including the final merge.
+        float *carry = forward(p, w, embedded, T);
+        logits(p + 2, w + 2, carry, 0, T, replay[0]);
+        assert(!memcmp(got, replay, sizeof got));
+        struct gpu_hybrid_metrics m = gpu_hybrid_take_metrics();
+        assert(!m.commands && m.rejected[M_HYPER] == 3);
+        puts("test_hyper_native: rejected Metal reads reproduced all CPU logits byte for byte");
+        if (!available) {
+            fprintf(stderr, "test_hyper_native: Metal comparison unavailable (%s)\n", gpu_open_failure());
+            return 1;
+        }
+        projection_sets(w);
+
+        // A zero up matrix gives sigmoid(0) = 1/2. Isolate each stream's RMS and gain.
+        struct hyper_w norm_only = w[2];
+        norm_only.up = offset(payload.zero_up);
+        for (unsigned s = 0; s < S; ++s) {
+            float h[N] = {0}, hn[N];
+            memcpy(h + s * W, embedded[s], sizeof(row_t));
+            hyper_norm(p + 2, payload.read[2].norm, h, 1, hn);
+            hyper_read_rows(p + 2, &norm_only, h, 0, 1, x, NULL);
+            for (unsigned j = 0; j < W; ++j) hn[s * W + j] *= .5f / S;
+            gap(x[0], hn + s * W, W);
+        }
+        // Nonzero first, plus a read with and without injection. The CPU still owns the live carry.
+        static row_t ref[T];
+        float inj[S * T];
+        reference_hyper_read(shape, reference, carry_ref + N, 7, ref[0], inject_ref);
+        hyper_read_rows(p, w, carry_ref, 1, 7, x, inj);
+        gap(x[0], ref[0], 7 * W);
+        gap(inj, inject_ref, 7 * S);
+        logits(p + 2, w + 2, carry_ref, T - 1, 1, last);
+        gap(last, expected[T - 1], L);
+        unsigned first = 0;
+        const unsigned blocks[] = {3, 5, T - 8};
+        for (unsigned i = 0; i < 3; ++i) {
+            carry = forward(p, w, embedded + first, blocks[i]);
+            gap(carry, carry_ref + first * N, blocks[i] * N);
+            logits(p + 2, w + 2, carry, 0, blocks[i], replay[first]);
+            first += blocks[i];
+        }
+        gap(replay[0], expected[0], T * L);
+        m = gpu_hybrid_take_metrics();
+        assert(m.commands == S + 2 + 9 && m.dispatch[M_HYPER] == S * 5 + 6 + 5 + 3 * 17 && !m.rejected[M_HYPER]);
+        hybrid_prefill = false;
+        puts("test_hyper_native Metal: stream RMS, injection, final merge, three blocks and capacity fallback");
+    }
+#endif
     // The elementwise passes in the pool (MODEL_ELEMENTWISE, default) leave the carry and the logits bit for bit those of
     // main alone, on the NEON products and, where there is SME, the SME ones.
     static float pooled_carry[T * N], serial_carry[T * N], pooled_logits[T][L], serial_logits[T][L];

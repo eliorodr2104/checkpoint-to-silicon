@@ -18,6 +18,8 @@ static void check_plan(const struct composition *c, unsigned mask)
     char expected[80];
     snprintf(expected, sizeof expected, "#define MODEL_METAL_OP_MASK %u\n", mask);
     assert(strstr(text[0], expected));
+    assert(metal_selection(text[0], true).hybrid == (mask != 0));
+    assert(!metal_selection(text[0], false).hybrid);
     assert(strstr(text[0], "#define MODEL_METAL_CPU_FALLBACK 1\n"));
     assert(strstr(text[0], "#define MODEL_METAL_HAS_FULL_DRIVER 0\n"));
     free(text[0]);
@@ -35,6 +37,9 @@ int main(void)
     check_plan(&c, HYBRID_EXPERT);
     ops[1].p.moe.shared_hidden = 32;
     check_plan(&c, HYBRID_EXPERT | HYBRID_SHARED);
+    ops[0].tech = TECH_HYPER_READ;
+    check_plan(&c, HYBRID_EXPERT | HYBRID_SHARED | HYBRID_HYPER);
+    ops[0].tech = TECH_DELTANET;
     ops[1].p.moe.shared_hidden = 0;
     block.count = 3;
     check_plan(&c, HYBRID_EXPERT | HYBRID_BF16 | HYBRID_ATTENTION | HYBRID_ATTENTION_FULL);

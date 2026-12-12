@@ -4,7 +4,7 @@
 
 // The low eight bits are the public MODEL_HYBRID_OPS mask. Dense stages follow.
 enum metal_op {
-    M_RESIDUAL, M_MESSAGE, M_BF16, M_CONV, M_EXPERT, M_QK, M_MESSAGE_FULL, M_ATTENTION, M_SHARED,
+    M_RESIDUAL, M_MESSAGE, M_BF16, M_CONV, M_EXPERT, M_QK, M_MESSAGE_FULL, M_ATTENTION, M_SHARED, M_HYPER,
     M_Q, M_K, M_V, M_O, M_GATE, M_UP, M_DOWN, M_PREPARE, M_ROPE, M_ATTEND, M_ADD, M_COUNT
 };
 struct gpu_hybrid_metrics {
@@ -20,7 +20,7 @@ struct metal_request {
 static inline void metal_report(FILE *f, struct metal_request request, struct gpu_hybrid_metrics m)
 {
     static const char *const names[M_COUNT] = {
-        "residual","message","bf16","conv","expert","qk","message_full","attention","shared",
+        "residual","message","bf16","conv","expert","qk","message_full","attention","shared","hyper",
         "q","k","v","o","gate","up","down","prepare","rope","attend","add"
     };
     unsigned coverage = 0, dispatches = 0;

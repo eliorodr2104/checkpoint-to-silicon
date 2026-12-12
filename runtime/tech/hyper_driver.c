@@ -122,6 +122,12 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
     const unsigned channels = p->streams * p->width;
     const size_t row = (2 * (size_t)channels + p->rank) * sizeof(float);
     const size_t limit = (2 * (size_t)channels + MODEL_HYPER_RANK_MAX) * sizeof(float);
+#if MODEL_GPU_HYBRID
+    if (hybrid_prefill && (hybrid_ops & HYBRID_HYPER)) {
+        const struct gpu_hyper_read read = {p->width, p->streams, p->rank, T, p->eps, w->norm, w->down, w->up, w->inject};
+        if (gpu_hyper_read(&read, H + (size_t)first * channels, output[0], inject)) return;
+    }
+#endif
     float *Hn = scratch_workspace(&workspace, T * row, BLOCK * limit);
     float *mix = Hn + (size_t)T * channels, *down = mix + (size_t)T * channels;
     const struct kscope outer = kscope_set(K_HYPER, KBITS_BF16);  // the BF16 products of the read (MODEL_PROFILE=kernels)

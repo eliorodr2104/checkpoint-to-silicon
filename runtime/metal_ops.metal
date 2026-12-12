@@ -38,6 +38,43 @@ kernel void rms_norm_f32(device const float *input [[buffer(0)]], device const f
     }
 }
 
+// Only the staged copy of the carry is normalized. Stream gains repeat for each token.
+kernel void hyper_norm_f32(device float *carry [[buffer(0)]], device const float *gain [[buffer(1)]],
+                           constant metal_hyper_args &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint group [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[METAL_OP_SIMDGROUPS];
+    device float *x = carry + (ulong)row * p.width;
+    const float inv = inverse_rms_f32(x, partial, p.width, p.eps, tid, group, lane, METAL_OP_THREADS);
+    for (uint i = tid; i < p.width; i += METAL_OP_THREADS)
+        x[i] = (x[i] * inv) * gain[(row % p.streams) * p.width + i];
+}
+
+kernel void hyper_mid_f32(device float *down [[buffer(0)]], constant metal_hyper_args &p [[buffer(1)]],
+                          uint i [[thread_position_in_grid]])
+{
+    const float d = down[i] / float(p.streams);
+    down[i] = d / (1.0f + exp(-d));
+}
+
+kernel void hyper_mix_f32(device const float *hn [[buffer(0)]], device const float *mix [[buffer(1)]],
+                          device float *output [[buffer(2)]], device float *inject [[buffer(3)]],
+                          constant metal_hyper_args &p [[buffer(4)]], uint i [[thread_position_in_grid]])
+{
+    const ulong start = (ulong)(i / p.width) * p.streams * p.width + i % p.width;
+    float sum = 0;
+    for (uint s = 0; s < p.streams; ++s) {
+        const ulong j = start + (ulong)s * p.width;
+        sum = fma(1.0f / (1.0f + exp(-mix[j])), hn[j], sum);
+    }
+    output[i] = sum / float(p.streams);
+    for (uint s = i % p.width; s < p.injections; s += p.width) {
+        const ulong j = (ulong)(i / p.width) * p.streams + s;
+        inject[j] = 2.0f / (1.0f + exp(-inject[j] / float(p.streams)));
+    }
+}
+
 // For each token, concatenate the separately normalized hidden and message rows.
 kernel void rms_norm_pair_f32(device const float *hidden [[buffer(0)]], device const float *message [[buffer(1)]],
                               device float *output [[buffer(2)]], constant metal_norm_args &p [[buffer(3)]],

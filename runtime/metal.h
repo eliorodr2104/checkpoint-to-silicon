@@ -42,7 +42,7 @@ double gpu_end(float *x, unsigned T);
 struct gpu_hybrid_config {
     const unsigned char *weights;
     size_t weight_bytes, budget, expert_headroom;
-    unsigned width, hidden, capacity, expert_capacity, shared_hidden;
+    unsigned width, hidden, capacity, expert_capacity, shared_hidden, hyper_streams, hyper_rank;
     bool pressure, bf16_tiled;
     bool residual, message, message_full, bf16, convolution, attention, attention_full, experts;
 };
@@ -51,6 +51,12 @@ size_t gpu_hybrid_open(const struct gpu_hybrid_config *config);
 // One outstanding shared branch. Join publishes down and optional sigmoid factors only on success.
 bool gpu_shared_begin(const float *input, unsigned tokens, unsigned hidden, size_t gate, size_t up, size_t down, size_t mix);
 bool gpu_shared_join(float *down, float *factors);
+struct gpu_hyper_read {
+    unsigned width, streams, rank, tokens;
+    float eps;
+    size_t norm, down, up, inject;
+};
+bool gpu_hyper_read(const struct gpu_hyper_read *read, const float *carry, float *output, float *inject);
 bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t queries, unsigned query_count,
                          unsigned tokens, float *const *out);
 struct gpu_message {

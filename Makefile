@@ -136,18 +136,22 @@ build/test_metal_ops: tests/test_metal_ops.m runtime/expert_format.h runtime/met
 build/metal_ops.%.metallib: build/metal_ops.metallib runtime/metal_archive.sh
 	/bin/sh runtime/metal_archive.sh $< $@ $*
 
-METAL_OPS_LIB = build/metal_ops$(if $(MODELC_METAL_ARCH),.$(MODELC_METAL_ARCH)).metallib
+METAL_SUFFIX = $(if $(MODELC_METAL_ARCH),.$(MODELC_METAL_ARCH))
+METAL_OPS_LIB = build/metal_ops$(METAL_SUFFIX).metallib
 METAL_FIXTURE_FLAGS = -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function \
     -Itests/fixtures/runtime -Ibuild/fixtures -DTEST_METAL_DEVICE -DGPU_HYBRID=1 -DMODEL_GPU_HYBRID=1 \
     -DMODEL_GPU_HYBRID_RESIDUAL=0 -DMODEL_GPU_HYBRID_MESSAGE=0 -DMODELC_METAL_ARCHIVE=$(if $(MODELC_METAL_ARCH),1,0) \
     -fobjc-arc -framework Metal -framework Foundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __metallib -Xlinker $(METAL_OPS_LIB)
 METAL_FIXTURE_DEPS = runtime/native.c $(wildcard runtime/metal*.m runtime/*.h runtime/tech/* tests/fixtures/runtime/*) $(METAL_OPS_LIB)
-build/test_shared_device: tests/test_metal_groups.c tests/test_expert_io.c build/fixtures/expert_schedule.h build/fixtures/shared_driver.h $(METAL_FIXTURE_DEPS)
+build/test_hyper_device$(METAL_SUFFIX): tests/test_hyper_native.c src/reference/tech_hyper.c src/reference/tech_hyper.h $(METAL_FIXTURE_DEPS)
+	$(CC) $(METAL_FIXTURE_FLAGS) $< runtime/metal.m src/reference/tech_hyper.c src/common/util.c -framework Accelerate -o $@
+build/test_shared_device$(METAL_SUFFIX): tests/test_metal_groups.c tests/test_expert_io.c build/fixtures/expert_schedule.h build/fixtures/shared_driver.h $(METAL_FIXTURE_DEPS)
 	$(CC) $(METAL_FIXTURE_FLAGS) $< runtime/metal.m -o $@
 
-metal-test: build/test_metal_ops $(METAL_OPS_LIB) build/test_shared_device
+metal-test: build/test_metal_ops $(METAL_OPS_LIB) build/test_shared_device$(METAL_SUFFIX) build/test_hyper_device$(METAL_SUFFIX)
 	build/test_metal_ops $(word 2,$^) $(if $(MODELC_METAL_ARCH),--archive)
-	build/test_shared_device
+	build/test_shared_device$(METAL_SUFFIX)
+	build/test_hyper_device$(METAL_SUFFIX)
 
 # Missing checkpoints fail by default. MODELC_ALLOW_SKIP=1 permits partial local runs.
 MODEL_TESTS := test_model test_tokenizer test_reference
