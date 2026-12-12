@@ -1,5 +1,6 @@
 #import "../runtime/metal_pipeline.h"
 #include <assert.h>
+#include <math.h>
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -39,6 +40,63 @@ static id<MTLBuffer> storage(size_t n)
     return b;
 }
 
+// Independent scalar unpacker. Small dyadic operands make every partial sum exact in FP32.
+static float weight(const unsigned char *packed, unsigned bits, unsigned r, unsigned k)
+{
+    const unsigned stride = 8 + 32 * bits;
+    const unsigned char *tile = packed + r / 4 * (8 + 2 * stride);
+    const unsigned char *group = tile + 8 + k / 64 * stride;
+    unsigned lane = r % 4, c = k % 64;
+    const unsigned char *p = group + 8 + lane * 4 + c % 4;
+    unsigned code = 0, used = 0;
+    for (unsigned plane = 8; plane; plane /= 2) {
+        if (!(bits & plane)) continue;
+        unsigned columns = 8 * plane;
+        unsigned value = p[16 * ((c % columns) / 4)];
+        code |= ((value >> (plane * (c / columns))) & ((1u << plane) - 1)) << used;
+        p += 32 * plane;
+        used += plane;
+    }
+    // The production threadgroup stages dequantized weights in half.
+    return (_Float16)(((_Float16 const *)tile)[lane] * (float)group[lane] * (code - .5f * (signed char)group[4 + lane]));
+}
+
+static void preparation(void)
+{
+    enum { N = 128 };
+    id<MTLBuffer> a = storage(N * 4), b = storage(N * 4), signs = storage(N), y = storage(N * 2), gains = storage(N * 2);
+    for (unsigned mode = 0; mode <= 2; ++mode) {
+        float v[N], sum = 0, worst = 0;
+        for (int j = 0; j < N; ++j) {
+            ((signed char *)signs.contents)[j] = j % 3 ? 1 : -1;
+            ((_Float16 *)gains.contents)[j] = 1;
+            float x = ((float *)a.contents)[j] = (j % 17 - 8) / 16.f;
+            float u = ((float *)b.contents)[j] = (j % 7 - 3) / 8.f;
+            v[j] = mode == 2 ? x / (1 + expf(-x)) * u : mode ? x + u : x;
+            sum += v[j] * v[j];
+        }
+        unsigned args[] = {N, mode, 0, 64, mode == 1};
+        run(0, @"prepare", @[gains,a,b,y,signs], args, sizeof args, MTLSizeMake(1,1,1), 256);
+        if (mode == 1) for (unsigned j = 0; j < N; ++j) {
+            assert(((float *)a.contents)[j] == v[j]);
+            v[j] /= sqrtf(sum / N + 1e-6f);
+        }
+        for (unsigned h = 1; h < 64; h *= 2)
+            for (unsigned j = 0; j < N; ++j) if (!(j & h)) {
+                float x = v[j], other = v[j + h];
+                v[j] = x + other;
+                v[j + h] = x - other;
+            }
+        for (unsigned j = 0; j < N; ++j) {
+            float want = (_Float16)(v[j] * (j % 3 ? .125f : -.125f));
+            float err = fabsf(((_Float16 *)y.contents)[j] - want);
+            assert(err <= (mode ? .004f : 0));
+            worst = fmaxf(worst, err);
+        }
+        printf("prepare mode %u max abs %g\n", mode, worst);
+    }
+}
+
 static void tiles(unsigned versions)
 {
     enum { R = 64, K = 128, T = 128 };
@@ -59,7 +117,13 @@ static void tiles(unsigned versions)
         for (unsigned n = 15; n <= 65; n = n == 15 ? 33 : n + 32) {
             for (unsigned j = 0; j < T * K; ++j)
                 ((_Float16 *)x.contents)[j] = j < n * K ? ((int)(j % 17) - 8) / 16.f : 0;
-            bool first = true;
+            for (unsigned t = 0; t < n; ++t)
+                for (unsigned r = 0; r < R; ++r) {
+                    float sum = 0;
+                    for (unsigned k = 0; k < K; ++k)
+                        sum += weight(weights.contents, bits, r, k) * ((_Float16 *)x.contents)[t * K + k];
+                    reference[t * R + r] = sum;
+                }
             const unsigned sizes[][2] = {{64,64},{64,32},{64,16},{32,32},{32,16}};
             for (unsigned t = 0; t < 5; ++t)
                 for (NSString *suffix in @[@"", @"_s", @"_sd"])
@@ -68,9 +132,7 @@ static void tiles(unsigned versions)
                         NSString *name = [NSString stringWithFormat:@"matmul%u_%ux%u%@", bits, rows, tokens, suffix];
                         memset(y.contents, 0xff, y.length);
                         run(i, name, @[weights, x, y], args, sizeof args, MTLSizeMake(R / rows, (n + tokens - 1) / tokens, 1), 128);
-                        if (first) memcpy(reference, y.contents, n * R * 4);
-                        else assert(!memcmp(reference, y.contents, n * R * 4));
-                        first = false;
+                        assert(!memcmp(reference, y.contents, n * R * 4));
                     }
         }
     }
@@ -91,6 +153,7 @@ int main(int argc, char **argv)
             assert(libraries[i] && archives[i]);
             for (NSString *name in libraries[i].functionNames) load(i, name);
         }
+        preparation();
         tiles(argc - 1);
     }
 }

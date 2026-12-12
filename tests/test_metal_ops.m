@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "../runtime/metal_ops.h"
+#include "../runtime/expert_format.h"
 #include "../runtime/metal_loop.h"
 #include "../runtime/metal_experts.h"
 #include "../runtime/metal_pipeline.h"
@@ -92,6 +93,38 @@ static void reference_project(const uint16_t *weights, const float *x, float *y,
     }
 }
 
+static void ordered_bf16(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    enum { C = 24, R = 7, T = 3 };
+    float x[C * T], values[C * R];
+    uint16_t w[C * R];
+    for (unsigned i = 0; i < C * T; ++i) x[i] = sinf(i + .25f);
+    for (unsigned i = 0; i < C * R; ++i) {
+        float v = cosf(i);
+        uint32_t bits;
+        memcpy(&bits, &v, 4);
+        w[i] = bits >> 16;
+        bits &= 0xffff0000;
+        memcpy(values + i, &bits, 4);
+    }
+    id<MTLBuffer> weights = [d newBufferWithBytes:w length:sizeof w options:MTLResourceStorageModeShared];
+    id<MTLBuffer> input = data(d, x, sizeof x), output = [d newBufferWithLength:T * R * 4 options:MTLResourceStorageModeShared];
+    for (unsigned sme = 0; sme <= 1; ++sme) {
+        struct metal_bf16_ordered_args a = {C,R,T,sme};
+        dispatch(d, q, lib, @"bf16_project_ordered_f32", @[weights,input,output], &a, sizeof a, MTLSizeMake(R,T,1), false);
+        for (unsigned t = 0; t < T; ++t) for (unsigned r = 0; r < R; ++r) {
+            float acc[8] = {0};
+            for (unsigned c = 0; c < C; ++c) {
+                unsigned lane = sme ? 0 : c % 8;
+                acc[lane] = fmaf(values[r * C + c], x[t * C + c], acc[lane]);
+            }
+            for (unsigned j = 0; j < 4; ++j) acc[j] += acc[j + 4];
+            float expected = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            assert(!memcmp(&expected, (float *)output.contents + t * R + r, 4));
+        }
+    }
+}
+
 static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
 {
     enum { ROWS = 12, COLS = 128, TOKENS = 5, GROUPS = COLS / 64 };
@@ -113,7 +146,11 @@ static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MT
     assert(qbuf && rbuf && sbuf && out);
     float *result = out.contents;
 
-    for (unsigned bits = 2; bits <= 4; ++bits) {
+    const unsigned descriptors[] = {expert_projection_v1(1, 3), expert_projection_v1(4, 1), expert_projection_v1(3, 4)};
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned format = expert_compute_format(descriptors[i / 2]);
+        const unsigned bits = i % 2 ? expert_down_width(format) : expert_gate_width(format);
+        assert(bits == ((unsigned[]){2,3,4,2,3,4})[i]);
         unsigned char packed[ROWS * (2 + GROUPS * (2 + 8 * 4))] = {0};
         uint8_t codes[ROWS][COLS], scales[ROWS][GROUPS];
         int8_t zeros[ROWS][GROUPS];
@@ -292,6 +329,7 @@ int main(int argc, char **argv)
             for (NSString *name in library.functionNames) load_pipeline(device, library, name);
         }
         assert(library && queue);
+        ordered_bf16(device, queue, library);
         enum { W = 133, T = 3, S = METAL_RESIDUAL_SOURCES, Q = 3, ROW = T * W };
         const float eps = 1e-6f;
         float sources[S][T][W] = {0}, queries[Q][W], scale[W];
