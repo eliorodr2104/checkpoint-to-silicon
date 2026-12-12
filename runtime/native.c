@@ -6046,6 +6046,8 @@ int main(int argc, char **argv)
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SHARED_OVERLAP=0: the shared expert's products after the routed experts, not while their reads are in flight\n"
              "(default 1; same bits).\n"
+             "MODEL_ROUTE_LISTS=0: prefill's BF16 router selection on the main thread and a scan of every route per expert,\n"
+             "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
              "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
              "one unit per thread instead of one per value head (default 1; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
@@ -6366,6 +6368,7 @@ int main(int argc, char **argv)
     elementwise_pool = setting("ELEMENTWISE", 1, 1);
 #ifdef MODEL_EXPERTS
     shared_overlap = setting("SHARED_OVERLAP", 1, 1);
+    route_lists = setting("ROUTE_LISTS", 1, 1);
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);

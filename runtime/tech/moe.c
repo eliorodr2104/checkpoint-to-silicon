@@ -712,6 +712,63 @@ static void route_dump_write(unsigned plan, unsigned layer, unsigned K, const st
     fflush(file);
 }
 
+// A block's routes by expert: one stable list per expert of the (token, weight) pairs that chose it, token order then rank,
+// from one pass over the routes and the histogram's prefix sums, instead of one scan of every route per expert. The same
+// pairs in the same order as the scan. MODEL_ROUTE_LISTS=0 scans per expert, and selects each token's experts on main.
+static bool route_lists = true;
+static struct {
+    unsigned start[MODEL_EXPERTS + 1], token[BLOCK * MOE_K];
+    float weight[BLOCK * MOE_K];
+} route_list;
+
+static void route_lists_build(const struct route *routes, unsigned T, unsigned K, const unsigned *tokens, unsigned E)
+{
+    unsigned fill[MODEL_EXPERTS];
+    route_list.start[0] = 0;
+    for (unsigned e = 0; e < E; ++e) fill[e] = route_list.start[e], route_list.start[e + 1] = route_list.start[e] + tokens[e];
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned at = fill[routes[t].expert[k]]++;
+            route_list.token[at] = t, route_list.weight[at] = routes[t].weight[k];
+        }
+}
+
+// Expert e's rows: how many, and their tokens and weights (the lists, or a scan into scan_token and scan_weight).
+static unsigned route_rows(unsigned e, const struct route *routes, unsigned T, unsigned K, unsigned *scan_token,
+                           float *scan_weight, const unsigned **token, const float **weight)
+{
+    if (route_lists) {
+        *token = route_list.token + route_list.start[e], *weight = route_list.weight + route_list.start[e];
+        return route_list.start[e + 1] - route_list.start[e];
+    }
+    unsigned n = 0;
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned k = 0; k < K; ++k)
+            if (routes[t].expert[k] == e) scan_token[n] = t, scan_weight[n++] = routes[t].weight[k];
+    *token = scan_token, *weight = scan_weight;
+    return n;
+}
+
+// Each BF16 router token's selection (moe_select) reads and writes only its own logits row and route: token ranges in
+// the pool give the bits of the loop on main. Under 16 tokens stays on main.
+#define ROUTE_SPAN_TOKENS 16
+static struct {
+    const struct moe_c *c;
+    unsigned layer;
+    float *logits;
+    const float *bias;
+    struct route *routes;
+} route_select_job;
+
+static void route_select_span(void *context, unsigned first, unsigned last)
+{
+    (void)context;
+    const struct moe_c *c = route_select_job.c;
+    for (unsigned t = first; t < last; ++t)
+        moe_select(c, route_select_job.layer, route_select_job.logits + (size_t)t * c->experts->count, route_select_job.bias,
+                   route_select_job.routes + t);
+}
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
@@ -734,7 +791,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const struct kscope outer = kscope_set(K_ROUTER, KBITS_BF16);
         bf16_multiply(1, &w->router, &rows, &y, x[0], MODEL_WIDTH, T);
         kscope = outer;
-        for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, w->bias == SIZE_MAX ? NULL : vector_f32(w->bias), routes + t);
+        const float *bias = w->bias == SIZE_MAX ? NULL : vector_f32(w->bias);
+        if (route_lists) {
+            route_select_job = (typeof(route_select_job)){c, layer, logits[0], bias, routes};
+            const struct kscope selecting = kscope_set(K_ROUTER, KBITS_BF16);
+            span_run(route_select_span, NULL, T, ROUTE_SPAN_TOKENS);
+            kscope = selecting;
+        } else
+            for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, bias, routes + t);
     } else {
         moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
         struct phase *p = next_phase();
@@ -786,6 +850,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         for (unsigned k = 0; k < K; ++k) ++tokens[routes[t].expert[k]];
     for (unsigned e = 0; e < E; ++e)
         if (tokens[e]) used[count++] = e;
+    if (route_lists) route_lists_build(routes, T, K, tokens, E);
 #if SME_PREFILL
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
     if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
@@ -831,15 +896,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0
             && where[i].bits >= 2 && where[i].bits <= 4) {
             group_flush(plan, out, false);
-            unsigned n = 0;
-            for (unsigned t = 0; t < T; ++t)
-                for (unsigned k = 0; k < K; ++k)
-                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
+            const unsigned *rows_token;
+            const float *rows_weight;
+            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
             shared_ahead(pending[i]);
             expert_wait(pending[i]);
-            if (expert_gpu(c, where[i], token, n, capacity, hidden[0], up[0], down[0])) {
+            if (expert_gpu(c, where[i], rows_token, n, capacity, hidden[0], up[0], down[0])) {
                 ++hybrid_expert_batches;
-                for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
+                for (unsigned j = 0; j < n; ++j) expert_add(out[rows_token[j]], down[j], rows_weight[j]);
                 continue;
             }
         }
@@ -848,11 +912,10 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (expert_sme) {
             ++sme_expert_batches, sme_mixed_expert_batches += mixed;
             group_flush(plan, out, false);
-            unsigned n = 0;
-            for (unsigned t = 0; t < T; ++t)
-                for (unsigned k = 0; k < K; ++k)
-                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
-            const struct expert_rows rows = {token, weight, x, gathered, out, down};
+            const unsigned *rows_token;
+            const float *rows_weight;
+            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+            const struct expert_rows rows = {rows_token, rows_weight, x, gathered, out, down};
             const struct kscope outer = kscope_set(K_OTHER, 0);
             span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
@@ -870,19 +933,20 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const unsigned j = group.count++;
         group.expert[j] = e, group.where[j] = where[i], group.pending[j] = pending[i], group.first[j] = group.rows;
         group.in_row[j] = T == 1 ? 0 : group.rows;
-        for (unsigned t = 0; t < T; ++t)
-            for (unsigned k = 0; k < K; ++k)
-                if (routes[t].expert[k] == e) {
-                    const unsigned r = group.rows++;
-                    group.token[r] = t, group.weight[r] = routes[t].weight[k];
-                    if (T == 1) continue;
-                    const size_t groups = MODEL_WIDTH / QUANT_GROUP;
-                    memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);
-                    if (residual) memcpy(group_in.r[r], group_x.r[t], MODEL_WIDTH);
-                    memcpy(group_in.scale[r], group_x.scale[t], groups * sizeof(float));
-                    memcpy(group_in.sums[r], group_x.sums[t], groups * sizeof(float));
-                    memcpy(group_in.rest[r], group_x.rest[t], groups * sizeof(float));
-                }
+        const unsigned *rows_token;
+        const float *rows_weight;
+        const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+        for (unsigned q = 0; q < n; ++q) {
+            const unsigned r = group.rows++, t = rows_token[q];
+            group.token[r] = t, group.weight[r] = rows_weight[q];
+            if (T == 1) continue;
+            const size_t groups = MODEL_WIDTH / QUANT_GROUP;
+            memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);
+            if (residual) memcpy(group_in.r[r], group_x.r[t], MODEL_WIDTH);
+            memcpy(group_in.scale[r], group_x.scale[t], groups * sizeof(float));
+            memcpy(group_in.sums[r], group_x.sums[t], groups * sizeof(float));
+            memcpy(group_in.rest[r], group_x.rest[t], groups * sizeof(float));
+        }
         group.first[j + 1] = group.rows;
         group_in.tokens = group.rows;
     }

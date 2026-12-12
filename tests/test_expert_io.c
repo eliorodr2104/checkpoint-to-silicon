@@ -121,6 +121,68 @@ static void compare(unsigned T)
     assert(!forecast.pending && !forecast.rows);
 }
 
+// MODEL_ROUTE_LISTS: the per-expert lists are the scan's pairs in the scan's order, and a block with a BF16 router (its
+// selection in the pool from 16 tokens, tied scores included) gives the bytes of the scan with the selection on main.
+static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
+
+static void check_routes(void)
+{
+    enum { E = MODEL_EXPERTS };
+    tasks(idle, 1);  // starts the pool (MODEL_THREADS=2), so span_run really splits the selection
+    assert(workers);
+    static struct route routes[TOKENS];
+    static unsigned lists[E][TOKENS], scanned[TOKENS];
+    static float weights[E][TOKENS], scanned_weight[TOKENS];
+    static const unsigned lengths[] = {1, 2, 31, 32, 33, TOKENS};
+    for (unsigned pattern = 0; pattern < 3; ++pattern)  // mixed, only the last expert (the others empty), only the first
+        for (unsigned l = 0; l < sizeof(lengths) / sizeof(*lengths); ++l) {
+            const unsigned T = lengths[l], K = MOE_K;
+            unsigned tokens[E] = {0};
+            for (unsigned t = 0; t < T; ++t)
+                for (unsigned k = 0; k < K; ++k) {
+                    routes[t].expert[k] = pattern == 1 ? E - 1 : pattern == 2 ? 0 : (t * 7 + k * 3 + t / 5) % E;
+                    routes[t].weight[k] = 1.f / (1 + t + k);
+                    ++tokens[routes[t].expert[k]];
+                }
+            route_lists = true;
+            route_lists_build(routes, T, K, tokens, E);
+            unsigned counts[E];
+            for (unsigned e = 0; e < E; ++e) {
+                const unsigned *token;
+                const float *weight;
+                counts[e] = route_rows(e, routes, T, K, scanned, scanned_weight, &token, &weight);
+                assert(counts[e] == tokens[e]);
+                memcpy(lists[e], token, counts[e] * sizeof(*token)), memcpy(weights[e], weight, counts[e] * sizeof(*weight));
+            }
+            route_lists = false;
+            for (unsigned e = 0; e < E; ++e) {
+                const unsigned *token;
+                const float *weight;
+                assert(route_rows(e, routes, T, K, scanned, scanned_weight, &token, &weight) == counts[e]);
+                assert(!memcmp(token, lists[e], counts[e] * sizeof(*token)) && !memcmp(weight, weights[e], counts[e] * sizeof(*weight)));
+            }
+            route_lists = true;
+        }
+    struct moe_c bf16 = moe_fixture;
+    bf16.bf16_router = true;
+    static row_t input[TOKENS], scan[TOKENS], listed[TOKENS];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i)
+            input[t][i] = t % 4 == 3 && i == 0 ? 0 : (t & 1 ? -1.0f : 1.0f) * (1 + (int)((i + t) % 7)) / 9;  // t % 4 == 3: tied scores
+    for (unsigned l = 0; l < sizeof(lengths) / sizeof(*lengths); ++l) {
+        const unsigned T = lengths[l];
+        for (unsigned lists_on = 0; lists_on < 2; ++lists_on) {
+            route_lists = lists_on;
+            reset_slots(0, sizeof(packed));
+            moe_block(&bf16, &router, NULL, 0, 0, input, T, lists_on ? listed : scan, hidden, up, 0);
+        }
+        assert(!memcmp(scan, listed, T * sizeof(*scan)));
+    }
+    route_lists = true;
+    puts("test_expert_io: route lists and pooled BF16 selection give the scan's bytes");
+}
+
 static void shared_matrix(uint16_t *w, unsigned count, unsigned salt)
 {
     for (unsigned j = 0; j < count; ++j) {
@@ -775,6 +837,7 @@ int main(int argc, char **argv)
     tier.slots = mmap(NULL, sizeof(packed), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     assert(tier.slots != MAP_FAILED);
     check_shared();
+    check_routes();
     compare(1);
     compare(7);
     compare(TOKENS);
