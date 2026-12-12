@@ -74,5 +74,6 @@ bool gpu_hybrid_attention(const struct gpu_attention *attention, float *out);
 struct gpu_qk_view { const float *scores; unsigned first, keys; };
 // The view is shared staging valid until the next GPU call. In a ring all the requested rows are already committed.
 struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *attention);
-struct gpu_hybrid_metrics { unsigned commands; double device_ms; };
+#include "metal_metrics.h"
+const char *gpu_open_failure(void);
 struct gpu_hybrid_metrics gpu_hybrid_take_metrics(void);

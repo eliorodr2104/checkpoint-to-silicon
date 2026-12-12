@@ -62,6 +62,7 @@ unsigned gpu_hybrid_expert_capacity(void)
 
 bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struct gpu_expert_matrix *matrix, unsigned count)
 {
+    ++hybrid_metrics.rejected[M_EXPERT];
     const unsigned T = input->tokens, cols = input->cols, groups = cols / 64;
     if (!count || count > 2 || !T || T > gpu_hybrid_expert_capacity() || !cols || cols % 64
         || cols > input->stride || groups > input->stat_stride || !input->q || !input->scale || !input->sum || !input->rest
@@ -115,7 +116,10 @@ bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struc
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         }
         [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        if (!hybrid_wait(command, M_EXPERT, count)) return false;
+        hybrid_metrics.weight_stage += packed;
+        hybrid_metrics.activation_stage += plane * (1 + input->residual) + (size_t)T * groups * sizeof(*stats);
+        if (count == 2) hybrid_metrics.expert_rows += T;
         const unsigned char *rows = expert_output.contents;
         for (unsigned i = 0; i < count; ++i) memcpy(matrix[i].out, rows + yi[i], yb[i]);
         return true;

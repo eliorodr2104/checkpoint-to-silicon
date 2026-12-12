@@ -202,6 +202,8 @@ static unsigned row_of(unsigned id) { return id; }
 #ifndef MODEL_GPU_HYBRID_ATTENTION
 #define MODEL_GPU_HYBRID_ATTENTION 0
 #endif
+#include "metal_metrics.h"
+static struct metal_request metal_request = {.backend = "cpu"};
 #if GPU_PREFILL || MODEL_GPU_HYBRID
 #include "metal.h"
 #endif
@@ -5573,7 +5575,15 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #if GPU_PREFILL
     adaptive_cpu_prefill = choice.cpu;
 #endif
+    // Bound the sample to prefill, including early dense returns and excluding GPU decode.
+    struct gpu_hybrid_metrics metal = {0};
+#if GPU_PREFILL || MODEL_GPU_HYBRID
+    (void)gpu_hybrid_take_metrics();
+#endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
+#if GPU_PREFILL || MODEL_GPU_HYBRID
+    metal = gpu_hybrid_take_metrics();
+#endif
 #ifdef MODEL_EXPERTS
     if (bench_routes) {
         const uint32_t end_prefill[4] = {UINT32_MAX, 0, 0, 0};
@@ -5858,8 +5868,8 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
                           "\"mtp_context_ms\":%.6f,\"mtp_weight_bytes\":%zu",
                           mtp_proposed, mtp_proposal_ms, mtp_verify_ms, mtp.context_ms, mtp_weight_bytes);
 #endif
+    metal_report(stdout, metal_request, metal);
 #if MODEL_GPU_HYBRID
-    const struct gpu_hybrid_metrics metal = gpu_hybrid_take_metrics();
     printf(",\"hybrid_residual_batches\":%u,\"hybrid_message_batches\":%u,\"hybrid_bf16_batches\":%u,\"hybrid_conv_batches\":%u"
            ",\"hybrid_expert_batches\":%u,\"hybrid_attention_full_batches\":%u,\"hybrid_attention_ring_batches\":%u,"
            "\"hybrid_attention_fallbacks\":%u,\"hybrid_metal_commands\":%u,\"hybrid_metal_ms\":%.6f",
@@ -6372,6 +6382,7 @@ int main(int argc, char **argv)
     check(!strcmp(prefill_on, "auto") || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon")
           || !strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(prefill_on, "hybrid"),
           "MODEL_PREFILL: auto, cpu, neon, gpu, split or hybrid");
+    metal_request.backend = prefill_on;
     const bool hybrid_requested = !strcmp(prefill_on, "hybrid");
     bool on_cpu = kv_spill_enabled || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon") || hybrid_requested;
     const char *prefer = SETTING("PREFER") ? SETTING("PREFER") : TUNE_PREFER ? "speed" : "eco";
@@ -6427,6 +6438,7 @@ int main(int argc, char **argv)
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);
 #endif
     if (hybrid_requested) {
+        metal_request.mask = setting("HYBRID_OPS", 0, 255);
 #if MODEL_GPU_HYBRID
         const unsigned supported = (MODEL_GPU_HYBRID_RESIDUAL ? HYBRID_RESIDUAL : 0)
                                  | (MODEL_GPU_HYBRID_MESSAGE ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
@@ -6434,7 +6446,7 @@ int main(int argc, char **argv)
                                  | (MODEL_GPU_HYBRID_EXPERT ? HYBRID_EXPERT : 0)
                                  | (MODEL_GPU_HYBRID_ATTENTION ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0)
                                  | (MODEL_GPU_HYBRID_ATTENTION || MODEL_GPU_HYBRID_MESSAGE ? HYBRID_BF16 : 0);
-        hybrid_ops = setting("HYBRID_OPS", 0, 255) & supported;
+        hybrid_ops = metal_request.mask & supported;
         size_t budget = memory.bounded ? memory_room() : SIZE_MAX, expert_headroom = 0;
         unsigned expert_capacity = BLOCK < MODEL_CONTEXT ? BLOCK : MODEL_CONTEXT;
 #if SME_PREFILL
@@ -6460,6 +6472,8 @@ int main(int argc, char **argv)
         };
         const size_t reserved = hybrid_ops ? gpu_hybrid_open(&config) : 0;
         hybrid_available = reserved != 0;
+        metal_request.available = hybrid_available;
+        if (!hybrid_available) metal_request.reason = hybrid_ops ? gpu_open_failure() : "unsupported-mask";
         memory_charge(reserved);
         if (!hybrid_available)
             fputs(hybrid_ops ? "metal: hybrid prefill unavailable for this device or memory budget; using the CPU\n"
@@ -6476,6 +6490,7 @@ int main(int argc, char **argv)
     const bool adaptive_auto = adaptive && !score && !logits && adaptive_prefill_auto(prefill_on, decode_on, gpu_auto, split_auto);
     if ((model.format == KV_FP16 || model.format >= KV_KIVI) && (!on_cpu || !strcmp(decode_on, "gpu"))
         && open_gpu(&model, adaptive_auto)) {
+        metal_request.available = 1;
         gpu_opened = true;
         if (!strcmp(prefill_on, "gpu")) gpu_threshold = 2;
         else if (!strcmp(prefill_on, "auto"))
@@ -6492,7 +6507,10 @@ int main(int argc, char **argv)
         adaptive_prefill_enabled = adaptive_auto;
         if (adaptive_prefill_enabled) memory_watch_pressure();
     } else if (!strcmp(prefill_on, "gpu") || !strcmp(prefill_on, "split") || !strcmp(decode_on, "gpu"))
+    {
+        metal_request.reason = gpu_open_failure();
         fputs("metal: no GPU path for this model; it runs on the CPU\n", stderr);
+    }
     if (adaptive && !adaptive_prefill_enabled)
         fputs(adaptive_auto ? "adaptive prefill: Metal initialization unavailable; using CPU\n"
                            : "adaptive prefill: requires measured auto Metal prefill without split or Metal overrides\n", stderr);
