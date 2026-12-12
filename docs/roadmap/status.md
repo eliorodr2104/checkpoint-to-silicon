@@ -60,7 +60,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (16)
+## Planned · In programma · Previsto (15)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -71,7 +71,6 @@
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
 - [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
 - [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
-- [RUN-AUDIT-GATEUP-UNITS](runtime.md#run-audit-gateup-units) · P1 · Fewer atomics in 4-bit expert gate/up decode units
 - [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
 - [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
 - [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
@@ -99,11 +98,12 @@
 - [RUN-EXPERT-PREDICTOR](runtime.md#run-expert-predictor) · P3 · Learn next-layer expert prefetch from captured routes
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
 
-## Deferred · Rinviato · Aplazado (3)
+## Deferred · Rinviato · Aplazado (4)
 
 - [CTX-QUALIFY](models.md#ctx-qualify) · P3 · Long-context model qualification
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
+- [RUN-AUDIT-GATEUP-UNITS](runtime.md#run-audit-gateup-units) · P1 · Fewer atomics in 4-bit expert gate/up decode units
 
 ## Complete · Concluso · Terminado (8)
 
