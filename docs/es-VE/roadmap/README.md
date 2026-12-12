@@ -60,7 +60,7 @@ Mantén fijos la partición del corpus y los IDs de los tokens en cada comparaci
 
 - [Atención SME con KV circular](../../roadmap/runtime.md#run-ring) · [Memoria total del runtime](../../roadmap/runtime.md#run-memory)
 - [Archivos de prueba y puntajes de referencia](../../roadmap/runtime.md#run-tests) · [Arranque silencioso de serve](../../roadmap/runtime.md#run-log) · [Compatibilidad de herramientas](../../roadmap/runtime.md#run-tools)
-- [Pipelines Metal sin conexión](../../roadmap/runtime.md#run-metal) · [Trabajo pendiente de SME](../../roadmap/runtime.md#run-sme) · [Kernels Metal](../../roadmap/runtime.md#run-gpu-kernels) · [Pesos para LUTI4 y ANE](../../roadmap/runtime.md#run-format)
+- [Pipelines Metal sin conexión](../../roadmap/runtime.md#run-metal) · [Trabajo pendiente de SME](../../roadmap/runtime.md#run-sme) · [Kernels Metal](../../roadmap/runtime.md#run-gpu-kernels) · [Experto compartido y lecturas hyper](../../roadmap/runtime.md#run-metal-branches) · [Pesos para LUTI4 y ANE](../../roadmap/runtime.md#run-format)
 
 ## Contexto largo y próximos modelos
 

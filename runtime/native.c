@@ -6103,6 +6103,8 @@ int main(int argc, char **argv)
              "MODEL_HYBRID_OPS selects residual reads (1), message projections (2), BF16 projections (4),\n"
              "convolutions (8), expert projections (16), and FP16 query-key dots (32). Default 0 keeps the CPU path.\n"
              "Entire message gates (64) and FP16 attention (128) use experimental Metal nonlinear arithmetic.\n"
+             "In hybrid mode MODEL_METAL_BF16_TILED=1 tiles bit 4. MODEL_METAL_SHARED=1 submits the shared expert before routing.\n"
+             "MODEL_METAL_HYPER=1 runs complete hyper reads. Both branches use tiled FP32 products independently of bit 4.\n"
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"

@@ -60,7 +60,7 @@ Mantieni fissi split e ID dei token per ogni confronto. Un risultato tiny può m
 
 - [Attenzione SME con KV circolare](../../roadmap/runtime.md#run-ring) · [Memoria totale del runtime](../../roadmap/runtime.md#run-memory)
 - [Fixture e valori di riferimento](../../roadmap/runtime.md#run-tests) · [Avvio silenzioso di serve](../../roadmap/runtime.md#run-log) · [Compatibilità degli strumenti](../../roadmap/runtime.md#run-tools)
-- [Pipeline Metal offline](../../roadmap/runtime.md#run-metal) · [Interventi residui su SME](../../roadmap/runtime.md#run-sme) · [Kernel Metal](../../roadmap/runtime.md#run-gpu-kernels) · [Pesi per LUTI4 e ANE](../../roadmap/runtime.md#run-format)
+- [Pipeline Metal offline](../../roadmap/runtime.md#run-metal) · [Interventi residui su SME](../../roadmap/runtime.md#run-sme) · [Kernel Metal](../../roadmap/runtime.md#run-gpu-kernels) · [Esperto condiviso e letture hyper](../../roadmap/runtime.md#run-metal-branches) · [Pesi per LUTI4 e ANE](../../roadmap/runtime.md#run-format)
 
 ## Contesto lungo e modelli successivi
 

@@ -60,7 +60,7 @@ Keep the corpus split and token IDs fixed for each comparison. Thin evidence on 
 
 - [SME ring attention](../../roadmap/runtime.md#run-ring) · [Total runtime memory](../../roadmap/runtime.md#run-memory)
 - [Fixtures and reference tests](../../roadmap/runtime.md#run-tests) · [Quiet serving](../../roadmap/runtime.md#run-log) · [Tool compatibility](../../roadmap/runtime.md#run-tools)
-- [Offline Metal pipelines](../../roadmap/runtime.md#run-metal) · [Remaining SME work](../../roadmap/runtime.md#run-sme) · [Metal kernels](../../roadmap/runtime.md#run-gpu-kernels) · [LUTI4-ready weights and ANE](../../roadmap/runtime.md#run-format)
+- [Offline Metal pipelines](../../roadmap/runtime.md#run-metal) · [Remaining SME work](../../roadmap/runtime.md#run-sme) · [Metal kernels](../../roadmap/runtime.md#run-gpu-kernels) · [Shared expert and hyper reads](../../roadmap/runtime.md#run-metal-branches) · [LUTI4-ready weights and ANE](../../roadmap/runtime.md#run-format)
 
 ## Long context and later models
 

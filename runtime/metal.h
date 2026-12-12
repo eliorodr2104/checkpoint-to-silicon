@@ -38,7 +38,7 @@ bool gpu_begin(float *x, unsigned T, unsigned position, void *const *keys, void 
 void gpu_wait_layer(unsigned layer);
 double gpu_end(float *x, unsigned T);
 
-// CPU-led prefill: each GPU command finishes before the next generated visit uses its rows.
+// CPU-led prefill joins each command before the first consumer of its rows.
 struct gpu_hybrid_config {
     const unsigned char *weights;
     size_t weight_bytes, budget, expert_headroom;

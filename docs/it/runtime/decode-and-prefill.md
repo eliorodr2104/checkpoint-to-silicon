@@ -12,7 +12,22 @@ Con più token, ogni passaggio può usare un pannello di pesi per diverse posizi
 
 Un layer DeltaNet con gate conserva una matrice di stato da un token al successivo. Con `MODEL_DELTANET_DIRECT_TOKENS=N`, nei blocchi di prefill fino a N token il runtime aggiorna la matrice un token alla volta, nello stesso ordine del decode. Per i blocchi più lunghi usa la scansione a blocchi. Le due forme calcolano la stessa ricorrenza, ma raggruppano diversamente le operazioni in virgola mobile. La soglia predefinita è 1. Per sceglierla conviene misurare la larghezza delle teste e le lunghezze dei blocchi effettivamente usate. [Confronto fra le scansioni](../../measurements/qwen4-tiny-compile.json)
 
-## Interruttori del prefill, spenti di default
+## Rami Metal sperimentali
+
+Esegui il link con `MODELC_METAL_HYBRID=1`. Il grafo abbassato determina le operazioni disponibili. Con `MODEL_PREFILL=hybrid` i tre interruttori sono spenti di default. Se manca una pipeline, la memoria non basta o un comando fallisce, la CPU calcola il risultato. Tutte e tre le opzioni possono cambiare gli arrotondamenti.
+
+- `MODEL_METAL_BF16_TILED=1` usa blocchi FP32 da 32 × 32 per `MODEL_HYBRID_OPS=4`. I pesi passano da BF16 a FP32 senza passare per FP16. Lo shader ordinato resta il default per questa maschera.
+- `MODEL_METAL_SHARED=1` invia gate, up, gate sigmoide opzionale, SiLU e down insieme prima del routing. La CPU somma il contributo per ultimo. Serve il default `MODEL_SHARED_OVERLAP=1`.
+- `MODEL_METAL_HYPER=1` esegue in un comando per lettura la normalizzazione RMS di ogni flusso, down, iniezione opzionale, SiLU scalata, up e combinazione dei flussi. La fusione finale rispetta le righe selezionate. La CPU conserva e aggiorna lo stato.
+
+Le ultime due opzioni attivano i propri prodotti a blocchi. [Go/no-go B](../../roadmap/runtime.md#run-metal-branches) mantiene `MODEL_HYBRID_OPS=0` e gli esperti instradati sulla CPU. GS abbina il condiviso GPU a hyper NEON, GSH a hyper SME e GH abbina hyper GPU al condiviso SME. Verifica i dispatch per operazione e i motivi del ripiego. L’energia copre tutta la corsa, inclusa la generazione. I totali di sistema includono anche gli altri carichi.
+
+```sh
+MODELC_METAL_ARCH=applegpu_g16g make metal-test
+MODELC_METAL_HYBRID=1 MODELC_METAL_ARCH=applegpu_g16g tools/final_test.sh --steps link,check,kernels,numerics
+```
+
+## Interruttori del prefill
 
 Ognuno si misura contro il default con `tools/final_test.sh`; quelli che sommano in un ordine diverso possono cambiare gli ultimi bit delle attivazioni, e raramente un token vicino a un pareggio, gli altri cambiano solo i tempi: `--steps link,check` confronta i primi token dopo un prompt di 512 token, `--steps link,kernels` esegue il profilo e il braccio di prefill in ordine ABBA, e `--steps link,numerics` confronta i logit dell’ultima posizione del prompt (`MODEL_DUMP_LOGITS=FILE` li accoda dopo ogni prefill: interruttore di debug, spento di default) di dieci prompt da 512 e 2.000 token dai cinque corpora di test del gate di qualità tra il default, il prefill NEON e ogni interruttore: differenza assoluta massima, divergenza KL, accordo sul top-1 e rango. Il NEON è la scala di quanto distano due percorsi numericamente equivalenti, e il report dice se un interruttore è più vicino al default del NEON, vicino quanto lui o più lontano.
 

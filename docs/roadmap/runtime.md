@@ -111,6 +111,17 @@
 - **ES-VE** Las [fases I y II](../design/metal-prefill.md#5-work-breakdown-and-acceptance-tests) distinguen el controlador completo de las operaciones disponibles. Con atención indexada, la CPU mantiene el índice y la caché. Compila con `MODELC_METAL_HYBRID=1` y configura `MODEL_PREFILL=hybrid` con una máscara explícita `MODEL_HYBRID_OPS` (4 para BF16, 16 para los expertos compatibles). Usa `MODELC_METAL_ARCH` para exigir las pipelines precompiladas. La prueba revisa el trabajo completado, los logits y los tokens. Dos expertos listos pueden compartir comandos dentro del presupuesto por páginas. `MODEL_METAL_BATCH=0` desactiva la agrupación. Los controladores anteriores preparan la rama independiente en CPU antes del enrutamiento y suman su resultado al final. `MODEL_SHARED_OVERLAP=0` mantiene la ejecución en serie. Falta validar en Metal la carga del archivo, la paridad numérica, el despacho de la compilación por etapas y la reducción de comandos.
 - **Evidence** [Determinism](../../tests/check_metal_plan.py) · [QSA upgrade](../../tests/check_qsa_upgrade.py) · [Dense parity](../../tests/test_metal_dense.m) · [Grouped projection mock](../../tests/test_metal_groups.c) · [Workspace](../../tests/test_adaptive_prefill.c) · [Shared branch](../../tests/test_expert_io.c)
 
+<a id="run-metal-branches"></a>
+
+## RUN-METAL-BRANCHES · Shared expert and hyper reads on Metal
+
+**Priority** P1 · **Models** general graphs with shared experts or hyper reads · **Area** Metal · **Stage** validation · **Tiny** CPU and mock tests passed, offline pipelines compiled, device parity pending · **Real** pending · **Depends on** [RUN-METAL-FOUNDATIONS](#run-metal-foundations)
+
+- **EN** [Phase III, steps 11–13](../design/metal-prefill.md#phase-iii--first-real-performance-opportunity) adds tiled FP32 products with BF16 weights, an asynchronous shared expert and complete hyper reads. Verify device parity, then compare GS, GSH and GH with the best numerically acceptable CPU configuration. Require completed dispatches without fallback and either a repeatable 3% reduction in total prefill time or lower energy without increased latency.
+- **IT** La fase III, passi 11–13, aggiunge i prodotti FP32 a blocchi con pesi BF16, l’esperto condiviso asincrono e le letture hyper complete. Verificare la parità sulla GPU e confrontare GS, GSH e GH con la migliore configurazione CPU numericamente accettabile. Servono dispatch completati senza ripiego e un calo ripetibile del 3% sul prefill completo oppure un risparmio energetico senza aumento della latenza.
+- **ES-VE** La fase III, pasos 11–13, incorpora productos FP32 por bloques con pesos BF16, el experto compartido asíncrono y las lecturas hyper completas. Verificar la paridad en la GPU y comparar GS, GSH y GH con la mejor configuración de CPU numéricamente aceptable. Se requieren despachos completados sin recurrir a la CPU y una reducción repetible del 3% del tiempo total de prefill o un ahorro de energía sin aumentar la latencia.
+- **Evidence** [BF16](../../tests/test_metal_ops.m) · [Shared expert](../../tests/test_metal_groups.c) · [Hyper](../../tests/test_hyper_native.c) · [Go/no-go B](../../tools/final_test.sh)
+
 <a id="run-format"></a>
 
 ## RUN-FORMAT · LUTI4-ready weights and ANE feasibility

@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// The low eight bits are the public MODEL_HYBRID_OPS mask. Dense stages follow.
+// The legacy mask occupies bits 0..7. The two independent switches follow, then the dense stages.
 enum metal_op {
     M_RESIDUAL, M_MESSAGE, M_BF16, M_CONV, M_EXPERT, M_QK, M_MESSAGE_FULL, M_ATTENTION, M_SHARED, M_HYPER,
     M_Q, M_K, M_V, M_O, M_GATE, M_UP, M_DOWN, M_PREPARE, M_ROPE, M_ATTEND, M_ADD, M_COUNT
