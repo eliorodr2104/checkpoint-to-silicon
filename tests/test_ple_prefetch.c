@@ -138,6 +138,39 @@ int main(int argc, char **argv)
            ple_prefetch.stats.used, ple_prefetch.stats.lead_ms, demand_ms, ple_prefetch.stats.wait_ms,
            ple_prefetch.bytes, page_bytes(ple_prefetch.bytes));
 
+    // Prefill blocks of several chunks (MODEL_PLE_PIPELINE): chunk i + 1 is read while chunk i's products and mix run. The rows
+    // read, the embeddings, the carry and the layer's state (hash context, convolution ring) are those of reading each chunk with
+    // main waiting, across a block of 35 tokens (16 + 16 + 3, repeated and EOS ids), the next 19 at position 35, and a block that
+    // is one chunk exactly.
+    {
+        enum { BLOCKS = 3, MOST = 35 };
+        static const unsigned lengths[BLOCKS] = {MOST, 19, 16}, starts[BLOCKS] = {0, MOST, 0};
+        unsigned long long reads[2] = {0, 0}, rows[2] = {0, 0};
+        static float chunked[2][BLOCKS][MOST][W];
+        static unsigned char rings[2][BLOCKS][1 << 14];
+        static uint32_t contexts[2][BLOCKS][NGRAM_MAX_ORDER - 1];
+        unsigned prefill[MOST];
+        for (unsigned i = 0; i < MOST; ++i) prefill[i] = i % 11 == 7 ? 0 : (i * 37 + 11) % 250 + (i % 5 == 0 ? 0 : i % 3);
+        for (unsigned pipelined = 0; pipelined < 2; ++pipelined) {
+            ple_pipeline = pipelined;
+            const typeof(ple_table.stats) before = ple_table.stats;
+            for (unsigned b = 0; b < BLOCKS; ++b) {
+                for (unsigned t = 0; t < lengths[b]; ++t)
+                    for (unsigned i = 0; i < W; ++i) chunked[pipelined][b][t][i] = (i + t) * .125f;
+                for (unsigned layer = 0; layer < 2; ++layer)  // both layers, as one injecting visit after another
+                    ple_inject(&shape, &weights, layer, prefill, lengths[b], starts[b], chunked[pipelined][b][0]);
+                const struct ple_state *state = ple_state + ple_layer_index(0);
+                assert(state->bytes <= sizeof(rings[0][0]));
+                memcpy(rings[pipelined][b], state->ring, state->bytes);
+                memcpy(contexts[pipelined][b], state->context, sizeof(state->context));
+            }
+            reads[pipelined] = ple_table.stats.reads - before.reads, rows[pipelined] = ple_table.stats.rows - before.rows;
+        }
+        ple_pipeline = true;
+        assert(!memcmp(chunked[0], chunked[1], sizeof(chunked[0])) && !memcmp(rings[0], rings[1], sizeof(rings[0])) &&
+               !memcmp(contexts[0], contexts[1], sizeof(contexts[0])) && reads[0] == reads[1] && rows[0] == rows[1] && rows[1]);
+    }
+
     // Wrong preview identity must fall back to the causal demand lookup and avoid chaining.
     float expected[W] = {0}, actual[W] = {0};
     ple_inject(&shape, &weights, 1, ids, 1, 0, expected);
@@ -158,6 +191,9 @@ int main(int argc, char **argv)
     assert(pwrite(fd, &changed, 1, model_ple_layers[1].offset + FIRST_DATA_BLOCK * NGRAM_FILE_BLOCK) == 1);
     ple_prefetch_begin(0, 0);  // EOS reset with token 0 hashes to the first block.
     assert(!ple_prefetch_take(1, 0, 0, ple_prefetch.rows, ple_prefetch.count) && ple_prefetch.stats.failed == 1);
+    float rejected[2 * 8 * E];  // the background read the pipeline starts refuses the same block
+    ngram_fetch_compact_async(&ple_table, ple_prefetch.rows, ple_prefetch.count, rejected);
+    assert(!ngram_wait(&ple_table));
     ple_prefetch_close();
     ngram_close(&ple_table);
     assert(!close(fd));

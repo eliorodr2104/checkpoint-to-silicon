@@ -50,6 +50,7 @@ static bool ngram_open(struct ngram_table *t, const char *path, off_t base, uint
                        unsigned align);
 static bool ngram_fetch(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out);  // out [n][row_bytes]
 static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out);
+static void ngram_fetch_compact_async(struct ngram_table *t, const uint64_t *rows, unsigned n, float *out);  // out [n][row_bytes / 2]
 static bool ngram_wait(struct ngram_table *t);  // false: a read failed
 static void ngram_close(struct ngram_table *t);
 

@@ -317,6 +317,44 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
     kscope = outer;
 }
 
+// The shared branch (moe_add_shared, below) depends only on the layer's input, so while a routed expert's read is
+// still in flight it runs in the pool instead of the main thread waiting: moe_shared_arm (called by the generated
+// block before moe_block) reserves its scratch while the layer holds no experts, since growing it later could shrink
+// the expert tier under a slot being read; shared_ahead computes it before a blocking wait. The contribution is
+// still added after every routed expert, in moe_add_shared, so the sums keep their order: the same bits.
+// MODEL_SHARED_OVERLAP=0 computes it where it always was, after moe_block. The SME path (MODEL_SME_SHARED) grows panels
+// while it computes, so it stays after moe_block.
+static bool shared_overlap = true;
+#if MODEL_MOE_SHARED_HIDDEN
+static struct shared_job {
+    const struct moe_c *c;
+    const struct shared_moe_w *w;
+    const float (*x)[MODEL_WIDTH];
+    unsigned T;
+    float *gate, *up, *down, *mix;
+    enum { SHARED_NONE, SHARED_ARMED, SHARED_DONE } state;
+} shared_job;
+static void shared_compute(void);
+static bool shared_on_sme(unsigned T)
+{
+#if SME_PREFILL
+    return sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
+#else
+    (void)T;
+    return false;
+#endif
+}
+
+// While the read behind `ready` (1: in memory) is still in flight.
+static void shared_ahead(_Atomic uint32_t *ready)
+{
+    if (shared_job.state == SHARED_ARMED && ready && !atomic_load_explicit(ready, memory_order_acquire) && !shared_on_sme(shared_job.T))
+        shared_compute();
+}
+#else
+#define shared_ahead(ready) ((void)(ready))
+#endif
+
 // Runs the group and adds its experts' outputs into out, expert by expert in id order (the C model's sums).
 static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
 {
@@ -337,6 +375,7 @@ static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
         if (!group.pending[j] || atomic_load_explicit(group.pending[j], memory_order_acquire)) group.run[m++] = j;
         else later[waiting++] = j;
     group_phases(plan, m, last && !waiting);
+    if (waiting) shared_ahead(group.pending[later[0]]);  // the resident experts are done; reads are still in flight
     for (unsigned i = 0; i < waiting; ++i) {
         const unsigned j = later[i];
         expert_wait_record(group.pending[j], demand_for(group.expert[j]));
@@ -673,6 +712,63 @@ static void route_dump_write(unsigned plan, unsigned layer, unsigned K, const st
     fflush(file);
 }
 
+// A block's routes by expert: one stable list per expert of the (token, weight) pairs that chose it, token order then rank,
+// from one pass over the routes and the histogram's prefix sums, instead of one scan of every route per expert. The same
+// pairs in the same order as the scan. MODEL_ROUTE_LISTS=0 scans per expert, and selects each token's experts on main.
+static bool route_lists = true;
+static struct {
+    unsigned start[MODEL_EXPERTS + 1], token[BLOCK * MOE_K];
+    float weight[BLOCK * MOE_K];
+} route_list;
+
+static void route_lists_build(const struct route *routes, unsigned T, unsigned K, const unsigned *tokens, unsigned E)
+{
+    unsigned fill[MODEL_EXPERTS];
+    route_list.start[0] = 0;
+    for (unsigned e = 0; e < E; ++e) fill[e] = route_list.start[e], route_list.start[e + 1] = route_list.start[e] + tokens[e];
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned at = fill[routes[t].expert[k]]++;
+            route_list.token[at] = t, route_list.weight[at] = routes[t].weight[k];
+        }
+}
+
+// Expert e's rows: how many, and their tokens and weights (the lists, or a scan into scan_token and scan_weight).
+static unsigned route_rows(unsigned e, const struct route *routes, unsigned T, unsigned K, unsigned *scan_token,
+                           float *scan_weight, const unsigned **token, const float **weight)
+{
+    if (route_lists) {
+        *token = route_list.token + route_list.start[e], *weight = route_list.weight + route_list.start[e];
+        return route_list.start[e + 1] - route_list.start[e];
+    }
+    unsigned n = 0;
+    for (unsigned t = 0; t < T; ++t)
+        for (unsigned k = 0; k < K; ++k)
+            if (routes[t].expert[k] == e) scan_token[n] = t, scan_weight[n++] = routes[t].weight[k];
+    *token = scan_token, *weight = scan_weight;
+    return n;
+}
+
+// Each BF16 router token's selection (moe_select) reads and writes only its own logits row and route: token ranges in
+// the pool give the bits of the loop on main. Under 16 tokens stays on main.
+#define ROUTE_SPAN_TOKENS 16
+static struct {
+    const struct moe_c *c;
+    unsigned layer;
+    float *logits;
+    const float *bias;
+    struct route *routes;
+} route_select_job;
+
+static void route_select_span(void *context, unsigned first, unsigned last)
+{
+    (void)context;
+    const struct moe_c *c = route_select_job.c;
+    for (unsigned t = first; t < last; ++t)
+        moe_select(c, route_select_job.layer, route_select_job.logits + (size_t)t * c->experts->count, route_select_job.bias,
+                   route_select_job.routes + t);
+}
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing).
@@ -695,7 +791,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const struct kscope outer = kscope_set(K_ROUTER, KBITS_BF16);
         bf16_multiply(1, &w->router, &rows, &y, x[0], MODEL_WIDTH, T);
         kscope = outer;
-        for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, w->bias == SIZE_MAX ? NULL : vector_f32(w->bias), routes + t);
+        const float *bias = w->bias == SIZE_MAX ? NULL : vector_f32(w->bias);
+        if (route_lists) {
+            route_select_job = (typeof(route_select_job)){c, layer, logits[0], bias, routes};
+            const struct kscope selecting = kscope_set(K_ROUTER, KBITS_BF16);
+            span_run(route_select_span, NULL, T, ROUTE_SPAN_TOKENS);
+            kscope = selecting;
+        } else
+            for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, bias, routes + t);
     } else {
         moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
         struct phase *p = next_phase();
@@ -747,6 +850,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         for (unsigned k = 0; k < K; ++k) ++tokens[routes[t].expert[k]];
     for (unsigned e = 0; e < E; ++e)
         if (tokens[e]) used[count++] = e;
+    if (route_lists) route_lists_build(routes, T, K, tokens, E);
 #if SME_PREFILL
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
     if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
@@ -792,14 +896,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0
             && where[i].bits >= 2 && where[i].bits <= 4) {
             group_flush(plan, out, false);
-            unsigned n = 0;
-            for (unsigned t = 0; t < T; ++t)
-                for (unsigned k = 0; k < K; ++k)
-                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
+            const unsigned *rows_token;
+            const float *rows_weight;
+            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+            shared_ahead(pending[i]);
             expert_wait(pending[i]);
-            if (expert_gpu(c, where[i], token, n, capacity, hidden[0], up[0], down[0])) {
+            if (expert_gpu(c, where[i], rows_token, n, capacity, hidden[0], up[0], down[0])) {
                 ++hybrid_expert_batches;
-                for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
+                for (unsigned j = 0; j < n; ++j) expert_add(out[rows_token[j]], down[j], rows_weight[j]);
                 continue;
             }
         }
@@ -808,14 +912,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (expert_sme) {
             ++sme_expert_batches, sme_mixed_expert_batches += mixed;
             group_flush(plan, out, false);
-            unsigned n = 0;
-            for (unsigned t = 0; t < T; ++t)
-                for (unsigned k = 0; k < K; ++k)
-                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
-            const struct expert_rows rows = {token, weight, x, gathered, out, down};
+            const unsigned *rows_token;
+            const float *rows_weight;
+            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+            const struct expert_rows rows = {rows_token, rows_weight, x, gathered, out, down};
             const struct kscope outer = kscope_set(K_OTHER, 0);
             span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
+            shared_ahead(pending[i]);
             expert_wait(pending[i]);
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
             kscope_set(K_OTHER, 0);
@@ -829,19 +933,20 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const unsigned j = group.count++;
         group.expert[j] = e, group.where[j] = where[i], group.pending[j] = pending[i], group.first[j] = group.rows;
         group.in_row[j] = T == 1 ? 0 : group.rows;
-        for (unsigned t = 0; t < T; ++t)
-            for (unsigned k = 0; k < K; ++k)
-                if (routes[t].expert[k] == e) {
-                    const unsigned r = group.rows++;
-                    group.token[r] = t, group.weight[r] = routes[t].weight[k];
-                    if (T == 1) continue;
-                    const size_t groups = MODEL_WIDTH / QUANT_GROUP;
-                    memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);
-                    if (residual) memcpy(group_in.r[r], group_x.r[t], MODEL_WIDTH);
-                    memcpy(group_in.scale[r], group_x.scale[t], groups * sizeof(float));
-                    memcpy(group_in.sums[r], group_x.sums[t], groups * sizeof(float));
-                    memcpy(group_in.rest[r], group_x.rest[t], groups * sizeof(float));
-                }
+        const unsigned *rows_token;
+        const float *rows_weight;
+        const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+        for (unsigned q = 0; q < n; ++q) {
+            const unsigned r = group.rows++, t = rows_token[q];
+            group.token[r] = t, group.weight[r] = rows_weight[q];
+            if (T == 1) continue;
+            const size_t groups = MODEL_WIDTH / QUANT_GROUP;
+            memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);
+            if (residual) memcpy(group_in.r[r], group_x.r[t], MODEL_WIDTH);
+            memcpy(group_in.scale[r], group_x.scale[t], groups * sizeof(float));
+            memcpy(group_in.sums[r], group_x.sums[t], groups * sizeof(float));
+            memcpy(group_in.rest[r], group_x.rest[t], groups * sizeof(float));
+        }
         group.first[j + 1] = group.rows;
         group_in.tokens = group.rows;
     }
@@ -860,22 +965,33 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 
 #if MODEL_MOE_SHARED_HIDDEN
 // The shared branch always runs on the input rows. It contributes after the routed sum, independently of expert I/O.
-static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
-                           float (*out)[MODEL_WIDTH])
+static void shared_prepare(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
 {
     static struct scratch shared;
     const unsigned F = c->shared_hidden;
     const size_t row = (2 * (size_t)F + MODEL_WIDTH + 1) * sizeof(float);
     const size_t limit = (2 * (size_t)MODEL_MOE_SHARED_HIDDEN + MODEL_WIDTH + 1) * sizeof(float);
     float *gate = scratch_workspace(&shared, T * row, BLOCK * limit);
-    float *up = gate + (size_t)T * F, *down = up + (size_t)T * F, *mix = down + (size_t)T * MODEL_WIDTH;
+    shared_job = (struct shared_job){c, w, x, T, gate, gate + (size_t)T * F, gate + 2 * (size_t)T * F,
+                                     gate + (2 * (size_t)F + MODEL_WIDTH) * T, SHARED_ARMED};
+}
+
+static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
+{
+    shared_job.state = SHARED_NONE;
+    if (shared_overlap) shared_prepare(c, w, x, T);
+}
+
+static void shared_compute(void)
+{
+    const struct moe_c *c = shared_job.c;
+    const struct shared_moe_w *w = shared_job.w;
+    const float (*x)[MODEL_WIDTH] = shared_job.x;
+    const unsigned T = shared_job.T, F = c->shared_hidden;
+    float *gate = shared_job.gate, *up = shared_job.up, *down = shared_job.down, *mix = shared_job.mix;
     const bool gated = w->mix != SIZE_MAX;
     const struct kscope outer = kscope_set(K_SHARED_GATE_UP, KBITS_BF16);
-#if SME_PREFILL
-    const bool sme = sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
-#else
-    const bool sme = false;
-#endif
+    const bool sme = shared_on_sme(T);
     if (sme) {
         const size_t offsets[3] = {w->gate, w->up, w->mix};
         const unsigned rows[3] = {F, F, 1};
@@ -898,6 +1014,18 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
         bf16_neon(1, &project, F, T);
     }
     kscope = outer;
+    shared_job.state = SHARED_DONE;
+}
+
+static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
+                           float (*out)[MODEL_WIDTH])
+{
+    if (shared_job.state == SHARED_NONE || shared_job.c != c || shared_job.w != w || shared_job.x != x || shared_job.T != T)
+        shared_prepare(c, w, x, T);
+    if (shared_job.state == SHARED_ARMED) shared_compute();
+    const bool gated = w->mix != SIZE_MAX;
+    const float *down = shared_job.down, *mix = shared_job.mix;
+    shared_job.state = SHARED_NONE;
     for (unsigned t = 0; t < T; ++t) {
         const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
         expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);

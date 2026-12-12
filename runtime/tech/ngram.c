@@ -286,7 +286,7 @@ static bool ngram_fetch_compact(struct ngram_table *t, const uint64_t *rows, uns
     return ngram_fetch_rows(t, rows, n, out, true, false);
 }
 
-static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
+static void ngram_fetch_start(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out, bool compact)
 {
     dispatch_group_wait(t->group, DISPATCH_TIME_FOREVER);  // one batch in flight: it owns the buffers
     free(t->pending);
@@ -297,8 +297,18 @@ static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsig
     }
     memcpy(t->pending, rows, (size_t)n * sizeof(*rows));
     dispatch_group_async(t->group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        if (!ngram_fetch(t, t->pending, n, out)) t->failed = 1;
+        if (!ngram_fetch_rows(t, t->pending, n, out, compact, false)) t->failed = 1;
     });
+}
+
+static void ngram_fetch_async(struct ngram_table *t, const uint64_t *rows, unsigned n, void *out)
+{
+    ngram_fetch_start(t, rows, n, out, false);
+}
+
+static void ngram_fetch_compact_async(struct ngram_table *t, const uint64_t *rows, unsigned n, float *out)
+{
+    ngram_fetch_start(t, rows, n, out, true);
 }
 
 static bool ngram_wait(struct ngram_table *t)

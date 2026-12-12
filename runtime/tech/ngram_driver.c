@@ -12,6 +12,8 @@ struct ple_state {
 static struct ngram_table ple_table;
 static struct ple_state ple_state[MODEL_PLE_LAYERS];
 static struct scratch ple_scratch;
+// MODEL_PLE_PIPELINE=0: a prefill block's table rows are read chunk by chunk with main waiting for each, as before.
+static bool ple_pipeline = true;
 
 // A single buffer is shared between all injecting layers of the accepted token.
 static struct {
@@ -188,6 +190,20 @@ static void ple_open(void)
 #endif
 }
 
+// Hash one chunk's rows (the context advances) and start reading them in the background into out: the BF16 rows packed, or
+// the compact rows widened. One read is in flight (the table's buffers); ngram_wait collects it.
+static void ple_chunk_issue(const struct ngram_hash_p *hash, struct ple_state *s, const unsigned *ids, unsigned n,
+                            unsigned heads, uint64_t *rows, void *out)
+{
+    ngram_hash_rows(hash, s->context, ids, n, rows);
+    for (unsigned i = 0; i < n * heads; ++i) rows[i] += s->first;
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+    ngram_fetch_async(&ple_table, rows, n * heads, out);
+#else
+    ngram_fetch_compact_async(&ple_table, rows, n * heads, out);
+#endif
+}
+
 static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned layer, const unsigned *ids,
                        unsigned T, unsigned position, float *H)
 {
@@ -216,14 +232,70 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
     per_token += (size_t)E * sizeof(uint16_t);
 #endif
+    // A block of more than one chunk reads chunk i + 1 in the background while chunk i's products and mix run, into a
+    // second set of the buffers the reads fill; the hashing (which advances the context) still goes chunk by chunk, in order.
+    const bool pipeline = ple_pipeline && T > cap;
+    size_t twin_per_token = (size_t)E * sizeof(float);
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+    twin_per_token += (size_t)E * sizeof(uint16_t);
+#endif
     const size_t mix_bytes = (size_t)2 * N * sizeof(float);
-    uint64_t *rows = scratch_workspace(&ple_scratch, cap * per_token + mix_bytes, NGRAM_PUBLISHED_TOKENS * per_token + mix_bytes);
+    const size_t twin_bytes = pipeline ? cap * twin_per_token + 16 : 0;
+    uint64_t *rows = scratch_workspace(&ple_scratch, cap * per_token + mix_bytes + twin_bytes,
+                                       NGRAM_PUBLISHED_TOKENS * (per_token + twin_per_token) + mix_bytes + 16);
     float *keys = (float *)(rows + (size_t)cap * heads);
     float *values = keys + (size_t)cap * N, *embeddings = values + (size_t)cap * p->width;
     float *mix = embeddings + (size_t)cap * E;
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
     uint16_t *packed = (uint16_t *)(mix + (size_t)2 * N);
+    float *twin = (float *)(((uintptr_t)(packed + (size_t)cap * E) + 15) & ~(uintptr_t)15);
+    uint16_t *twin_packed = (uint16_t *)(twin + (size_t)cap * E);
+#else
+    float *twin = (float *)(((uintptr_t)(mix + (size_t)2 * N) + 15) & ~(uintptr_t)15);
 #endif
+    if (pipeline) {
+        float *embedding[2] = {embeddings, twin};
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+        uint16_t *pack[2] = {packed, twin_packed};
+#endif
+        ple_chunk_issue(hash, s, ids, cap, heads, rows,
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+                        pack[0]);
+#else
+                        embedding[0]);
+#endif
+        unsigned buffer = 0;
+        for (unsigned first = 0; first < T;) {
+            const unsigned n = T - first < cap ? T - first : cap, next = first + n;
+            const uint64_t read = kernel_begin();  // MODEL_PROFILE=kernels: main's wait for the table rows
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+            check(ngram_wait(&ple_table), "PLE: unreadable or unauthenticated table block");
+#else
+            check(ngram_wait(&ple_table), "PLE: unreadable or unauthenticated compact table block");
+#endif
+            if (next < T)
+                ple_chunk_issue(hash, s, ids + next, T - next < cap ? T - next : cap, heads, rows,
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+                                pack[buffer ^ 1]);
+#else
+                                embedding[buffer ^ 1]);
+#endif
+#if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
+            ngram_widen(pack[buffer], (size_t)n * E, embedding[buffer]);
+#endif
+            outside_end(OUT_PLE, read);
+            const struct bf16_job products[] = {{bf16_rows(w->key), embedding[buffer], keys, N},
+                                                {bf16_rows(w->value), embedding[buffer], values, p->width}};
+            const struct kscope outer = kscope_set(K_PLE, KBITS_BF16);
+            bf16_neon(2, products, E, n);
+            kscope = outer;
+            ngram_mix(p, vector_f32(w->norm_key), vector_f32(w->norm_query), vector_f32(w->norm_conv), vector_f32(w->conv),
+                      s->ring, position + first, keys, values, n, H + (size_t)first * N, mix);
+            first = next, buffer ^= 1;
+        }
+        s->end = position + T;
+        return;
+    }
     for (unsigned first = 0; first < T;) {
         const unsigned n = T - first < cap ? T - first : cap;
         ngram_hash_rows(hash, s->context, ids + first, n, rows);

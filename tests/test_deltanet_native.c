@@ -2,7 +2,7 @@
 #define MODEL_DELTANET_STATES 2
 #define MODEL_DELTANET_MAX_DK 32
 #define MODEL_DELTANET_MAX_DV 32
-#define MODEL_DELTANET_ROW_FLOATS (2 * (128 + 64 + 2))
+#define MODEL_DELTANET_ROW_FLOATS (2 * (448 + 384 + 12))
 #define main runtime_main
 #include "../runtime/native.c"
 #undef main
@@ -11,7 +11,7 @@
 #include <assert.h>
 #include <sys/wait.h>
 
-enum { H = 2, D = 32, V = H * D, C = 2 * D + V, TAPS = 4, TOKENS = 69 };
+enum { H = 12, D = 32, V = H * D, C = 2 * D + V, TAPS = 4, TOKENS = 69 };
 struct payload {
     uint16_t qkv[C * MODEL_WIDTH], z[V * MODEL_WIDTH], a[H * MODEL_WIDTH], b[H * MODEL_WIDTH], out[MODEL_WIDTH * V];
     float conv[TAPS][C], a_log[H], dt_bias[H], norm[D];
@@ -98,6 +98,19 @@ int main(void)
     delta_direct_tokens = TOKENS;
     delta_block(&config, &w, 0, input, TOKENS, 0, suffix, 0);
     assert(!memcmp(suffix, stepwise, sizeof(suffix)));
+    assert(delta_scan.direct && delta_scan.shards == (workers ? H : 1));  // a unit per value head, however many threads
+    {  // MODEL_DELTANET_HEAD_UNITS=0 (a direct unit per thread): the same output and state, bit for bit
+        const size_t state_bytes = (H * D * D + C * (TAPS - 1)) * sizeof(float);
+        static row_t coarse[TOKENS];
+        void *heads_state = malloc(state_bytes);
+        memcpy(heads_state, delta_state[0].storage, state_bytes);
+        delta_head_units = false;
+        delta_block(&config, &w, 0, input, TOKENS, 0, coarse, 0);
+        assert(delta_scan.shards == (workers + 1 < H ? workers + 1 : H));
+        delta_head_units = true;
+        assert(!memcmp(coarse, suffix, sizeof(coarse)) && !memcmp(heads_state, delta_state[0].storage, state_bytes));
+        free(heads_state);
+    }
     delta_direct_tokens = 1;
 
     state_wrote(0, TOKENS);
