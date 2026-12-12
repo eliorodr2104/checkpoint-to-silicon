@@ -209,8 +209,8 @@ static struct metal_request metal_request = {.backend = "cpu"};
 #include "metal_workspace.h"
 static const char *metal_refusal;
 #endif
-#if MODEL_GPU_HYBRID
 #include "metal_plan.h"
+#if MODEL_GPU_HYBRID
 static bool hybrid_available, hybrid_prefill;
 static unsigned hybrid_ops;
 static unsigned hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches;
@@ -6489,6 +6489,7 @@ int main(int argc, char **argv)
 #endif
     if (hybrid_requested) {
         metal_request.mask = setting("HYBRID_OPS", 0, 255);
+        if (setting("METAL_SHARED", 0, 1)) metal_request.mask |= HYBRID_SHARED;
 #if MODEL_GPU_HYBRID
 #if MODEL_METAL_PLAN_VERSION == 1
         const unsigned supported = MODEL_METAL_OP_MASK;
@@ -6525,6 +6526,9 @@ int main(int argc, char **argv)
             .bf16_tiled = (hybrid_ops & HYBRID_BF16) && setting("METAL_BF16_TILED", 0, 1),
             .bf16 = hybrid_ops & HYBRID_BF16, .convolution = hybrid_ops & HYBRID_CONV,
             .attention = hybrid_ops & HYBRID_ATTENTION, .attention_full = hybrid_ops & HYBRID_ATTENTION_FULL,
+#if MODEL_MOE_SHARED_HIDDEN
+            .shared_hidden = hybrid_ops & HYBRID_SHARED ? MODEL_MOE_SHARED_HIDDEN : 0,
+#endif
             .experts = hybrid_ops & HYBRID_EXPERT,
         };
         const size_t reserved = hybrid_ops ? gpu_hybrid_open(&config) : 0;

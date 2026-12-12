@@ -400,7 +400,7 @@ static void emit_metal(FILE *schedule, const struct composition *c, const unsign
     if (!lacks) { metal_plan(schedule, true, 0); return; }
     const bool general = lower_general_kind(c);
     bool residual = general && c->epilogue_count && weighted_read(c, c->epilogue, -1);
-    bool message = false, convolution = false, attention = false, expert = false;
+    bool message = false, convolution = false, attention = false, expert = false, shared = false;
     for (unsigned a = 0; a < c->run_count; ++a) {
         const struct application *visit = c->run + a;
         const struct block *block = c->blocks + visit->block;
@@ -411,6 +411,7 @@ static void emit_metal(FILE *schedule, const struct composition *c, const unsign
             convolution |= general && (o->tech == TECH_CONV || (o->tech == TECH_ATTENTION && o->p.attention.taps));
             attention |= general && o->tech == TECH_ATTENTION;
             expert |= o->tech == TECH_MOE;
+            shared |= general && o->tech == TECH_MOE && o->p.moe.shared_hidden;
         }
     }
     // QSA owns attention and its cache. A block router is independent of both.
@@ -419,6 +420,7 @@ static void emit_metal(FILE *schedule, const struct composition *c, const unsign
                         | (message ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
                         | (message || attention || (indexed && expert) ? HYBRID_BF16 : 0)
                         | (convolution ? HYBRID_CONV : 0) | (expert ? HYBRID_EXPERT : 0)
+                        | (shared ? HYBRID_SHARED : 0)
                         | (attention ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0);
     metal_plan(schedule, false, mask);
     if (mask)

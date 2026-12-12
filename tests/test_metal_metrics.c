@@ -29,6 +29,11 @@ int main(void)
     expect(r, m, "hybrid", "");
     m.rejected[M_MESSAGE] = 1;
     expect(r, m, "hybrid", "partial");
+    r.mask = 256;
+    m = (struct gpu_hybrid_metrics){.commands=1, .dispatch={[M_SHARED]=4}};
+    expect(r, m, "hybrid", "");
+    m.rejected[M_SHARED] = 1;
+    expect(r, m, "hybrid", "partial");
     m.failure = "command";
     expect(r, m, "hybrid", "command");
     r = (struct metal_request){.backend="split", .available=1};

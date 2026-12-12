@@ -407,7 +407,7 @@ static struct shared_job {
     const float (*x)[MODEL_WIDTH];
     unsigned T;
     float *gate, *up, *down, *mix;
-    enum { SHARED_NONE, SHARED_ARMED, SHARED_DONE } state;
+    enum { SHARED_NONE, SHARED_ARMED, SHARED_GPU, SHARED_DONE } state;
 } shared_job;
 static void shared_compute(void);
 static bool shared_on_sme(unsigned T)
@@ -1128,8 +1128,17 @@ static void shared_prepare(const struct moe_c *c, const struct shared_moe_w *w, 
 
 static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
 {
+#if MODEL_GPU_HYBRID
+    if (shared_job.state == SHARED_GPU) gpu_shared_join(shared_job.down, shared_job.mix);
+#endif
     shared_job.state = SHARED_NONE;
-    if (shared_overlap) shared_prepare(c, w, x, T);
+    if (!shared_overlap) return;
+    shared_prepare(c, w, x, T);
+#if MODEL_GPU_HYBRID
+    if (hybrid_prefill && (hybrid_ops & HYBRID_SHARED) && T > 1
+        && gpu_shared_begin(x[0], T, c->shared_hidden, w->gate, w->up, w->down, w->mix))
+        shared_job.state = SHARED_GPU;
+#endif
 }
 
 static void shared_compute(void)
@@ -1170,14 +1179,23 @@ static void shared_compute(void)
 static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
                            float (*out)[MODEL_WIDTH])
 {
-    if (shared_job.state == SHARED_NONE || shared_job.c != c || shared_job.w != w || shared_job.x != x || shared_job.T != T)
+    const bool match = shared_job.c == c && shared_job.w == w && shared_job.x == x && shared_job.T == T;
+    bool weighted = false;
+#if MODEL_GPU_HYBRID
+    // Even an obsolete submission must drain before its scratch can be reused.
+    if (shared_job.state == SHARED_GPU) {
+        weighted = gpu_shared_join(shared_job.down, shared_job.mix) && match;
+        shared_job.state = weighted ? SHARED_DONE : SHARED_ARMED;
+    }
+#endif
+    if (shared_job.state == SHARED_NONE || !match)
         shared_prepare(c, w, x, T);
     if (shared_job.state == SHARED_ARMED) shared_compute();
     const bool gated = w->mix != SIZE_MAX;
     const float *down = shared_job.down, *mix = shared_job.mix;
     shared_job.state = SHARED_NONE;
     for (unsigned t = 0; t < T; ++t) {
-        const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
+        const float factor = !gated ? 1 : weighted ? mix[t] : 1 / (1 + expf(-mix[t]));
         expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);
     }
 }

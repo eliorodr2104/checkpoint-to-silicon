@@ -118,6 +118,16 @@ kernel void bf16_project_tiled_f32(device const ushort *weights [[buffer(0)]], d
     }
 }
 
+// Gate and optional scalar mix occupy disjoint regions of the branch workspace.
+kernel void shared_activate_f32(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                                device float *mix [[buffer(2)]], constant uint &gated_tokens [[buffer(3)]],
+                                uint i [[thread_position_in_grid]])
+{
+    const float g = gate[i];
+    gate[i] = (g / (1.0f + exp(-g))) * up[i];
+    if (i < gated_tokens) mix[i] = 1.0f / (1.0f + exp(-mix[i]));
+}
+
 // Match the CPU projection selected for this pass. SME accumulates one FMA chain, the NEON kernel two float4 chains.
 kernel void bf16_project_ordered_f32(device const ushort *weights [[buffer(0)]], device const float *input [[buffer(1)]],
                                      device float *output [[buffer(2)]], constant metal_bf16_ordered_args &p [[buffer(3)]],

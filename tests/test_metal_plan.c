@@ -33,6 +33,9 @@ int main(void)
     check_plan(&c, 0);
     block.count = 2;
     check_plan(&c, HYBRID_EXPERT);
+    ops[1].p.moe.shared_hidden = 32;
+    check_plan(&c, HYBRID_EXPERT | HYBRID_SHARED);
+    ops[1].p.moe.shared_hidden = 0;
     block.count = 3;
     check_plan(&c, HYBRID_EXPERT | HYBRID_BF16 | HYBRID_ATTENTION | HYBRID_ATTENTION_FULL);
     char *text = NULL;

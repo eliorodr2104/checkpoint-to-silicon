@@ -27,7 +27,7 @@ static inline struct metal_selection metal_selection(const char *text, bool opt_
                     if (*p < '0' || *p > '9') return (struct metal_selection){0};
                     while (*p >= '0' && *p <= '9') {
                         n = n * 10 + (*p++ - '0');
-                        if (n > (i == MASK ? 255u : 1u)) return (struct metal_selection){0};
+                        if (n > (i == MASK ? 511u : 1u)) return (struct metal_selection){0};
                     }
                 }
                 if (p + strspn(p, " \t\r") != end) return (struct metal_selection){0};
