@@ -29,7 +29,8 @@ void gpu_rope(const float *frequency, float gain);
 // keys[l], values[l]: layer l's FP16 keys and values in the CPU's KV cache, `kv` halves per position, page aligned.
 // Each is wrapped without a copy for `bytes` (a page multiple covering position + T positions): Metal wires what a
 // command buffer uses, so it gets only the positions in use, never the cache's reservation.
-void gpu_forward(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
+// Returns false before submission if a cache view cannot be borrowed.
+bool gpu_forward(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
 // The same pass without waiting (one split pass, T <= 512, else false): gpu_wait_layer returns once the keys and values
 // of that layer are in the cache, gpu_end waits for the pass, writes x as gpu_forward does and returns the ms from
 // gpu_begin to the GPU's end.
@@ -37,15 +38,25 @@ bool gpu_begin(float *x, unsigned T, unsigned position, void *const *keys, void 
 void gpu_wait_layer(unsigned layer);
 double gpu_end(float *x, unsigned T);
 
-// CPU-led prefill: each GPU command finishes before the next generated visit uses its rows.
+// CPU-led prefill joins each command before the first consumer of its rows.
 struct gpu_hybrid_config {
     const unsigned char *weights;
     size_t weight_bytes, budget, expert_headroom;
-    unsigned width, hidden, capacity, expert_capacity;
+    unsigned width, hidden, capacity, expert_capacity, shared_hidden, hyper_streams, hyper_rank;
+    bool pressure, bf16_tiled;
     bool residual, message, message_full, bf16, convolution, attention, attention_full, experts;
 };
 // Returns charged workspace bytes, or zero when the selected Metal ops could not open. Core weights are borrowed.
 size_t gpu_hybrid_open(const struct gpu_hybrid_config *config);
+// One outstanding shared branch. Join publishes down and optional sigmoid factors only on success.
+bool gpu_shared_begin(const float *input, unsigned tokens, unsigned hidden, size_t gate, size_t up, size_t down, size_t mix);
+bool gpu_shared_join(float *down, float *factors);
+struct gpu_hyper_read {
+    unsigned width, streams, rank, tokens;
+    float eps;
+    size_t norm, down, up, inject;
+};
+bool gpu_hyper_read(const struct gpu_hyper_read *read, const float *carry, float *output, float *inject);
 bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t queries, unsigned query_count,
                          unsigned tokens, float *const *out);
 struct gpu_message {
@@ -74,5 +85,6 @@ bool gpu_hybrid_attention(const struct gpu_attention *attention, float *out);
 struct gpu_qk_view { const float *scores; unsigned first, keys; };
 // The view is shared staging valid until the next GPU call. In a ring all the requested rows are already committed.
 struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *attention);
-struct gpu_hybrid_metrics { unsigned commands; double device_ms; };
+#include "metal_metrics.h"
+const char *gpu_open_failure(void);
 struct gpu_hybrid_metrics gpu_hybrid_take_metrics(void);

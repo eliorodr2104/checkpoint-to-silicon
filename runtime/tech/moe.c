@@ -407,7 +407,7 @@ static struct shared_job {
     const float (*x)[MODEL_WIDTH];
     unsigned T;
     float *gate, *up, *down, *mix;
-    enum { SHARED_NONE, SHARED_ARMED, SHARED_DONE } state;
+    enum { SHARED_NONE, SHARED_ARMED, SHARED_GPU, SHARED_DONE } state;
 } shared_job;
 static void shared_compute(void);
 static bool shared_on_sme(unsigned T)
@@ -683,6 +683,33 @@ static struct gpu_expert_input expert_gpu_input(const struct activations *in, un
     return (struct gpu_expert_input){in->q[0], in->r[0], in->scale[0], in->sums[0], in->rest[0], select,
                                     in->tokens, tokens, in->cols, MAX_COLS, MAX_COLS / QUANT_GROUP,
                                     in->residual, CENTERED_CORRECTION};
+}
+
+// Two ready neighbours in the same acquired batch. Each phase writes disjoint rows.
+// Keep the host activation boundary and publish neither result on any failure.
+static bool expert_gpu_pair(const struct moe_c *c, const struct weight *slots, const unsigned *tokens,
+                            unsigned n, unsigned m, float *hidden, float *up, float *down)
+{
+    const unsigned F = c->experts->hidden;
+    struct gpu_expert_input in[] = {expert_gpu_input(&group_x, n, tokens), expert_gpu_input(&group_x, m, tokens + n)};
+    struct gpu_expert_matrix gate_up[4], projection[2];
+    for (unsigned j = 0; j < 2; ++j) {
+        const struct weight g = expert_matrix(c->experts, slots[j], 0), u = expert_matrix(c->experts, slots[j], 1),
+                            d = expert_matrix(c->experts, slots[j], 2);
+        size_t start = j ? n : 0;
+        gate_up[2*j] = (struct gpu_expert_matrix){weight_base(g), hidden + start * F, F, g.bits};
+        gate_up[2*j+1] = (struct gpu_expert_matrix){weight_base(u), up + start * F, F, u.bits};
+        projection[j] = (struct gpu_expert_matrix){weight_base(d), down + start * MODEL_WIDTH, MODEL_WIDTH, d.bits};
+    }
+    if (!gpu_hybrid_expert_groups(in, gate_up, 2, 2)) return false;
+    for (unsigned t = 0; t < n + m; ++t) moe_activate(c, hidden + (size_t)t * F, up + (size_t)t * F, F);
+    quant_prepare(&group_down_in, hidden, F, n + m, (RESIDUAL_INPUTS & INPUT_DOWN) != 0);
+    in[0] = expert_gpu_input(&group_down_in, n, NULL);
+    in[1] = expert_gpu_input(&group_down_in, m, NULL);
+    in[1].q = group_down_in.q[n], in[1].r = group_down_in.r[n];
+    in[1].scale = group_down_in.scale[n], in[1].sum = group_down_in.sums[n], in[1].rest = group_down_in.rest[n];
+    in[1].rows = m;
+    return gpu_hybrid_expert_groups(in, projection, 1, 2);
 }
 
 // The expert has an acquired slot (or a live mapped extent) before staging. Keep the CPU nonlinear activation and
@@ -1003,6 +1030,20 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
             shared_ahead(pending[i]);
             expert_wait(pending[i]);
+            // The route lists are contiguous in the same ascending expert order as used[].
+            // Never delay an eligible dispatch to wait for a second expert.
+            if (route_lists && gpu_hybrid_expert_batching() && i + 1 < loaded) {
+                const unsigned next_id = used[i + 1], m = tokens[next_id];
+                if (m >= 2 && n + m <= capacity && !projected_expert(expert_extent(experts, layer, next_id).bits)
+                    && where[i + 1].bits >= 2 && where[i + 1].bits <= 4
+                    && (!pending[i + 1] || atomic_load_explicit(pending[i + 1], memory_order_acquire))
+                    && expert_gpu_pair(c, where + i, rows_token, n, m, hidden[0], up[0], down[0])) {
+                    hybrid_expert_batches += 2;
+                    for (unsigned j = 0; j < n + m; ++j) expert_add(out[rows_token[j]], down[j], rows_weight[j]);
+                    ++i;
+                    continue;
+                }
+            }
             if (expert_gpu(c, where[i], rows_token, n, capacity, hidden[0], up[0], down[0])) {
                 ++hybrid_expert_batches;
                 for (unsigned j = 0; j < n; ++j) expert_add(out[rows_token[j]], down[j], rows_weight[j]);
@@ -1087,8 +1128,17 @@ static void shared_prepare(const struct moe_c *c, const struct shared_moe_w *w, 
 
 static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
 {
+#if MODEL_GPU_HYBRID
+    if (shared_job.state == SHARED_GPU) gpu_shared_join(shared_job.down, shared_job.mix);
+#endif
     shared_job.state = SHARED_NONE;
-    if (shared_overlap) shared_prepare(c, w, x, T);
+    if (!shared_overlap) return;
+    shared_prepare(c, w, x, T);
+#if MODEL_GPU_HYBRID
+    if (hybrid_prefill && (hybrid_ops & HYBRID_SHARED) && T > 1
+        && gpu_shared_begin(x[0], T, c->shared_hidden, w->gate, w->up, w->down, w->mix))
+        shared_job.state = SHARED_GPU;
+#endif
 }
 
 static void shared_compute(void)
@@ -1129,14 +1179,23 @@ static void shared_compute(void)
 static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
                            float (*out)[MODEL_WIDTH])
 {
-    if (shared_job.state == SHARED_NONE || shared_job.c != c || shared_job.w != w || shared_job.x != x || shared_job.T != T)
-        shared_prepare(c, w, x, T);
+    const bool match = shared_job.state != SHARED_NONE && shared_job.c == c && shared_job.w == w
+                    && shared_job.x == x && shared_job.T == T;
+    bool weighted = false;
+#if MODEL_GPU_HYBRID
+    // Even an obsolete submission must drain before its scratch can be reused.
+    if (shared_job.state == SHARED_GPU) {
+        weighted = gpu_shared_join(shared_job.down, shared_job.mix) && match;
+        shared_job.state = weighted ? SHARED_DONE : SHARED_ARMED;
+    }
+#endif
+    if (!match) shared_prepare(c, w, x, T);
     if (shared_job.state == SHARED_ARMED) shared_compute();
     const bool gated = w->mix != SIZE_MAX;
     const float *down = shared_job.down, *mix = shared_job.mix;
     shared_job.state = SHARED_NONE;
     for (unsigned t = 0; t < T; ++t) {
-        const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
+        const float factor = !gated ? 1 : weighted ? mix[t] : 1 / (1 + expf(-mix[t]));
         expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);
     }
 }

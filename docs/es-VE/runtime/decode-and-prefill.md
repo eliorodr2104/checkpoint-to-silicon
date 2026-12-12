@@ -14,7 +14,22 @@ Con varios tokens, cada pasada puede usar un panel de pesos para varias posicion
 
 Una capa DeltaNet con compuerta conserva una matriz de estado de un token al siguiente. Con `MODEL_DELTANET_DIRECT_TOKENS=N`, el runtime actualiza esa matriz token por token en bloques de prefill de hasta N tokens, en el mismo orden que en la decodificación. En bloques más largos usa el cálculo por bloques. Las dos formas calculan la misma recurrencia, pero agrupan de manera distinta las operaciones de punto flotante. El umbral predeterminado es 1. Para elegirlo conviene medir con el ancho de las cabezas y las longitudes de bloque que se usarán en producción. [Comparación de las dos formas](../../measurements/qwen4-tiny-compile.json)
 
-## Interruptores del prefill, apagados por defecto
+## Ramas experimentales de Metal
+
+Enlaza con `MODELC_METAL_HYBRID=1`. El grafo que genera el compilador determina las operaciones disponibles. Con `MODEL_PREFILL=hybrid`, los tres interruptores están apagados por defecto. Si falta una pipeline, la memoria es insuficiente o falla un comando, la CPU calcula el resultado. Las tres opciones pueden cambiar el redondeo.
+
+- `MODEL_METAL_BF16_TILED=1` usa bloques FP32 de 32 × 32 para `MODEL_HYBRID_OPS=4`. Los pesos pasan de BF16 a FP32 sin pasar por FP16. El shader ordenado sigue siendo la opción predeterminada para esa máscara.
+- `MODEL_METAL_SHARED=1` envía gate, up, la compuerta sigmoide opcional, SiLU y down en conjunto antes del enrutamiento. La CPU suma el aporte de último. Requiere el valor predeterminado `MODEL_SHARED_OVERLAP=1`.
+- `MODEL_METAL_HYPER=1` ejecuta en un comando por lectura la normalización RMS de cada flujo, down, inyección opcional, SiLU escalada, up y mezcla de flujos. La fusión final respeta las filas seleccionadas. La CPU conserva y actualiza el estado.
+
+Las últimas dos opciones activan sus propios productos por bloques. [Go/no-go B](../../roadmap/runtime.md#run-metal-branches) mantiene `MODEL_HYBRID_OPS=0` y los expertos enrutados en la CPU. GS combina el experto compartido en GPU con hyper en NEON, GSH con hyper en SME y GH combina hyper en GPU con el compartido en SME. Revisa los despachos por operación y los motivos de retorno a la CPU. La energía abarca toda la ejecución, incluida la generación. Los totales del sistema incluyen otras cargas.
+
+```sh
+MODELC_METAL_ARCH=applegpu_g16g make metal-test
+MODELC_METAL_HYBRID=1 MODELC_METAL_ARCH=applegpu_g16g tools/final_test.sh --steps link,check,kernels,numerics
+```
+
+## Interruptores del prefill
 
 Cada uno se mide contra el predeterminado con `tools/final_test.sh`; los que suman en otro orden pueden cambiar los últimos bits de las activaciones, y rara vez un token cercano a un empate, los demás solo cambian los tiempos: `--steps link,check` compara los primeros tokens tras un prompt de 512 tokens y `--steps link,kernels` ejecuta el perfil y el brazo de prefill en orden ABBA, y `--steps link,numerics` compara los logits de la última posición del prompt (`MODEL_DUMP_LOGITS=FILE` los agrega tras cada prefill: interruptor de depuración, apagado por defecto) de diez prompts de 512 y 2.000 tokens de los cinco corpus de prueba del gate de calidad entre el predeterminado, el prefill NEON y cada interruptor: diferencia absoluta máxima, divergencia KL, acuerdo en el top-1 y rango. NEON es la escala de cuánto distan dos caminos numéricamente equivalentes, y el reporte dice si un interruptor está más cerca del predeterminado que NEON, igual de cerca o más lejos.
 

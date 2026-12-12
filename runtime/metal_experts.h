@@ -24,6 +24,10 @@ struct gpu_expert_matrix {
 };
 // The largest activation slice that fits the allocated buffers. Zero selects the CPU path.
 unsigned gpu_hybrid_expert_capacity(void);
+// Up to two independent groups share a command, with count matrices per group.
+bool gpu_hybrid_expert_groups(const struct gpu_expert_input *inputs, const struct gpu_expert_matrix *matrices,
+                              unsigned count, unsigned groups);
+bool gpu_hybrid_expert_batching(void);
 // One or two matrices, one activation block. All outputs are written only after the GPU command succeeds.
 bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struct gpu_expert_matrix *matrix, unsigned count);
 #endif

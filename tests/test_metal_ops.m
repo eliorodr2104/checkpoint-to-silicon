@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "../runtime/metal_ops.h"
+#include "../runtime/expert_format.h"
 #include "../runtime/metal_loop.h"
 #include "../runtime/metal_experts.h"
 #include "../runtime/metal_pipeline.h"
@@ -24,7 +25,7 @@ static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> device, id<MTLLib
         exit(1);
     }
     NSError *error = nil;
-    id<MTLComputePipelineState> state = metal_pipeline(device, function, archive, MTLPipelineOptionFailOnBinaryArchiveMiss, &error);
+    id<MTLComputePipelineState> state = metal_pipeline(device, function, archive, archive ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone, &error);
     if (!state) {
         fprintf(stderr, "test_metal_ops: pipeline %s on %s: %s (%ld): %s\n", name.UTF8String, device.name.UTF8String,
                 error.domain.UTF8String, (long)error.code, error.localizedDescription.UTF8String);
@@ -92,6 +93,67 @@ static void reference_project(const uint16_t *weights, const float *x, float *y,
     }
 }
 
+static void tiled_bf16(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    enum { C = 37, R = 47, T = 35 };
+    float x[C * T], expected[R];
+    uint16_t w[C * R];
+    for (unsigned i = 0; i < C * T; ++i) x[i] = sinf(i + .25f);
+    id<MTLBuffer> input = data(d, x, sizeof x);
+    const unsigned rows[] = {1, 4, 32, R};
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned n = rows[j];
+        bf16_weights(w, n, C, 5 + j);
+        w[0] = 0x4800;  // outside the finite FP16 range
+        id<MTLBuffer> weights = [d newBufferWithBytes:w length:n * C * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> output = [d newBufferWithLength:(T * n + 1) * 4 options:MTLResourceStorageModeShared];
+        float *y = output.contents;
+        y[T * n] = -71;
+        struct metal_bf16_args a = {C,n,T};
+        dispatch(d, q, lib, @"bf16_project_tiled_f32", @[weights,input,output], &a, sizeof a,
+                 MTLSizeMake((n + 31) / 32, (T + 31) / 32, 1), true);
+        for (unsigned t = 0; t < T; ++t) {
+            reference_project(w, x + t * C, expected, n, C);
+            for (unsigned r = 0; r < n; ++r)
+                assert(fabsf(y[t * n + r] - expected[r]) <= 1e-5f * (1 + fabsf(expected[r])));
+        }
+        assert(y[T * n] == -71);
+    }
+    puts("test_metal_ops: tiled FP32 BF16 projections match CPU including short rows and ragged tiles");
+}
+
+static void ordered_bf16(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    enum { C = 24, R = 7, T = 3 };
+    float x[C * T], values[C * R];
+    uint16_t w[C * R];
+    for (unsigned i = 0; i < C * T; ++i) x[i] = sinf(i + .25f);
+    for (unsigned i = 0; i < C * R; ++i) {
+        float v = cosf(i);
+        uint32_t bits;
+        memcpy(&bits, &v, 4);
+        w[i] = bits >> 16;
+        bits &= 0xffff0000;
+        memcpy(values + i, &bits, 4);
+    }
+    id<MTLBuffer> weights = [d newBufferWithBytes:w length:sizeof w options:MTLResourceStorageModeShared];
+    id<MTLBuffer> input = data(d, x, sizeof x), output = [d newBufferWithLength:T * R * 4 options:MTLResourceStorageModeShared];
+    for (unsigned sme = 0; sme <= 1; ++sme) {
+        struct metal_bf16_ordered_args a = {C,R,T,sme};
+        dispatch(d, q, lib, @"bf16_project_ordered_f32", @[weights,input,output], &a, sizeof a, MTLSizeMake(R,T,1), false);
+        for (unsigned t = 0; t < T; ++t) for (unsigned r = 0; r < R; ++r) {
+            float acc[8] = {0};
+            for (unsigned c = 0; c < C; ++c) {
+                unsigned lane = sme ? 0 : c % 8;
+                acc[lane] = fmaf(values[r * C + c], x[t * C + c], acc[lane]);
+            }
+            for (unsigned j = 0; j < 4; ++j) acc[j] += acc[j + 4];
+            float expected = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            assert(!memcmp(&expected, (float *)output.contents + t * R + r, 4));
+        }
+    }
+}
+
 static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
 {
     enum { ROWS = 12, COLS = 128, TOKENS = 5, GROUPS = COLS / 64 };
@@ -113,7 +175,11 @@ static void check_experts(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MT
     assert(qbuf && rbuf && sbuf && out);
     float *result = out.contents;
 
-    for (unsigned bits = 2; bits <= 4; ++bits) {
+    const unsigned descriptors[] = {expert_projection_v1(1, 3), expert_projection_v1(4, 1), expert_projection_v1(3, 4)};
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned format = expert_compute_format(descriptors[i / 2]);
+        const unsigned bits = i % 2 ? expert_down_width(format) : expert_gate_width(format);
+        assert(bits == ((unsigned[]){2,3,4,2,3,4})[i]);
         unsigned char packed[ROWS * (2 + GROUPS * (2 + 8 * 4))] = {0};
         uint8_t codes[ROWS][COLS], scales[ROWS][GROUPS];
         int8_t zeros[ROWS][GROUPS];
@@ -263,6 +329,9 @@ int main(int argc, char **argv)
         return 2;
     }
     @autoreleasepool {
+        NSError *missing = nil;
+        assert(!metal_pipeline(nil, nil, nil, MTLPipelineOptionFailOnBinaryArchiveMiss, &missing) && missing);
+        if (argc == 2 && !strcmp(argv[1], "--missing-archive")) return 0;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
             fputs("test_metal_ops: no Metal device\n", stderr);
@@ -280,8 +349,17 @@ int main(int argc, char **argv)
             NSData *data = [NSData dataWithContentsOfFile:@(argv[1])];
             archive = metal_open_archive(device, data.bytes, data.length);
             if (!archive) return 1;
+            assert(library.functionNames.count);
+            // Empty archive with a real function. A portable compilation fallback would succeed.
+            id<MTLBinaryArchive> empty = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
+            assert(empty);
+            id<MTLFunction> fn = [library newFunctionWithName:library.functionNames.firstObject];
+            assert(!metal_pipeline(device, fn, empty, MTLPipelineOptionFailOnBinaryArchiveMiss, &error) && error);
+            for (NSString *name in library.functionNames) load_pipeline(device, library, name);
         }
         assert(library && queue);
+        tiled_bf16(device, queue, library);
+        ordered_bf16(device, queue, library);
         enum { W = 133, T = 3, S = METAL_RESIDUAL_SOURCES, Q = 3, ROW = T * W };
         const float eps = 1e-6f;
         float sources[S][T][W] = {0}, queries[Q][W], scale[W];

@@ -128,16 +128,30 @@ runtime-check:
 	$(CC) -mcpu=native -fblocks -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -fsyntax-only runtime/metal.m runtime/metal_loop.m
 
 build/metal_ops.metallib: runtime/metal_ops.metal runtime/metal_ops.h runtime/metal_experts.metal runtime/metal_experts.h | build
-	xcrun metal -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
+	$(METAL_CC) -fmodules-cache-path="$(CURDIR)/build/modules" -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
 
-build/test_metal_ops: tests/test_metal_ops.m runtime/metal_ops.h runtime/metal_experts.h runtime/metal_pipeline.h runtime/metal_loop.h runtime/metal_loop.m | build
+build/test_metal_ops: tests/test_metal_ops.m runtime/expert_format.h runtime/metal_ops.h runtime/metal_experts.h runtime/metal_pipeline.h runtime/metal_loop.h runtime/metal_loop.m | build
 	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< runtime/metal_loop.m -framework Metal -framework Foundation -o $@
 
 build/metal_ops.%.metallib: build/metal_ops.metallib runtime/metal_archive.sh
 	/bin/sh runtime/metal_archive.sh $< $@ $*
 
-metal-test: build/test_metal_ops build/metal_ops$(if $(MODELC_METAL_ARCH),.$(MODELC_METAL_ARCH)).metallib
+METAL_SUFFIX = $(if $(MODELC_METAL_ARCH),.$(MODELC_METAL_ARCH))
+METAL_OPS_LIB = build/metal_ops$(METAL_SUFFIX).metallib
+METAL_FIXTURE_FLAGS = -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function \
+    -Itests/fixtures/runtime -Ibuild/fixtures -DTEST_METAL_DEVICE -DGPU_HYBRID=1 -DMODEL_GPU_HYBRID=1 \
+    -DMODEL_GPU_HYBRID_RESIDUAL=0 -DMODEL_GPU_HYBRID_MESSAGE=0 -DMODELC_METAL_ARCHIVE=$(if $(MODELC_METAL_ARCH),1,0) \
+    -fobjc-arc -framework Metal -framework Foundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __metallib -Xlinker $(METAL_OPS_LIB)
+METAL_FIXTURE_DEPS = runtime/native.c $(wildcard runtime/metal*.m runtime/*.h runtime/tech/* tests/fixtures/runtime/*) $(METAL_OPS_LIB)
+build/test_hyper_device$(METAL_SUFFIX): tests/test_hyper_native.c src/reference/tech_hyper.c src/reference/tech_hyper.h $(METAL_FIXTURE_DEPS)
+	$(CC) $(METAL_FIXTURE_FLAGS) $< runtime/metal.m src/reference/tech_hyper.c src/common/util.c -framework Accelerate -o $@
+build/test_shared_device$(METAL_SUFFIX): tests/test_metal_groups.c tests/test_expert_io.c build/fixtures/expert_schedule.h build/fixtures/shared_driver.h $(METAL_FIXTURE_DEPS)
+	$(CC) $(METAL_FIXTURE_FLAGS) $< runtime/metal.m -o $@
+
+metal-test: build/test_metal_ops $(METAL_OPS_LIB) build/test_shared_device$(METAL_SUFFIX) build/test_hyper_device$(METAL_SUFFIX)
 	build/test_metal_ops $(word 2,$^) $(if $(MODELC_METAL_ARCH),--archive)
+	build/test_shared_device$(METAL_SUFFIX)
+	build/test_hyper_device$(METAL_SUFFIX)
 
 # Missing checkpoints fail by default. MODELC_ALLOW_SKIP=1 permits partial local runs.
 MODEL_TESTS := test_model test_tokenizer test_reference
@@ -153,14 +167,14 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_bf16_sme build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_bf16_sme build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_metal_groups build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
 
 build/test_ple_prefetch_mixed: tests/test_ple_prefetch.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -DTEST_PLE_MIXED -Itests/fixtures/runtime $< -o $@
 
-build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
-build/test_expert_io: build/fixtures/expert_schedule.h
+build/test_metal_groups build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
+build/test_metal_groups build/test_expert_io: build/fixtures/expert_schedule.h
 
 build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_deltanet.c src/reference/tech_deltanet.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c src/common/util.c -framework Accelerate -o $@
@@ -282,3 +296,40 @@ build:
 
 clean:
 	rm -rf build
+
+# Tiny dense archive. DENSE_BASE may point at a pre-refactor archive for byte comparisons.
+METAL_CC = $(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal)
+DENSE_DIMS = -DMODEL_WIDTH=128 -DMODEL_HIDDEN=256 -DMODEL_HEAD_WIDTH=64 -DMODEL_HEADS=2 -DMODEL_KV_HEADS=1 -DMODEL_KV=64 -DMODEL_ATTENTION_SCALE=0.125f -DMODEL_NORM_EPS=1e-6f
+build/dense.metallib: runtime/prefill.metal runtime/metal_matrix.h | build
+	$(METAL_CC) -fmodules-cache-path="$(CURDIR)/build/modules" -O3 -std=metal3.1 $(DENSE_DIMS) $< -o $@
+build/dense.%.metallib: build/dense.metallib runtime/metal_archive.sh
+	/bin/sh runtime/metal_archive.sh $< $@ $* "$(MODELC_METAL)" fast
+build/test_metal_dense: tests/test_metal_dense.m runtime/metal_pipeline.h | build
+	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< -framework Metal -framework Foundation -o $@
+.PHONY: metal-dense-test
+metal-dense-test: build/test_metal_dense $(if $(MODELC_METAL_ARCH),build/dense.$(MODELC_METAL_ARCH).metallib)
+	@test -n "$(MODELC_METAL_ARCH)" || { echo "set MODELC_METAL_ARCH for the dense archive"; exit 1; }
+	$^ $(DENSE_BASE)
+
+build/test_shared_driver: tests/test_shared_driver.c src/emit/shared_driver.h src/lower/moe_visit.h | build
+	$(CC) -std=c17 -Wall -Wextra -Werror $< -o $@
+build/fixtures/shared_driver.h: build/test_shared_driver
+	@mkdir -p $(@D)
+	$< > $@.tmp
+	mv $@.tmp $@
+build/test_metal_groups build/test_expert_io: build/fixtures/shared_driver.h
+build/test_metal_groups: tests/test_expert_io.c
+
+.PHONY: metal-foundations-check
+build/test_metal_metrics: tests/test_metal_metrics.c runtime/metal_metrics.h | build
+	$(CC) -std=c17 -Wall -Wextra -Werror $< -o $@
+build/test_metal_plan: runtime/metal_plan.h
+build/test_adaptive_prefill build/test_metal_groups: runtime/metal_workspace.h runtime/metal_metrics.h
+metal-foundations-check: runtime-check build/test_metal_metrics build/test_metal_plan build/test_metal_groups build/test_adaptive_prefill build/test_expert_io build/test_qsa_native build/test_metal_ops
+	build/test_metal_metrics
+	build/test_metal_plan
+	build/test_metal_groups
+	build/test_adaptive_prefill
+	build/test_expert_io build
+	build/test_qsa_native build
+	build/test_metal_ops --missing-archive

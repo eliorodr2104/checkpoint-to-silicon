@@ -384,14 +384,24 @@ static bool weighted_read(const struct composition *c, const struct op *op, int 
     return b && b->tensor;
 }
 
-void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count)
+#include "../../runtime/metal_plan.h"
+
+static void metal_plan(FILE *out, bool full, unsigned mask)
 {
-    const char *lacks = metal_lacks(c, bits, count);
+    fprintf(out, "#define MODEL_METAL_PLAN_VERSION 1\n#define MODEL_METAL_CPU_FALLBACK 1\n"
+                 "#define MODEL_METAL_HAS_FULL_DRIVER %d\n#define MODEL_METAL_HAS_OPS %d\n"
+                 "#define MODEL_METAL_OP_MASK %u\n", full, mask != 0, mask);
+}
+
+static void emit_metal(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count, bool indexed)
+{
+    const char *lacks = indexed ? "sparse index attention uses CPU" : metal_lacks(c, bits, count);
     fprintf(schedule, "#define MODEL_GPU %d\n#define MODEL_GPU_LACKS \"%s\"\n", !lacks, lacks ? lacks : "");
-    if (!lacks) return;
+    if (!lacks) { metal_plan(schedule, true, 0); return; }
     const bool general = lower_general_kind(c);
     bool residual = general && c->epilogue_count && weighted_read(c, c->epilogue, -1);
-    bool message = false, convolution = false, attention = false, expert = false;
+    bool hyper = general && c->epilogue_count && c->epilogue[0].tech == TECH_HYPER_READ;
+    bool message = false, convolution = false, attention = false, expert = false, shared = false;
     for (unsigned a = 0; a < c->run_count; ++a) {
         const struct application *visit = c->run + a;
         const struct block *block = c->blocks + visit->block;
@@ -402,12 +412,33 @@ void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *
             convolution |= general && (o->tech == TECH_CONV || (o->tech == TECH_ATTENTION && o->p.attention.taps));
             attention |= general && o->tech == TECH_ATTENTION;
             expert |= o->tech == TECH_MOE;
+            hyper |= general && o->tech == TECH_HYPER_READ;
+            shared |= general && o->tech == TECH_MOE && o->p.moe.shared_hidden;
         }
     }
-    if (residual || message || convolution || attention || expert)
+    // QSA owns attention and its cache. A block router is independent of both.
+    if (indexed) attention = false;
+    const unsigned mask = (residual ? HYBRID_RESIDUAL : 0)
+                        | (message ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
+                        | (message || attention || (indexed && expert) ? HYBRID_BF16 : 0)
+                        | (convolution ? HYBRID_CONV : 0) | (expert ? HYBRID_EXPERT : 0)
+                        | (shared ? HYBRID_SHARED : 0) | (hyper ? HYBRID_HYPER : 0)
+                        | (attention ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0);
+    metal_plan(schedule, false, mask);
+    if (mask)
         fprintf(schedule, "#define MODEL_GPU_HYBRID 1\n#define MODEL_GPU_HYBRID_RESIDUAL %d\n#define MODEL_GPU_HYBRID_MESSAGE %d\n"
                           "#define MODEL_GPU_HYBRID_CONV %d\n#define MODEL_GPU_HYBRID_EXPERT %d\n#define MODEL_GPU_HYBRID_ATTENTION %d\n",
                 residual, message, convolution, expert, attention);
+}
+
+void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count)
+{
+    emit_metal(schedule, c, bits, count, false);
+}
+
+void emit_indexed_gpu_rule(FILE *schedule, const struct composition *c)
+{
+    emit_metal(schedule, c, NULL, 0, true);
 }
 
 // schedule.h: per block kind its weight struct and table, then the prefetch plan.

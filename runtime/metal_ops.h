@@ -7,6 +7,7 @@ struct metal_norm_args { unsigned width, weighted; float eps; };
 struct metal_residual_args { unsigned width, tokens, sources; float eps; };
 struct metal_bf16_args { unsigned cols, rows, tokens; };
 struct metal_bf16_ordered_args { unsigned cols, rows, tokens, sme; };
+struct metal_hyper_args { unsigned width, streams, injections; float eps; };
 struct metal_conv_args { unsigned channels, tokens, taps, history, head_width; float divisor; };
 struct metal_attention_args {
     unsigned tokens, position, first_key, window, heads, kv_heads, head_width, rank, extent, sinks;

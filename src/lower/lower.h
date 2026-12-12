@@ -23,6 +23,7 @@ size_t lower_staged_payload(const struct quantized_model *quantized, const char 
                             const struct ple_bundle *ple);
 // The Metal capability rule into schedule: MODEL_GPU 1 when every op of the composition has a Metal kernel (with the
 // matrix widths of bits, the composition's matrix order), else 0 and MODEL_GPU_LACKS naming the first op without one.
+void emit_indexed_gpu_rule(FILE *schedule, const struct composition *composition);
 void emit_gpu_rule(FILE *schedule, const struct composition *composition, const unsigned *bits, size_t count);
 // The expert file at path and its tables in schedule (lower's and lower_general's). Returns the NEON format tags.
 unsigned write_experts(const struct quantized_model *quantized, FILE *schedule, const char *path);

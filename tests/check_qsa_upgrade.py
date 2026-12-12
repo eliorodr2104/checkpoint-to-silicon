@@ -83,7 +83,8 @@ def main():
             print("QSA upgrade: rejected changed range before link.")
             return
         candidate = work / "candidate"
-        ack = json.loads(run(link(candidate, source)))
+        retained = pin(lower / "receipt.json")
+        ack = json.loads(run(link(candidate, source), settings={"MODELC_METAL_HYBRID": "0"}))
         report_file = candidate / "model.json"
         report = json.loads(report_file.read_bytes())
         assert ack["candidate_report_sha256"] == sha(report_file.read_bytes())
@@ -94,6 +95,9 @@ def main():
         binary = candidate / "model"
         info = json.loads(run([binary, "info"]))
         assert info["context_limit"] == args.context
+        assert not info["gpu"] and not info["gpu_hybrid"]
+        assert info["metal_plan_version"] == 1 and not info["metal_full_driver"]
+        assert info["metal_op_mask"] & 4 and not info["metal_op_mask"] & (32 | 128)
         assert info["expert_schedule_available"] is True
         assert info["qsa_available"] is True and info["qsa_default"] is False and info["qsa"] is False
         for flag, enabled in (("0", False), ("1", True)):
@@ -115,6 +119,32 @@ def main():
         request = (" ".join(map(str, [len(ids), *ids])) + "\n").encode()
         scores = run([binary, "score"], input=request, settings={"MODEL_QSA": "1"}).decode().splitlines()
         assert next(row for row in scores if row.startswith("SCORE ")).split()[2] == str(len(ids) - 1)
+        enabled = work / "enabled"
+        options = {k: os.environ[k] for k in ("MODELC_METAL_ARCH", "MODELC_METAL") if k in os.environ}
+        run(link(enabled, source), settings=options | {"MODELC_METAL_HYBRID": "1"})
+        hybrid = enabled / "model"
+        compiled = json.loads(run([hybrid, "info"]))
+        assert not compiled["gpu"] and compiled["gpu_hybrid"] and not compiled["gpu_hybrid_attention"]
+        assert compiled["metal_op_mask"] == info["metal_op_mask"]
+        assert retained == pin(lower / "receipt.json")
+        for name, ident in files.items():
+            assert sha((lower / name).read_bytes()) == ident["sha256"]
+        assert run([hybrid, "score"], input=request, settings={"MODEL_QSA": "1"}).decode().splitlines() == scores
+
+        def generate(path, **settings):
+            data = run([path, "generate", "1"], input=request, settings={"MODEL_QSA": "1", **settings})
+            return ([line for line in data.splitlines() if line.startswith(b"TOKEN ")],
+                    json.loads(next(line[8:] for line in data.splitlines() if line.startswith(b"METRICS "))))
+
+        control, _ = generate(binary, MODEL_PREFILL="cpu")
+        for path, mask in ((binary, "4"), (hybrid, "0"), (hybrid, "4")):
+            tokens, metrics = generate(path, MODEL_PREFILL="hybrid", MODEL_HYBRID_OPS=mask)
+            assert control and tokens == control
+            if path == hybrid and mask == "4":
+                assert metrics["metal_op_coverage"]["bf16"] > 0 and metrics["metal_executed_mask"] == 4
+                assert metrics["metal_executed_backend"] == "hybrid" and not metrics["metal_fallback_reason"]
+            else:
+                assert metrics["metal_executed_backend"] == "cpu" and not metrics["metal_dispatches"]
         print(f"QSA upgrade: matched original prefix and sidecars, rejected changed range, scored {len(ids) - 1} targets.")
         if info["vocab_size"] == 320 and args.context >= 154:
             from check_forward_lookup import check

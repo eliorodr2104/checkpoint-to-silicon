@@ -1,12 +1,15 @@
 // Host side of the GPU prefill: one command buffer runs every layer on up to CAPACITY tokens.
 #import <Metal/Metal.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include "metal_workspace.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "metal.h"
 #include "metal_loop.m"
 #include "metal_pipeline.h"
+#include "metal_pass.h"
 
 extern const unsigned char metallib_start[] __asm("section$start$__TEXT$__metallib");
 extern const unsigned char metallib_end[] __asm("section$end$__TEXT$__metallib");
@@ -23,6 +26,24 @@ static float rope_gain = 1;
 struct attend_args { uint32_t position, tokens; };
 
 static struct gpu_model model;
+static struct gpu_hybrid_metrics hybrid_metrics;
+static const char *open_failure;
+const char *gpu_open_failure(void) { return open_failure; }
+
+static bool complete(id<MTLCommandBuffer> command)
+{
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    [command waitUntilCompleted];
+    hybrid_metrics.wait_ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        hybrid_metrics.failure = "command";
+        return false;
+    }
+    ++hybrid_metrics.commands;
+    if (command.GPUStartTime > 0 && command.GPUEndTime >= command.GPUStartTime)
+        hybrid_metrics.device_ms += 1e3 * (command.GPUEndTime - command.GPUStartTime);
+    return true;
+}
 static size_t delta;  // the weights buffer starts at the page below the section
 static id<MTLDevice> device;
 static id<MTLBinaryArchive> archive;
@@ -68,6 +89,7 @@ static void profile_open(unsigned layers)
 // The encoder for the next dispatch: the pass's concurrent one, or a new timed one when profiling.
 static void stage(enum kind kind)
 {
+    ++hybrid_metrics.dispatch[M_Q + kind];
     if (!samples) return;
     [e endEncoding];
     MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
@@ -112,59 +134,82 @@ static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString *na
 {
     NSError *error = nil;
     id<MTLFunction> function = [library newFunctionWithName:name];
-    id<MTLComputePipelineState> state = function ? metal_pipeline(device, function, archive, MTLPipelineOptionNone, &error) : nil;
+#if MODELC_METAL_ARCHIVE
+    const MTLPipelineOption options = MTLPipelineOptionFailOnBinaryArchiveMiss;
+#else
+    const MTLPipelineOption options = MTLPipelineOptionNone;
+#endif
+    id<MTLComputePipelineState> state = function ? metal_pipeline(device, function, archive, options, &error) : nil;
+    if (!state) open_failure = "pipeline";
     if (!state) fprintf(stderr, "metal: no pipeline for %s: %s\n", name.UTF8String, error ? error.localizedDescription.UTF8String : "no such function");
     return state;
 }
 
-static id<MTLBuffer> private_buffer(size_t bytes, void (*reserve)(size_t))
+static id<MTLBuffer> private_buffer(size_t bytes)
 {
-    reserve(bytes);
     return [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
 }
 
 static id<MTLLibrary> open_library(void)
 {
     device = MTLCreateSystemDefaultDevice();
-    if (!device) return nil;
+    if (!device) { open_failure = "device"; return nil; }
+    open_failure = "pipeline";
     NSError *error = nil;
     const size_t size = (size_t)(metallib_end - metallib_start);
     dispatch_data_t data = dispatch_data_create(metallib_start, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
     if (!library) fprintf(stderr, "metal library: %s\n", error.localizedDescription.UTF8String);
 #if MODELC_METAL_ARCHIVE
-    if (library) archive = metal_open_archive(device, metallib_start, size);
+    if (library && !(archive = metal_open_archive(device, metallib_start, size))) {
+        open_failure = "archive";
+        return nil;
+    }
 #endif
     return library;
 }
 
-static size_t metal_pages(size_t bytes)
+// A page-rounded section can begin inside a page. KV spans must already be whole pages.
+static id<MTLBuffer> borrow(void *ptr, size_t bytes, size_t *delta)
 {
-    return (bytes + vm_page_size - 1) & ~((size_t)vm_page_size - 1);
+    const size_t page = vm_page_size, offset = (uintptr_t)ptr % page;
+    struct metal_view view = {(uintptr_t)ptr - offset, 0, offset};
+    if (!ptr || !bytes || bytes > SIZE_MAX - offset || !metal_round(bytes + offset, page, &view.length)
+        || (!delta && (offset || view.length != bytes))) return nil;
+    mach_vm_address_t region = view.base;
+    mach_vm_size_t extent = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t result = mach_vm_region(mach_task_self(), &region, &extent, VM_REGION_BASIC_INFO_64,
+                                           (vm_region_info_t)&info, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    const vm_prot_t access = delta ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE;
+    if (result != KERN_SUCCESS || (info.protection & access) != access
+        || !metal_view_check(view, bytes, 4, page, device.maxBufferLength, region, extent)) return nil;
+    if (delta) *delta = offset;
+    return [device newBufferWithBytesNoCopy:(void *)view.base length:view.length options:MTLResourceStorageModeShared deallocator:nil];
 }
 
 bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
 {
     @autoreleasepool {
+        if (!m->heads || !m->width || !m->hidden || !m->kv || !m->weights || !m->bytes || m->bytes > UINT32_MAX) return false;
         const unsigned largest = m->hidden > m->width ? m->hidden : m->width, head_width = m->width / m->heads;
-        const size_t rope_bytes = head_width / 2 * sizeof(float), half_rows = CAPACITY * largest * 2;
-        const size_t width_rows = CAPACITY * m->width * sizeof(float), kv_rows = CAPACITY * m->kv * sizeof(float);
-        const size_t hidden_rows = CAPACITY * m->hidden * sizeof(float), split_rows = SPLITS * SPLIT_TOKENS * largest * sizeof(float);
-        if (budget != SIZE_MAX) {
-            const size_t allocations[] = {m->width, m->hidden, rope_bytes, width_rows, half_rows, width_rows, kv_rows, kv_rows,
-                                          width_rows, width_rows, width_rows, hidden_rows, hidden_rows, split_rows};
-            for (unsigned i = 0; i < sizeof(allocations) / sizeof(*allocations); ++i) {
-                const size_t bytes = metal_pages(allocations[i]);
-                if (bytes > budget) {
-                    fputs("adaptive prefill: Metal buffers exceed the available memory budget\n", stderr);
-                    return false;
-                }
-                budget -= bytes;
-            }
-        }
+        const size_t rope_bytes = head_width / 2 * sizeof(float), half_rows = (size_t)CAPACITY * largest * 2;
+        const size_t width_rows = (size_t)CAPACITY * m->width * sizeof(float), kv_rows = (size_t)CAPACITY * m->kv * sizeof(float);
+        const size_t hidden_rows = (size_t)CAPACITY * m->hidden * sizeof(float), split_rows = (size_t)SPLITS * SPLIT_TOKENS * largest * sizeof(float);
         model = *m;
         id<MTLLibrary> library = open_library();
         if (!library) return false;
+        struct metal_workspace plan = {vm_page_size, device.maxBufferLength, budget, 0, false};
+        const size_t allocations[] = {m->width, m->hidden, rope_bytes, width_rows, half_rows, width_rows, kv_rows, kv_rows,
+                                      width_rows, width_rows, width_rows, hidden_rows, hidden_rows, split_rows};
+        for (unsigned i = 0; i < sizeof(allocations) / sizeof(*allocations); ++i)
+            if (!metal_reserve(&plan, 1, allocations[i], NULL)) {
+                open_failure = "budget";
+                return false;
+            }
         // MODEL_GPU_GROUPS, MODEL_GPU_SHORT, MODEL_GPU_SPLIT and MODEL_GPU_STAGING override the tile thresholds and
         // variants of schedule.h, for the tuner.
         if (getenv("MODEL_GPU_GROUPS")) model.groups = (unsigned)atoi(getenv("MODEL_GPU_GROUPS"));
@@ -188,37 +233,36 @@ bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
             !(attend = pipeline(library, @"attend")) || !(reduce = pipeline(library, @"reduce")) || !(add = pipeline(library, @"add")))
             return false;
         queue = [device newCommandQueue];
-        const uintptr_t start = (uintptr_t)m->weights, base = start & ~(uintptr_t)(vm_page_size - 1);
-        delta = start - base;
-        weights = [device newBufferWithBytesNoCopy:(void *)base length:(delta + m->bytes + vm_page_size - 1) & ~(vm_page_size - 1)
-                                           options:MTLResourceStorageModeShared deallocator:nil];
-        if (!weights) {  // not mappable: one copy
-            if (metal_pages(m->bytes) > budget) {
-                fputs("adaptive prefill: a Metal weight copy would exceed the available memory budget\n", stderr);
-                return false;
-            }
-            reserve(m->bytes);
+        open_failure = "allocation";
+        weights = borrow((void *)m->weights, m->bytes, &delta);
+        if (!weights || delta > UINT32_MAX - m->bytes) {
+            weights = nil;
+            if (!metal_reserve(&plan, 1, m->bytes, NULL)) { open_failure = "budget"; return false; }
             delta = 0;
             weights = [device newBufferWithBytes:m->weights length:m->bytes options:MTLResourceStorageModeShared];
         }
-        reserve(m->width), reserve(m->hidden), reserve(rope_bytes);
         signs_width = [device newBufferWithBytes:m->signs_width length:m->width options:MTLResourceStorageModeShared];
         signs_hidden = [device newBufferWithBytes:m->signs_hidden length:m->hidden options:MTLResourceStorageModeShared];
         frequency = [device newBufferWithBytes:m->frequency length:rope_bytes
                                        options:MTLResourceStorageModeShared];
-        reserve(width_rows);
         x = [device newBufferWithLength:width_rows options:MTLResourceStorageModeShared];
-        xh = private_buffer(half_rows, reserve);
-        qf = private_buffer(width_rows, reserve);
-        kf = private_buffer(kv_rows, reserve);
-        vf = private_buffer(kv_rows, reserve);
-        q = private_buffer(width_rows, reserve);
-        mixed = private_buffer(width_rows, reserve);
-        y = private_buffer(width_rows, reserve);
-        gate = private_buffer(hidden_rows, reserve);
-        up = private_buffer(hidden_rows, reserve);
-        parts = private_buffer(split_rows, reserve);
-        if (!(parts && weights && x && xh && qf && kf && vf && q && mixed && y && gate && up)) return false;
+        xh = private_buffer(half_rows);
+        qf = private_buffer(width_rows);
+        kf = private_buffer(kv_rows);
+        vf = private_buffer(kv_rows);
+        q = private_buffer(width_rows);
+        mixed = private_buffer(width_rows);
+        y = private_buffer(width_rows);
+        gate = private_buffer(hidden_rows);
+        up = private_buffer(hidden_rows);
+        parts = private_buffer(split_rows);
+        if (!(queue && signs_width && signs_hidden && frequency && parts && weights && x && xh && qf && kf && vf
+              && q && mixed && y && gate && up)) {
+            signs_width = signs_hidden = frequency = parts = weights = x = xh = qf = kf = vf = q = mixed = y = gate = up = nil;
+            queue = nil;
+            return false;
+        }
+        reserve(plan.used);
         profile_open(m->layers);
         // Mapping the weights for the GPU takes ~30 ms: start it now, without waiting, ahead of the first prefill.
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
@@ -240,31 +284,72 @@ enum { HYBRID_QUERIES = 3 };
 static unsigned hybrid_width, hybrid_capacity;
 static size_t hybrid_weight_bytes;
 static bool hybrid_failed;
-static struct gpu_hybrid_metrics hybrid_metrics;
+
 static id<MTLBuffer> hybrid_sources, hybrid_rows, hybrid_scratch;
 static id<MTLComputePipelineState> hybrid_residual, hybrid_norm, hybrid_project, hybrid_mix, hybrid_conv, hybrid_attention;
-static id<MTLComputePipelineState> hybrid_ordered_project, hybrid_qk;
+static id<MTLComputePipelineState> hybrid_ordered_project, hybrid_qk, tiled_project;
+static bool tiled_bf16;
+static id<MTLBuffer> shared_rows;
+static id<MTLComputePipelineState> shared_activate;
+static unsigned shared_limit;
+static struct metal_pass shared_pass;
+static unsigned shared_tokens;
+static size_t shared_mix;
+static bool shared_gated;
+static id<MTLBuffer> hyper_rows;
+static id<MTLComputePipelineState> hyper_norm, hyper_mid, hyper_mix;
+static unsigned hyper_streams, hyper_rank;
 
-static bool hybrid_wait(id<MTLCommandBuffer> command);
+static bool metal_pass_join(struct metal_pass *pass, enum metal_op op, unsigned dispatches);
+static bool hybrid_finish(struct metal_pass *pass, enum metal_op op, unsigned dispatches)
+{
+    metal_pass_submit(pass);
+    return metal_pass_join(pass, op, dispatches);
+}
 #include "metal_experts.m"
 
 size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
 {
-    const size_t page = vm_page_size, row = (size_t)config->width * config->capacity * sizeof(float);
+    const size_t row = (size_t)config->width * config->capacity;
+    open_failure = "shape";
+    if (!row || row > SIZE_MAX / sizeof(float)) return 0;
     const bool stage_sources = config->residual || config->message || config->message_full || config->convolution
                              || config->attention || config->attention_full;
     const bool shared = stage_sources || config->bf16;
-    const size_t sources = stage_sources ? (METAL_RESIDUAL_SOURCES * row + page - 1) & ~(page - 1) : 0;
-    const size_t rows = shared ? (HYBRID_QUERIES * row + page - 1) & ~(page - 1) : 0;
-    const size_t scratch = config->message_full ? (6 * row + page - 1) & ~(page - 1) : 0;
-    const size_t reserved = sources + rows + scratch;
-    if (!row || reserved > config->budget) return 0;
+    const bool branch = config->shared_hidden != 0;
+    const bool hyper = config->hyper_streams != 0;
+    const bool matrix = config->bf16_tiled || branch || hyper;
+    const size_t channels = (size_t)config->hyper_streams * config->width;
+    if (hyper && (!config->hyper_rank || channels > UINT32_MAX)) return 0;
+    const size_t middle = MAX(config->width, config->hyper_rank);
+    const size_t hyper_stride = (2 * channels + middle + config->hyper_streams) * sizeof(float);
+    const size_t branch_stride = ((size_t)config->width + 2ull * config->shared_hidden + 1) * sizeof(float);
     @autoreleasepool {
+        if (config->pressure) { open_failure = "pressure"; return 0; }
         id<MTLLibrary> library = open_library();
         if (!library) return 0;
+        struct metal_workspace plan = {vm_page_size, device.maxBufferLength, config->budget, 0, config->pressure};
+        size_t sources, rows, scratch, branch_bytes, hyper_bytes;
+        if (!metal_reserve(&plan, branch ? config->capacity : 0, branch_stride, &branch_bytes)
+            || !metal_reserve(&plan, hyper ? config->capacity : 0, hyper_stride, &hyper_bytes)
+            || !metal_reserve(&plan, stage_sources ? METAL_RESIDUAL_SOURCES : 0, row * sizeof(float), &sources)
+            || !metal_reserve(&plan, shared ? HYBRID_QUERIES : 0, row * sizeof(float), &rows)
+            || !metal_reserve(&plan, config->message_full ? 6 : 0, row * sizeof(float), &scratch)
+            || ((branch || hyper) && config->expert_headroom > plan.budget - plan.used)) {
+            open_failure = "budget";
+            return 0;
+        }
+        const size_t reserved = plan.used;
         id<MTLComputePipelineState> residual = config->message_full || config->residual ? pipeline(library, @"block_residual_read") : nil;
         id<MTLComputePipelineState> norm = config->message_full ? pipeline(library, @"rms_norm_pair_f32") : nil;
-        id<MTLComputePipelineState> proj = config->message_full ? pipeline(library, @"bf16_project_f32") : nil;
+        id<MTLComputePipelineState> proj = config->message_full || branch || hyper ? pipeline(library, @"bf16_project_f32") : nil;
+        id<MTLComputePipelineState> tiled = matrix ? pipeline(library, @"bf16_project_tiled_f32") : nil;
+        id<MTLComputePipelineState> activate = branch ? pipeline(library, @"shared_activate_f32") : nil;
+        id<MTLComputePipelineState> hn = hyper ? pipeline(library, @"hyper_norm_f32") : nil;
+        id<MTLComputePipelineState> hd = hyper ? pipeline(library, @"hyper_mid_f32") : nil;
+        id<MTLComputePipelineState> hm = hyper ? pipeline(library, @"hyper_mix_f32") : nil;
+        if (hyper && (!supports_group(hn) || !supports_group(hd) || !supports_group(hm) || !supports_group(proj))) return 0;
+        if ((matrix && !supports_group(tiled)) || (branch && (!supports_group(activate) || !supports_group(proj)))) return 0;
         id<MTLComputePipelineState> ordered = config->bf16 || config->message ? pipeline(library, @"bf16_project_ordered_f32") : nil;
         id<MTLComputePipelineState> mix = config->message_full ? pipeline(library, @"message_mix_f32") : nil;
         id<MTLComputePipelineState> conv = config->convolution ? pipeline(library, @"depthwise_conv_f32") : nil;
@@ -275,28 +360,36 @@ size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
             || (config->convolution && !supports_group(conv)) || (config->attention && !supports_group(qk))
             || (config->attention_full && !supports_group(attention))) return 0;
 
-        const uintptr_t start = (uintptr_t)config->weights, base = start & ~(uintptr_t)(page - 1);
-        const size_t offset = start - base;
-        id<MTLBuffer> payload = shared ? [device newBufferWithBytesNoCopy:(void *)base
-                                              length:(config->weight_bytes + offset + page - 1) & ~(page - 1)
-                                              options:MTLResourceStorageModeShared deallocator:nil] : nil;
-        if (shared && !payload) return 0;
+        open_failure = "allocation";
+        size_t offset = 0;
+        id<MTLBuffer> payload = shared || branch || hyper ? borrow((void *)config->weights, config->weight_bytes, &offset) : nil;
+        if ((shared || branch || hyper) && !payload) { open_failure = "mapping"; return 0; }
         id<MTLCommandQueue> command_queue = [device newCommandQueue];
         id<MTLBuffer> input = sources ? [device newBufferWithLength:sources options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> output = rows ? [device newBufferWithLength:rows options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> workspace = scratch ? [device newBufferWithLength:scratch options:MTLResourceStorageModePrivate] : nil;
+        id<MTLBuffer> branch_buffer = branch ? [device newBufferWithLength:branch_bytes options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> carry = hyper ? [device newBufferWithLength:hyper_bytes options:MTLResourceStorageModeShared] : nil;
+        if ((branch && !branch_buffer) || (hyper && !carry)) return 0;
         if (!command_queue || (sources && !input) || (rows && !output) || (scratch && !workspace)) return 0;
         const size_t expert_budget = config->budget - reserved;
         const size_t experts = config->experts && expert_budget > config->expert_headroom
                              ? gpu_hybrid_experts_open(library, config->width, config->hidden, config->expert_capacity,
                                                        expert_budget - config->expert_headroom) : 0;
-        if (!reserved && !experts) return 0;
+        if (!reserved && !experts) {
+            if (expert_budget <= config->expert_headroom) open_failure = "budget";
+            return 0;
+        }
         queue = command_queue, weights = payload, delta = offset;
+        hyper_rows = carry, hyper_norm = hn, hyper_mid = hd, hyper_mix = hm;
+        hyper_streams = config->hyper_streams, hyper_rank = config->hyper_rank;
+        shared_rows = branch_buffer, shared_activate = activate, shared_limit = config->shared_hidden;
         hybrid_sources = input, hybrid_rows = output, hybrid_scratch = workspace;
         hybrid_residual = residual, hybrid_norm = norm, hybrid_project = proj, hybrid_mix = mix, hybrid_conv = conv;
         hybrid_attention = attention;
         hybrid_qk = qk;
         hybrid_ordered_project = ordered;
+        tiled_project = tiled, tiled_bf16 = config->bf16_tiled;
         hybrid_width = config->width, hybrid_capacity = config->capacity, hybrid_weight_bytes = config->weight_bytes;
         return reserved + experts;
     }
@@ -304,26 +397,33 @@ size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
 
 static bool hybrid_weight_fits(size_t at, size_t size)
 {
-    return at % sizeof(float) == 0 && at <= hybrid_weight_bytes && size <= hybrid_weight_bytes - at;
+    return metal_range(hybrid_weight_bytes, at, size, sizeof(float));
+}
+
+static bool bf16_fits(size_t at, unsigned rows, unsigned cols)
+{
+    return rows && cols && rows <= SIZE_MAX / sizeof(uint16_t) / cols
+        && hybrid_weight_fits(at, (size_t)rows * cols * sizeof(uint16_t));
 }
 
 static size_t hybrid_stage(const float *const *sources, unsigned count, unsigned T)
 {
     if (hybrid_failed || T < 2 || T > hybrid_capacity || !count || count > METAL_RESIDUAL_SOURCES) return 0;
     const size_t row = (size_t)T * hybrid_width * sizeof(float);
+    hybrid_metrics.activation_stage += row * count;
     unsigned char *target = hybrid_sources.contents;
     for (unsigned i = 0; i < count; ++i) memcpy(target + i * row, sources[i], row);
     return row;
 }
 
-static bool hybrid_wait(id<MTLCommandBuffer> command)
+static bool metal_pass_join(struct metal_pass *pass, enum metal_op op, unsigned dispatches)
 {
-    [command commit];
-    [command waitUntilCompleted];
-    if (command.status == MTLCommandBufferStatusCompleted) {
-        ++hybrid_metrics.commands;
-        const double start = command.GPUStartTime, end = command.GPUEndTime;
-        if (start > 0 && end >= start) hybrid_metrics.device_ms += 1e3 * (end - start);
+    id<MTLCommandBuffer> command = pass->command;
+    pass->command = nil;
+    if (complete(command)) {
+        // A request counts as rejected until its command completes successfully.
+        --hybrid_metrics.rejected[op];
+        hybrid_metrics.dispatch[op] += dispatches;
         return true;
     }
     hybrid_failed = true;
@@ -342,12 +442,13 @@ struct gpu_hybrid_metrics gpu_hybrid_take_metrics(void)
 bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t queries, unsigned query_count,
                          unsigned T, float *const *out)
 {
+    ++hybrid_metrics.rejected[M_RESIDUAL];
     if (!query_count || query_count > HYBRID_QUERIES || !hybrid_weight_fits(queries, (size_t)query_count * hybrid_width * sizeof(float))) return false;
     const size_t row = hybrid_stage(sources, count, T);
     if (!row) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_residual_args args = {hybrid_width, T, count, 1e-6f};
         [encoder setComputePipelineState:hybrid_residual];
@@ -356,8 +457,7 @@ bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t que
         [encoder setBuffer:hybrid_rows offset:0 atIndex:2];
         [encoder setBytes:&args length:sizeof(args) atIndex:3];
         [encoder dispatchThreadgroups:MTLSizeMake(T, query_count, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        if (!hybrid_finish(&pass, M_RESIDUAL, 1)) return false;
         const unsigned char *rows = hybrid_rows.contents;
         for (unsigned i = 0; i < query_count; ++i) memcpy(out[i], rows + i * row, row);
         return true;
@@ -367,6 +467,7 @@ bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t que
 bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const struct gpu_message *message,
                          unsigned count, unsigned rank, float eps, unsigned T)
 {
+    ++hybrid_metrics.rejected[M_MESSAGE_FULL];
     if (!hybrid_scratch || !rank || rank > hybrid_width || !count || count > HYBRID_QUERIES) return false;
     const size_t projection = (size_t)rank * hybrid_width * sizeof(uint16_t);
     for (unsigned i = 0; i < count; ++i) {
@@ -377,10 +478,11 @@ bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const s
     const size_t row = hybrid_stage(previous, sources, T);
     if (!row) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *rows = hybrid_rows.contents;
+        hybrid_metrics.activation_stage += row * count;
         for (unsigned i = 0; i < count; ++i) memcpy(rows + i * row, message[i].hidden, row);
         const struct metal_loop_pipelines kernels = {hybrid_residual, hybrid_norm, hybrid_project, hybrid_mix};
         const struct metal_loop_shape shape = {hybrid_width, T, sources, rank, eps};
@@ -392,8 +494,8 @@ bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const s
                                                        hybrid_scratch, delta + m->query, delta + m->down, delta + m->forget, delta + m->gain};
             encoded = metal_loop_encode(encoder, &kernels, shape, &buffers);
         }
-        [encoder endEncoding];
-        if (!encoded || !hybrid_wait(command)) return false;
+        if (!encoded) { metal_pass_cancel(&pass); return false; }
+        if (!hybrid_finish(&pass, M_MESSAGE_FULL, 6 * count)) return false;
         for (unsigned i = 0; i < count; ++i) memcpy(message[i].out, rows + i * row, row);
         return true;
     }
@@ -402,6 +504,7 @@ bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const s
 bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, size_t offset, const float *dynamic,
                      unsigned channels, unsigned head_width, unsigned taps, unsigned T, unsigned position, float *out)
 {
+    ++hybrid_metrics.rejected[M_CONV];
     if (hybrid_failed || !hybrid_conv || T < 2 || T > hybrid_capacity || !channels || !taps || taps > ring_rows
         || (dynamic && (!head_width || channels % head_width))) return false;
     const unsigned history = position < taps - 1 ? position : taps - 1;
@@ -413,10 +516,11 @@ bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, 
         unsigned char *staging = hybrid_sources.contents;
         for (unsigned i = 0; i < history; ++i)
             memcpy(staging + i * row, ring + (size_t)((position - history + i) % ring_rows) * channels, row);
+        hybrid_metrics.activation_stage += dynamic_at + dynamic_bytes;
         memcpy(staging + history * row, input, output_bytes);
         if (dynamic) memcpy(staging + dynamic_at, dynamic, dynamic_bytes);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_conv_args args = {channels, T, taps, history, dynamic ? head_width : 0,
                                              sqrtf((dynamic ? 2.0f : 1.0f) * taps + 1.0f)};
@@ -427,14 +531,130 @@ bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, 
         [encoder setBuffer:hybrid_rows offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreads:MTLSizeMake((size_t)channels * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        if (!hybrid_finish(&pass, M_CONV, 1)) return false;
         memcpy(out, hybrid_rows.contents, output_bytes);
         return true;
     }
 }
 
-static void project_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
+static void encode_tiled(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
+                         size_t input, size_t output, unsigned cols, unsigned rows, unsigned tokens)
+{
+    const struct metal_bf16_args args = {cols, rows, tokens};
+    [encoder setComputePipelineState:tiled_project];
+    [encoder setBuffer:weights offset:delta + weight atIndex:0];
+    [encoder setBuffer:staging offset:input atIndex:1];
+    [encoder setBuffer:staging offset:output atIndex:2];
+    [encoder setBytes:&args length:sizeof(args) atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(((size_t)rows + 31) / 32, ((size_t)tokens + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
+}
+
+// Short projections (one mixing gate, or a few injection rows) use a SIMD reduction.
+static void encode_short(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
+                         size_t input, size_t output, unsigned cols, unsigned rows, unsigned tokens)
+{
+    const struct metal_bf16_args args = {cols, rows, tokens};
+    [encoder setComputePipelineState:hybrid_project];
+    project(encoder, weights, delta + weight, staging, input, output, args);
+}
+
+bool gpu_shared_begin(const float *input, unsigned T, unsigned F, size_t gate, size_t up, size_t down, size_t mix)
+{
+    ++hybrid_metrics.rejected[M_SHARED];
+    const unsigned W = hybrid_width;
+    const bool gated = mix != SIZE_MAX;
+    if (hybrid_failed || !shared_rows || T < 2 || T > hybrid_capacity || !F || F > shared_limit || F > UINT32_MAX / T
+        || !bf16_fits(gate, F, W) || !bf16_fits(up, F, W) || !bf16_fits(down, W, F)
+        || (gated && !bf16_fits(mix, 1, W))) return false;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = metal_pass_begin(&shared_pass, queue);
+        if (!enc) return false;
+        const size_t g = (size_t)T * W * sizeof(float), u = g + (size_t)T * F * sizeof(float);
+        shared_mix = u + (u - g), shared_gated = gated, shared_tokens = T;
+        memcpy(shared_rows.contents, input, g);
+        hybrid_metrics.activation_stage += g;
+        encode_tiled(enc, shared_rows, gate, 0, g, W, F, T);
+        encode_tiled(enc, shared_rows, up, 0, u, W, F, T);
+        if (gated) encode_short(enc, shared_rows, mix, 0, shared_mix, W, 1, T);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        const unsigned gates = gated ? T : 0;
+        [enc setComputePipelineState:shared_activate];
+        [enc setBuffer:shared_rows offset:g atIndex:0];
+        [enc setBuffer:shared_rows offset:u atIndex:1];
+        [enc setBuffer:shared_rows offset:shared_mix atIndex:2];
+        [enc setBytes:&gates length:sizeof(gates) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(T * F, 1, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // All input consumers are finished. Reuse those rows for the down product.
+        encode_tiled(enc, shared_rows, down, g, 0, F, W, T);
+        metal_pass_submit(&shared_pass);
+        return true;
+    }
+}
+
+bool gpu_shared_join(float *down, float *factors)
+{
+    @autoreleasepool {
+        if (!shared_pass.command || !metal_pass_join(&shared_pass, M_SHARED, shared_gated ? 5 : 4)) return false;
+        memcpy(down, shared_rows.contents, (size_t)shared_tokens * hybrid_width * sizeof(float));
+        if (shared_gated) memcpy(factors, (unsigned char *)shared_rows.contents + shared_mix, shared_tokens * sizeof(float));
+        return true;
+    }
+}
+
+bool gpu_hyper_read(const struct gpu_hyper_read *read, const float *carry, float *output, float *inject)
+{
+    ++hybrid_metrics.rejected[M_HYPER];
+    const unsigned T = read->tokens, W = read->width, S = read->streams, R = read->rank;
+    if (hybrid_failed || !hyper_rows || !T || T > hybrid_capacity || W != hybrid_width || S != hyper_streams
+        || !R || R > hyper_rank || MAX(MAX(W, S), R) > UINT32_MAX / T) return false;
+    const unsigned C = S * W;
+    if (!hybrid_weight_fits(read->norm, C * sizeof(float)) || !bf16_fits(read->down, R, C)
+        || !bf16_fits(read->up, C, R) || (inject && !bf16_fits(read->inject, S, C))) return false;
+    @autoreleasepool {
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> enc = metal_pass_begin(&pass, queue);
+        if (!enc) return false;
+        // [normalized carry][up product][down, then output][optional injection]
+        const size_t mix = (size_t)T * C * sizeof(float), mid = 2 * mix;
+        const size_t inj = mid + (size_t)T * MAX(W, R) * sizeof(float);
+        const struct metal_hyper_args args = {W, S, inject ? S : 0, read->eps};
+        const MTLSize group = MTLSizeMake(METAL_OP_THREADS, 1, 1);
+        unsigned char *stage = hyper_rows.contents;
+        memcpy(stage, carry, mix);
+        hybrid_metrics.activation_stage += mix;
+        [enc setComputePipelineState:hyper_norm];
+        [enc setBuffer:hyper_rows offset:0 atIndex:0];
+        [enc setBuffer:weights offset:delta + read->norm atIndex:1];
+        [enc setBytes:&args length:sizeof(args) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(T * S, 1, 1) threadsPerThreadgroup:group];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        encode_tiled(enc, hyper_rows, read->down, 0, mid, C, R, T);
+        if (inject) encode_short(enc, hyper_rows, read->inject, 0, inj, C, S, T);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:hyper_mid];
+        [enc setBuffer:hyper_rows offset:mid atIndex:0];
+        [enc setBytes:&args length:sizeof(args) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(T * R, 1, 1) threadsPerThreadgroup:group];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        encode_tiled(enc, hyper_rows, read->up, mid, mix, R, C, T);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:hyper_mix];
+        [enc setBuffer:hyper_rows offset:0 atIndex:0];
+        [enc setBuffer:hyper_rows offset:mix atIndex:1];
+        [enc setBuffer:hyper_rows offset:mid atIndex:2];
+        [enc setBuffer:hyper_rows offset:inj atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(T * W, 1, 1) threadsPerThreadgroup:group];
+        if (!hybrid_finish(&pass, M_HYPER, inject ? 6 : 5)) return false;
+        memcpy(output, stage + mid, (size_t)T * W * sizeof(float));
+        if (inject) memcpy(inject, stage + inj, (size_t)T * S * sizeof(float));
+        return true;
+    }
+}
+
+static void metal_encode_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
                              size_t input, size_t output, struct metal_bf16_ordered_args args)
 {
     [encoder setBuffer:weights offset:delta + weight atIndex:0];
@@ -448,6 +668,7 @@ static void project_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> 
 bool gpu_hybrid_message_linear(const float *input, size_t down, size_t forget, size_t gain, unsigned rank,
                                unsigned T, bool sme, float *f, float *g)
 {
+    ++hybrid_metrics.rejected[M_MESSAGE];
     const unsigned width = hybrid_width;
     if (hybrid_failed || !hybrid_ordered_project || T < 2 || T > hybrid_capacity || !rank || rank > width || rank % 8 || width % 8)
         return false;
@@ -457,20 +678,20 @@ bool gpu_hybrid_message_linear(const float *input, size_t down, size_t forget, s
         || middle + (size_t)T * rank * sizeof(float) > hybrid_sources.length)
         return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *stage = hybrid_sources.contents;
+        hybrid_metrics.activation_stage += 2 * row;
         memcpy(stage, input, 2 * row);
         [encoder setComputePipelineState:hybrid_ordered_project];
-        project_ordered(encoder, hybrid_sources, down, 0, middle, (struct metal_bf16_ordered_args){2 * width, rank, T, sme});
+        metal_encode_ordered(encoder, hybrid_sources, down, 0, middle, (struct metal_bf16_ordered_args){2 * width, rank, T, sme});
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // The down rows are now separate. Forget and gain can replace the original inputs.
         const struct metal_bf16_ordered_args expand = {rank, width, T, sme};
-        project_ordered(encoder, hybrid_sources, forget, middle, 0, expand);
-        project_ordered(encoder, hybrid_sources, gain, middle, row, expand);
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        metal_encode_ordered(encoder, hybrid_sources, forget, middle, 0, expand);
+        metal_encode_ordered(encoder, hybrid_sources, gain, middle, row, expand);
+        if (!hybrid_finish(&pass, M_MESSAGE, 3)) return false;
         memcpy(f, stage, row);
         memcpy(g, stage + row, row);
         return true;
@@ -480,27 +701,31 @@ bool gpu_hybrid_message_linear(const float *input, size_t down, size_t forget, s
 bool gpu_hybrid_bf16(const float *input, unsigned cols, unsigned T, unsigned count, const size_t *offset,
                       const unsigned *rows, float *const *out, bool sme)
 {
+    ++hybrid_metrics.rejected[M_BF16];
     if (hybrid_failed || !hybrid_ordered_project || T < 2 || T > hybrid_capacity || !cols || cols % 8 || !count || count > 4)
         return false;
-    const size_t input_bytes = (size_t)cols * T * sizeof(float);
+    const size_t stride = T * sizeof(float);
+    if (cols > hybrid_rows.length / stride) return false;
+    const size_t input_bytes = cols * stride;
     size_t offsets[4], bytes = input_bytes;
     for (unsigned i = 0; i < count; ++i) {
-        if (!rows[i] || !hybrid_weight_fits(offset[i], (size_t)rows[i] * cols * sizeof(uint16_t))) return false;
+        if (!bf16_fits(offset[i], rows[i], cols) || rows[i] > (hybrid_rows.length - bytes) / stride) return false;
         offsets[i] = bytes;
-        bytes += (size_t)rows[i] * T * sizeof(float);
+        bytes += rows[i] * stride;
     }
-    if (bytes > hybrid_rows.length) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *stage = hybrid_rows.contents;
+        hybrid_metrics.activation_stage += input_bytes;
         memcpy(stage, input, input_bytes);
-        [encoder setComputePipelineState:hybrid_ordered_project];
-        for (unsigned i = 0; i < count; ++i)
-            project_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        if (!tiled_bf16) [encoder setComputePipelineState:hybrid_ordered_project];
+        for (unsigned i = 0; i < count; ++i) {
+            if (tiled_bf16) encode_tiled(encoder, hybrid_rows, offset[i], 0, offsets[i], cols, rows[i], T);
+            else metal_encode_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
+        }
+        if (!hybrid_finish(&pass, M_BF16, count)) return false;
         for (unsigned i = 0; i < count; ++i) memcpy(out[i], stage + offsets[i], (size_t)rows[i] * T * sizeof(float));
         return true;
     }
@@ -527,6 +752,7 @@ static void stage_attention_cache(unsigned char *dst, const void *cache, const v
 
 bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
 {
+    ++hybrid_metrics.rejected[M_ATTENTION];
     if (!a || !out || !a->query || !a->keys || !a->values || (!a->slots && a->window)) return false;
     if (hybrid_failed || !hybrid_attention || a->tokens < 2 || a->tokens > hybrid_capacity || !a->heads || !a->kv_heads
         || a->heads % a->kv_heads || !a->head_width || a->head_width > 128 || a->rank > 64 || !(a->scale > 0)) return false;
@@ -543,13 +769,14 @@ bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
         return false;
     @autoreleasepool {
         unsigned char *stage = hybrid_sources.contents;
+        hybrid_metrics.activation_stage += s_at + sinks;
         memcpy(stage, a->query, output);
         stage_attention_cache(stage + k_at, a->keys, a->new_keys, stride, first, a->position, a->tokens, a->slots);
         stage_attention_cache(stage + v_at, a->values, a->new_values, stride, first, a->position, a->tokens, a->slots);
         if (relative) memcpy(stage + r_at, a->relative, relative);
         if (sinks) memcpy(stage + s_at, a->sinks, sinks);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_attention_args args = {a->tokens, a->position, first, a->window, a->heads, a->kv_heads,
                                                   a->head_width, a->rank, a->extent, sinks != 0, a->scale};
@@ -564,8 +791,7 @@ bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
         [encoder setBytes:&args length:sizeof(args) atIndex:7];
         [encoder dispatchThreadgroups:MTLSizeMake((a->tokens + METAL_OP_SIMDGROUPS - 1) / METAL_OP_SIMDGROUPS, a->heads, 1)
               threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return false;
+        if (!hybrid_finish(&pass, M_ATTENTION, 1)) return false;
         memcpy(out, hybrid_rows.contents, output);
         return true;
     }
@@ -573,6 +799,7 @@ bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
 
 struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
 {
+    ++hybrid_metrics.rejected[M_QK];
     const struct gpu_qk_view unsupported = {0};
     if (hybrid_failed || !hybrid_qk || a->tokens < 2 || a->tokens > hybrid_capacity || !a->heads || !a->kv_heads
         || a->heads % a->kv_heads || !a->head_width || a->head_width % 8 || a->head_width > 128 || !(a->scale > 0))
@@ -585,10 +812,11 @@ struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
     if (queries + keys * stride > hybrid_sources.length || rows * keys * sizeof(float) > hybrid_rows.length) return unsupported;
     @autoreleasepool {
         unsigned char *stage = hybrid_sources.contents;
+        hybrid_metrics.activation_stage += queries + keys * stride;
         memcpy(stage, a->query, queries);
         stage_attention_rows(stage + queries, a->keys, stride, first, keys, a->slots);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return unsupported;
         const struct metal_qk_args args = {a->tokens, keys, a->heads, a->kv_heads, a->head_width, a->scale};
         [encoder setComputePipelineState:hybrid_qk];
@@ -598,8 +826,7 @@ struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
         [encoder setBytes:&args length:sizeof(args) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(keys, rows, 1)
             threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, METAL_OP_SIMDGROUPS, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command)) return unsupported;
+        if (!hybrid_finish(&pass, M_QK, 1)) return unsupported;
         return (struct gpu_qk_view){hybrid_rows.contents, first, keys};
     }
 }
@@ -706,6 +933,7 @@ static double begun;  // host seconds, the clock of GPUEndTime
 static void start(float *xs, unsigned n, unsigned position)
 {
     const unsigned W = model.width, H = model.hidden;
+    hybrid_metrics.activation_stage += (size_t)n * W * sizeof(float);
     memcpy(x.contents, xs, (size_t)n * W * sizeof(float));
     buffer = [queue commandBuffer];
     e = [buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -765,8 +993,7 @@ static MTLTimestamp cpu0, gpu0;  // profile: CPU / GPU timestamps around the pas
 
 static void finish(float *xs, unsigned n)
 {
-    [buffer waitUntilCompleted];
-    if (buffer.error) {
+    if (!complete(buffer)) {
         fprintf(stderr, "metal: %s\n", buffer.error.localizedDescription.UTF8String);
         abort();
     }
@@ -774,18 +1001,19 @@ static void finish(float *xs, unsigned n)
     memcpy(xs, x.contents, (size_t)n * model.width * sizeof(float));
 }
 
-static void map_cache(void *const *keys, void *const *values, size_t bytes)
+static bool map_cache(void *const *keys, void *const *values, size_t bytes)
 {
     kv_keys = [NSMutableArray arrayWithCapacity:model.layers], kv_values = [NSMutableArray arrayWithCapacity:model.layers];
     for (unsigned l = 0; l < model.layers; ++l) {
-        id<MTLBuffer> k = [device newBufferWithBytesNoCopy:keys[l] length:bytes options:MTLResourceStorageModeShared deallocator:nil];
-        id<MTLBuffer> v = [device newBufferWithBytesNoCopy:values[l] length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        id<MTLBuffer> k = borrow(keys[l], bytes, NULL), v = borrow(values[l], bytes, NULL);
         if (!k || !v) {
-            fprintf(stderr, "metal: KV cache not mappable\n");
-            abort();
+            kv_keys = kv_values = nil;
+            hybrid_metrics.failure = "mapping";
+            return false;
         }
         [kv_keys addObject:k], [kv_values addObject:v];
     }
+    return true;
 }
 
 void gpu_rope(const float *f, float gain)
@@ -794,10 +1022,10 @@ void gpu_rope(const float *f, float gain)
     rope_gain = gain;
 }
 
-void gpu_forward(float *xs, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes)
+bool gpu_forward(float *xs, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes)
 {
     @autoreleasepool {
-        map_cache(keys, values, bytes);
+        if (!map_cache(keys, values, bytes)) return false;
         const unsigned W = model.width;
         for (unsigned done = 0; done < T;) {
             const unsigned n = T - done < CAPACITY ? T - done : CAPACITY;
@@ -809,6 +1037,7 @@ void gpu_forward(float *xs, unsigned T, unsigned position, void *const *keys, vo
         if (samples) profile_report(T);
         e = nil, buffer = nil, kv_keys = nil, kv_values = nil;
     }
+    return true;
 }
 
 bool gpu_begin(float *xs, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes)
@@ -816,7 +1045,9 @@ bool gpu_begin(float *xs, unsigned T, unsigned position, void *const *keys, void
     if (T > CAPACITY) return false;
     @autoreleasepool {
         if (!event) event = [device newSharedEvent];
-        map_cache(keys, values, bytes);
+        if (!event) return false;
+        if (!map_cache(keys, values, bytes)) return false;
+        ++hybrid_metrics.split;
         signaling = true;
         begun = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
         if (samples) [device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];

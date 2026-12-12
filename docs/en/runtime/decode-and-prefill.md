@@ -14,7 +14,22 @@ With many tokens, each pass can use a packed weight panel for several positions.
 
 A gated DeltaNet layer carries a recurrent matrix from one token to the next. Set `MODEL_DELTANET_DIRECT_TOKENS=N` to apply the single-token update in order to each token in prefill blocks of up to N tokens. Larger blocks use the chunked scan. Both compute the same recurrence, but group floating-point operations differently. The default is 1. Measure the crossover for the deployed head width and block length. [Scan comparison](../../measurements/qwen4-tiny-compile.json)
 
-## Prefill switches, off by default
+## Experimental Metal branches
+
+Link with `MODELC_METAL_HYBRID=1`. The lowered graph determines eligibility. With `MODEL_PREFILL=hybrid` the following switches default to zero. A missing pipeline, insufficient workspace or failed command leaves the CPU responsible for the result. All three options can change rounding.
+
+- `MODEL_METAL_BF16_TILED=1` selects 32 × 32 FP32 tiles for `MODEL_HYBRID_OPS=4`. Weights widen from BF16 without passing through FP16. The ordered shader remains the default for that mask.
+- `MODEL_METAL_SHARED=1` submits gate, up, optional sigmoid gate, SiLU and down together before routing. The CPU adds the contribution last. This requires the default `MODEL_SHARED_OVERLAP=1`.
+- `MODEL_METAL_HYPER=1` runs stream RMS, down, optional injection, scaled SiLU, up and stream mixing in one command per read. The final merge respects the selected rows. The CPU retains the carry and writes.
+
+The last two options select their own tiled products. [Go/no-go B](../../roadmap/runtime.md#run-metal-branches) keeps `MODEL_HYBRID_OPS=0` and routed experts on CPU. GS pairs GPU shared with NEON hyper, GSH with SME hyper, and GH pairs GPU hyper with SME shared. Check the named dispatch counts and fallback reasons. Energy covers the full process run including generation. System totals also include other workloads.
+
+```sh
+MODELC_METAL_ARCH=applegpu_g16g make metal-test
+MODELC_METAL_HYBRID=1 MODELC_METAL_ARCH=applegpu_g16g tools/final_test.sh --steps link,check,kernels,numerics
+```
+
+## Prefill switches
 
 Each switch is measured against the default by `tools/final_test.sh`; the ones that sum in another order can change the last bits of the activations, and rarely a token near a tie, the others change only the timing: `--steps link,check` compares the first tokens after a 512-token prompt, `--steps link,kernels` runs the profile and the prefill arm in ABBA order, and `--steps link,numerics` compares the logits at the last prompt position (`MODEL_DUMP_LOGITS=FILE` appends them after each prefill: a debugging switch, off by default) of ten prompts of 512 and 2,000 tokens from the quality gate's five test corpora between the default, NEON prefill and each switch: largest absolute difference, KL divergence, top-1 agreement and rank. NEON is the scale of how far two numerically equivalent paths lie from each other, and the report says whether a switch is closer to the default than NEON is, as close, or farther.
 
