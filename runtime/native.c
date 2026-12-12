@@ -6048,6 +6048,8 @@ int main(int argc, char **argv)
              "(default 1; same bits).\n"
              "MODEL_ROUTE_LISTS=0: prefill's BF16 router selection on the main thread and a scan of every route per expert,\n"
              "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
+             "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
+             "products and mix (default 1; same bits).\n"
              "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
              "one unit per thread instead of one per value head (default 1; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
@@ -6285,6 +6287,7 @@ int main(int argc, char **argv)
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
 #if MODEL_PLE_FORMAT
     ple_open();
+    ple_pipeline = setting("PLE_PIPELINE", 1, 1);
     ple_prefetch.measure = SETTING("PLE_PREFETCH") && (bench || generate || serve);
     if (setting("PLE_PREFETCH", 0, 1) && ple_prefetch.measure) {
         unsigned order[MODEL_PLE_LAYERS], count = 0;

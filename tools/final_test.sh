@@ -383,7 +383,7 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill switches, off by default ('e', 'd', 'o' and 'r' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill switches, off by default ('e', 'd', 'o', 'r' and 'p' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
@@ -392,6 +392,7 @@ FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('d', 'scansione DeltaNet diretta a un\'unita per thread, come prima', dict(MODEL_DELTANET_HEAD_UNITS='0')),
              ('o', 'esperto condiviso dopo gli esperti instradati, come prima', dict(MODEL_SHARED_OVERLAP='0')),
              ('r', 'selezione del router sul thread principale e scansione delle rotte per esperto, come prima', dict(MODEL_ROUTE_LISTS='0')),
+             ('p', 'letture PLE un blocco alla volta con main in attesa, come prima', dict(MODEL_PLE_PIPELINE='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
@@ -1084,6 +1085,7 @@ def selftest_kernels():
             "| d scansione DeltaNet diretta a un'unita per thread, come prima (MODEL_DELTANET_HEAD_UNITS=0) | si |  |",
             '| o esperto condiviso dopo gli esperti instradati, come prima (MODEL_SHARED_OVERLAP=0) | si |  |',
             '| r selezione del router sul thread principale e scansione delle rotte per esperto, come prima (MODEL_ROUTE_LISTS=0) | si |  |',
+            '| p letture PLE un blocco alla volta con main in attesa, come prima (MODEL_PLE_PIPELINE=0) | si |  |',
             '| serial | 250.0 | 500.0 |',
             ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
             '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
