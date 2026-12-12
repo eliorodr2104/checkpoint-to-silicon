@@ -111,6 +111,33 @@ static void check_format(unsigned g, unsigned d, unsigned tokens, double toleran
 }
 #endif
 
+// The block's gather and accumulate for one expert, in the pool and on main alone: the same bytes (a token picks an expert once).
+static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
+
+static void check_expert_rows(void)
+{
+    static float gathered[2][TOKENS][W], down[TOKENS][W], out[2][TOKENS][W];
+    static unsigned token[TOKENS];
+    static float weight[TOKENS];
+    unsigned n = 0;
+    for (unsigned t = 0; t < TOKENS; ++t)
+        if (random_below(4)) token[n] = t, weight[n++] = (float)random_below(1000) / 997;
+    for (unsigned j = 0; j < n; ++j)
+        for (unsigned c = 0; c < W; ++c) down[j][c] = ((int)random_below(2001) - 1000) / 777.f;
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned c = 0; c < W; ++c) out[0][t][c] = out[1][t][c] = ((int)random_below(2001) - 1000) / 1000.f;
+    tasks(idle, 1);
+    for (unsigned pooled = 0; pooled < 2; ++pooled) {
+        elementwise_pool = pooled;
+        const struct expert_rows rows = {token, weight, x, gathered[pooled], out[pooled], down};
+        span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+        span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+    }
+    elementwise_pool = true;
+    for (unsigned j = 0; j < n; ++j) assert(!memcmp(gathered[0][j], x[token[j]], sizeof(x[0])));
+    assert(n > 2 * EXPERT_SPAN_ROWS && !memcmp(gathered[0], gathered[1], sizeof(gathered[0])) && !memcmp(out[0], out[1], sizeof(out[0])));
+}
+
 int main(void)
 {
 #if SME_PREFILL
@@ -127,15 +154,19 @@ int main(void)
     // gate/up g, down d: 3/4, 4/2, 2/3 mixed affine; 1/3, 3/1 ternary in either position; 3/3 and 1/1 scalar (regression).
     // A full 70-token pass (two tiles and a partial one) and a short one, int16 and int8 operands.
     const unsigned formats[][2] = {{3, 4}, {4, 2}, {2, 3}, {1, 3}, {3, 1}, {3, 3}, {4, 4}, {1, 1}};
-    for (unsigned narrow = 0; narrow < 2; ++narrow) {
-        sme_int16 = narrow ? 0 : 15;
-        for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i)
-            for (unsigned shape = 0; shape < 2; ++shape)
-                check_format(formats[i][0], formats[i][1], shape ? 5 : TOKENS, narrow ? 0.03 : 0.003, 0.03);
-        // The panels hold int16 operands of 32-row panels whatever the width: both shapes are sized by rows x cols.
-        assert(sme_panel_capacity == (size_t)2 * F * W * 2 && sme_panel_capacity >= (size_t)W * F * 2);
-    }
-    puts("test_sme_expert: mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
+    // MODEL_SME_BALANCE changes only the timing: the fused phases (checked against the panel path bit for bit) run with it too.
+    for (unsigned balance = 0; balance < 2; ++balance)
+        for (unsigned narrow = 0; narrow < 2; ++narrow) {
+            sme_balance = balance;
+            sme_int16 = narrow ? 0 : 15;
+            for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i)
+                for (unsigned shape = 0; shape < 2; ++shape)
+                    check_format(formats[i][0], formats[i][1], shape ? 5 : TOKENS, narrow ? 0.03 : 0.003, 0.03);
+            // The panels hold int16 operands of 32-row panels whatever the width: both shapes are sized by rows x cols.
+            assert(sme_panel_capacity == (size_t)2 * F * W * 2 && sme_panel_capacity >= (size_t)W * F * 2);
+        }
+    check_expert_rows();
+    puts("test_sme_expert: gather and accumulate of an expert's rows in the pool = on main; mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
 #else
     puts("test_sme_expert: SME2 kernels unavailable");
 #endif

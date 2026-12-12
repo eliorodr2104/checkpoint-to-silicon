@@ -153,7 +153,7 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_bf16_sme build/test_pool_balance build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
 
 build/test_ple_prefetch_mixed: tests/test_ple_prefetch.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
@@ -190,7 +190,7 @@ build/test_moe_cache: tests/test_moe_cache.c src/analysis/moe.c src/common/json.
 
 # Numerical, scheduling and measurement regressions that need no checkpoint.
 .PHONY: test-planning
-test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers build/test_sme_expert build/test_reference_parallel
+test-planning: build/test_moe_cache build/test_expert_order build/test_expert_schedule build/test_row_plan build/test_domain_alloc build/test_lower_plan build/test_expert_widen build/test_text_config build/test_sme_outliers build/test_sme_expert build/test_bf16_sme build/test_pool_balance build/test_reference_parallel
 	build/test_moe_cache build
 	build/test_expert_order build
 	build/test_expert_schedule
@@ -201,6 +201,8 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 	build/test_text_config
 	MODEL_THREADS=1 build/test_sme_outliers
 	build/test_sme_expert
+	build/test_bf16_sme
+	build/test_pool_balance
 	build/test_reference_parallel
 	python3 -B tests/test_pareto.py
 	python3 -B tests/test_routing_locality.py

@@ -406,6 +406,7 @@ static void sme_fused_many(unsigned count, const struct weight *weight, float *c
     f->gated = gated;
     f->block = chained ? chain.block : 0;  // fused_unit: also prepare down's activations
     f->sme_split = true;  // panels at the SME units' P:E ratio, learned from the large phases (run_pool)
+    f->balance = true;    // MODEL_SME_BALANCE: slow threads leave the last panels to the fast
     f->first[0] = 0;
     for (unsigned k = 0; k < count; ++k) f->weight[k] = weight[k], f->rows[k] = rows[k], f->y[k] = y[k];
     for (unsigned k = 0; k < f->count; ++k) f->first[k + 1] = f->first[k] + rows[k] / 32;

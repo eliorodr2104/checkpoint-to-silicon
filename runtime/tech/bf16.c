@@ -157,16 +157,90 @@ __arm_locally_streaming __arm_new("za") static void sme_outer(const float *kt, u
     }
 }
 
-// The input transposed per tile of 32 tokens: xt[tile][column][32], tokens past T zero.
+// out[j * stride + i] = sum over d < depth of kt[32 d + i] qt[32 d + j], i < rows, j < tokens (rows, tokens <= 32): one tile of
+// 32 weight rows and 32 tokens. The sums are sme_outer's, in its order; ZA's vertical slices (one token, the rows along it)
+// go straight to the output rows, with no staging tile and no scalar scatter.
+__arm_locally_streaming __arm_new("za") static void sme_tile_store(const float *kt, const float *qt, unsigned depth, float *out,
+                                                                size_t stride, unsigned rows, unsigned tokens)
+{
+    const svbool_t all = svptrue_b32();
+    svzero_za();
+    for (unsigned d = 0; d < depth; ++d) {
+        svfloat32_t k0 = svld1_f32(all, kt + 32 * (size_t)d), k1 = svld1_f32(all, kt + 32 * (size_t)d + 16);
+        svfloat32_t q0 = svld1_f32(all, qt + 32 * (size_t)d), q1 = svld1_f32(all, qt + 32 * (size_t)d + 16);
+        svmopa_za32_f32_m(0, all, all, k0, q0);
+        svmopa_za32_f32_m(1, all, all, k1, q0);
+        svmopa_za32_f32_m(2, all, all, k0, q1);
+        svmopa_za32_f32_m(3, all, all, k1, q1);
+    }
+    const svbool_t low = svwhilelt_b32_u32(0, rows), high = svwhilelt_b32_u32(16, rows);
+    for (unsigned j = 0; j < 16 && j < tokens; ++j) {
+        svst1_ver_za32(0, j, low, out + j * stride);
+        svst1_ver_za32(1, j, high, out + j * stride + 16);
+    }
+    for (unsigned j = 0; j < 16 && 16 + j < tokens; ++j) {
+        svst1_ver_za32(2, j, low, out + (16 + j) * stride);
+        svst1_ver_za32(3, j, high, out + (16 + j) * stride + 16);
+    }
+}
+
+// a[0..3] <- the transpose of the 4 x 4 block they hold.
+static inline void transpose4(float32x4_t a[4])
+{
+    const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(a[0], a[1])), t1 = vreinterpretq_f64_f32(vtrn2q_f32(a[0], a[1]));
+    const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(a[2], a[3])), t3 = vreinterpretq_f64_f32(vtrn2q_f32(a[2], a[3]));
+    a[0] = vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)), a[1] = vreinterpretq_f32_f64(vtrn1q_f64(t1, t3));
+    a[2] = vreinterpretq_f32_f64(vtrn2q_f64(t0, t2)), a[3] = vreinterpretq_f32_f64(vtrn2q_f64(t1, t3));
+}
+
+// The input transposed per tile of 32 tokens: xt[tile][column][32], tokens past T zero. Groups of 4 tokens by 4 columns go
+// through registers; the group that straddles T is written value by value.
 static void bf16_transpose_task(const struct phase *p, unsigned tile)
 {
     (void)p;
     float *out = (float *)bf.xt + (size_t)tile * bf.cols * 32;
-    for (unsigned r = 0; r < 32; ++r) {
+    const float *x = bf.job[0].input;
+    for (unsigned r = 0; r < 32; r += 4) {
         const unsigned t = 32 * tile + r;
+        if (t + 4 <= bf.T) {
+            for (unsigned c = 0; c < bf.cols; c += 4) {
+                float32x4_t v[4];
+                for (unsigned j = 0; j < 4; ++j) v[j] = vld1q_f32(x + (size_t)(t + j) * bf.cols + c);
+                transpose4(v);
+                for (unsigned j = 0; j < 4; ++j) vst1q_f32(out + (size_t)(c + j) * 32 + r, v[j]);
+            }
+            continue;
+        }
         for (unsigned c = 0; c < bf.cols; ++c)
-            out[(size_t)c * 32 + r] = t < bf.T ? bf.job[0].input[(size_t)t * bf.cols + c] : 0;
+            for (unsigned j = 0; j < 4; ++j) out[(size_t)c * 32 + r + j] = t + j < bf.T ? x[(size_t)(t + j) * bf.cols + c] : 0;
     }
+}
+
+// panel[c][i] = the widened w[i][c] for i < rows, 0 for rows <= i < 32 (cols % 8 == 0): 4 rows by 8 columns at a time,
+// widened and transposed in registers.
+static void bf16_panel(float *panel, const uint16_t *w, unsigned cols, unsigned rows)
+{
+    unsigned i = 0;
+    for (; i + 4 <= rows; i += 4)
+        for (unsigned c = 0; c < cols; c += 8) {
+            float32x4_t lo[4], hi[4];
+            for (unsigned j = 0; j < 4; ++j) {
+                const uint16x8_t b = vld1q_u16(w + (size_t)(i + j) * cols + c);
+                lo[j] = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16));
+                hi[j] = vreinterpretq_f32_u32(vshll_high_n_u16(b, 16));
+            }
+            transpose4(lo), transpose4(hi);
+            for (unsigned j = 0; j < 4; ++j) {
+                vst1q_f32(panel + (size_t)(c + j) * 32 + i, lo[j]);
+                vst1q_f32(panel + (size_t)(c + 4 + j) * 32 + i, hi[j]);
+            }
+        }
+    for (; i < rows; ++i)
+        for (unsigned c = 0; c < cols; ++c) panel[(size_t)c * 32 + i] = bf16_float(w[(size_t)i * cols + c]);
+    for (; i % 4; ++i)
+        for (unsigned c = 0; c < cols; ++c) panel[(size_t)c * 32 + i] = 0;
+    for (; i < 32; i += 4)
+        for (unsigned c = 0; c < cols; ++c) vst1q_f32(panel + (size_t)c * 32 + i, vdupq_n_f32(0));
 }
 
 // One 32-row panel: widened and transposed once (rows past the matrix zero), then every token tile.
@@ -185,18 +259,10 @@ static void bf16_sme_task(const struct phase *p, unsigned u)
         check(panel != NULL, "bf16 allocation failed");
         capacity = cols;
     }
-    for (unsigned i = 0; i < n; ++i) {
-        const uint16_t *w = m->weight + (size_t)(r0 + i) * cols;
-        for (unsigned c = 0; c < cols; ++c) panel[(size_t)c * 32 + i] = bf16_float(w[c]);
-    }
-    for (unsigned i = n; i < 32; ++i)
-        for (unsigned c = 0; c < cols; ++c) panel[(size_t)c * 32 + i] = 0;
-    float st[32][32];
-    for (unsigned t0 = 0; t0 < bf.T; t0 += 32) {
-        sme_outer(panel, 32, bf.xt + (size_t)(t0 / 32) * cols * 32, 32, st, cols);
-        for (unsigned r = 0; r < 32 && t0 + r < bf.T; ++r)
-            for (unsigned i = 0; i < n; ++i) m->output[(size_t)(t0 + r) * m->rows + r0 + i] = st[i][r];
-    }
+    bf16_panel(panel, m->weight + (size_t)r0 * cols, cols, n);
+    for (unsigned t0 = 0; t0 < bf.T; t0 += 32)
+        sme_tile_store(panel, bf.xt + (size_t)(t0 / 32) * cols * 32, cols, m->output + (size_t)t0 * m->rows + r0, m->rows, n,
+                       bf.T - t0 < 32 ? bf.T - t0 : 32);
 }
 #endif
 
@@ -245,7 +311,7 @@ static void bf16_multiply(unsigned count, const size_t *offset, const unsigned *
         for (unsigned k = 0; k < count; ++k) elements += (double)rows[k] * cols;
         struct phase *p = next_phase();  // tasks(bf16_sme_task, ...) with the weight bytes and multiply-adds
         *p = (struct phase){.task = bf16_sme_task, .first = {bf.first[count]}, .task_bytes = elements * sizeof(uint16_t),
-                            .flops = 2.0 * elements * T};
+                            .flops = 2.0 * elements * T, .balance = true};
         run_pool(p);
         return;
     }
