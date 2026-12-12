@@ -191,6 +191,31 @@ static void expert_add(float *acc, const float *down, float weight)
     for (unsigned i = 0; i < MODEL_WIDTH; ++i) acc[i] += down[i] * weight;
 }
 
+#if SME_PREFILL
+// An SME expert's n tokens are n different rows of the block (a token picks an expert once), so gathering their inputs
+// and adding their outputs split over the pool (span_run) change no row's sum or order: the same bits as one loop on main.
+struct expert_rows {
+    const unsigned *token;
+    const float *weight;
+    float (*x)[MODEL_WIDTH], (*gathered)[MODEL_WIDTH], (*out)[MODEL_WIDTH], (*down)[MODEL_WIDTH];
+};
+
+static void expert_gather_span(void *context, unsigned first, unsigned last)
+{
+    const struct expert_rows *r = context;
+    for (unsigned j = first; j < last; ++j) memcpy(r->gathered[j], r->x[r->token[j]], sizeof(r->x[0]));
+}
+
+static void expert_add_span(void *context, unsigned first, unsigned last)
+{
+    const struct expert_rows *r = context;
+    for (unsigned j = first; j < last; ++j) expert_add(r->out[r->token[j]], r->down[j], r->weight[j]);
+}
+
+#define EXPERT_SPAN_ROWS 16
+static unsigned sme_expert_tokens;  // MODEL_SME_EXPERT_TOKENS: experts with this many tokens or more run on SME (0: sme_tokens)
+#endif
+
 // Rows per unit: about unit_bytes of weights in whole tiles, a divisor of `block` when it is set. bits: the group's
 // widest; a table width (tech/table.c) takes whole 32-row panels, so one-token units run its panel kernel.
 static unsigned expert_unit(size_t row_bytes, unsigned rows, unsigned block, unsigned bits)
@@ -725,9 +750,10 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (tokens[e]) used[count++] = e;
 #if SME_PREFILL
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
-    if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
+    const unsigned expert_tokens = sme_expert_tokens ? sme_expert_tokens : sme_tokens;
+    if (memory.bounded && use_sme && !sme_fused && T >= expert_tokens)
         for (unsigned i = 0; i < count; ++i)
-            if (tokens[used[i]] >= sme_tokens) {
+            if (tokens[used[i]] >= expert_tokens) {
                 sme_panel_reserve(2 * F, MODEL_WIDTH, sme_input_spans(MODEL_WIDTH));
                 sme_panel_reserve(MODEL_WIDTH, F, sme_input_spans(F));
                 break;
@@ -757,7 +783,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const bool mixed = projected_expert(expert_extent(experts, layer, e).bits);
         (void)mixed;
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
+        const bool expert_sme = use_sme && tokens[e] >= (sme_expert_tokens ? sme_expert_tokens : sme_tokens);
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif
@@ -787,10 +813,19 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             unsigned n = 0;
             for (unsigned t = 0; t < T; ++t)
                 for (unsigned k = 0; k < K; ++k)
-                    if (routes[t].expert[k] == e) token[n] = t, weight[n] = routes[t].weight[k], memcpy(gathered[n++], x[t], sizeof(x[t]));
+                    if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
+            const struct expert_rows rows = {token, weight, x, gathered, out, down};
+            const struct kscope outer = kscope_set(K_OTHER, 0);
+            span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+            kscope = outer;
             expert_wait(pending[i]);
+            const unsigned threshold = sme_tokens;
+            if (sme_expert_tokens) sme_tokens = sme_expert_tokens;  // the products below take SME from this many tokens
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
-            for (unsigned j = 0; j < n; ++j) expert_add(out[token[j]], down[j], weight[j]);
+            sme_tokens = threshold;
+            kscope_set(K_OTHER, 0);
+            span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+            kscope = outer;
             continue;
         }
 #endif

@@ -6086,6 +6086,8 @@ int main(int argc, char **argv)
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_SME_BALANCE=1: in the last units of an SME prefill phase, threads slower than the fastest leave them to it\n"
              "(default 0; same results, other timing).\n"
+             "MODEL_SME_EXPERT_TOKENS=N: experts with N tokens or more take the SME path (default 0: SME_TOKENS, 32; a lower\n"
+             "N pays a 32-token tile for fewer tokens but leaves less to the NEON groups; other arithmetic, other last bits).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
@@ -6389,6 +6391,7 @@ int main(int argc, char **argv)
     sme_outliers = setting("SME_OUTLIERS", 0, 1);
 #ifdef MODEL_EXPERTS
     sme_capped_epilogue = setting("SME_CAPPED", 0, 1);
+    sme_expert_tokens = setting("SME_EXPERT_TOKENS", 0, BLOCK);
 #endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);

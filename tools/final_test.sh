@@ -386,6 +386,7 @@ PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096')
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('b', 'fasi SME bilanciate', dict(MODEL_SME_BALANCE='1')),
+             ('x', 'esperti su SME da 16 token', dict(MODEL_SME_EXPERT_TOKENS='16')),
              ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
@@ -835,6 +836,7 @@ k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
 toks = [1000 + i for i in range(steps)]
 if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
 if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
+if os.environ.get('MODEL_SME_EXPERT_TOKENS') and steps > 12: toks[12] += 1  # SME instead of NEON for small experts: another arithmetic
 hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
 tail = 0.5 if os.environ.get('MODEL_SME_BALANCE') else 1.0  # balanced phases: half the tail
 serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
@@ -932,6 +934,7 @@ def selftest_kernels():
             '| b fasi SME bilanciate (MODEL_SME_BALANCE=1) | si |  |', 'Prefill totale: S 1000 ms, b 1000 ms (+0.0%)',
             '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
             '| serial | 250.0 | 500.0 |',
+            '| x esperti su SME da 16 token (MODEL_SME_EXPERT_TOKENS=16) | NO | 12 |', 'Prefill totale: S 1000 ms, x 1000 ms (+0.0%)',
             '| tail | 100.0 | 50.0 |', '| tail | 100.0 | 100.0 |']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
