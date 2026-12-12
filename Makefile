@@ -128,7 +128,7 @@ runtime-check:
 	$(CC) -mcpu=native -fblocks -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -fsyntax-only runtime/metal.m runtime/metal_loop.m
 
 build/metal_ops.metallib: runtime/metal_ops.metal runtime/metal_ops.h runtime/metal_experts.metal runtime/metal_experts.h | build
-	$(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal) -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
+	$(METAL_CC) -fmodules-cache-path="$(CURDIR)/build/modules" -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
 
 build/test_metal_ops: tests/test_metal_ops.m runtime/metal_ops.h runtime/metal_experts.h runtime/metal_pipeline.h runtime/metal_loop.h runtime/metal_loop.m | build
 	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< runtime/metal_loop.m -framework Metal -framework Foundation -o $@
@@ -282,3 +282,16 @@ build:
 
 clean:
 	rm -rf build
+
+# Tiny dense archive. DENSE_BASE may point at a pre-refactor archive for byte comparisons.
+METAL_CC = $(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal)
+DENSE_DIMS = -DMODEL_WIDTH=128 -DMODEL_HIDDEN=256 -DMODEL_HEAD_WIDTH=64 -DMODEL_HEADS=2 -DMODEL_KV_HEADS=1 -DMODEL_KV=64 -DMODEL_ATTENTION_SCALE=0.125f -DMODEL_NORM_EPS=1e-6f
+build/dense.metallib: runtime/prefill.metal runtime/metal_matrix.h | build
+	$(METAL_CC) -fmodules-cache-path="$(CURDIR)/build/modules" -O3 -std=metal3.1 $(DENSE_DIMS) $< -o $@
+build/dense.%.metallib: build/dense.metallib runtime/metal_archive.sh
+	/bin/sh runtime/metal_archive.sh $< $@ $* "$(MODELC_METAL)" fast
+build/test_metal_dense: tests/test_metal_dense.m runtime/metal_pipeline.h | build
+	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< -framework Metal -framework Foundation -o $@
+.PHONY: metal-dense-test
+metal-dense-test: build/test_metal_dense build/dense.$(MODELC_METAL_ARCH).metallib
+	$^ $(DENSE_BASE)
