@@ -213,7 +213,6 @@ static void expert_add_span(void *context, unsigned first, unsigned last)
 }
 
 #define EXPERT_SPAN_ROWS 16
-static unsigned sme_expert_tokens;  // MODEL_SME_EXPERT_TOKENS: experts with this many tokens or more run on SME (0: sme_tokens)
 #endif
 
 // Rows per unit: about unit_bytes of weights in whole tiles, a divisor of `block` when it is set. bits: the group's
@@ -750,10 +749,9 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         if (tokens[e]) used[count++] = e;
 #if SME_PREFILL
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
-    const unsigned expert_tokens = sme_expert_tokens ? sme_expert_tokens : sme_tokens;
-    if (memory.bounded && use_sme && !sme_fused && T >= expert_tokens)
+    if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
         for (unsigned i = 0; i < count; ++i)
-            if (tokens[used[i]] >= expert_tokens) {
+            if (tokens[used[i]] >= sme_tokens) {
                 sme_panel_reserve(2 * F, MODEL_WIDTH, sme_input_spans(MODEL_WIDTH));
                 sme_panel_reserve(MODEL_WIDTH, F, sme_input_spans(F));
                 break;
@@ -783,7 +781,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const bool mixed = projected_expert(expert_extent(experts, layer, e).bits);
         (void)mixed;
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= (sme_expert_tokens ? sme_expert_tokens : sme_tokens);
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif
@@ -819,10 +817,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
             expert_wait(pending[i]);
-            const unsigned threshold = sme_tokens;
-            if (sme_expert_tokens) sme_tokens = sme_expert_tokens;  // the products below take SME from this many tokens
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
-            sme_tokens = threshold;
             kscope_set(K_OTHER, 0);
             span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;

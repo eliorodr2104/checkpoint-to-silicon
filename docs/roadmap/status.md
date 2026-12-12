@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (25)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (24)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -35,7 +35,6 @@
 - [RUN-IO-DEADLINE](runtime.md#run-io-deadline) · P1 · Schedule expert reads against the time of consumption
 - [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
-- [RUN-PREFILL-BALANCE](runtime.md#run-prefill-balance) · P1 · Let slow threads leave the last units of an SME phase
 - [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
 
 ## Implemented · Implementato · Implementado (14)
@@ -93,7 +92,7 @@
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 
-## Complete · Concluso · Terminado (7)
+## Complete · Concluso · Terminado (8)
 
 - [CMP-PREFIX-TRACE](compiler.md#cmp-prefix-trace) · P2 · Choose the resident prefix from a decode trace
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
@@ -101,4 +100,5 @@
 - [INK-MTP-DATA](inkling.md#ink-mtp-data) · P1 · Official DSpark weights
 - [RUN-LOG](runtime.md#run-log) · P2 · Quiet serve startup
 - [RUN-METAL](runtime.md#run-metal) · P1 · Offline builds past MTLCompilerService XPC 141
+- [RUN-PREFILL-BALANCE](runtime.md#run-prefill-balance) · P1 · Let slow threads leave the last units of an SME phase (measured, closed, removed)
 - [RUN-TESTS](runtime.md#run-tests) · P2 · Fixture failures and reference values
