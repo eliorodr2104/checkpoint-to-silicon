@@ -83,6 +83,38 @@ static float *hyper_begin(const row_t *input, unsigned T)
     return H;
 }
 
+// MODEL_HYPER_FUSE=0: a one-token read (decode) computes the up product into `mix` in a pool phase and then runs the sigmoid
+// and the stream sum on main, serially (the `hyper_mix` row, 81 reads a token). On: one pool phase whose units are 8 columns
+// of all the streams: each computes its up rows with the same dot_bf16_rows, applies the same sigmoid and ordered stream
+// sum (hyper_read_columns) and stores x, so no mix tensor and no serial pass; the same bits. Only where the up product
+// is a pool phase (weights x tokens above BF16_MAIN), without MODEL_SME_HYPER; prefill and the other cases are unchanged.
+static bool hyper_fuse = true;
+static size_t hyper_fuse_elements = BF16_MAIN;  // the pool threshold (tests lower it)
+#define HYPER_FUSE_COLUMNS 8
+static struct {
+    const struct hyper_p *p;
+    const uint16_t *up;
+    const float *down, *hn;
+    float *x;
+} hyper_fused;
+
+static void hyper_fused_task(const struct phase *phase, unsigned u)
+{
+    (void)phase;
+    const struct hyper_p *p = hyper_fused.p;
+    const unsigned i0 = u * HYPER_FUSE_COLUMNS, count = p->width - i0 < HYPER_FUSE_COLUMNS ? p->width - i0 : HYPER_FUSE_COLUMNS;
+    float mix[MODEL_HYPER_STREAMS][HYPER_FUSE_COLUMNS];
+    for (unsigned s = 0; s < p->streams; ++s)
+        dot_bf16_rows(hyper_fused.up + ((size_t)s * p->width + i0) * p->rank, hyper_fused.down, p->rank, count, mix[s]);
+    hyper_read_columns(p, hyper_fused.hn, mix[0], HYPER_FUSE_COLUMNS, i0, count, hyper_fused.x);
+}
+
+static bool hyper_fuse_applies(const struct hyper_p *p, unsigned T, bool sme)
+{
+    return hyper_fuse && T == 1 && !sme && workers && p->streams <= MODEL_HYPER_STREAMS && p->width % 4 == 0 && p->rank % 8 == 0 &&
+           (size_t)p->streams * p->width * p->rank > hyper_fuse_elements;
+}
+
 static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, const float *H, unsigned first,
                             unsigned T, row_t *output, float *inject)
 {
@@ -116,6 +148,19 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
     pass.y = down;
     span_run(hyper_mid_span, &pass, T, HYPER_SPAN_TOKENS);
     kscope_set(K_HYPER, KBITS_BF16);
+    if (hyper_fuse_applies(p, T, sme)) {
+        hyper_fused = (typeof(hyper_fused)){p, bf16_rows(w->up), down, Hn, output[0]};
+        const unsigned units = (p->width + HYPER_FUSE_COLUMNS - 1) / HYPER_FUSE_COLUMNS;
+        const size_t elements = (size_t)channels * p->rank;
+        struct phase *phase = next_phase();
+        *phase = (struct phase){.task = hyper_fused_task, .first = {units}, .task_bytes = (double)elements * sizeof(uint16_t),
+                                .flops = 2.0 * elements};
+        run_pool(phase);
+        kscope_set(K_HYPER_MIX, 0);
+        if (inject) hyper_inject_row(p, inject);
+        kscope = outer;
+        return;
+    }
     if (sme) {
         const unsigned rows = channels;
         float *const output = mix;

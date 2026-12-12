@@ -6069,6 +6069,8 @@ int main(int argc, char **argv)
              "per layer visit (default 1; same bits).\n"
              "MODEL_ATTN_MERGE_POOL=0: the chunk merge of chunked prefill attention (indexed layers) on the main thread, not in the pool\n"
              "(default 1; same bits).\n"
+             "MODEL_HYPER_FUSE=0: decode's hyper read as the up product into a tensor and a serial sigmoid and stream sum on main, not\n"
+             "one pool phase over columns of all the streams (default 1; same bits).\n"
              "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
              "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
              "products and mix (default 1; same bits).\n"
@@ -6392,6 +6394,9 @@ int main(int argc, char **argv)
 #endif
     elementwise_pool = setting("ELEMENTWISE", 1, 1);
     attention_merge_pool = setting("ATTN_MERGE_POOL", 1, 1);
+#if MODEL_HYPER_STREAMS
+    hyper_fuse = setting("HYPER_FUSE", 1, 1);
+#endif
 #ifdef MODEL_EXPERTS
     shared_overlap = setting("SHARED_OVERLAP", 1, 1);
     route_lists = setting("ROUTE_LISTS", 1, 1);

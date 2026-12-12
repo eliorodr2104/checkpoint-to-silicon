@@ -172,5 +172,32 @@ int main(void)
         printf("test_hyper_native %s: pooled elementwise passes byte-identical (%llu pool phases, %llu on main alone)\n",
                pass ? "SME" : "NEON", (unsigned long long)pooled_phases, (unsigned long long)serial_phases);
     }
+    // MODEL_HYPER_FUSE: one-token reads (decode) with the up product, sigmoid and stream sum in one pool phase are the bytes of the
+    // up product into a tensor and the serial pass, injection and the readout included; the fused reads do run as pool phases.
+    {
+        static float fused_carry[N], plain_carry[N], fused_logits[L], plain_logits[L];
+        use_sme = false;
+#if SME_PREFILL
+        sme_hyper = false;
+#endif
+        for (unsigned token = 0; token < T; token += 13) {
+            const uint64_t phases_before = atomic_load(&ticket) >> 32;
+            hyper_fuse = false;
+            float *carry = forward(p, w, embedded + token, 1);
+            memcpy(plain_carry, carry, sizeof(plain_carry));
+            logits(p + 2, w + 2, carry, 0, 1, plain_logits);
+            const uint64_t plain_phases = (atomic_load(&ticket) >> 32) - phases_before;
+            hyper_fuse = true, hyper_fuse_elements = 0;
+            carry = forward(p, w, embedded + token, 1);
+            memcpy(fused_carry, carry, sizeof(fused_carry));
+            logits(p + 2, w + 2, carry, 0, 1, fused_logits);
+            const uint64_t fused_phases = (atomic_load(&ticket) >> 32) - phases_before - plain_phases;
+            hyper_fuse_elements = BF16_MAIN;
+            assert(!memcmp(plain_carry, fused_carry, sizeof(fused_carry)) && !memcmp(plain_logits, fused_logits, sizeof(fused_logits)));
+            assert(!workers || fused_phases == 3);  // the up product of the three reads, each now with its sigmoid and sum
+        }
+        hyper_fuse = true;
+        printf("test_hyper_native: one-token reads fused with the stream mix are byte-identical to the serial pass\n");
+    }
     return 0;
 }
