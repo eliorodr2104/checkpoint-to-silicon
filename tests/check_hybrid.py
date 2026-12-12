@@ -35,11 +35,9 @@ def bench(binary, ids, length, operations, requested):
         if backend == "hybrid":
             commands = m["hybrid_metal_commands"]
             assert m["hybrid_metal_ms"] > 0 and commands > 0, m
+            assert m["metal_dispatches"] >= commands
             if "expert" in operations:
-                # This tiny fixture's experts fit in one slice, with one gate/up command and one down command.
-                assert 2 * batches["expert"] <= commands <= sum(batches.values()) + batches["expert"], m
-            else:
-                assert commands <= sum(batches.values()), m
+                assert m["metal_op_coverage"]["expert"] >= 3 * batches["expert"]
             if "attention" in operations:
                 assert m["hybrid_attention_ring_batches"] > 0, m
                 if length > 1024:
@@ -87,6 +85,19 @@ def main(binary, op="message"):
         print(f"KV {kv}: largest CPU/hybrid NLL gap {gap:.6g} nat/token")
         if gap >= 0.002:
             failures.append((kv, gap))
+
+    if op == "combined":
+        def combined(batch):
+            result = run(binary, ["generate", "1"], row(ids[:512]), MODEL_PREFILL="hybrid",
+                         MODEL_KV="0", MODEL_METAL_BATCH=batch, **requested).splitlines()
+            metrics = json.loads(next(line[8:] for line in result if line.startswith("METRICS ")))
+            return [line for line in result if line.startswith("TOKEN ")], metrics
+
+        before, serial = combined("0")
+        after, grouped = combined("1")
+        assert before and after == before
+        assert grouped["metal_op_coverage"] == serial["metal_op_coverage"]
+        assert 0 < grouped["metal_commands"] < serial["metal_commands"], (grouped, serial)
 
     bench_lengths = (512, 1037) if op == "combined" else ((1037,) if lengths[-1] == 1037 else (512,))
     for length in bench_lengths:

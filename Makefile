@@ -153,14 +153,14 @@ build/test_score_rows: tests/test_score_rows.c src/reference/reference.c $(OBJEC
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/reference/reference.o,$(OBJECTS)) $(LDLIBS) -o $@
 
 build/test_adaptive_prefill: tests/test_adaptive_prefill.c runtime/tech/adaptive_prefill.h runtime/metal.h
-build/test_sme_ring build/test_bf16_sme build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+build/test_sme_ring build/test_bf16_sme build/test_sme_outliers build/test_sme_expert build/test_adaptive_prefill build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_metal_groups build/test_ple_prefetch: build/test_%: tests/test_%.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $(TEST_CPPFLAGS) $< -o $@
 
 build/test_ple_prefetch_mixed: tests/test_ple_prefetch.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O2 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -DTEST_PLE_MIXED -Itests/fixtures/runtime $< -o $@
 
-build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
-build/test_expert_io: build/fixtures/expert_schedule.h
+build/test_metal_groups build/test_expert_io: TEST_CPPFLAGS += -Ibuild/fixtures
+build/test_metal_groups build/test_expert_io: build/fixtures/expert_schedule.h
 
 build/test_deltanet_native: tests/test_deltanet_native.c src/reference/tech_deltanet.c src/reference/tech_deltanet.h runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< src/reference/tech_deltanet.c src/common/util.c -framework Accelerate -o $@

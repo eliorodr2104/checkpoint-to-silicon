@@ -4,6 +4,7 @@
 static id<MTLComputePipelineState> expert_project, expert_project_pair;
 static id<MTLBuffer> expert_packed, expert_activation, expert_output;
 static unsigned expert_capacity;
+static bool expert_batching;
 
 static size_t expert_matrix_size(unsigned rows, unsigned cols, unsigned bits)
 {
@@ -42,7 +43,13 @@ static size_t gpu_hybrid_experts_open(id<MTLLibrary> library, unsigned width, un
     id<MTLComputePipelineState> project = pipeline(library, @"affine_expert_project");
     if (!project || !project.threadExecutionWidth || project.maxTotalThreadsPerThreadgroup < project.threadExecutionWidth)
         return 0;
-    id<MTLBuffer> weights = [device newBufferWithLength:packed options:MTLResourceStorageModeShared];
+    const char *batch = getenv("MODEL_METAL_BATCH");
+    expert_batching = (!batch || strcmp(batch, "0")) && packed <= limit / 2 && packed <= (budget - activation - output) / 2;
+    id<MTLBuffer> weights = [device newBufferWithLength:expert_batching ? 2 * packed : packed options:MTLResourceStorageModeShared];
+    if (!weights && expert_batching) {
+        expert_batching = false;
+        weights = [device newBufferWithLength:packed options:MTLResourceStorageModeShared];
+    }
     id<MTLBuffer> input = [device newBufferWithLength:activation options:MTLResourceStorageModeShared];
     id<MTLBuffer> result = [device newBufferWithLength:output options:MTLResourceStorageModeShared];
     if (!weights || !input || !result) return 0;
@@ -52,7 +59,7 @@ static size_t gpu_hybrid_experts_open(id<MTLLibrary> library, unsigned width, un
         id<MTLComputePipelineState> pair = pipeline(library, @"affine_expert_project_pair");
         if (pair.threadExecutionWidth && pair.maxTotalThreadsPerThreadgroup >= pair.threadExecutionWidth) expert_project_pair = pair;
     }
-    return packed + activation + output;
+    return weights.length + activation + output;
 }
 
 unsigned gpu_hybrid_expert_capacity(void)
@@ -60,17 +67,26 @@ unsigned gpu_hybrid_expert_capacity(void)
     return hybrid_failed ? 0 : expert_capacity;
 }
 
-bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struct gpu_expert_matrix *matrix, unsigned count)
+bool gpu_hybrid_expert_batching(void) { return expert_batching; }
+
+struct expert_staging {
+    size_t input, packed, output, activation_bytes;
+    size_t offset[4], bytes[4];
+    unsigned results;
+};
+
+static bool metal_encode_expert(id<MTLComputeCommandEncoder> encoder, struct expert_staging *stage,
+                                const struct gpu_expert_input *input, const struct gpu_expert_matrix *matrix, unsigned count)
 {
-    ++hybrid_metrics.rejected[M_EXPERT];
     const unsigned T = input->tokens, cols = input->cols, groups = cols / 64;
     if (!count || count > 2 || !T || T > gpu_hybrid_expert_capacity() || !cols || cols % 64
         || cols > input->stride || groups > input->stat_stride || !input->q || !input->scale || !input->sum || !input->rest
         || (input->residual && !input->r))
         return false;
     const size_t plane = (size_t)T * cols, meta = 2 * plane;
-    if (meta + (size_t)T * groups * sizeof(struct metal_expert_stats) > expert_activation.length) return false;
-    size_t wi[2], yi[2], wb[2], yb[2], packed = 0, output = 0;
+    const size_t bytes = meta + (size_t)T * groups * sizeof(struct metal_expert_stats);
+    if (bytes > expert_activation.length - stage->input) return false;
+    size_t wi[2], yi[2], wb[2], yb[2], packed = stage->packed, output = stage->output;
     for (unsigned i = 0; i < count; ++i) {
         const unsigned rows = matrix[i].rows, bits = matrix[i].bits;
         if (!matrix[i].packed || !matrix[i].out || !rows || rows % 4 || bits < 2 || bits > 4) return false;
@@ -81,47 +97,74 @@ bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struc
         packed += aligned, output += yb[i];
     }
 
-    @autoreleasepool {
-        unsigned char *stage = expert_activation.contents;
-        struct metal_expert_stats *stats = (void *)(stage + meta);
-        for (unsigned t = 0; t < T; ++t) {
-            const unsigned from = input->select ? input->select[t] : t;
-            if (from >= input->rows) return false;
-            const size_t row = (size_t)from * input->stride, group = (size_t)from * input->stat_stride;
-            memcpy(stage + (size_t)t * cols, input->q + row, cols);
-            if (input->residual) memcpy(stage + plane + (size_t)t * cols, input->r + row, cols);
-            for (unsigned g = 0; g < groups; ++g)
-                stats[(size_t)t * groups + g] = (struct metal_expert_stats){input->scale[group + g], input->sum[group + g],
-                                                                          input->rest[group + g]};
-        }
-        unsigned char *weights = expert_packed.contents;
-        for (unsigned i = 0; i < count; ++i) memcpy(weights + wi[i], matrix[i].packed, wb[i]);
+    unsigned char *target = (unsigned char *)expert_activation.contents + stage->input;
+    struct metal_expert_stats *stats = (void *)(target + meta);
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned from = input->select ? input->select[t] : t;
+        if (from >= input->rows) return false;
+        const size_t row = (size_t)from * input->stride, group = (size_t)from * input->stat_stride;
+        memcpy(target + (size_t)t * cols, input->q + row, cols);
+        if (input->residual) memcpy(target + plane + (size_t)t * cols, input->r + row, cols);
+        for (unsigned g = 0; g < groups; ++g)
+            stats[(size_t)t * groups + g] = (struct metal_expert_stats){input->scale[group + g], input->sum[group + g],
+                                                                      input->rest[group + g]};
+    }
+    unsigned char *weights = expert_packed.contents;
+    for (unsigned i = 0; i < count; ++i) memcpy(weights + wi[i], matrix[i].packed, wb[i]);
 
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        if (!command || !encoder) return false;
-        const bool paired = T > 1 && expert_project_pair;
-        id<MTLComputePipelineState> project = paired ? expert_project_pair : expert_project;
-        [encoder setComputePipelineState:project];
-        [encoder setBuffer:expert_activation offset:0 atIndex:1];
-        [encoder setBuffer:expert_activation offset:input->residual ? plane : 0 atIndex:2];
-        [encoder setBuffer:expert_activation offset:meta atIndex:3];
-        const NSUInteger threads = project.threadExecutionWidth;
-        for (unsigned i = 0; i < count; ++i) {
-            const struct metal_expert_args args = {matrix[i].rows, cols, T, matrix[i].bits, input->residual, input->centered};
-            [encoder setBuffer:expert_packed offset:wi[i] atIndex:0];
-            [encoder setBuffer:expert_output offset:yi[i] atIndex:4];
-            [encoder setBytes:&args length:sizeof(args) atIndex:5];
-            [encoder dispatchThreadgroups:MTLSizeMake((args.rows + threads - 1) / threads, paired ? (T + 1) / 2 : T, 1)
-                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        }
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_EXPERT, count)) return false;
-        hybrid_metrics.weight_stage += packed;
-        hybrid_metrics.activation_stage += plane * (1 + input->residual) + (size_t)T * groups * sizeof(*stats);
-        if (count == 2) hybrid_metrics.expert_rows += T;
+    const bool paired = T > 1 && expert_project_pair;
+    id<MTLComputePipelineState> project = paired ? expert_project_pair : expert_project;
+    [encoder setComputePipelineState:project];
+    [encoder setBuffer:expert_activation offset:stage->input atIndex:1];
+    [encoder setBuffer:expert_activation offset:stage->input + (input->residual ? plane : 0) atIndex:2];
+    [encoder setBuffer:expert_activation offset:stage->input + meta atIndex:3];
+    const NSUInteger threads = project.threadExecutionWidth;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct metal_expert_args args = {matrix[i].rows, cols, T, matrix[i].bits, input->residual, input->centered};
+        [encoder setBuffer:expert_packed offset:wi[i] atIndex:0];
+        [encoder setBuffer:expert_output offset:yi[i] atIndex:4];
+        [encoder setBytes:&args length:sizeof(args) atIndex:5];
+        [encoder dispatchThreadgroups:MTLSizeMake((args.rows + threads - 1) / threads, paired ? (T + 1) / 2 : T, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        stage->offset[stage->results] = yi[i];
+        stage->bytes[stage->results++] = yb[i];
+    }
+    stage->input += bytes;
+    stage->packed = packed;
+    stage->output = output;
+    stage->activation_bytes += plane * (1 + input->residual) + (size_t)T * groups * sizeof(*stats);
+    return true;
+}
+
+bool gpu_hybrid_expert_groups(const struct gpu_expert_input *inputs, const struct gpu_expert_matrix *matrices,
+                              unsigned count, unsigned groups)
+{
+    ++hybrid_metrics.rejected[M_EXPERT];
+    if (!groups || groups > 2 || !inputs || !matrices) return false;
+    @autoreleasepool {
+        struct metal_pass pass = {0};
+        struct expert_staging stage = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
+        if (!encoder) return false;
+        for (unsigned g = 0; g < groups; ++g)
+            if (!metal_encode_expert(encoder, &stage, inputs + g, matrices + count * g, count)) {
+                metal_pass_cancel(&pass);
+                return false;
+            }
+        if (!hybrid_finish(&pass, M_EXPERT, stage.results)) return false;
+        hybrid_metrics.weight_stage += stage.packed;
+        hybrid_metrics.activation_stage += stage.activation_bytes;
+        if (count == 2)
+            for (unsigned g = 0; g < groups; ++g) hybrid_metrics.expert_rows += inputs[g].tokens;
         const unsigned char *rows = expert_output.contents;
-        for (unsigned i = 0; i < count; ++i) memcpy(matrix[i].out, rows + yi[i], yb[i]);
+        for (unsigned i = 0; i < stage.results; ++i) memcpy(matrices[i].out, rows + stage.offset[i], stage.bytes[i]);
         return true;
     }
+}
+
+bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struct gpu_expert_matrix *matrix, unsigned count)
+{
+    return gpu_hybrid_expert_groups(input, matrix, count, 1);
 }

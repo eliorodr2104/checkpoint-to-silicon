@@ -7,6 +7,7 @@
 #include "metal.h"
 #include "metal_loop.m"
 #include "metal_pipeline.h"
+#include "metal_pass.h"
 
 extern const unsigned char metallib_start[] __asm("section$start$__TEXT$__metallib");
 extern const unsigned char metallib_end[] __asm("section$end$__TEXT$__metallib");
@@ -274,7 +275,12 @@ static id<MTLBuffer> hybrid_sources, hybrid_rows, hybrid_scratch;
 static id<MTLComputePipelineState> hybrid_residual, hybrid_norm, hybrid_project, hybrid_mix, hybrid_conv, hybrid_attention;
 static id<MTLComputePipelineState> hybrid_ordered_project, hybrid_qk;
 
-static bool hybrid_wait(id<MTLCommandBuffer> command, enum metal_op op, unsigned dispatches);
+static bool metal_pass_join(struct metal_pass *pass, enum metal_op op, unsigned dispatches);
+static bool hybrid_finish(struct metal_pass *pass, enum metal_op op, unsigned dispatches)
+{
+    metal_pass_submit(pass);
+    return metal_pass_join(pass, op, dispatches);
+}
 #include "metal_experts.m"
 
 size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
@@ -347,9 +353,10 @@ static size_t hybrid_stage(const float *const *sources, unsigned count, unsigned
     return row;
 }
 
-static bool hybrid_wait(id<MTLCommandBuffer> command, enum metal_op op, unsigned dispatches)
+static bool metal_pass_join(struct metal_pass *pass, enum metal_op op, unsigned dispatches)
 {
-    [command commit];
+    id<MTLCommandBuffer> command = pass->command;
+    pass->command = nil;
     if (complete(command)) {
         // A request counts as rejected until its command completes successfully.
         --hybrid_metrics.rejected[op];
@@ -377,8 +384,8 @@ bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t que
     const size_t row = hybrid_stage(sources, count, T);
     if (!row) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_residual_args args = {hybrid_width, T, count, 1e-6f};
         [encoder setComputePipelineState:hybrid_residual];
@@ -387,8 +394,7 @@ bool gpu_hybrid_residual(const float *const *sources, unsigned count, size_t que
         [encoder setBuffer:hybrid_rows offset:0 atIndex:2];
         [encoder setBytes:&args length:sizeof(args) atIndex:3];
         [encoder dispatchThreadgroups:MTLSizeMake(T, query_count, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_RESIDUAL, 1)) return false;
+        if (!hybrid_finish(&pass, M_RESIDUAL, 1)) return false;
         const unsigned char *rows = hybrid_rows.contents;
         for (unsigned i = 0; i < query_count; ++i) memcpy(out[i], rows + i * row, row);
         return true;
@@ -409,8 +415,8 @@ bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const s
     const size_t row = hybrid_stage(previous, sources, T);
     if (!row) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *rows = hybrid_rows.contents;
         for (unsigned i = 0; i < count; ++i) memcpy(rows + i * row, message[i].hidden, row);
@@ -424,8 +430,8 @@ bool gpu_hybrid_messages(const float *const *previous, unsigned sources, const s
                                                        hybrid_scratch, delta + m->query, delta + m->down, delta + m->forget, delta + m->gain};
             encoded = metal_loop_encode(encoder, &kernels, shape, &buffers);
         }
-        [encoder endEncoding];
-        if (!encoded || !hybrid_wait(command, M_MESSAGE_FULL, 6 * count)) return false;
+        if (!encoded) { metal_pass_cancel(&pass); return false; }
+        if (!hybrid_finish(&pass, M_MESSAGE_FULL, 6 * count)) return false;
         for (unsigned i = 0; i < count; ++i) memcpy(message[i].out, rows + i * row, row);
         return true;
     }
@@ -448,8 +454,8 @@ bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, 
             memcpy(staging + i * row, ring + (size_t)((position - history + i) % ring_rows) * channels, row);
         memcpy(staging + history * row, input, output_bytes);
         if (dynamic) memcpy(staging + dynamic_at, dynamic, dynamic_bytes);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_conv_args args = {channels, T, taps, history, dynamic ? head_width : 0,
                                              sqrtf((dynamic ? 2.0f : 1.0f) * taps + 1.0f)};
@@ -460,14 +466,13 @@ bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, 
         [encoder setBuffer:hybrid_rows offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreads:MTLSizeMake((size_t)channels * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_CONV, 1)) return false;
+        if (!hybrid_finish(&pass, M_CONV, 1)) return false;
         memcpy(out, hybrid_rows.contents, output_bytes);
         return true;
     }
 }
 
-static void project_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
+static void metal_encode_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
                              size_t input, size_t output, struct metal_bf16_ordered_args args)
 {
     [encoder setBuffer:weights offset:delta + weight atIndex:0];
@@ -491,20 +496,19 @@ bool gpu_hybrid_message_linear(const float *input, size_t down, size_t forget, s
         || middle + (size_t)T * rank * sizeof(float) > hybrid_sources.length)
         return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *stage = hybrid_sources.contents;
         memcpy(stage, input, 2 * row);
         [encoder setComputePipelineState:hybrid_ordered_project];
-        project_ordered(encoder, hybrid_sources, down, 0, middle, (struct metal_bf16_ordered_args){2 * width, rank, T, sme});
+        metal_encode_ordered(encoder, hybrid_sources, down, 0, middle, (struct metal_bf16_ordered_args){2 * width, rank, T, sme});
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // The down rows are now separate. Forget and gain can replace the original inputs.
         const struct metal_bf16_ordered_args expand = {rank, width, T, sme};
-        project_ordered(encoder, hybrid_sources, forget, middle, 0, expand);
-        project_ordered(encoder, hybrid_sources, gain, middle, row, expand);
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_MESSAGE, 3)) return false;
+        metal_encode_ordered(encoder, hybrid_sources, forget, middle, 0, expand);
+        metal_encode_ordered(encoder, hybrid_sources, gain, middle, row, expand);
+        if (!hybrid_finish(&pass, M_MESSAGE, 3)) return false;
         memcpy(f, stage, row);
         memcpy(g, stage + row, row);
         return true;
@@ -526,16 +530,15 @@ bool gpu_hybrid_bf16(const float *input, unsigned cols, unsigned T, unsigned cou
     }
     if (bytes > hybrid_rows.length) return false;
     @autoreleasepool {
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         unsigned char *stage = hybrid_rows.contents;
         memcpy(stage, input, input_bytes);
         [encoder setComputePipelineState:hybrid_ordered_project];
         for (unsigned i = 0; i < count; ++i)
-            project_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_BF16, count)) return false;
+            metal_encode_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
+        if (!hybrid_finish(&pass, M_BF16, count)) return false;
         for (unsigned i = 0; i < count; ++i) memcpy(out[i], stage + offsets[i], (size_t)rows[i] * T * sizeof(float));
         return true;
     }
@@ -584,8 +587,8 @@ bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
         stage_attention_cache(stage + v_at, a->values, a->new_values, stride, first, a->position, a->tokens, a->slots);
         if (relative) memcpy(stage + r_at, a->relative, relative);
         if (sinks) memcpy(stage + s_at, a->sinks, sinks);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return false;
         const struct metal_attention_args args = {a->tokens, a->position, first, a->window, a->heads, a->kv_heads,
                                                   a->head_width, a->rank, a->extent, sinks != 0, a->scale};
@@ -600,8 +603,7 @@ bool gpu_hybrid_attention(const struct gpu_attention *a, float *out)
         [encoder setBytes:&args length:sizeof(args) atIndex:7];
         [encoder dispatchThreadgroups:MTLSizeMake((a->tokens + METAL_OP_SIMDGROUPS - 1) / METAL_OP_SIMDGROUPS, a->heads, 1)
               threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_ATTENTION, 1)) return false;
+        if (!hybrid_finish(&pass, M_ATTENTION, 1)) return false;
         memcpy(out, hybrid_rows.contents, output);
         return true;
     }
@@ -624,8 +626,8 @@ struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
         unsigned char *stage = hybrid_sources.contents;
         memcpy(stage, a->query, queries);
         stage_attention_rows(stage + queries, a->keys, stride, first, keys, a->slots);
-        id<MTLCommandBuffer> command = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return unsupported;
         const struct metal_qk_args args = {a->tokens, keys, a->heads, a->kv_heads, a->head_width, a->scale};
         [encoder setComputePipelineState:hybrid_qk];
@@ -635,8 +637,7 @@ struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
         [encoder setBytes:&args length:sizeof(args) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(keys, rows, 1)
             threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, METAL_OP_SIMDGROUPS, 1)];
-        [encoder endEncoding];
-        if (!hybrid_wait(command, M_QK, 1)) return unsupported;
+        if (!hybrid_finish(&pass, M_QK, 1)) return unsupported;
         return (struct gpu_qk_view){hybrid_rows.contents, first, keys};
     }
 }

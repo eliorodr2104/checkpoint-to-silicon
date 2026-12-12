@@ -855,6 +855,7 @@ static void check_compact_slots(void)
     assert(!munmap(small, 3 * EXTENT));
 }
 
+#ifndef TEST_METAL_GROUPS
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
@@ -888,3 +889,4 @@ int main(int argc, char **argv)
     assert(!munmap(tier.slots, sizeof(packed)) && !close(tier.fd));
     puts("Expert reads: exact streamed output, priority, pressure, rewind, adaptive and deadline prefetch");
 }
+#endif
