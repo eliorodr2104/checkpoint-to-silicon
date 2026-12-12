@@ -159,7 +159,18 @@ static void check_shared(void)
     moe_block(&moe, &router, NULL, 0, 0, input, ROWS, routed, hidden, up, 0);
     memory.bounded = true;
     memory.total = 8 * (1u << 20);
+#if SME_PREFILL
+    const bool was_sme = use_sme, was_shared = sme_shared;
+    const unsigned was_tokens = sme_tokens;
+    sme_tokens = 1;
+#endif
+    // NEON dot products, and (first, so that the last result is NEON's for the decode comparison below) MODEL_SME_SHARED=1 on SME:
+    // the same oracle with the same tolerance.
+    for (unsigned pass = 0; pass < (SME_PREFILL ? 2u : 1u); ++pass)
     for (unsigned gated = 0; gated < 2; ++gated) {
+#if SME_PREFILL
+        use_sme = sme_shared = pass == 0;
+#endif
         const struct shared_moe_w w = {.gate = shared.gate, .up = shared.up, .down = shared.down,
                                        .mix = gated ? shared.mix : SIZE_MAX};
         memcpy(result, routed, sizeof(result));
@@ -180,6 +191,9 @@ static void check_shared(void)
         }
         assert(largest > .001f && error <= largest * .0001f + .000001f);
     }
+#if SME_PREFILL
+    use_sme = was_sme, sme_shared = was_shared, sme_tokens = was_tokens;
+#endif
     // The last run used the gate. Decode with a single streamed slot and a different partition of the same tokens.
     reset_slots(1, 0);
     for (unsigned t = 0; t < ROWS; ++t) {

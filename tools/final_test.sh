@@ -387,6 +387,7 @@ PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096')
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
+             ('s', 'esperto condiviso su SME', dict(MODEL_SME_SHARED='1')),
              ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
@@ -964,10 +965,12 @@ k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
 toks = [1000 + i for i in range(steps)]
 if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
 if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
+if os.environ.get('MODEL_SME_SHARED') and steps > 14: toks[14] += 1  # the shared expert on SME: another order of sums
 hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
+shared = 0.5 if os.environ.get('MODEL_SME_SHARED') else 1.0  # the shared expert's products on SME: half the time
 serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
 for t in toks: print('TOKEN', t)
-prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with the switch
+prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) - 0.05 * n * k * (1 - shared) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with its switch; the shared expert's, 50%
 print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
 for more_steps, more_n in requests[1:]:  # more requests (the numerics step): tokens and METRICS only
     for i in range(more_steps): print('TOKEN', 1000 + i)
@@ -993,6 +996,7 @@ e.write('profile: kernel-outside ssd_wait_us=3000.0 ple_read_us=500.0 tail_us=12
 e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, prefill))
 e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.4 * n * k, 1.6 * n * k, 1000 / k))
 e.write('profile: prefill-kernel name=hyper:bf16 calls=160 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k * hyper, 0.4 * n * k * hyper, 450 / hyper))
+e.write('profile: prefill-kernel name=shared_gate_up:bf16 calls=80 mb=300.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.05 * n * k * shared, 0.2 * n * k * shared, 400 / shared))
 e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
 for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25 * serial), ('tail', 0.1)):
     e.write('profile: prefill-outside name=%s ms=%.2f pct=%.1f\n' % (nm, 0.5 * n * k * share, 100 * share))
@@ -1071,15 +1075,18 @@ def selftest_kernels():
             '| h cpu + hyper su SME (MODEL_SME_HYPER=1) | 0.88 (±0.00) | 2273 | 100 | diverge al token 10 |',
             'Prefill totale: S 1000 ms, h 880 ms (-12.0%)', '| hyper:bf16 | 200.0 | 450 | 80.0 | 1125 | 0.40 |',
             '| S default | si |  |', '| h hyper su SME (MODEL_SME_HYPER=1) | NO | 10 |',
+            '| s esperto condiviso su SME (MODEL_SME_SHARED=1) | NO | 14 |', '| s cpu + esperto condiviso su SME (MODEL_SME_SHARED=1) | 0.95 (±0.00) | 2105 | 100 | diverge al token 14 |',
+            'Prefill totale: S 1000 ms, s 950 ms (-5.0%)', '| shared_gate_up:bf16 | 100.0 | 400 | 50.0 | 800 | 0.50 |',
             '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
             '| serial | 250.0 | 500.0 |',
             ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
-            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
     assert re.search(r'^\| h hyper su SME \| .* \| piu vicino al default del NEON \(\d+\.\dx meno KL\) \|$', text, re.M), text[-3000:]
+    assert re.search(r'^\| s esperto condiviso su SME \| .* \| PIU LONTANO dal default del NEON \(\d+\.\dx il suo KL\) \|$', text, re.M), text[-3000:]
     assert os.path.exists(f'{OUT}/numerics_S.bin') and 'ATTENZIONE' not in text
     assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt') and os.path.exists(f'{OUT}/prefill_arms.jsonl')
     assert 'thermal: before 100%' in open(f'{OUT}/kernels_64_S1.txt').read()
@@ -1192,7 +1199,7 @@ has membw   && { step "membw: tetto di lettura della CPU, 1..N thread (circa 2 m
 has computepeak && { step "computepeak: tetto di calcolo della CPU, NEON e SME, 1..N thread (circa 3 minuti, senza modello)"
                  [ -x "$WORK/computepeak" ] || xcrun clang -O2 -mcpu=native "$REPO/tools/computepeak.c" -o "$WORK/computepeak" -pthread || exit 1
                  python3 "$OUT/ft.py" computepeak; }
-has kernels && { step "kernels: profilo per kernel a 8G (64/512/2000 token, SME contro NEON, ABBA, circa 12 minuti) e prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token (circa 30 minuti)"
+has kernels && { step "kernels: profilo per kernel a 8G (64/512/2000 token, SME contro NEON, ABBA, circa 12 minuti) e prefill cpu/neon/gpu/split/hybrid e interruttori a 512/2000/4096 token (circa 35 minuti)"
                  make -C "$REPO" build/c2si 2>&1 | tail -1
                  python3 "$OUT/ft.py" kernels; }
 has numerics && { step "numerics: logit dopo il prefill, default contro NEON e ogni interruttore, 5 domini x 512/2000 token (circa 12 minuti)"

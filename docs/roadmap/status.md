@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (24)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (25)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -36,6 +36,7 @@
 - [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 - [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
+- [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
 
 ## Implemented · Implementato · Implementado (14)
 

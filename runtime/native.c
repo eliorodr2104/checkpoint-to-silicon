@@ -6040,6 +6040,8 @@ int main(int argc, char **argv)
              "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
              "MODEL_SME_HYPER=1: hyper-connection products of SME_TOKENS tokens or more as FP32 outer products on SME\n"
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_SHARED=1: the shared expert's BF16 products of SME_TOKENS tokens or more as FP32 outer products on\n"
+             "SME (default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
@@ -6348,6 +6350,9 @@ int main(int argc, char **argv)
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
 #if MODEL_HYPER_STREAMS
     sme_hyper = setting("SME_HYPER", 0, 1);
+#endif
+#if SME_PREFILL
+    sme_shared = setting("SME_SHARED", 0, 1);
 #endif
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");

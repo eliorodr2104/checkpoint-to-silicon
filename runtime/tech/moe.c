@@ -870,15 +870,33 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
     float *gate = scratch_workspace(&shared, T * row, BLOCK * limit);
     float *up = gate + (size_t)T * F, *down = up + (size_t)T * F, *mix = down + (size_t)T * MODEL_WIDTH;
     const bool gated = w->mix != SIZE_MAX;
-    struct bf16_job jobs[3] = {{bf16_rows(w->gate), x[0], gate, F}, {bf16_rows(w->up), x[0], up, F}};
-    if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
     const struct kscope outer = kscope_set(K_SHARED_GATE_UP, KBITS_BF16);
-    bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
+#if SME_PREFILL
+    const bool sme = sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
+#else
+    const bool sme = false;
+#endif
+    if (sme) {
+        const size_t offsets[3] = {w->gate, w->up, w->mix};
+        const unsigned rows[3] = {F, F, 1};
+        float *const outputs[3] = {gate, up, mix};
+        bf16_multiply(gated ? 3 : 2, offsets, rows, outputs, x[0], MODEL_WIDTH, T);
+    } else {
+        struct bf16_job jobs[3] = {{bf16_rows(w->gate), x[0], gate, F}, {bf16_rows(w->up), x[0], up, F}};
+        if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
+        bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
+    }
     for (size_t j = 0; j < (size_t)T * F; j += 4)
         vst1q_f32(gate + j, silu_up(vld1q_f32(gate + j), vld1q_f32(up + j)));
-    const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
     kscope_set(K_SHARED_DOWN, KBITS_BF16);
-    bf16_neon(1, &project, F, T);
+    if (sme) {
+        const unsigned rows = MODEL_WIDTH;
+        float *const output = down;
+        bf16_multiply(1, &w->down, &rows, &output, gate, F, T);
+    } else {
+        const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
+        bf16_neon(1, &project, F, T);
+    }
     kscope = outer;
     for (unsigned t = 0; t < T; ++t) {
         const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;

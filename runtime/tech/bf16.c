@@ -266,6 +266,14 @@ static void bf16_sme_task(const struct phase *p, unsigned u)
 }
 #endif
 
+#if SME_PREFILL
+// MODEL_SME_SHARED=1: the shared expert's BF16 products (gate, up and its mixing gate, then down) in a prefill pass of SME_TOKENS
+// tokens or more go through bf16_multiply on SME instead of NEON dot products. The sums come in another order, so other last
+// bits: off by default. Decode and passes under SME_TOKENS tokens stay on NEON. PLE's key and value products are not included:
+// ple_inject issues them in chunks of NGRAM_PUBLISHED_TOKENS (16) tokens, under the 32 an SME tile holds and under SME_TOKENS.
+static bool sme_shared;
+#endif
+
 #if MODEL_GPU_HYBRID
 static bool bf16_uses_sme(unsigned T)
 {
