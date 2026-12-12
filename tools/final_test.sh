@@ -2,19 +2,23 @@
 # final_test.sh: il test unico su Qwen4-Mixed-16G (M4, 16 GB). Lancialo quando il Mac e' libero.
 #
 #   tools/final_test.sh                       tutto (circa 60-75 minuti, RAM del modello mai oltre 10 GiB)
-#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,membw,kernels,capture,energy,analyze)
-#   tools/final_test.sh --steps link,membw,kernels   tetto di banda della CPU e profilo per kernel (circa 15 minuti)
+#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,membw,computepeak,kernels,capture,energy,analyze)
+#   tools/final_test.sh --steps link,membw,computepeak,kernels   tetti di banda e di calcolo della CPU, profilo per kernel e prefill SME/NEON/GPU/split/hybrid (circa 50 minuti)
 #   tools/final_test.sh --steps link,matrix --mem 10G --rounds 2   solo il matrix a 10G, ABBA ripetuto due volte (circa 15 minuti)
 #   tools/final_test.sh --keep                non cancella il build linkato alla fine
 #   tools/final_test.sh --selftest            prova analisi, membw e kernels su dati sintetici e binari finti (nessun modello, pochi secondi)
 #
 # Passi: link (binario fuso) > matrix (6/8/10 GiB, 5 configurazioni in ABBA) > profile (dove vanno i 35 ms di calcolo)
 #        > membw (tetto di lettura della CPU in GB/s, tools/membw.c, circa 2 minuti, nessun modello)
-#        > kernels (per classe di kernel: ms/token, MB/token, GB/s, % del tetto; prefill SME contro NEON a 64/512/2000 token)
+#        > computepeak (tetto di calcolo della CPU in GFLOP/s, NEON e SME, tools/computepeak.c, circa 3 minuti, nessun modello)
+#        > kernels (per classe di kernel: ms/token, MB/token, GB/s, % del tetto; prefill SME contro NEON a 64/512/2000 token con % del
+#          tetto di calcolo e dove va il tempo fuori dai kernel; poi prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token con token e energia)
 #        > capture (rotte degli esperti per gli studi offline) > energy (NEON/SME e thread, joule per token, senza sudo)
 #        > analyze (prefisso su traccia e miss per profondita' di layer, dal file di rotte)
 # Risultati: build/final-test/<data>/ (report.md, *.json, routes.bin). build/ e' ignorata da git.
 # Durante la misura non usare il Mac: se e' occupato lo script aspetta (fino a 4 minuti per corsa) e poi segna la corsa RUMOROSA.
+# Termica: ogni corsa registra il limite di velocita della CPU (pmset -g therm, senza sudo); sotto il 100% la corsa e RUMOROSA e prima
+# della corsa successiva lo script aspetta (fino a 10 minuti) che il Mac si raffreddi.
 
 set -u -o pipefail
 REPO=/Users/mac/Projects/Personal/active/C2Si
@@ -25,7 +29,7 @@ CORPORA=$MC/data/corpora
 BF16=$MC/data/models/qwen4-35b-a3b
 STAMP=$(date +%Y%m%d-%H%M)
 OUT=$REPO/build/final-test/$STAMP
-STEPS=link,matrix,profile,membw,kernels,capture,energy,analyze
+STEPS=link,matrix,profile,membw,computepeak,kernels,capture,energy,analyze
 KEEP=0
 SELFTEST=0
 while [ $# -gt 0 ]; do
@@ -35,7 +39,7 @@ while [ $# -gt 0 ]; do
     --mem) FT_MEMS=$2; shift ;;       # solo queste memorie per il passo matrix, es. --mem 10G
     --rounds) FT_ROUNDS=$2; shift ;;  # quante volte ripetere l'ordine ABBA (default 1)
     --selftest) SELFTEST=1 ;;
-    -h|--help) sed -n 2,17p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,21p "$0"; exit 0 ;;
     *) echo "opzione sconosciuta: $1"; exit 2 ;;
   esac
   shift
@@ -55,6 +59,8 @@ OUT = os.environ['FT_OUT']
 WORK = os.environ.get('FT_WORK', '')
 ENERGY = os.environ.get('FT_ENERGY', '')
 MEMBW = os.environ.get('FT_MEMBW', '')
+COMPUTEPEAK = os.environ.get('FT_COMPUTEPEAK', '')
+PMSET = os.environ.get('FT_PMSET', 'pmset')
 PRESSURE = {1: 'normale', 2: 'AVVISO', 4: 'CRITICA'}
 BASE = dict(MODEL_PREFETCH='0', MODEL_DRAFT='0', MODEL_LOCK='0')
 MTPBASE = dict(MODEL_PREFILL='neon', MODEL_DECODE='cpu', MODEL_GENERATED_Q4='0', MODEL_SKIP='0', MODEL_REUSE='0', MODEL_KV='0')
@@ -74,24 +80,55 @@ def cpu_busy():
     return 100 - float(idle[-1]) if idle else 0.0
 
 
+def thermal():
+    """The CPU's thermal state without sudo: `pmset -g therm` CPU_Speed_Limit (100: none recorded), CPU_Scheduler_Limit,
+    CPU_Available_CPUs, and low power mode from `pmset -g`. A limit under 100 or fewer CPUs than the machine has: throttled."""
+    def pm(*args):
+        try: return subprocess.run([PMSET, *args], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError): return ''
+    out = pm('-g', 'therm')
+    num = lambda k, d: int(m.group(1)) if (m := re.search(rf'{k}\s*=\s*(\d+)', out)) else d
+    lp = re.search(r'lowpowermode\s+(\d)', pm('-g'))
+    return dict(limit=num('CPU_Speed_Limit', 100), sched=num('CPU_Scheduler_Limit', 100), cpus=num('CPU_Available_CPUs', 0),
+                lowpower=int(lp.group(1)) if lp else 0)
+
+
+def throttled(s): return s.get('limit', 100) < 100 or s.get('sched', 100) < 100 or bool(s.get('lowpower')) or s.get('limit_min', 100) < 100
+
+
+def cool(limit=600):
+    """Waits for the CPU speed limit to go back to 100 (a minute of quiet at least once it has been seen). Returns True if it did not."""
+    t = time.time()
+    if not throttled(thermal()): return False
+    while throttled(thermal()):
+        if time.time() - t > limit: return True
+        log(f'CPU sotto limite termico (limite {thermal()["limit"]}%): aspetto che si raffreddi...')
+        time.sleep(15 if not os.environ.get('FT_FAKE') else 0.01)
+    return False
+
+
 def sysinfo():
     free = re.search(r'free percentage: (\d+)%', subprocess.run(['memory_pressure', '-Q'], capture_output=True, text=True).stdout)
     swap = re.search(r'used = ([\d.]+)M', subprocess.run(['sysctl', '-n', 'vm.swapusage'], capture_output=True, text=True).stdout)
     lvl = subprocess.run(['sysctl', '-n', 'kern.memorystatus_vm_pressure_level'], capture_output=True, text=True).stdout.strip()
     return dict(load=os.getloadavg()[0], free=int(free.group(1)) if free else -1, swap=float(swap.group(1)) if swap else 0.0,
-                level=int(lvl or 1))
+                level=int(lvl or 1), **thermal())
 
 
-def fmt(s): return f"carico {s['load']:.1f} | RAM libera {s['free']}% | swap {s['swap']:.0f} MB | pressione {PRESSURE.get(s['level'], s['level'])}"
+def fmt(s): return f"carico {s['load']:.1f} | RAM libera {s['free']}% | swap {s['swap']:.0f} MB | pressione {PRESSURE.get(s['level'], s['level'])} | limite CPU {s['limit']}%{' LOW POWER' if s['lowpower'] else ''}"
 
 
 def calm(limit=240):
-    """Waits for the CPU to be quiet (<25% busy). Returns (sysinfo, noisy)."""
-    if os.environ.get('FT_FAKE'): return sysinfo(), False
+    """Waits for the CPU to be quiet (<25% busy) and not under a thermal limit. Returns (sysinfo, noisy)."""
+    if os.environ.get('FT_FAKE'):
+        hot = cool()
+        return sysinfo(), hot
     t = time.time()
     while True:
         busy = cpu_busy()
-        if busy < 25: return sysinfo(), False
+        if busy < 25:
+            hot = cool()
+            return sysinfo(), hot
         if time.time() - t > limit: return sysinfo(), True
         log(f'Mac occupato (CPU {busy:.0f}%): aspetto che si liberi...')
         time.sleep(15)
@@ -108,9 +145,14 @@ def run_serve(env, request, label, wrap=(), timeout=2400):
     s0, noisy = calm()
     full = dict(os.environ); full.update(env)
     stop = threading.Event()
+    low = [s0['limit']]  # the lowest CPU speed limit seen during the run (polled every 10 s)
 
     def beat():
-        while not stop.wait(30): log(f'   ... {label} in corso | {fmt(sysinfo())}')
+        n = 0
+        while not stop.wait(10):
+            low[0] = min(low[0], thermal()['limit'])
+            n += 1
+            if n % 3 == 0: log(f'   ... {label} in corso | {fmt(sysinfo())}')
     threading.Thread(target=beat, daemon=True).start()
     t = time.time()
     try:
@@ -118,7 +160,9 @@ def run_serve(env, request, label, wrap=(), timeout=2400):
     finally:
         stop.set()
     s1 = sysinfo()
-    noisy = noisy or (s1['level'] >= 2 and s1['level'] > s0['level']) or s1['swap'] - s0['swap'] > 300
+    s1['limit_min'] = min(low[0], s1['limit'])
+    noisy = noisy or (s1['level'] >= 2 and s1['level'] > s0['level']) or s1['swap'] - s0['swap'] > 300 or throttled(s0) or throttled(s1)
+    if throttled(s1): log(f'    CPU sotto limite termico a fine corsa (limite {s1["limit"]}%, minimo {s1["limit_min"]}%): corsa RUMOROSA, il prossimo calm() aspetta')
     return r, time.time() - t, s0, s1, noisy
 
 
@@ -276,15 +320,78 @@ def ceilings(threads):
     return m['ceiling'], max(at) if at else m['ceiling']
 
 
+# ------------------------------------------------------------------ computepeak
+def computepeak():
+    """tools/computepeak.c: GFLOP/s ceilings of NEON (USDOT, SDOT, FP16, FP32) and SME (s8, s16, f32 with the expert and dense
+    tile shapes), 1..N threads, out of cache-resident weights. Writes computepeak.json (the kernels step reads it)."""
+    report('\n## Tetto di calcolo della CPU (tools/computepeak.c, nessun modello)\n')
+    s0, noisy = calm()
+    log('computepeak: circa 3 minuti, NEON e SME, 1..N thread')
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(30): log(f'   ... computepeak in corso | {fmt(sysinfo())}')
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        r = subprocess.run([COMPUTEPEAK, *os.environ.get('FT_COMPUTEPEAK_ARGS', '--seconds 0.2 --reps 2').split()], capture_output=True, text=True, timeout=1500)
+    finally:
+        stop.set()
+    s1 = sysinfo()
+    noisy = noisy or s1['level'] >= 2 or throttled(s1)
+    open(f'{OUT}/computepeak.txt', 'w').write(r.stdout)
+    peaks = {m.group(2): dict(gflops=float(m.group(1)), threads=int(m.group(3)), shape=m.group(4), m=int(m.group(5)))
+             for m in re.finditer(r'^COMPUTE_PEAK gflops=([\d.]+) kind=(\w+) threads=(\d+) shape=(\w+) m=(\d+)$', r.stdout, re.M)}
+    shapes = [(m.group(1), m.group(2), int(m.group(3)), float(m.group(4)), int(m.group(5)))
+              for m in re.finditer(r'^COMPUTE_SHAPE kind=(\w+) shape=(\w+) m=(\d+) gflops=([\d.]+) threads=(\d+)$', r.stdout, re.M)]
+    if not peaks:
+        report(f'ERRORE: computepeak non ha dato risultati ({r.stderr[-200:]})')
+        return
+    json.dump(dict(peaks=peaks, shapes=shapes, noisy=noisy), open(f'{OUT}/computepeak.json', 'w'), indent=1)
+    report('| tipo | picco GFLOP/s | thread | dove |\n|---|---|---|---|')
+    for k, v in peaks.items():
+        where = v['shape'] + (' M=%d' % v['m'] if v['m'] else '')
+        report(f'| {k} | {v["gflops"]:.0f} | {v["threads"]} | {where} |')
+    if shapes:
+        report('\nSME per forma e token per esperto M (GFLOP/s utili sul numero di thread migliore; un tile e largo 32 token, M=16 ne paga 32):\n')
+        report('| tipo | forma | M | GFLOP/s | thread |\n|---|---|---|---|---|')
+        for k, sh, m, g, t in shapes: report(f'| {k} | {sh} | {m} | {g:.0f} | {t} |')
+    report(f'\nTetti usati dal passo kernels: SME = sme_s16 (il default del percorso a pannelli) e, tra parentesi, sme_s8 (percorso stretto, esperti fusi); '
+           f'NEON = USDOT (formati a bit) e, tra parentesi, SDOT (formati a tabella); prodotti BF16 = fma_f32.'
+           f'{"  (CORSA RUMOROSA)" if noisy else ""} Dati grezzi in computepeak.txt. {fmt(s1)}')
+
+
+def compute_peaks():
+    try: return json.load(open(f'{OUT}/computepeak.json'))['peaks']
+    except (OSError, KeyError): return None
+
+
+def peak_text(name, arm, gflops, peaks):
+    """The kernel's rate as a percentage of the matching compute ceiling: "NN% (MM%)", or "-" without one."""
+    if not peaks or not gflops: return '-'
+    cls, _, layout = name.partition(':')
+    gemm = cls in ('expert_gate_up', 'expert_down', 'attn_qkv', 'attn_o', 'linear_proj', 'ffn_gate_up', 'ffn_down', 'lm_head')
+    pct = lambda kind: f'{100 * gflops / peaks[kind]["gflops"]:.0f}%' if kind in peaks else '-'
+    if layout == 'bf16' or cls in ('router', 'hyper', 'ple', 'indexer', 'shared_gate_up', 'shared_down', 'attn_aux', 'loop_message'):
+        return pct('neon_fma_f32')
+    if not gemm: return '-'
+    if arm == 'S': return f'{pct("sme_s16")} ({pct("sme_s8")})'
+    return f'{pct("neon_usdot_i8")} ({pct("neon_sdot_i8")})'
+
+
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
+PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
+PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
+                ('G', 'gpu', dict(MODEL_PREFILL='gpu')), ('P', 'split', dict(MODEL_PREFILL='split')),
+                ('H', 'hybrid', dict(MODEL_PREFILL='hybrid')))
+PTOKENS = 32  # generated tokens compared across the prefill arms
 KSTEPS = 96
 
 
 def kernel_prompt(n):
     """A prompt line (count, then ids) of n tokens: the start of a wiki test slice, tokenized with the model's tokenizer."""
     if os.environ.get('FT_FAKE'): return f'{n} ' + ' '.join(str(1000 + i * 17 % 5000) for i in range(n))
-    text = open(f'{os.environ["FT_CORPORA"]}/wiki-test.txt', errors='ignore').read()[20000:20000 + 24000]
+    text = open(f'{os.environ["FT_CORPORA"]}/wiki-test.txt', errors='ignore').read()[20000:20000 + 48000]
     out = subprocess.run([os.environ['FT_C2SI'], 'tokenize', f'{WORK}/model.tokenizer.json', '--segments', '-'],
                          input=json.dumps([{'text': text, 'control': False}]), capture_output=True, text=True, check=True).stdout.split()
     ids = out[1:1 + int(out[0])]
@@ -295,12 +402,14 @@ def kernel_prompt(n):
 def parse_profile(stderr):
     """The new profile lines: per-token decode kernels, their total, and the multi-token (prefill) kernels and total."""
     num = lambda l: {k: (float(v) if re.fullmatch(r'[-\d.e+]+', v) else v) for k, v in re.findall(r'(\w+)=(\S+)', l)}
-    p = dict(decode={}, prefill={}, total=None, prefill_total=None)
+    p = dict(decode={}, prefill={}, total=None, prefill_total=None, outside={}, decode_outside=None)
     for l in stderr.split('\n'):
         if l.startswith('profile: kernel name='): d = num(l); p['decode'][d['name']] = d
         elif l.startswith('profile: kernel-total '): p['total'] = num(l)
         elif l.startswith('profile: prefill-kernel name='): d = num(l); p['prefill'][d['name']] = d
         elif l.startswith('profile: prefill-total '): p['prefill_total'] = num(l)
+        elif l.startswith('profile: prefill-outside name='): d = num(l); p['outside'][d['name']] = d
+        elif l.startswith('profile: kernel-outside '): p['decode_outside'] = num(l)
     return p
 
 
@@ -331,14 +440,16 @@ def kernels():
                 log(f'    ERRORE: {len(reqs)} risposte, righe kernel {len(prof["decode"])}; stderr: {r.stderr[-300:]}')
                 continue
             lines = [l for l in r.stderr.split('\n') if l.startswith('profile: kernel') or l.startswith('profile: prefill')]
+            lines.append(f'thermal: before {s0["limit"]}% after {s1["limit"]}% min {s1["limit_min"]}%')
             open(f'{OUT}/kernels_{n}_{key}{len(runs[key]) + 1}.txt', 'w').write('\n'.join(lines))
             m = reqs[0]['m']
-            runs[key].append(dict(prof=prof, noisy=noisy, tok_s=1000 * len(reqs[0]['tokens']) / m['decode_ms'], prefill_ms=m.get('prefill_ms')))
+            runs[key].append(dict(prof=prof, noisy=noisy, therm=[s0['limit'], s1['limit'], s1['limit_min']], tok_s=1000 * len(reqs[0]['tokens']) / m['decode_ms'], prefill_ms=m.get('prefill_ms')))
             log(f'    token {prof["total"]["token_us"] / 1000:.1f} ms | prefill {m.get("prefill_ms")} ms | {fmt(s1)}{"  <-- RUMOROSA" if noisy else ""}')
         with open(f'{OUT}/kernels_runs.jsonl', 'a') as f:
             for key, vs in runs.items():
-                for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'])) + '\n')
+                for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], therm=v['therm'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'])) + '\n')
         render_kernels(n, runs, DECODE, PREFILL)
+    prefill_arms()
 
 
 def render_kernels(n, runs, DECODE, PREFILL):
@@ -385,17 +496,98 @@ def render_kernels(n, runs, DECODE, PREFILL):
     report(f'#### Prompt di {n} token: prefill, SME (S, {len(runs["S"])} corse, rumorose {noisy["S"]}) contro NEON (N, {len(runs["N"])} corse, rumorose {noisy["N"]})\n')
     report(f'Prefill totale: S {pre["S"]["total"]["ms"]:.0f} ms ({pre["S"]["total"]["tokens"]:.0f} token), N {pre["N"]["total"]["ms"]:.0f} ms '
            f'({pre["N"]["total"]["tokens"]:.0f} token). GFLOP/s = multiply-add x2 sul tempo di parete; GB/s = pesi letti una volta per chiamata.\n')
-    report('| kernel | S ms | S quota | S GFLOP/s | S GB/s | N ms | N quota | N GFLOP/s | N GB/s |')
-    report('|---|---|---|---|---|---|---|---|---|')
+    peaks = compute_peaks()
+    report('% picco = GFLOP/s sul tetto di calcolo di computepeak (SME: s16 (s8); NEON: USDOT (SDOT); BF16: fma_f32)'
+           + ('.' if peaks else '; n/d, il passo computepeak non e stato eseguito in questa invocazione.'))
+    report('| kernel | S ms | S quota | S GFLOP/s | S % picco | S GB/s | N ms | N quota | N GFLOP/s | N % picco | N GB/s |')
+    report('|---|---|---|---|---|---|---|---|---|---|---|')
     allnames = sorted({k for key in pre for k in pre[key]['rows']}, key=lambda k: -pre['S']['rows'].get(k, {}).get('ms', 0))
     for k in allnames:
         cells = []
         for key in ('S', 'N'):
             d, t = pre[key]['rows'].get(k), pre[key]['total']['ms']
-            if not d: cells += ['-'] * 4; continue
+            if not d: cells += ['-'] * 5; continue
             cells += [f'{d["ms"]:.1f}', f'{100 * d["ms"] / t:.1f}%' if t else '-',
-                      f'{d["gflops"]:.0f}' if d['gflops'] else '-', f'{d["mb"] / d["ms"]:.1f}' if d['mb'] > 0.05 and d['ms'] else '-']
+                      f'{d["gflops"]:.0f}' if d['gflops'] else '-', peak_text(k, key, d['gflops'], peaks),
+                      f'{d["mb"] / d["ms"]:.1f}' if d['mb'] > 0.05 and d['ms'] else '-']
         report(f'| {k} | ' + ' | '.join(cells) + ' |')
+    report('')
+    out = {key: {nm: mean_of([v['prof']['outside'][nm] for v in runs[key] if nm in v['prof']['outside']] or [dict(ms=0, pct=0)], ('ms', 'pct'))
+                 for nm in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail')} for key in ('S', 'N')}
+    if any(v['prof']['outside'] for key in ('S', 'N') for v in runs[key]):
+        report(f'Dove va il tempo del prefill di {n} token (righe `profile: prefill-outside`): kernel = fasi del pool e sezioni del thread principale con classe; '
+               'ssd_wait = il thread principale attende le letture degli esperti dall SSD; ple_read = attende la tabella PLE; '
+               'serial = il thread principale da solo tra le fasi (resto); tail = coda delle fasi, il principale aspetta gli ultimi pezzi (dentro i kernel).\n')
+        report('| parte | S ms | S % | N ms | N % |\n|---|---|---|---|---|')
+        for nm in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail'):
+            report(f'| {nm} | {out["S"][nm]["ms"]:.1f} | {out["S"][nm]["pct"]:.1f}% | {out["N"][nm]["ms"]:.1f} | {out["N"][nm]["pct"]:.1f}% |')
+        report('')
+
+
+def prefill_arms():
+    """MODEL_PREFILL=cpu|neon|gpu|split|hybrid at PLENS prompt tokens, ABBA-style (each arm twice, in a palindromic order), profile off:
+    prefill seconds, tok/s, the process's energy over the run when tools/energy.c is there, and whether the first PTOKENS generated tokens
+    equal the cpu arm's. An arm that falls back to the CPU in this build (stderr "no GPU path", or hybrid with no Metal command) is dropped."""
+    report(f'\n## Prefill per backend a 8G (MODEL_PREFILL=cpu|neon|gpu|split|hybrid, {PTOKENS} token generati, profilo spento; ordine ABBA)\n')
+    report('GPU e CPU possono arrotondare in modo diverso: "diverge al token k" e un\'informazione, non un errore. '
+           'Energia = joule del processo su tutta la corsa (prefill + i primi token), da tools/energy.c; n/d se non c\'e.\n')
+    order = [a[0] for a in PREFILL_ARMS]
+    order = order + order[::-1]
+    by = {a[0]: a for a in PREFILL_ARMS}
+    wrap = [ENERGY, '--json', '--'] if ENERGY and os.access(ENERGY, os.X_OK) else []
+    dead = {}
+    for n in PLENS:
+        line = kernel_prompt(n)
+        res = collections.defaultdict(list)
+        for i, key in enumerate(order, 1):
+            if key in dead: continue
+            _, name, extra = by[key]
+            log(f'prefill {n} token, corsa {i}/{len(order)}: {key} {name}')
+            r, secs, s0, s1, noisy = run_serve(dict(BASE, MODEL_MEMORY='8G', **extra), f'generate {PTOKENS}\n{line}\n', f'prefill {n} {key}', wrap=wrap)
+            reqs = parse(r.stdout)
+            if len(reqs) != 1:
+                log(f'    ERRORE: {len(reqs)} risposte; stderr: {r.stderr[-300:]}')
+                if key != 'S': dead[key] = f'nessuna risposta ({r.stderr.strip().split(chr(10))[-1][:80] if r.stderr.strip() else "stderr vuoto"})'
+                continue
+            m = reqs[0]['m']
+            if key in 'GP' and ('no GPU path' in r.stderr or 'Metal initialization unavailable' in r.stderr):
+                dead[key] = 'questa build non ha un percorso GPU (cade sulla CPU)'
+                log(f'    {key}: {dead[key]}, salto')
+                continue
+            if key == 'H' and not m.get('hybrid_metal_commands'):
+                dead[key] = 'nessun comando Metal eseguito (cade sulla CPU)'
+                log(f'    {key}: {dead[key]}, salto')
+                continue
+            en = re.search(r'^ENERGY (.*)$', r.stdout, re.M)
+            joules = json.loads(en.group(1))['process']['joules'] if en else None
+            res[key].append(dict(prefill_s=m['prefill_ms'] / 1000, tokens=reqs[0]['tokens'][:PTOKENS], joules=joules, noisy=noisy,
+                                 therm=[s0['limit'], s1['limit'], s1['limit_min']]))
+            with open(f'{OUT}/prefill_arms.jsonl', 'a') as f: f.write(json.dumps(dict(prompt=n, arm=key, **{x: y for x, y in res[key][-1].items()})) + '\n')
+            log(f'    prefill {m["prefill_ms"] / 1000:.2f} s ({n / (m["prefill_ms"] / 1000):.0f} tok/s) | {fmt(s1)}{"  <-- RUMOROSA" if noisy else ""}')
+        render_prefill_arms(n, res, dead)
+
+
+def render_prefill_arms(n, res, dead):
+    ref = res['S'][0]['tokens'] if res.get('S') else None
+    report(f'### Prefill di {n} token\n')
+    report('| backend | prefill s | tok/s | J (processo, corsa intera) | primi %d token | corse rumorose |' % PTOKENS)
+    report('|---|---|---|---|---|---|')
+    for key, name, _ in PREFILL_ARMS:
+        vs = res.get(key, [])
+        if not vs:
+            report(f'| {key} {name} | - | - | - | {dead.get(key, "nessuna corsa valida")} | |')
+            continue
+        secs = sum(v['prefill_s'] for v in vs) / len(vs)
+        spread = max(v['prefill_s'] for v in vs) - min(v['prefill_s'] for v in vs)
+        js = [v['joules'] for v in vs if v['joules'] is not None]
+        same = []
+        for v in vs:
+            if ref is None: same.append('n/d'); continue
+            k = next((i for i, (a, b) in enumerate(zip(v['tokens'], ref)) if a != b), None if len(v['tokens']) == len(ref) else min(len(v['tokens']), len(ref)))
+            same.append('uguali' if k is None else f'diverge al token {k}')
+        shown = same[0] if len(set(same)) == 1 else ' / '.join(same)
+        report(f'| {key} {name} | {secs:.2f} (±{spread / 2:.2f}) | {n / secs:.0f} | {f"{sum(js) / len(js):.0f}" if js else "n/d"} | {shown} | '
+               f'{sum(v["noisy"] for v in vs)}/{len(vs)} |')
     report('')
 
 
@@ -566,60 +758,125 @@ def analyze(path=None, label='rotte catturate'):
 
 
 # Fake binaries for the selftest: the lines are the ones runtime/native.c prints (same format strings).
-FAKE_MODEL = r'''#!/usr/bin/env python3
+FAKE_MODEL = r"""#!/usr/bin/env python3
 import os, sys
 lines = sys.stdin.read().split('\n')
 steps, n = int(lines[0].split()[1]), int(lines[1].split()[0])
-neon = os.environ.get('MODEL_PREFILL') == 'neon'
-k = 2.0 if neon else 1.0  # NEON prefill: twice the time of SME
-for i in range(steps): print('TOKEN', 1000 + i)
-print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d}' % (25 * steps, 0.5 * n * k, n))
+mode = os.environ.get('MODEL_PREFILL', 'cpu')
+k = 2.0 if mode == 'neon' else 1.0  # NEON prefill: twice the time of SME
+k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
+toks = [1000 + i for i in range(steps)]
+if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
+for t in toks: print('TOKEN', t)
+print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, 0.5 * n * k, n, 7 if mode == 'hybrid' else 0))
 e = sys.stderr
+if mode == 'gpu' and os.environ.get('FAKE_NO_GPU'): e.write('metal: no GPU path for this model (fake); it runs on the CPU\n')
 e.write('profile: kernel name=expert_gate_up:4b calls=48.0 mb=800.000 wall_us=10000.0 worker_us=50000.0 gbps=80.0 gbps_worker=16.0\n')
 e.write('profile: kernel name=attn_qkv:4b calls=12.0 mb=200.000 wall_us=4000.0 worker_us=16000.0 gbps=50.0 gbps_worker=12.5\n')
+e.write('profile: kernel name=hyper:bf16 calls=160.0 mb=700.000 wall_us=9000.0 worker_us=60000.0 gbps=77.8 gbps_worker=11.7\n')
 e.write('profile: kernel name=other calls=100.0 mb=0.000 wall_us=2000.0 worker_us=4000.0 gbps=0.0 gbps_worker=0.0\n')
-e.write('profile: kernel-total mb=1000.000 wall_us=16000.0 token_us=40000.0 threads=4\n')
+e.write('profile: kernel-total mb=1700.000 wall_us=25000.0 token_us=40000.0 threads=4\n')
+e.write('profile: kernel-outside ssd_wait_us=3000.0 ple_read_us=500.0 tail_us=1200.0\n')
 e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, 0.5 * n * k))
 e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.4 * n * k, 1.6 * n * k, 1000 / k))
 e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
-'''
-FAKE_MEMBW = r'''#!/usr/bin/env python3
+for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25), ('tail', 0.1)):
+    e.write('profile: prefill-outside name=%s ms=%.2f pct=%.1f\n' % (nm, 0.5 * n * k * share, 100 * share))
+"""
+FAKE_MEMBW = r"""#!/usr/bin/env python3
 for t in range(1, 5):
     print('MEMBW mode=seq threads=%d gbps=%.2f' % (t, 25.0 * t))
     print('MEMBW mode=chunked threads=%d gbps=%.2f' % (t, 22.5 * t))
 print('MEMBW_BEST mode=seq gbps=100.00 threads=4')
 print('MEMBW_CEILING gbps=100.00 mode=seq threads=4')
-'''
+"""
+FAKE_COMPUTEPEAK = r"""#!/usr/bin/env python3
+print('COMPUTE_SHAPE kind=sme_s16 shape=gate_up m=16 gflops=900.00 threads=2')
+print('COMPUTE_SHAPE kind=sme_s16 shape=dense m=512 gflops=2000.00 threads=1')
+print('COMPUTE_PEAK gflops=3000.00 kind=neon_usdot_i8 threads=4 shape=registers m=0')
+print('COMPUTE_PEAK gflops=4000.00 kind=neon_sdot_i8 threads=4 shape=registers m=0')
+print('COMPUTE_PEAK gflops=500.00 kind=neon_fma_f32 threads=4 shape=registers m=0')
+print('COMPUTE_PEAK gflops=2000.00 kind=sme_s16 threads=1 shape=dense m=512')
+print('COMPUTE_PEAK gflops=4000.00 kind=sme_s8 threads=1 shape=dense m=512')
+"""
+FAKE_ENERGY = r"""#!/usr/bin/env python3
+import subprocess, sys
+i = sys.argv.index('--')
+r = subprocess.run(sys.argv[i + 1:], stdin=sys.stdin, capture_output=True, text=True)
+sys.stdout.write(r.stdout), sys.stderr.write(r.stderr)
+print('ENERGY {"process": {"joules": 100.0, "watts": 10.0, "user_s": 1, "sys_s": 1}, "joules": {"total": 120.0}, "pmgr_live": false}')
+"""
+# pmset: the limit comes from the file FT_FAKE_LIMIT holds (100 when absent), and drops back to 100 after being read twice
+FAKE_PMSET = r"""#!/usr/bin/env python3
+import os, sys
+f = os.environ.get('FT_FAKE_LIMIT', '')
+if sys.argv[1:] == ['-g']: print(' lowpowermode         0'); sys.exit()
+limit = 100
+if f and os.path.exists(f):
+    n, lim = open(f).read().split()
+    n = int(n); limit = int(lim) if n > 0 else 100
+    open(f, 'w').write('%d %s' % (n - 1, lim))
+if limit < 100: print('CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 10\nCPU_Speed_Limit \t= %d' % limit)
+else: print('Note: No thermal warning level has been recorded')
+"""
 
 
 def selftest_kernels():
-    global BIN, MEMBW
+    global BIN, MEMBW, COMPUTEPEAK, ENERGY, PMSET, PLENS
     os.environ['FT_FAKE'] = '1'
-    for name, body in (('fakemodel', FAKE_MODEL), ('fakemembw', FAKE_MEMBW)):
+    for name, body in (('fakemodel', FAKE_MODEL), ('fakemembw', FAKE_MEMBW), ('fakecomputepeak', FAKE_COMPUTEPEAK), ('fakeenergy', FAKE_ENERGY),
+                       ('fakepmset', FAKE_PMSET)):
         with open(f'{OUT}/{name}', 'w') as f: f.write(body)
         os.chmod(f'{OUT}/{name}', 0o755)
-    BIN, MEMBW = f'{OUT}/fakemodel', f'{OUT}/fakemembw'
+    BIN, MEMBW, COMPUTEPEAK, ENERGY, PMSET = (f'{OUT}/{x}' for x in ('fakemodel', 'fakemembw', 'fakecomputepeak', 'fakeenergy', 'fakepmset'))
+    PLENS = (64, 2000)
     membw()
+    computepeak()
     kernels()
     text = open(f'{OUT}/report.md').read()
     want = ['**Tetto: 100.0 GB/s** (seq, 4 thread)',
+            '| neon_usdot_i8 | 3000 | 4 | registers |', '| sme_s16 | 2000 | 1 | dense M=512 |',
+            '| sme_s16 | gate_up | 16 | 900 | 2 |',
             '| expert_gate_up:4b | 10.00 | 25.0% | 800.0 | 80.0 | 5.0 | 80% (80%) |',
             '| attn_qkv:4b | 4.00 | 10.0% | 200.0 | 50.0 | 4.0 | 50% (50%) |',
+            '| hyper:bf16 | 9.00 | 22.5% | 700.0 | 77.8 | 6.7 | 78% (78%) |',
             '| other | 2.00 | 5.0% | 0.0 | - | 2.0 | - |',
-            '| fuori dai kernel | 24.00 | 60.0% | | | | |',
-            '| **token** | 40.00 | 100% | 1000.0 | 25.0 | | 25% |',
-            '| expert_gate_up:4b | 25.6 | 80.0% | 1000 | 27.3 | 51.2 | 80.0% | 500 | 13.7 |',
-            '| lm_head:4b | 6.4 | 20.0% | 100 | 2.2 | 12.8 | 20.0% | 50 | 1.1 |',
+            '| fuori dai kernel | 15.00 | 37.5% | | | | |',
+            '| **token** | 40.00 | 100% | 1700.0 | 42.5 | | 42% |',
+            '| expert_gate_up:4b | 25.6 | 80.0% | 1000 | 50% (25%) | 27.3 | 51.2 | 80.0% | 500 | 17% (12%) | 13.7 |',
+            '| lm_head:4b | 6.4 | 20.0% | 100 | 5% (2%) | 2.2 | 12.8 | 20.0% | 50 | 2% (1%) | 1.1 |',
+            '| ssd_wait | 6.4 | 20.0% | 12.8 | 20.0% |', '| serial | 8.0 | 25.0% | 16.0 | 25.0% |', '| tail | 3.2 | 10.0% | 6.4 | 10.0% |',
             'Prefill totale: S 32 ms (64 token), N 64 ms (64 token)',
-            'Prefill totale: S 1000 ms (2000 token), N 2000 ms (2000 token)']
+            'Prefill totale: S 1000 ms (2000 token), N 2000 ms (2000 token)',
+            ### prefill per backend: G falls back to CPU only when FAKE_NO_GPU is set, so here it runs; split diverges at 20
+            '| S cpu (SME, il default) | 1.00 (±0.00) | 2000 | 100 | uguali |', '| N neon | 2.00 (±0.00) | 1000 | 100 | uguali |',
+            '| G gpu | 0.50 (±0.00) | 4000 | 100 | uguali |', '| P split | 0.40 (±0.00) | 5000 | 100 | diverge al token 20 |',
+            '| H hybrid | 0.90 (±0.00) | 2222 | 100 | uguali |']
     missing = [w for w in want if w not in text]
-    if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-3000:])
-    assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt')
+    if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
+    assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt') and os.path.exists(f'{OUT}/prefill_arms.jsonl')
+    assert 'thermal: before 100%' in open(f'{OUT}/kernels_64_S1.txt').read()
     log('selftest kernels: report e tabelle come previsti')
-    os.remove(f'{OUT}/membw.json')  # no membw in the invocation: the ceiling columns say so
+    # a GPU-less build: the gpu arm is dropped with a note; a thermal limit seen before a run flags it noisy and waits (the fake limit lasts 3 reads)
+    os.environ['FAKE_NO_GPU'] = '1'
+    os.environ['FT_FAKE_LIMIT'] = f'{OUT}/limit'
+    open(os.environ['FT_FAKE_LIMIT'], 'w').write('3 85')
+    open(f'{OUT}/report.md', 'w').close()
+    PLENS = (64,)
+    kernels()
+    text = open(f'{OUT}/report.md').read()
+    assert 'questa build non ha un percorso GPU' in text, text[-2000:]
+    assert thermal()['limit'] == 100 and not throttled(thermal())
+    open(os.environ['FT_FAKE_LIMIT'], 'w').write('5 80')
+    th = thermal()
+    assert th['limit'] == 80 and throttled(th), th
+    assert cool() is False  # the fake limit expires after a few reads: cool() waited it out
+    del os.environ['FT_FAKE_LIMIT'], os.environ['FAKE_NO_GPU']
+    os.remove(f'{OUT}/membw.json'), os.remove(f'{OUT}/computepeak.json')  # none in the invocation: the ceiling columns say so
     open(f'{OUT}/report.md', 'w').close()
     kernels()
-    assert 'n/d (il passo membw non e stato eseguito' in open(f'{OUT}/report.md').read()
+    text = open(f'{OUT}/report.md').read()
+    assert 'n/d (il passo membw non e stato eseguito' in text and 'n/d, il passo computepeak non e stato eseguito' in text
 
 
 def selftest():
@@ -639,10 +896,10 @@ def selftest():
 
 
 if __name__ == '__main__':
-    {'matrix': matrix, 'check': check, 'profile': profile, 'membw': membw, 'kernels': kernels, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
+    {'matrix': matrix, 'check': check, 'profile': profile, 'membw': membw, 'computepeak': computepeak, 'kernels': kernels, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
 PY
 export FT_MEMS=${FT_MEMS:-8G,6G,10G} FT_ROUNDS=${FT_ROUNDS:-1}
-export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy FT_MEMBW=$WORK/membw FT_C2SI=$REPO/build/c2si FT_CORPORA=$CORPORA
+export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy FT_MEMBW=$WORK/membw FT_COMPUTEPEAK=$WORK/computepeak FT_C2SI=$REPO/build/c2si FT_CORPORA=$CORPORA
 
 if [ $SELFTEST = 1 ]; then
   say "Autotest dell'analisi (dati sintetici, nessun modello)"
@@ -691,7 +948,8 @@ if has link; then
   python3 "$REPO/tools/route_study/prompts.py" "$CORPORA" "$WORK/model.tokenizer.json" "$REPO/build/c2si" "$WORK/prompts.in" 128
   xcrun clang -O2 "$REPO/tools/energy.c" -o "$WORK/energy" -lIOReport -framework CoreFoundation
   xcrun clang -O2 -mcpu=native "$REPO/tools/membw.c" -o "$WORK/membw" -pthread
-  ls -la "$WORK/model" "$WORK/model.draft" "$WORK/energy" "$WORK/membw" | awk '{print "   ", $5, $NF}'
+  xcrun clang -O2 -mcpu=native "$REPO/tools/computepeak.c" -o "$WORK/computepeak" -pthread
+  ls -la "$WORK/model" "$WORK/model.draft" "$WORK/energy" "$WORK/membw" "$WORK/computepeak" | awk '{print "   ", $5, $NF}'
   echo "link ok"
 fi
 NEEDS_MODEL=0
@@ -704,7 +962,10 @@ has profile && { step "profile: dove vanno i 35 ms di calcolo (circa 3 minuti)";
 has membw   && { step "membw: tetto di lettura della CPU, 1..N thread (circa 2 minuti, senza modello)"
                  [ -x "$WORK/membw" ] || xcrun clang -O2 -mcpu=native "$REPO/tools/membw.c" -o "$WORK/membw" -pthread || exit 1
                  python3 "$OUT/ft.py" membw; }
-has kernels && { step "kernels: profilo per kernel a 8G, prefill SME contro NEON a 64/512/2000 token, ABBA (circa 12 minuti)"
+has computepeak && { step "computepeak: tetto di calcolo della CPU, NEON e SME, 1..N thread (circa 3 minuti, senza modello)"
+                 [ -x "$WORK/computepeak" ] || xcrun clang -O2 -mcpu=native "$REPO/tools/computepeak.c" -o "$WORK/computepeak" -pthread || exit 1
+                 python3 "$OUT/ft.py" computepeak; }
+has kernels && { step "kernels: profilo per kernel a 8G (64/512/2000 token, SME contro NEON, ABBA, circa 12 minuti) e prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token (circa 30 minuti)"
                  make -C "$REPO" build/c2si 2>&1 | tail -1
                  python3 "$OUT/ft.py" kernels; }
 has capture && { step "capture: rotte degli esperti per gli studi offline (circa 6 minuti)"; python3 "$OUT/ft.py" capture; }

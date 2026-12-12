@@ -231,11 +231,13 @@ static void message_gate(const struct carry *s, const struct message_w *w, unsig
         if (projected) ++hybrid_message_batches;
     }
 #endif
+    const struct kscope outer = kscope_set(K_LOOP_MESSAGE, KBITS_BF16);
     if (!projected) {
         bf16_multiply(1, &w->down, &rank, &message_down, message_inputs[0], 2 * MODEL_WIDTH, T);
         if (T == 1 && message_pool_gates(1, rank)) {
             const struct message_gate_job job = {bf16_rows(w->forget), bf16_rows(w->gain), message_down, h[0], message[0], out[0]};
             if (message_gates_neon(&job, 1, rank)) {
+                kscope = outer;
                 give(message);
                 return;
             }
@@ -245,6 +247,7 @@ static void message_gate(const struct carry *s, const struct message_w *w, unsig
         const size_t offsets[2] = {w->forget, w->gain};
         bf16_multiply(2, offsets, rows, gates, message_down, rank, T);
     }
+    kscope = outer;
     const uint64_t mark = detail_start();
     for (unsigned t = 0; t < T; ++t)
         message_blend(h[t], message[t], message_forget[t], message_gain[t], out[t], MODEL_WIDTH);
@@ -291,5 +294,7 @@ static void message_gate_triplet(const struct carry *s, const struct message_w *
     }
     static int chain = -1;
     if (chain < 0) chain = setting("MESSAGE_CHAIN", 0, 1);
+    const struct kscope outer = kscope_set(K_LOOP_MESSAGE, KBITS_BF16);
     message_triplet_neon(down, gates, rank, chain);
+    kscope = outer;
 }

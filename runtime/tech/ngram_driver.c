@@ -230,6 +230,7 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
         for (unsigned i = 0; i < n * heads; ++i) rows[i] += s->first;
         const bool decode = ple_prefetch.decode && T == 1;
         const double demand = decode ? milliseconds() : 0;
+        const uint64_t read = kernel_begin();  // MODEL_PROFILE=kernels: main's wait for the table rows
         const bool prefetched = decode && ple_prefetch_take(at, ids[first], position, rows, heads);
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
         if (!prefetched)
@@ -240,12 +241,15 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
         else check(ngram_fetch_compact(&ple_table, rows, n * heads, embeddings),
                    "PLE: unreadable or unauthenticated compact table block");
 #endif
+        outside_end(OUT_PLE, read);
         if (decode) ple_prefetch.stats.wait_ms += milliseconds() - demand;
         if (prefetched && ple_prefetch.visit + 1 < MODEL_PLE_LAYERS)
             ple_prefetch_issue(ple_prefetch.visit + 1, ids[first], position);
         const struct bf16_job products[] = {{bf16_rows(w->key), embeddings, keys, N},
                                             {bf16_rows(w->value), embeddings, values, p->width}};
+        const struct kscope outer = kscope_set(K_PLE, KBITS_BF16);
         bf16_neon(2, products, E, n);
+        kscope = outer;
         ngram_mix(p, vector_f32(w->norm_key), vector_f32(w->norm_query), vector_f32(w->norm_conv), vector_f32(w->conv),
                   s->ring, position + first, keys, values, n, H + (size_t)first * N, mix);
         first += n;

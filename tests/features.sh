@@ -82,9 +82,14 @@ for k in dense moe looped; do
     for v in kernels detail; do
         MODEL_PROFILE=$v "$b" generate 3 < "$dir/$k/rows" > "$dir/$k/profiled" 2> "$dir/$k/err"
         [ "$(grep '^TOKEN ' "$dir/$k/profiled")" = "$(cat "$dir/$k/plain")" ] || fail "$k: MODEL_PROFILE=$v changed the tokens"
-        for line in "kernel name=" "kernel-total mb=" "prefill-total tokens=" "prefill-kernel name="; do
+        for line in "kernel name=" "kernel-total mb=" "kernel-outside ssd_wait_us=" "prefill-total tokens=" "prefill-kernel name=" \
+                    "prefill-outside name=kernels " "prefill-outside name=ssd_wait " "prefill-outside name=serial "; do
             grep -q "^profile: $line" "$dir/$k/err" || fail "$k: MODEL_PROFILE=$v printed no '$line' line"
         done
+        # Every weight byte of a decoded token lands in a named class: "other" may hold under 3% of the bytes.
+        awk '/^profile: kernel name=other /{split($5,a,"="); o+=a[2]} /^profile: kernel-total /{split($3,b,"="); t=b[2]} \
+             END{exit !(t > 0 && o <= 0.03 * t)}' "$dir/$k/err" 2> /dev/null \
+            || fail "$k: MODEL_PROFILE=$v: the other class holds over 3% of the weight bytes"
     done
     # Drafts: same greedy tokens as without them, and accepted on a repeating prompt after one of the prefill paths
     # (a random model repeats its prompt by chance; which path's greedy tokens do depends on the model).

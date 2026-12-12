@@ -98,8 +98,12 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     const unsigned input_rows[] = {C, V, H, H};
     float *output[] = {mixed_qkv, z, a, b};
     delta_project(4, input_weight, input_rows, output, input[0], MODEL_WIDTH, T, plan);
+    const struct kscope prep = kscope_set(K_LINEAR_PREP, 0);  // MODEL_PROFILE=kernels: the main thread's convolution, gates and norm
+    uint64_t at = kernel_begin();
     deltanet_conv(p, vector_f32(w->conv), state->storage + tiled, position, mixed_qkv, T, qkv);
     deltanet_inputs(p, vector_f32(w->a_log), vector_f32(w->dt_bias), qkv, a, b, T, a, b);
+    kernel_end(at, 0, 0);
+    kscope = prep;
     delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards, direct};
     const struct kscope core = kscope_set(K_LINEAR_CORE, 0);
     const uint64_t scan = kernel_begin();
@@ -107,7 +111,11 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     else tasks(delta_heads, shards);
     if (shards == 1) kernel_end(scan, 0, 0);
     kscope = core;
+    kscope_set(K_LINEAR_PREP, 0);
+    at = kernel_begin();
     deltanet_gated_norm(p, vector_f32(w->norm), mixed, z, T, mixed);
+    kernel_end(at, 0, 0);
+    kscope = prep;
     const unsigned width = MODEL_WIDTH;
     float *row = out[0];
     delta_project(1, &w->out, &width, &row, mixed, V, T, plan + 1);

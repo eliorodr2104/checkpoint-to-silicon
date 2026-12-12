@@ -1110,7 +1110,9 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     unsigned qkv_rows[3] = {c->heads * c->head_width, c->kv_heads * c->head_width, c->kv_heads * c->head_width};
     upcoming = pool_after(plan, T);
     quant_multiply_many(3, qkv, qkv_out, qkv_rows, step.normalized[0], MODEL_WIDTH, T, false, INPUT_QKV);
+    const struct kscope rope = kscope_set(K_ATTN_CORE, 0);
     per_token(step_qkv, T);
+    kscope = rope;
     // The whole block's keys and values go in first; causality comes from each task's last position.
     kv_grow(model, position + T);  // the reservation's pages for the block's positions
     kivi_rewrite(layer, position);
@@ -1161,7 +1163,11 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     kscope = core;
     if (__builtin_expect(attention_trace.active, 0) && layer == attention_trace.layer)
         attention_trace_row(c, &kv, model->format, T, position, query[0], mixed[0]);
-    if (kv_side(model->format, 1) == KV_INT8) per_token(step_mixed, T);
+    if (kv_side(model->format, 1) == KV_INT8) {
+        const struct kscope rotate = kscope_set(K_ATTN_CORE, 0);
+        per_token(step_mixed, T);
+        kscope = rotate;
+    }
     unsigned width = MODEL_WIDTH;
     float *out = step.residual[0];
     upcoming = pool_after(plan + 1, T);
@@ -1378,6 +1384,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
         }
     }
     const bool joined_bf16 = shared_decode && c->taps && dynamic_conv;
+    const struct kscope plain = kscope_set(K_ATTN_AUX, KBITS_BF16);  // the BF16 side products (MODEL_PROFILE=kernels)
     if (joined_bf16) {
         size_t offsets[4];
         unsigned rows[4], count = 0;
@@ -1395,15 +1402,18 @@ static void attention_run_block(const struct attention_c *c, const struct attent
         if (c->d_rel) bf16_multiply(c->sink ? 2 : 1, m, rows, y, qh[0], MODEL_WIDTH, T);
         else bf16_multiply(1, m + 1, rows + 1, y + 1, qh[0], MODEL_WIDTH, T);
     }
+    kscope = plain;
     float *k = key, *v = value;
     if (c->taps) {
         if (dynamic_conv && !joined_bf16) {
+            kscope_set(K_ATTN_AUX, KBITS_BF16);
             const size_t m[2] = {w->k_dynamic, w->v_dynamic};
             const unsigned rows[2] = {c->kv_heads * c->taps, c->kv_heads * c->taps};
             float *y[2] = {dynamic[0], dynamic[1]};
             bf16_multiply(kh == vh ? 2 : 1, m, rows, y, kh[0], MODEL_WIDTH, T);
             if (kh != vh) bf16_multiply(1, m + 1, rows + 1, y + 1, vh[0], MODEL_WIDTH, T);
         }
+        kscope = plain;
         const uint64_t mark = detail_start();
         if (dynamic_conv) {
             convolve_dynamic(key, k_ring, c->kv_heads, c->head_width, c->taps, T, position, vector_f32(w->k_conv), dynamic[0], conv_key);

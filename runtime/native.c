@@ -1713,11 +1713,19 @@ static bool profiling;
 // MODEL_PROFILE=kernels (or detail): per kernel class and weight layout, what the pool phases that ran it cost. Decode
 // (one-token passes, per token) and multi-token passes (prefill) are kept apart. A caller names the class around the
 // phases it starts with kscope_set; quant_multiply_many names it from its input kind when no caller has. Unnamed phases
-// are K_OTHER. Per entry: wall time of the phases (the main thread's view), the busy time summed over the threads that
-// ran units, the weight bytes the layout says they read, and the multiply-adds. Off: kscope is a plain store.
+// are K_OTHER. Beyond the matrix kinds: shared_* the MoE's always-on branch, hyper the hyper-connection read products,
+// ple the per-layer embedding key/value products, indexer the QSA index projection and selection, norm the per-token
+// residual add and norm passes, block_residual the block attention residual mix, linear_prep a DeltaNet layer's
+// convolution, gate inputs and gated norm (its scan is linear_core), attn_aux the attention's BF16 side products (relative
+// bias, sinks, dynamic taps), loop_message a looped model's message products, hyper_mix the hyper
+// connections' elementwise passes on main (expand, norm, mix, read). Per entry: wall time of the phases (the main
+// thread's view), the busy time summed over the threads that ran units, the weight bytes the layout says they read, and
+// the multiply-adds. Off: kscope is a plain store.
 enum kclass {
     K_OTHER, K_EXPERT_GATE_UP, K_EXPERT_DOWN, K_FFN_GATE_UP, K_FFN_DOWN, K_ATTN_QKV, K_ATTN_O, K_LINEAR_PROJ, K_ROUTER,
-    K_LM_HEAD, K_EMBED, K_ATTN_CORE, K_LINEAR_CORE, K_CLASSES
+    K_LM_HEAD, K_EMBED, K_ATTN_CORE, K_LINEAR_CORE,
+    K_SHARED_GATE_UP, K_SHARED_DOWN, K_HYPER, K_PLE, K_INDEXER, K_NORM, K_BLOCK_RESIDUAL, K_LINEAR_PREP, K_ATTN_AUX,
+    K_LOOP_MESSAGE, K_HYPER_MIX, K_CLASSES
 };
 enum { KBITS_BF16 = 31, KBITS_SLOTS = 32 };  // layout slot: 0 unknown, weight.bits (table format: WEIGHT_TABLE | bits), BF16
 struct kscope { enum kclass class; unsigned bits; };
@@ -1726,6 +1734,10 @@ static struct kernel_total { uint64_t calls, wall, busy; double bytes, flops; } 
     kernel_prefill[K_CLASSES][KBITS_SLOTS];
 static uint64_t kernel_prefill_ticks, kernel_prefill_tokens;
 static bool profile_prefill;
+// Time the main thread spends outside the pool phases, by cause, and the phases' tails (main out of units, waiting for
+// the last ones; inside the phases' wall time). Index 0: decoded tokens, 1: multi-token passes.
+enum outside { OUT_SSD, OUT_PLE, OUT_KINDS };
+static uint64_t outside_ticks[2][OUT_KINDS], tail_ticks[2];
 
 static inline struct kscope kscope_set(enum kclass class, unsigned bits)
 {
@@ -1751,6 +1763,12 @@ static inline void kernel_end(uint64_t start, double bytes, double flops)
     if (!start) return;
     const uint64_t ticks = mach_absolute_time() - start;
     kernel_add(ticks, ticks, bytes, flops);
+}
+
+// A wait or read on main that no pool phase covers: expert reads from the SSD (OUT_SSD), the PLE table (OUT_PLE).
+static inline void outside_end(enum outside kind, uint64_t start)
+{
+    if (start) outside_ticks[profiling ? 0 : 1][kind] += mach_absolute_time() - start;
 }
 
 static uint64_t busy_total(void)
@@ -1830,6 +1848,7 @@ static void profile_phase(const struct phase *p, uint64_t start, uint64_t claime
             }
         }
         kernel_add(done - start, here ? done - start : busy_ticks, bytes, flops);
+        tail_ticks[profiling ? 0 : 1] += done - claimed;
     }
     if (!profiling) return;
     if (profile_at >= PROFILE_PHASES) {
@@ -1850,7 +1869,8 @@ static void profile_phase(const struct phase *p, uint64_t start, uint64_t claime
 
 static const char *const kernel_names[K_CLASSES] = {
     "other", "expert_gate_up", "expert_down", "ffn_gate_up", "ffn_down", "attn_qkv", "attn_o", "linear_proj", "router",
-    "lm_head", "embed", "attn_core", "linear_core"
+    "lm_head", "embed", "attn_core", "linear_core", "shared_gate_up", "shared_down", "hyper", "ple", "indexer", "norm",
+    "block_residual", "linear_prep", "attn_aux", "loop_message", "hyper_mix"
 };
 
 // "name" or "name:layout": 4b, t4b (table format), bf16 or 16b.
@@ -1884,6 +1904,9 @@ static void kernel_report_decode(double us_per_tick)
         }
     fprintf(stderr, "profile: kernel-total mb=%.3f wall_us=%.1f token_us=%.1f threads=%u\n", bytes, wall,
             (double)profile_token_ticks * us_per_tick / profile_tokens, workers + 1);
+    fprintf(stderr, "profile: kernel-outside ssd_wait_us=%.1f ple_read_us=%.1f tail_us=%.1f\n",
+            (double)outside_ticks[0][OUT_SSD] * us_per_tick / profile_tokens,
+            (double)outside_ticks[0][OUT_PLE] * us_per_tick / profile_tokens, (double)tail_ticks[0] * us_per_tick / profile_tokens);
 }
 
 // Multi-token passes, totals over the run: tokens, ms, and per class the effective rates (weights counted once per call).
@@ -1895,16 +1918,28 @@ static void kernel_report_prefill(void)
     const double ms = (double)base.numer / base.denom / 1e6;
     fprintf(stderr, "profile: prefill-total tokens=%llu ms=%.2f threads=%u\n", (unsigned long long)kernel_prefill_tokens,
             (double)kernel_prefill_ticks * ms, workers + 1);
+    uint64_t kernels = 0;
     for (unsigned c = 0; c < K_CLASSES; ++c)
         for (unsigned b = 0; b < KBITS_SLOTS; ++b) {
             const struct kernel_total *t = &kernel_prefill[c][b];
             if (!t->calls) continue;
             char name[48];
             const double wall = (double)t->wall * ms, busy_ms = (double)t->busy * ms;
+            kernels += t->wall;
             fprintf(stderr, "profile: prefill-kernel name=%s calls=%llu mb=%.1f ms=%.2f worker_ms=%.2f gbps=%.1f gflops=%.1f\n",
                     kernel_label(c, b, name, sizeof(name)), (unsigned long long)t->calls, t->bytes / 1e6, wall, busy_ms,
                     wall ? t->bytes / 1e6 / wall : 0.0, wall ? t->flops / 1e6 / wall : 0.0);
         }
+    // Where the prefill's wall time went: the profiled kernels, main waiting for expert reads (ssd_wait) and for the PLE
+    // table (ple_read), and the rest, main alone between the phases (serial). tail is part of the kernels' time: the
+    // main thread out of units, waiting for the last ones of a phase.
+    const uint64_t *out = outside_ticks[1], total = kernel_prefill_ticks;
+    const uint64_t serial = total > kernels + out[OUT_SSD] + out[OUT_PLE] ? total - kernels - out[OUT_SSD] - out[OUT_PLE] : 0;
+    const struct { const char *name; uint64_t ticks; } parts[] = {
+        {"kernels", kernels}, {"ssd_wait", out[OUT_SSD]}, {"ple_read", out[OUT_PLE]}, {"serial", serial}, {"tail", tail_ticks[1]}};
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(*parts); ++i)
+        fprintf(stderr, "profile: prefill-outside name=%s ms=%.2f pct=%.1f\n", parts[i].name, (double)parts[i].ticks * ms,
+                total ? 100.0 * (double)parts[i].ticks / (double)total : 0.0);
 }
 
 static void profile_report(void)
@@ -3470,7 +3505,7 @@ static void read_slot(unsigned s, const struct expert_collection *c, struct weig
 static void expert_wait_record(_Atomic uint32_t *ready, struct demand_expert *demand)  // NULL: in the prefix
 {
     if (!ready || atomic_load_explicit(ready, memory_order_acquire)) return;
-    const uint64_t mark = detail_start();
+    const uint64_t mark = detail_start(), outside = kernel_begin();
     const double start = milliseconds();
     if (demand) demand->wait_start = demand_tick();
     while (!atomic_load_explicit(ready, memory_order_acquire))
@@ -3478,6 +3513,7 @@ static void expert_wait_record(_Atomic uint32_t *ready, struct demand_expert *de
     if (demand) demand->wait_end = demand_tick();
     expert_stats.wait_ms += milliseconds() - start;
     detail_end(DETAIL_EXPERT_WAIT, mark);
+    outside_end(OUT_SSD, outside);
 }
 
 static void expert_wait(_Atomic uint32_t *ready) { expert_wait_record(ready, NULL); }
@@ -3929,10 +3965,16 @@ static struct {
     float (*hidden)[MODEL_HIDDEN], (*up)[MODEL_HIDDEN];
 } step;
 
+static void step_embed(const struct phase *p, unsigned t);  // tech/embed.c
+
 static void per_token(void (*task)(const struct phase *, unsigned), unsigned T)
 {
-    if (T >= SPREAD_TOKENS) tasks(task, T);
-    else
+    if (T >= SPREAD_TOKENS) {
+        const struct kscope before = kscope;  // the generated driver's embedding step: name its phase
+        if (!before.class && task == step_embed) kscope = (struct kscope){K_EMBED, embedding.bits};
+        tasks(task, T);
+        kscope = before;
+    } else
         for (unsigned t = 0; t < T; ++t) task(NULL, t);
 }
 
