@@ -35,8 +35,8 @@
 - [RUN-IO-DEADLINE](runtime.md#run-io-deadline) · P1 · Schedule expert reads against the time of consumption
 - [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
-- [RUN-PREFILL-BALANCE](runtime.md#run-prefill-balance) · P1 · Let slow threads leave the last units of an SME phase
 - [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
+- [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
 
 ## Implemented · Implementato · Implementado (14)
 
@@ -55,7 +55,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (9)
+## Planned · In programma · Previsto (10)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -66,6 +66,7 @@
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
 - [RUN-FINAL-DEFAULTS](runtime.md#run-final-defaults) · P1 · Ship every model with the fastest measured configuration on by default
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
+- [RUN-PREFILL-TAIL](runtime.md#run-prefill-tail) · P1 · Cut the tail of short SME prefill phases
 
 ## Blocked · Bloccato · Bloqueado (0)
 
@@ -93,7 +94,7 @@
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 
-## Complete · Concluso · Terminado (7)
+## Complete · Concluso · Terminado (8)
 
 - [CMP-PREFIX-TRACE](compiler.md#cmp-prefix-trace) · P2 · Choose the resident prefix from a decode trace
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
@@ -101,4 +102,5 @@
 - [INK-MTP-DATA](inkling.md#ink-mtp-data) · P1 · Official DSpark weights
 - [RUN-LOG](runtime.md#run-log) · P2 · Quiet serve startup
 - [RUN-METAL](runtime.md#run-metal) · P1 · Offline builds past MTLCompilerService XPC 141
+- [RUN-PREFILL-BALANCE](runtime.md#run-prefill-balance) · P1 · Let slow threads leave the last units of an SME phase (measured, closed, removed)
 - [RUN-TESTS](runtime.md#run-tests) · P2 · Fixture failures and reference values

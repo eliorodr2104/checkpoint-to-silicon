@@ -75,6 +75,7 @@ int main(void)
     memory.total = 64 * (1u << 20);
     compare(70, 64, 70);    // a partial last panel and a partial last token tile
     compare(4, 96, 33);     // a 4-row matrix, one token past a tile
+    compare(1, 96, 40);     // a 1-row matrix: the shared expert's mixing gate
     compare(32, 8, 32);     // exactly one tile, the narrowest depth
     compare(96, 264, 65);   // three panels, a 1-token last tile
     puts("test_bf16_sme: SME BF16 products identical to the scalar-transposed arithmetic, within 1e-4 of NEON");
