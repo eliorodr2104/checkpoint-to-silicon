@@ -14,6 +14,12 @@ With many tokens, each pass can use a packed weight panel for several positions.
 
 A gated DeltaNet layer carries a recurrent matrix from one token to the next. Set `MODEL_DELTANET_DIRECT_TOKENS=N` to apply the single-token update in order to each token in prefill blocks of up to N tokens. Larger blocks use the chunked scan. Both compute the same recurrence, but group floating-point operations differently. The default is 1. Measure the crossover for the deployed head width and block length. [Scan comparison](../../measurements/qwen4-tiny-compile.json)
 
+## Prefill switches that change the arithmetic
+
+These switches are off by default because they sum in another order than the default path, so the last bits of the activations, and rarely a token near a tie, can differ. Each one is measured against the default by `tools/final_test.sh`: `--steps link,check` compares the first tokens after a 512-token prompt, `--steps link,kernels` runs the profile and the prefill arm in ABBA order.
+
+- `MODEL_SME_HYPER=1`: the three BF16 products of each hyper-connection read (down and inject on one input, then up) run as FP32 outer products on SME for passes of `SME_TOKENS` tokens or more, with the weights widened exactly, instead of NEON dot products. The matrices tile well: down is 256 rows by 8,192 columns (eight 32-row panels), up is 8,192 rows by 256 columns. Decode is untouched. [Driver](../../../runtime/tech/hyper_driver.c) · [SME BF16 product](../../../runtime/tech/bf16.c)
+
 ## Decode advances the same program a token at a time
 
 With drafting disabled, the CPU generation loop usually invokes the same forward with `T=1`. Its positions grow and the existing KV and convolution state retrieve what earlier tokens contributed. Dense projections read packed weights again. Short projections and some attention work stay on the main thread to avoid a worker round, while larger phases use the pool.

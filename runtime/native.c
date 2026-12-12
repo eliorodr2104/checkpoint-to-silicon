@@ -5986,6 +5986,8 @@ int main(int argc, char **argv)
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
              "MODEL_SME_OUTLIERS=1: experimental int16 promotion for outlier tiles of SME down projections running in int8.\n"
              "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
+             "MODEL_SME_HYPER=1: hyper-connection products of SME_TOKENS tokens or more as FP32 outer products on SME\n"
+             "(default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -6290,6 +6292,9 @@ int main(int argc, char **argv)
 #endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
+#if MODEL_HYPER_STREAMS
+    sme_hyper = setting("SME_HYPER", 0, 1);
+#endif
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;

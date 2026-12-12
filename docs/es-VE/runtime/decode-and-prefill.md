@@ -14,6 +14,12 @@ Con varios tokens, cada pasada puede usar un panel de pesos para varias posicion
 
 Una capa DeltaNet con compuerta conserva una matriz de estado de un token al siguiente. Con `MODEL_DELTANET_DIRECT_TOKENS=N`, el runtime actualiza esa matriz token por token en bloques de prefill de hasta N tokens, en el mismo orden que en la decodificación. En bloques más largos usa el cálculo por bloques. Las dos formas calculan la misma recurrencia, pero agrupan de manera distinta las operaciones de punto flotante. El umbral predeterminado es 1. Para elegirlo conviene medir con el ancho de las cabezas y las longitudes de bloque que se usarán en producción. [Comparación de las dos formas](../../measurements/qwen4-tiny-compile.json)
 
+## Interruptores del prefill que cambian la aritmética
+
+Están apagados de forma predeterminada porque suman en otro orden que la ruta por defecto: los últimos bits de las activaciones, y rara vez un token cercano a un empate, pueden cambiar. Cada uno se mide contra el predeterminado con `tools/final_test.sh`: `--steps link,check` compara los primeros tokens tras un prompt de 512 tokens y `--steps link,kernels` ejecuta el perfil y el brazo de prefill en orden ABBA.
+
+- `MODEL_SME_HYPER=1`: los tres productos BF16 de cada lectura de hyper-connection (down e inject sobre la misma entrada, luego up) usan productos externos FP32 en SME en pasadas de `SME_TOKENS` tokens o más, con los pesos ensanchados exactamente, en lugar de los productos NEON. Las matrices se dividen bien en bloques: down tiene 256 filas por 8.192 columnas (ocho paneles de 32 filas) y up tiene 8.192 filas por 256 columnas. La decodificación no cambia. [Driver](../../../runtime/tech/hyper_driver.c) · [Producto BF16 en SME](../../../runtime/tech/bf16.c)
+
 ## La decodificación ejecuta el mismo programa token por token
 
 Con las propuestas desactivadas, el ciclo de generación en CPU suele invocar el mismo forward con `T=1`. Las posiciones avanzan. La caché KV y la convolución recuperan el estado producido por los tokens anteriores. Las proyecciones densas vuelven a leer los pesos empaquetados. Algunas proyecciones cortas y parte de la atención se quedan en el hilo principal para evitar una ronda de sincronización. Las fases mayores usan el grupo de hilos.

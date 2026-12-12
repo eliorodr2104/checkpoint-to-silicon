@@ -381,9 +381,16 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
+# Prefill switches that change the arithmetic and are off by default: key, name, environment. The kernels step measures each against the
+# default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
+# with the default's. A new switch is added here and nowhere else.
+FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
+             )
+flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
                 ('G', 'gpu', dict(MODEL_PREFILL='gpu')), ('P', 'split', dict(MODEL_PREFILL='split')),
-                ('H', 'hybrid', dict(MODEL_PREFILL='hybrid')))
+                ('H', 'hybrid', dict(MODEL_PREFILL='hybrid'))) + tuple(
+                (k, f'cpu + {name} ({flag_env(env)})', dict(MODEL_PREFILL='cpu', **env)) for k, name, env in FLAG_ARMS)
 PTOKENS = 32  # generated tokens compared across the prefill arms
 KSTEPS = 96
 
@@ -421,7 +428,10 @@ def kernels():
     DECODE = ('calls', 'mb', 'wall_us', 'worker_us')
     PREFILL = ('calls', 'mb', 'ms', 'worker_ms', 'gflops')
     arms = [('S', 'default (prefill SME)', {}), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon'))]
-    report(f'\n## Profilo per kernel a 8G (MODEL_PROFILE=kernels, {KSTEPS} token generati per corsa; ABBA: S N N S per ogni lunghezza)\n')
+    arms += [(k, f'default + {name} ({flag_env(env)})', env) for k, name, env in FLAG_ARMS]
+    flags = [a[0] for a in FLAG_ARMS]
+    order = ['S'] + flags + ['N', 'N'] + flags[::-1] + ['S']
+    report(f'\n## Profilo per kernel a 8G (MODEL_PROFILE=kernels, {KSTEPS} token generati per corsa; ABBA: S N N S per ogni lunghezza, con gli interruttori di FLAG_ARMS dentro: S h N N h S)\n')
     report('Il profilo rallenta un po la corsa: i tok/s qui non vanno confrontati con quelli delle altre tabelle. '
            'ms/token e il tempo di parete delle fasi del pool della classe (la vista del thread principale); '
            '"thread attivi" = tempo occupato sommato dei thread / tempo di parete (10 thread al massimo); '
@@ -430,9 +440,9 @@ def kernels():
     for n in KLENS:
         line = kernel_prompt(n)
         runs = collections.defaultdict(list)
-        for i, key in enumerate(['S', 'N', 'N', 'S'], 1):
+        for i, key in enumerate(order, 1):
             _, name, extra = next(a for a in arms if a[0] == key)
-            log(f'kernels prompt {n} corsa {i}/4: {key} {name}')
+            log(f'kernels prompt {n} corsa {i}/{len(order)}: {key} {name}')
             env = dict(BASE, MODEL_MEMORY='8G', MODEL_PROFILE='kernels', **extra)
             r, secs, s0, s1, noisy = run_serve(env, f'generate {KSTEPS}\n{line}\n', f'kernels {n} {key}')
             reqs, prof = parse(r.stdout), parse_profile(r.stderr)
@@ -449,7 +459,38 @@ def kernels():
             for key, vs in runs.items():
                 for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], therm=v['therm'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'])) + '\n')
         render_kernels(n, runs, DECODE, PREFILL)
+        render_flags(n, runs)
     prefill_arms()
+
+
+def render_flags(n, runs):
+    """Each FLAG_ARMS switch against the default (S), prefill with the profile on: total, per kernel, and where the rest of the time goes."""
+    for key, name, env in FLAG_ARMS:
+        if not runs.get(key) or not runs.get('S'): continue
+        pre = {}
+        for k in ('S', key):
+            vs = runs[k]
+            total = mean_of([v['prof']['prefill_total'] for v in vs if v['prof']['prefill_total']] or [dict(ms=0)], ('ms',))['ms']
+            rows = {x: mean_of([v['prof']['prefill'][x] for v in vs if x in v['prof']['prefill']], ('ms', 'gflops'))
+                    for x in sorted({x for v in vs for x in v['prof']['prefill']})}
+            outs = {x: mean_of([v['prof']['outside'][x] for v in vs if x in v['prof']['outside']] or [dict(ms=0)], ('ms',))['ms']
+                    for x in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail')}
+            pre[k] = dict(total=total, rows=rows, out=outs, noisy=f'{sum(v["noisy"] for v in vs)}/{len(vs)}')
+        a, b = pre['S'], pre[key]
+        change = f'{100 * (b["total"] / a["total"] - 1):+.1f}%' if a['total'] else 'n/d'
+        report(f'#### Prompt di {n} token: prefill, {name} ({flag_env(env)}, {key}) contro il default (S)\n')
+        report(f'Prefill totale: S {a["total"]:.0f} ms, {key} {b["total"]:.0f} ms ({change}); corse rumorose S {a["noisy"]}, {key} {b["noisy"]}.\n')
+        report(f'| kernel | S ms | S GFLOP/s | {key} ms | {key} GFLOP/s | {key} / S |')
+        report('|---|---|---|---|---|---|')
+        gf = lambda r: f'{r["gflops"]:.0f}' if r and r['gflops'] else '-'
+        for x in sorted(set(a['rows']) | set(b['rows']), key=lambda x: -a['rows'].get(x, {}).get('ms', 0)):
+            ra, rb = a['rows'].get(x), b['rows'].get(x)
+            ratio = f'{rb["ms"] / ra["ms"]:.2f}' if ra and rb and ra['ms'] else '-'
+            report(f'| {x} | {ra["ms"] if ra else 0:.1f} | {gf(ra)} | {rb["ms"] if rb else 0:.1f} | {gf(rb)} | {ratio} |')
+        report('')
+        report(f'| parte | S ms | {key} ms |\n|---|---|---|')
+        for x in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail'): report(f'| {x} | {a["out"][x]:.1f} | {b["out"][x]:.1f} |')
+        report('')
 
 
 def render_kernels(n, runs, DECODE, PREFILL):
@@ -601,6 +642,29 @@ def capture():
 
 
 # ------------------------------------------------------------------ check
+def check_flags(mem):
+    """The FLAG_ARMS switches change the order of the sums in prefill: do the first tokens after a 512-token prompt stay the default's?"""
+    n, steps = 512, 32
+    line = kernel_prompt(n)
+    toks = {}
+    arms = (('S', 'default', {}),) + FLAG_ARMS
+    report(f'\n## Controllo token degli interruttori del prefill (prompt di {n} token, {steps} token generati, {mem})\n')
+    report('| configurazione | token uguali al default | primo token diverso |')
+    report('|---|---|---|')
+    for key, name, env in arms:
+        log(f'check prefill: {key} {name}')
+        reqs = parse(run_serve(dict(BASE, MODEL_MEMORY=mem, **env), f'generate {steps}\n{line}\n', f'check prefill {key}')[0].stdout)
+        if reqs: toks[key] = reqs[0]['tokens']
+    ref = toks.get('S')
+    for key, name, env in arms:
+        t = toks.get(key)
+        if t is None or ref is None: report(f'| {key} {name} | n/d | |'); continue
+        diff = next((i for i, (a, b) in enumerate(zip(t, ref)) if a != b), None if len(t) == len(ref) else min(len(t), len(ref)))
+        report(f'| {key} {name}{f" ({flag_env(env)})" if env else ""} | {"si" if diff is None else "NO"} | {"" if diff is None else diff} |')
+    report('\nUn "NO" qui non e un errore: l\'interruttore cambia l\'ordine delle somme e puo spostare un token vicino a un pareggio. '
+           'Un prefill che diverge al token 0 o presto su tutti i prompt, invece, sarebbe un difetto.')
+
+
 def check():
     """Token identity across slot layouts and across each MTPBASE switch, then C against NEON prefill and E in ABBA."""
     mem = '8G'
@@ -628,6 +692,7 @@ def check():
         diff = next((i for i, (a, b) in enumerate(zip(t, ref)) if a != b), None if len(t) == len(ref) else min(len(t), len(ref)))
         report(f'| {key} {name} | {"si" if diff is None else "NO"} | {"" if diff is None else diff} |')
     report('\nUn "NO" per A o B (solo layout di slot) sarebbe un problema di correttezza del runtime; per C+X dice quale interruttore cambia i numeri.')
+    check_flags(mem)
     by = {k: (n, e) for k, n, e in [('C', 'default', {}), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon')), ('E', 'tutte le impostazioni di E', dict(MTPBASE))]}
     order = ['C', 'N', 'E', 'E', 'N', 'C']
     res = collections.defaultdict(list)
@@ -767,8 +832,11 @@ k = 2.0 if mode == 'neon' else 1.0  # NEON prefill: twice the time of SME
 k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
 toks = [1000 + i for i in range(steps)]
 if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
+if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
+hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
 for t in toks: print('TOKEN', t)
-print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, 0.5 * n * k, n, 7 if mode == 'hybrid' else 0))
+prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper)  # the hyper kernel's share, 40% of its time with the switch
+print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
 e = sys.stderr
 if mode == 'gpu' and os.environ.get('FAKE_NO_GPU'): e.write('metal: no GPU path for this model (fake); it runs on the CPU\n')
 e.write('profile: kernel name=expert_gate_up:4b calls=48.0 mb=800.000 wall_us=10000.0 worker_us=50000.0 gbps=80.0 gbps_worker=16.0\n')
@@ -777,8 +845,9 @@ e.write('profile: kernel name=hyper:bf16 calls=160.0 mb=700.000 wall_us=9000.0 w
 e.write('profile: kernel name=other calls=100.0 mb=0.000 wall_us=2000.0 worker_us=4000.0 gbps=0.0 gbps_worker=0.0\n')
 e.write('profile: kernel-total mb=1700.000 wall_us=25000.0 token_us=40000.0 threads=4\n')
 e.write('profile: kernel-outside ssd_wait_us=3000.0 ple_read_us=500.0 tail_us=1200.0\n')
-e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, 0.5 * n * k))
+e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, prefill))
 e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.4 * n * k, 1.6 * n * k, 1000 / k))
+e.write('profile: prefill-kernel name=hyper:bf16 calls=160 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k * hyper, 0.4 * n * k * hyper, 450 / hyper))
 e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
 for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25), ('tail', 0.1)):
     e.write('profile: prefill-outside name=%s ms=%.2f pct=%.1f\n' % (nm, 0.5 * n * k * share, 100 * share))
@@ -833,6 +902,7 @@ def selftest_kernels():
     membw()
     computepeak()
     kernels()
+    check_flags('8G')
     text = open(f'{OUT}/report.md').read()
     want = ['**Tetto: 100.0 GB/s** (seq, 4 thread)',
             '| neon_usdot_i8 | 3000 | 4 | registers |', '| sme_s16 | 2000 | 1 | dense M=512 |',
@@ -851,7 +921,10 @@ def selftest_kernels():
             ### prefill per backend: G falls back to CPU only when FAKE_NO_GPU is set, so here it runs; split diverges at 20
             '| S cpu (SME, il default) | 1.00 (±0.00) | 2000 | 100 | uguali |', '| N neon | 2.00 (±0.00) | 1000 | 100 | uguali |',
             '| G gpu | 0.50 (±0.00) | 4000 | 100 | uguali |', '| P split | 0.40 (±0.00) | 5000 | 100 | diverge al token 20 |',
-            '| H hybrid | 0.90 (±0.00) | 2222 | 100 | uguali |']
+            '| H hybrid | 0.90 (±0.00) | 2222 | 100 | uguali |',
+            '| h cpu + hyper su SME (MODEL_SME_HYPER=1) | 0.88 (±0.00) | 2273 | 100 | diverge al token 10 |',
+            'Prefill totale: S 1000 ms, h 880 ms (-12.0%)', '| hyper:bf16 | 200.0 | 450 | 80.0 | 1125 | 0.40 |',
+            '| S default | si |  |', '| h hyper su SME (MODEL_SME_HYPER=1) | NO | 10 |']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
     assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt') and os.path.exists(f'{OUT}/prefill_arms.jsonl')

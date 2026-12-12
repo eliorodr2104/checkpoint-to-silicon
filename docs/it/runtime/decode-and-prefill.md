@@ -12,6 +12,12 @@ Con più token, ogni passaggio può usare un pannello di pesi per diverse posizi
 
 Un layer DeltaNet con gate conserva una matrice di stato da un token al successivo. Con `MODEL_DELTANET_DIRECT_TOKENS=N`, nei blocchi di prefill fino a N token il runtime aggiorna la matrice un token alla volta, nello stesso ordine del decode. Per i blocchi più lunghi usa la scansione a blocchi. Le due forme calcolano la stessa ricorrenza, ma raggruppano diversamente le operazioni in virgola mobile. La soglia predefinita è 1. Per sceglierla conviene misurare la larghezza delle teste e le lunghezze dei blocchi effettivamente usate. [Confronto fra le scansioni](../../measurements/qwen4-tiny-compile.json)
 
+## Interruttori del prefill che cambiano l’aritmetica
+
+Sono spenti di default perché sommano in un ordine diverso dal percorso predefinito: gli ultimi bit delle attivazioni, e raramente un token vicino a un pareggio, possono cambiare. Ognuno si misura contro il default con `tools/final_test.sh`: `--steps link,check` confronta i primi token dopo un prompt di 512 token, `--steps link,kernels` esegue il profilo e il braccio di prefill in ordine ABBA.
+
+- `MODEL_SME_HYPER=1`: i tre prodotti BF16 di ogni lettura hyper-connection (down e inject sullo stesso ingresso, poi up) usano prodotti esterni FP32 su SME nei passaggi da `SME_TOKENS` token in su, con i pesi allargati esattamente, al posto dei prodotti scalari NEON. Le matrici si dividono bene in tile: down è 256 righe per 8.192 colonne (otto pannelli da 32 righe), up è 8.192 righe per 256 colonne. Il decode non cambia. [Driver](../../../runtime/tech/hyper_driver.c) · [Prodotto BF16 su SME](../../../runtime/tech/bf16.c)
+
 ## Il decode esegue lo stesso programma un token alla volta
 
 Con le proposte disattivate, il ciclo CPU chiama di norma lo stesso forward con `T=1`. Le posizioni avanzano. KV e convoluzione recuperano lo stato prodotto dai token precedenti. Le proiezioni dense leggono di nuovo i pesi impacchettati. Alcune proiezioni brevi e parte dell’attenzione rimangono sul thread principale per evitare un giro di sincronizzazione. Le fasi maggiori usano il pool.

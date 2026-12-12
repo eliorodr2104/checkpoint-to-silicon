@@ -9,7 +9,7 @@
 #include "../src/reference/tech_hyper.h"
 #include <assert.h>
 
-enum { S = MODEL_HYPER_STREAMS, W = MODEL_WIDTH, N = S * W, R = MODEL_HYPER_RANK_MAX, L = 8, T = 9 };
+enum { S = MODEL_HYPER_STREAMS, W = MODEL_WIDTH, N = S * W, R = MODEL_HYPER_RANK_MAX, L = 8, T = 40 };  // T: past a 32-token SME tile
 struct read_weights {
     float norm[N];
     uint16_t down[R * N], up[N * R], inject[S * N];
@@ -105,10 +105,6 @@ int main(void)
         for (unsigned j = 0; j < W; ++j) embedded[t][j] = fixture(t * W + j, t % 3 + 4);
     memory.bounded = true;
     memory.total = 8 * (1u << 20);
-    float *carry = forward(p, w, embedded, T);
-    logits(p + 2, w + 2, carry, 0, T, got[0]);
-    logits(p + 2, w + 2, carry, T - 1, 1, last);
-    assert(!memcmp(last, got[T - 1], sizeof(last)));
     reference_hyper_expand(shape, embedded[0], T, carry_ref);
     for (unsigned k = 0; k < 2; ++k) {
         reference_hyper_read(shape + k, reference + k, carry_ref, T, x[0], inject_ref);
@@ -122,16 +118,29 @@ int main(void)
             for (unsigned j = 0; j < W; ++j) acc += x[t][j] * reference_head[h * W + j];
             expected[t][h] = (float)acc;
         }
-    const float relative = gap(got[0], expected[0], T * L);
-
-    // The carry is block-local and is rebuilt on replay. A shorter pass can run after a full one.
-    scratch_release_all();
-    assert(!memory.scratch);
-    carry = forward(p, w, embedded, 3);
-    logits(p + 2, w + 2, carry, 0, 3, replay[0]);
-    carry = forward(p, w, embedded + 3, T - 3);
-    logits(p + 2, w + 2, carry, 0, T - 3, replay[3]);
-    const float replay_error = gap(replay[0], expected[0], T * L);
-    printf("test_hyper_native: relative logit error %.2g full, %.2g replay; final row byte-identical\n", relative, replay_error);
+    // Pass 0: the NEON products. Pass 1 (MODEL_SME_HYPER=1, on a build with SME): the passes of 32 tokens and more use SME
+    // outer products, which sum in another order: the logits stay within the same tolerance of the reference.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+#if SME_PREFILL
+        use_sme = pass, sme_hyper = pass;
+#else
+        if (pass) break;
+#endif
+        float *carry = forward(p, w, embedded, T);
+        logits(p + 2, w + 2, carry, 0, T, got[0]);
+        logits(p + 2, w + 2, carry, T - 1, 1, last);
+        if (!pass) assert(!memcmp(last, got[T - 1], sizeof(last)));  // one token and a pass of T: the same NEON sums
+        const float relative = gap(got[0], expected[0], T * L);
+        // The carry is block-local and is rebuilt on replay. A shorter pass can run after a full one.
+        scratch_release_all();
+        assert(!memory.scratch);
+        carry = forward(p, w, embedded, 3);
+        logits(p + 2, w + 2, carry, 0, 3, replay[0]);
+        carry = forward(p, w, embedded + 3, T - 3);
+        logits(p + 2, w + 2, carry, 0, T - 3, replay[3]);
+        const float replay_error = gap(replay[0], expected[0], T * L);
+        printf("test_hyper_native %s: relative logit error %.2g full, %.2g replay%s\n", pass ? "SME" : "NEON", relative,
+               replay_error, pass ? "" : "; final row byte-identical");
+    }
     return 0;
 }
