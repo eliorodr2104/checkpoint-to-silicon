@@ -195,12 +195,46 @@ static void check_shared(void)
     use_sme = was_sme, sme_shared = was_shared, sme_tokens = was_tokens;
 #endif
     // The last run used the gate. Decode with a single streamed slot and a different partition of the same tokens.
-    reset_slots(1, 0);
-    for (unsigned t = 0; t < ROWS; ++t) {
-        moe_block(&moe, &router, NULL, 0, 0, input + t, 1, streamed + t, hidden, up, 0);
-        moe_add_shared(&moe, &shared, input + t, 1, streamed + t);
+    // MODEL_SHARED_OVERLAP (the default): armed before moe_block as the generated block does, so the shared branch may run
+    // while a read is in flight, and is added last. The same bytes as computing it after moe_block, in decode and in a block.
+    for (unsigned overlap = 0; overlap < 2; ++overlap) {
+        shared_overlap = overlap;
+        reset_slots(1, 0);
+        memset(streamed, 0, sizeof(streamed));
+        for (unsigned t = 0; t < ROWS; ++t) {
+            moe_shared_arm(&moe, &shared, input + t, 1);
+            moe_block(&moe, &router, NULL, 0, 0, input + t, 1, streamed + t, hidden, up, 0);
+            moe_add_shared(&moe, &shared, input + t, 1, streamed + t);
+        }
+        assert(!memcmp(result, streamed, sizeof(result)));
+        reset_slots(1, 0);
+        memset(streamed, 0, sizeof(streamed));
+        moe_shared_arm(&moe, &shared, input, ROWS);
+        moe_block(&moe, &router, &router, 0, 0, input, ROWS, streamed, hidden, up, 0);
+        moe_add_shared(&moe, &shared, input, ROWS, streamed);
+        assert(!memcmp(result, streamed, sizeof(result)) && shared_job.state == SHARED_NONE);
     }
-    assert(!memcmp(result, streamed, sizeof(result)));
+    shared_overlap = true;
+    {  // the early compute itself: only while a read is outstanding, once, and the result is added last
+        static row_t late[ROWS], early[ROWS];
+        _Atomic uint32_t flag = 1;
+        memcpy(late, routed, sizeof(late)), memcpy(early, routed, sizeof(early));
+        shared_job.state = SHARED_NONE;
+        moe_add_shared(&moe, &shared, input, ROWS, late);
+        moe_shared_arm(&moe, &shared, input, ROWS);
+        shared_ahead(&flag), shared_ahead(NULL);  // in memory, or in the prefix: nothing to overlap
+        assert(shared_job.state == SHARED_ARMED);
+        atomic_store(&flag, 0);
+        shared_ahead(&flag);
+        assert(shared_job.state == SHARED_DONE);
+        moe_add_shared(&moe, &shared, input, ROWS, early);
+        assert(!memcmp(late, early, sizeof(late)) && shared_job.state == SHARED_NONE);
+        shared_overlap = false;
+        moe_shared_arm(&moe, &shared, input, ROWS);
+        shared_ahead(&flag);
+        assert(shared_job.state == SHARED_NONE);  // off: nothing computed before moe_add_shared
+        shared_overlap = true;
+    }
     assert(memory.scratch == page_bytes((size_t)ROWS * (2 * F + WIDTH + 1) * sizeof(float)));
     scratch_release_all();
     assert(!memory.scratch);

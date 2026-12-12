@@ -317,6 +317,44 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
     kscope = outer;
 }
 
+// The shared branch (moe_add_shared, below) depends only on the layer's input, so while a routed expert's read is
+// still in flight it runs in the pool instead of the main thread waiting: moe_shared_arm (called by the generated
+// block before moe_block) reserves its scratch while the layer holds no experts, since growing it later could shrink
+// the expert tier under a slot being read; shared_ahead computes it before a blocking wait. The contribution is
+// still added after every routed expert, in moe_add_shared, so the sums keep their order: the same bits.
+// MODEL_SHARED_OVERLAP=0 computes it where it always was, after moe_block. The SME path (MODEL_SME_SHARED) grows panels
+// while it computes, so it stays after moe_block.
+static bool shared_overlap = true;
+#if MODEL_MOE_SHARED_HIDDEN
+static struct shared_job {
+    const struct moe_c *c;
+    const struct shared_moe_w *w;
+    const float (*x)[MODEL_WIDTH];
+    unsigned T;
+    float *gate, *up, *down, *mix;
+    enum { SHARED_NONE, SHARED_ARMED, SHARED_DONE } state;
+} shared_job;
+static void shared_compute(void);
+static bool shared_on_sme(unsigned T)
+{
+#if SME_PREFILL
+    return sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
+#else
+    (void)T;
+    return false;
+#endif
+}
+
+// While the read behind `ready` (1: in memory) is still in flight.
+static void shared_ahead(_Atomic uint32_t *ready)
+{
+    if (shared_job.state == SHARED_ARMED && ready && !atomic_load_explicit(ready, memory_order_acquire) && !shared_on_sme(shared_job.T))
+        shared_compute();
+}
+#else
+#define shared_ahead(ready) ((void)(ready))
+#endif
+
 // Runs the group and adds its experts' outputs into out, expert by expert in id order (the C model's sums).
 static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
 {
@@ -337,6 +375,7 @@ static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
         if (!group.pending[j] || atomic_load_explicit(group.pending[j], memory_order_acquire)) group.run[m++] = j;
         else later[waiting++] = j;
     group_phases(plan, m, last && !waiting);
+    if (waiting) shared_ahead(group.pending[later[0]]);  // the resident experts are done; reads are still in flight
     for (unsigned i = 0; i < waiting; ++i) {
         const unsigned j = later[i];
         expert_wait_record(group.pending[j], demand_for(group.expert[j]));
@@ -796,6 +835,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             for (unsigned t = 0; t < T; ++t)
                 for (unsigned k = 0; k < K; ++k)
                     if (routes[t].expert[k] == e) token[n] = t, weight[n++] = routes[t].weight[k];
+            shared_ahead(pending[i]);
             expert_wait(pending[i]);
             if (expert_gpu(c, where[i], token, n, capacity, hidden[0], up[0], down[0])) {
                 ++hybrid_expert_batches;
@@ -816,6 +856,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             const struct kscope outer = kscope_set(K_OTHER, 0);
             span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
+            shared_ahead(pending[i]);
             expert_wait(pending[i]);
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
             kscope_set(K_OTHER, 0);
@@ -860,22 +901,33 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 
 #if MODEL_MOE_SHARED_HIDDEN
 // The shared branch always runs on the input rows. It contributes after the routed sum, independently of expert I/O.
-static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
-                           float (*out)[MODEL_WIDTH])
+static void shared_prepare(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
 {
     static struct scratch shared;
     const unsigned F = c->shared_hidden;
     const size_t row = (2 * (size_t)F + MODEL_WIDTH + 1) * sizeof(float);
     const size_t limit = (2 * (size_t)MODEL_MOE_SHARED_HIDDEN + MODEL_WIDTH + 1) * sizeof(float);
     float *gate = scratch_workspace(&shared, T * row, BLOCK * limit);
-    float *up = gate + (size_t)T * F, *down = up + (size_t)T * F, *mix = down + (size_t)T * MODEL_WIDTH;
+    shared_job = (struct shared_job){c, w, x, T, gate, gate + (size_t)T * F, gate + 2 * (size_t)T * F,
+                                     gate + (2 * (size_t)F + MODEL_WIDTH) * T, SHARED_ARMED};
+}
+
+static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T)
+{
+    shared_job.state = SHARED_NONE;
+    if (shared_overlap) shared_prepare(c, w, x, T);
+}
+
+static void shared_compute(void)
+{
+    const struct moe_c *c = shared_job.c;
+    const struct shared_moe_w *w = shared_job.w;
+    const float (*x)[MODEL_WIDTH] = shared_job.x;
+    const unsigned T = shared_job.T, F = c->shared_hidden;
+    float *gate = shared_job.gate, *up = shared_job.up, *down = shared_job.down, *mix = shared_job.mix;
     const bool gated = w->mix != SIZE_MAX;
     const struct kscope outer = kscope_set(K_SHARED_GATE_UP, KBITS_BF16);
-#if SME_PREFILL
-    const bool sme = sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
-#else
-    const bool sme = false;
-#endif
+    const bool sme = shared_on_sme(T);
     if (sme) {
         const size_t offsets[3] = {w->gate, w->up, w->mix};
         const unsigned rows[3] = {F, F, 1};
@@ -898,6 +950,18 @@ static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, 
         bf16_neon(1, &project, F, T);
     }
     kscope = outer;
+    shared_job.state = SHARED_DONE;
+}
+
+static void moe_add_shared(const struct moe_c *c, const struct shared_moe_w *w, const float (*x)[MODEL_WIDTH], unsigned T,
+                           float (*out)[MODEL_WIDTH])
+{
+    if (shared_job.state == SHARED_NONE || shared_job.c != c || shared_job.w != w || shared_job.x != x || shared_job.T != T)
+        shared_prepare(c, w, x, T);
+    if (shared_job.state == SHARED_ARMED) shared_compute();
+    const bool gated = w->mix != SIZE_MAX;
+    const float *down = shared_job.down, *mix = shared_job.mix;
+    shared_job.state = SHARED_NONE;
     for (unsigned t = 0; t < T; ++t) {
         const float factor = gated ? 1 / (1 + expf(-mix[t])) : 1;
         expert_add(out[t], down + (size_t)t * MODEL_WIDTH, factor);
