@@ -6044,6 +6044,8 @@ int main(int argc, char **argv)
              "SME (default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
+             "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
+             "one unit per thread instead of one per value head (default 1; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -6182,6 +6184,7 @@ int main(int argc, char **argv)
     // QSA can turn small changes in the recurrent inputs into a different sparse mask.
     delta_direct_tokens = setting("DELTANET_DIRECT_TOKENS", MODEL_QSA ? BLOCK : 1, BLOCK);
     check(delta_direct_tokens, "MODEL_DELTANET_DIRECT_TOKENS: use at least one token");
+    delta_head_units = setting("DELTANET_HEAD_UNITS", 1, 1);
 #endif
     memory_open();
     bool bench = !strcmp(argv[1], "bench");
