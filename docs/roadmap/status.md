@@ -55,7 +55,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (9)
+## Planned · In programma · Previsto (10)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -66,6 +66,7 @@
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
 - [RUN-FINAL-DEFAULTS](runtime.md#run-final-defaults) · P1 · Ship every model with the fastest measured configuration on by default
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
+- [RUN-PREFILL-TAIL](runtime.md#run-prefill-tail) · P1 · Cut the tail of short SME prefill phases
 
 ## Blocked · Bloccato · Bloqueado (0)
 
