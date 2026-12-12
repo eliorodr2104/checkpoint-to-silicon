@@ -14,7 +14,7 @@
 #        > computepeak (tetto di calcolo della CPU in GFLOP/s, NEON e SME, tools/computepeak.c, circa 3 minuti, nessun modello)
 #        > kernels (per classe di kernel: ms/token, MB/token, GB/s, % del tetto; prefill SME contro NEON a 64/512/2000 token con % del
 #          tetto di calcolo e dove va il tempo fuori dai kernel; poi prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token con token e energia)
-#        > numerics (logit dopo il prefill di prompt da 512 e 2000 token in 5 domini: default, NEON e ogni interruttore di FLAG_ARMS; max |diff|, KL, top-1)
+#        > numerics (logit dopo il prefill di prompt da 512 e 2000 token in 5 domini: default, NEON e ogni interruttore di FLAG_ARMS, 'h' e 's' sono il vecchio default; max |diff|, KL, top-1)
 #        > capture (rotte degli esperti per gli studi offline) > energy (NEON/SME e thread, joule per token, senza sudo)
 #        > analyze (prefisso su traccia e miss per profondita' di layer, dal file di rotte)
 # Risultati: build/final-test/<data>/ (report.md, *.json, routes.bin). build/ e' ignorata da git.
@@ -383,11 +383,11 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill and decode switches, off by default ('h', 's' and '4' change the numbers; 'e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill and decode switches ('4' is off by default and changes the numbers: its arm turns it on; 'h' and 's' are on by default and change the numbers (other order of sums), 'e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
-FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
-             ('s', 'esperto condiviso su SME', dict(MODEL_SME_SHARED='1')),
+FLAG_ARMS = (('h', 'hyper su NEON, come prima', dict(MODEL_SME_HYPER='0')),
+             ('s', 'esperto condiviso su NEON, come prima', dict(MODEL_SME_SHARED='0')),
              ('4', 'proiezione di ingresso DeltaNet a quattro matrici su SME', dict(MODEL_SME_DELTA4='1')),
              ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              ('d', 'scansione DeltaNet diretta a un\'unita per thread, come prima', dict(MODEL_DELTANET_HEAD_UNITS='0')),
@@ -757,7 +757,7 @@ def numerics():
     report(f'\n## Numerica del prefill: logit all\'ultima posizione del prompt contro il default ({len(prompts)} prompt: {len(NDOMAINS)} domini x {", ".join(map(str, NLENS))} token, 8G)\n')
     report('Ogni arm fa il prefill degli stessi prompt (corpora di test del gate di qualita) e scrive i logit da cui sceglie il primo token (MODEL_DUMP_LOGITS). '
            'Sono confrontati con quelli del default S: differenza assoluta massima su tutto il vocabolario, KL(default || variante) in nat, se il token piu probabile e lo stesso '
-           'e il rango che il suo ha nella variante. Il NEON e un percorso numericamente equivalente: e la scala di quanto differiscono due percorsi "uguali". '
+           'e il rango che il suo ha nella variante. Gli arm h e s sono il vecchio default (hyper e esperto condiviso su NEON) contro il nuovo (su SME). Il NEON e un percorso numericamente equivalente: e la scala di quanto differiscono due percorsi "uguali". '
            'R e il default rilanciato: deve dare 0, altrimenti il prefill non e deterministico e le altre righe vanno lette con quel rumore.\n')
     if 'S' not in logits:
         report('Il default non ha prodotto logit: niente da confrontare.')
@@ -994,13 +994,13 @@ k = 2.0 if mode == 'neon' else 1.0  # NEON prefill: twice the time of SME
 k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
 toks = [1000 + i for i in range(steps)]
 if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
-if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
-if os.environ.get('MODEL_SME_SHARED') and steps > 14: toks[14] += 1  # the shared expert on SME: another order of sums
-hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
-shared = 0.5 if os.environ.get('MODEL_SME_SHARED') else 1.0  # the shared expert's products on SME: half the time
+if os.environ.get('MODEL_SME_HYPER') == '0' and steps > 10: toks[10] += 1  # the old NEON products, another order of sums: a token moves
+if os.environ.get('MODEL_SME_SHARED') == '0' and steps > 14: toks[14] += 1  # the shared expert on NEON: another order of sums
+hyper = 2.5 if os.environ.get('MODEL_SME_HYPER') == '0' else 1.0  # the hyper products on NEON (the old behaviour, its switch is =0): 2.5 times the time of SME
+shared = 2.0 if os.environ.get('MODEL_SME_SHARED') == '0' else 1.0  # the shared expert's products on NEON: twice the time of SME
 serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
 for t in toks: print('TOKEN', t)
-prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) - 0.05 * n * k * (1 - shared) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with its switch; the shared expert's, 50%
+prefill = 0.5 * n * k + 0.1 * n * k * (hyper - 1) + 0.05 * n * k * (shared - 1) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 2.5 times its time on NEON; the shared expert's, twice
 print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
 for more_steps, more_n in requests[1:]:  # more requests (the numerics step): tokens and METRICS only
     for i in range(more_steps): print('TOKEN', 1000 + i)
@@ -1009,8 +1009,8 @@ path = os.environ.get('MODEL_DUMP_LOGITS')  # the logits at each prompt's last p
 if path:
     eps = 0.0
     if mode == 'neon': eps = 1e-3  # NEON prefill: other sums
-    if os.environ.get('MODEL_SME_HYPER'): eps = 2e-4  # closer to the default than NEON is
-    if os.environ.get('MODEL_SME_SHARED'): eps = 5e-3  # farther
+    if os.environ.get('MODEL_SME_HYPER') == '0': eps = 2e-4  # the old default: closer to the new one than NEON prefill is
+    if os.environ.get('MODEL_SME_SHARED') == '0': eps = 5e-3  # farther
     with open(path, 'ab') as f:
         for i, (_, count) in enumerate(requests):
             base, noise = random.Random(count + i), random.Random(7 * i + int(eps * 1e6))
@@ -1102,11 +1102,11 @@ def selftest_kernels():
             '| S cpu (SME, il default) | 1.00 (±0.00) | 2000 | 100 | uguali |', '| N neon | 2.00 (±0.00) | 1000 | 100 | uguali |',
             '| G gpu | 0.50 (±0.00) | 4000 | 100 | uguali |', '| P split | 0.40 (±0.00) | 5000 | 100 | diverge al token 20 |',
             '| H hybrid | 0.90 (±0.00) | 2222 | 100 | uguali |',
-            '| h cpu + hyper su SME (MODEL_SME_HYPER=1) | 0.88 (±0.00) | 2273 | 100 | diverge al token 10 |',
-            'Prefill totale: S 1000 ms, h 880 ms (-12.0%)', '| hyper:bf16 | 200.0 | 450 | 80.0 | 1125 | 0.40 |',
-            '| S default | si |  |', '| h hyper su SME (MODEL_SME_HYPER=1) | NO | 10 |',
-            '| s esperto condiviso su SME (MODEL_SME_SHARED=1) | NO | 14 |', '| s cpu + esperto condiviso su SME (MODEL_SME_SHARED=1) | 0.95 (±0.00) | 2105 | 100 | diverge al token 14 |',
-            'Prefill totale: S 1000 ms, s 950 ms (-5.0%)', '| shared_gate_up:bf16 | 100.0 | 400 | 50.0 | 800 | 0.50 |',
+            '| h cpu + hyper su NEON, come prima (MODEL_SME_HYPER=0) | 1.30 (±0.00) | 1538 | 100 | diverge al token 10 |',
+            'Prefill totale: S 1000 ms, h 1300 ms (+30.0%)', '| hyper:bf16 | 200.0 | 450 | 500.0 | 180 | 2.50 |',
+            '| S default | si |  |', '| h hyper su NEON, come prima (MODEL_SME_HYPER=0) | NO | 10 |',
+            '| s esperto condiviso su NEON, come prima (MODEL_SME_SHARED=0) | NO | 14 |', '| s cpu + esperto condiviso su NEON, come prima (MODEL_SME_SHARED=0) | 1.10 (±0.00) | 1818 | 100 | diverge al token 14 |',
+            'Prefill totale: S 1000 ms, s 1100 ms (+10.0%)', '| shared_gate_up:bf16 | 100.0 | 400 | 200.0 | 200 | 2.00 |',
             '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
             "| d scansione DeltaNet diretta a un'unita per thread, come prima (MODEL_DELTANET_HEAD_UNITS=0) | si |  |",
             '| o esperto condiviso dopo gli esperti instradati, come prima (MODEL_SHARED_OVERLAP=0) | si |  |',
@@ -1119,14 +1119,14 @@ def selftest_kernels():
             '| l operandi int16 SME convertiti con aritmetica per ogni peso, come prima (MODEL_SME_S16_LUT=0) | si |  |',
             '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME (MODEL_SME_DELTA4=1) | si |  |',
             '| serial | 250.0 | 500.0 |',
-            ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
-            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            ### numerics: NEON is the scale, the old hyper default (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su NEON, come prima | ', '| s esperto condiviso su NEON, come prima | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
-    assert re.search(r'^\| h hyper su SME \| .* \| piu vicino al default del NEON \(\d+\.\dx meno KL\) \|$', text, re.M), text[-3000:]
-    assert re.search(r'^\| s esperto condiviso su SME \| .* \| PIU LONTANO dal default del NEON \(\d+\.\dx il suo KL\) \|$', text, re.M), text[-3000:]
+    assert re.search(r'^\| h hyper su NEON, come prima \| .* \| piu vicino al default del NEON \(\d+\.\dx meno KL\) \|$', text, re.M), text[-3000:]
+    assert re.search(r'^\| s esperto condiviso su NEON, come prima \| .* \| PIU LONTANO dal default del NEON \(\d+\.\dx il suo KL\) \|$', text, re.M), text[-3000:]
     assert os.path.exists(f'{OUT}/numerics_S.bin') and 'ATTENZIONE' not in text
     assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt') and os.path.exists(f'{OUT}/prefill_arms.jsonl')
     assert 'thermal: before 100%' in open(f'{OUT}/kernels_64_S1.txt').read()

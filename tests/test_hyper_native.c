@@ -120,11 +120,12 @@ int main(void)
             for (unsigned j = 0; j < W; ++j) acc += x[t][j] * reference_head[h * W + j];
             expected[t][h] = (float)acc;
         }
-    // Pass 0: the NEON products. Pass 1 (MODEL_SME_HYPER=1, on a build with SME): the passes of 32 tokens and more use SME
-    // outer products, which sum in another order: the logits stay within the same tolerance of the reference.
+    // MODEL_SME_HYPER is on by default. Pass 0: no SME (use_sme false) with the flag on, so NEON products, the bytes of the flag
+    // off. Pass 1 (on a build with SME): the passes of 32 tokens and more use SME outer products, which sum in another order:
+    // the logits stay within the same tolerance of the reference.
     for (unsigned pass = 0; pass < 2; ++pass) {
 #if SME_PREFILL
-        use_sme = pass, sme_hyper = pass;
+        use_sme = pass, sme_hyper = true;
 #else
         if (pass) break;
 #endif
@@ -132,6 +133,16 @@ int main(void)
         logits(p + 2, w + 2, carry, 0, T, got[0]);
         logits(p + 2, w + 2, carry, T - 1, 1, last);
         if (!pass) assert(!memcmp(last, got[T - 1], sizeof(last)));  // one token and a pass of T: the same NEON sums
+#if SME_PREFILL
+        if (!pass) {  // the flag on without SME is the flag off
+            static float off[T][L];
+            sme_hyper = false;
+            carry = forward(p, w, embedded, T);
+            logits(p + 2, w + 2, carry, 0, T, off[0]);
+            sme_hyper = true;
+            assert(!memcmp(got, off, sizeof(off)));
+        }
+#endif
         const float relative = gap(got[0], expected[0], T * L);
         // The carry is block-local and is rebuilt on replay. A shorter pass can run after a full one.
         scratch_release_all();
@@ -150,7 +161,7 @@ int main(void)
     tasks(idle, 1);  // starts the pool
     for (unsigned pass = 0; pass < 2; ++pass) {
 #if SME_PREFILL
-        use_sme = pass, sme_hyper = pass;
+        use_sme = pass, sme_hyper = true;
 #else
         if (pass) break;
 #endif
@@ -178,7 +189,7 @@ int main(void)
         static float fused_carry[N], plain_carry[N], fused_logits[L], plain_logits[L];
         use_sme = false;
 #if SME_PREFILL
-        sme_hyper = false;
+        use_sme = sme_hyper = true;  // the defaults on a machine with SME: one-token reads (under sme_tokens) still fuse
 #endif
         for (unsigned token = 0; token < T; token += 13) {
             const uint64_t phases_before = atomic_load(&ticket) >> 32;

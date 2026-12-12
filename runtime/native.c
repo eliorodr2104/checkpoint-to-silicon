@@ -6068,10 +6068,10 @@ int main(int argc, char **argv)
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
              "MODEL_SME_OUTLIERS=1: experimental int16 promotion for outlier tiles of SME down projections running in int8.\n"
              "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
-             "MODEL_SME_HYPER=1: hyper-connection products of SME_TOKENS tokens or more as FP32 outer products on SME\n"
-             "(default 0: NEON; the sums come in another order, so other last bits).\n"
-             "MODEL_SME_SHARED=1: the shared expert's BF16 products of SME_TOKENS tokens or more as FP32 outer products on\n"
-             "SME (default 0: NEON; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_HYPER=0: hyper-connection products of SME_TOKENS tokens or more on NEON dot products, not FP32 outer\n"
+             "products on SME (default 1 where there is SME; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_SHARED=0: the shared expert's BF16 products of SME_TOKENS tokens or more on NEON dot products, not FP32\n"
+             "outer products on SME (default 1 where there is SME; the sums come in another order, so other last bits).\n"
              "MODEL_SME_DELTA4=1: DeltaNet's four-matrix input projection of SME_TOKENS tokens or more on the fused SME path in the\n"
              "precision of q/k/v (default 0: NEON; other numbers).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
@@ -6400,10 +6400,10 @@ int main(int argc, char **argv)
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
     fused_tables = setting("SME_TABLES", fused_tables, 1), fused_s16_lut = setting("SME_S16_LUT", fused_s16_lut, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
 #if MODEL_HYPER_STREAMS
-    sme_hyper = setting("SME_HYPER", 0, 1);
+    sme_hyper = setting("SME_HYPER", 1, 1);
 #endif
 #if SME_PREFILL
-    sme_shared = setting("SME_SHARED", 0, 1);
+    sme_shared = setting("SME_SHARED", 1, 1);
     sme_delta4 = setting("SME_DELTA4", 0, 1);
 #endif
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
