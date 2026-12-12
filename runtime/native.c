@@ -208,10 +208,7 @@ static struct metal_request metal_request = {.backend = "cpu"};
 #include "metal.h"
 #endif
 #if MODEL_GPU_HYBRID
-enum {
-    HYBRID_RESIDUAL = 1, HYBRID_MESSAGE = 2, HYBRID_BF16 = 4, HYBRID_CONV = 8, HYBRID_EXPERT = 16, HYBRID_ATTENTION = 32,
-    HYBRID_MESSAGE_FULL = 64, HYBRID_ATTENTION_FULL = 128
-};
+#include "metal_plan.h"
 static bool hybrid_available, hybrid_prefill;
 static unsigned hybrid_ops;
 static unsigned hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches;
@@ -6194,6 +6191,10 @@ int main(int argc, char **argv)
         fputs("\"readout_mask_sha256\":\"", stdout);
         for (size_t i = 0; i < sizeof(mask_hash); ++i) printf("%02x", mask_hash[i]);
         fputs("\",", stdout);
+#if MODEL_METAL_PLAN_VERSION == 1
+        printf("\"metal_plan_version\":1,\"metal_full_driver\":%s,\"metal_op_mask\":%u,",
+               MODEL_METAL_HAS_FULL_DRIVER ? "true" : "false", MODEL_METAL_OP_MASK);
+#endif
         printf("\"qsa_available\":%s,\"qsa\":%s,\"qsa_default\":false,",
                MODEL_QSA ? "true" : "false", qsa_enabled ? "true" : "false");
         fputs("\"stop_ids\":[", stdout);
@@ -6440,12 +6441,16 @@ int main(int argc, char **argv)
     if (hybrid_requested) {
         metal_request.mask = setting("HYBRID_OPS", 0, 255);
 #if MODEL_GPU_HYBRID
+#if MODEL_METAL_PLAN_VERSION == 1
+        const unsigned supported = MODEL_METAL_OP_MASK;
+#else
         const unsigned supported = (MODEL_GPU_HYBRID_RESIDUAL ? HYBRID_RESIDUAL : 0)
                                  | (MODEL_GPU_HYBRID_MESSAGE ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
                                  | (MODEL_GPU_HYBRID_CONV ? HYBRID_CONV : 0)
                                  | (MODEL_GPU_HYBRID_EXPERT ? HYBRID_EXPERT : 0)
                                  | (MODEL_GPU_HYBRID_ATTENTION ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0)
                                  | (MODEL_GPU_HYBRID_ATTENTION || MODEL_GPU_HYBRID_MESSAGE ? HYBRID_BF16 : 0);
+#endif
         hybrid_ops = metal_request.mask & supported;
         size_t budget = memory.bounded ? memory_room() : SIZE_MAX, expert_headroom = 0;
         unsigned expert_capacity = BLOCK < MODEL_CONTEXT ? BLOCK : MODEL_CONTEXT;

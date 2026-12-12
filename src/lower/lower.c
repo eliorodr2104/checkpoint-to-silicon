@@ -384,11 +384,20 @@ static bool weighted_read(const struct composition *c, const struct op *op, int 
     return b && b->tensor;
 }
 
+#include "../../runtime/metal_plan.h"
+
+static void metal_plan(FILE *out, bool full, unsigned mask)
+{
+    fprintf(out, "#define MODEL_METAL_PLAN_VERSION 1\n#define MODEL_METAL_CPU_FALLBACK 1\n"
+                 "#define MODEL_METAL_HAS_FULL_DRIVER %d\n#define MODEL_METAL_HAS_OPS %d\n"
+                 "#define MODEL_METAL_OP_MASK %u\n", full, mask != 0, mask);
+}
+
 void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count)
 {
     const char *lacks = metal_lacks(c, bits, count);
     fprintf(schedule, "#define MODEL_GPU %d\n#define MODEL_GPU_LACKS \"%s\"\n", !lacks, lacks ? lacks : "");
-    if (!lacks) return;
+    if (!lacks) { metal_plan(schedule, true, 0); return; }
     const bool general = lower_general_kind(c);
     bool residual = general && c->epilogue_count && weighted_read(c, c->epilogue, -1);
     bool message = false, convolution = false, attention = false, expert = false;
@@ -404,7 +413,13 @@ void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *
             expert |= o->tech == TECH_MOE;
         }
     }
-    if (residual || message || convolution || attention || expert)
+    const unsigned mask = (residual ? HYBRID_RESIDUAL : 0)
+                        | (message ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
+                        | (message || attention ? HYBRID_BF16 : 0)
+                        | (convolution ? HYBRID_CONV : 0) | (expert ? HYBRID_EXPERT : 0)
+                        | (attention ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0);
+    metal_plan(schedule, false, mask);
+    if (mask)
         fprintf(schedule, "#define MODEL_GPU_HYBRID 1\n#define MODEL_GPU_HYBRID_RESIDUAL %d\n#define MODEL_GPU_HYBRID_MESSAGE %d\n"
                           "#define MODEL_GPU_HYBRID_CONV %d\n#define MODEL_GPU_HYBRID_EXPERT %d\n#define MODEL_GPU_HYBRID_ATTENTION %d\n",
                 residual, message, convolution, expert, attention);
