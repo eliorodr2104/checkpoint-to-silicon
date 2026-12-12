@@ -6071,6 +6071,8 @@ int main(int argc, char **argv)
              "(default 1; same bits).\n"
              "MODEL_HYPER_FUSE=0: decode's hyper read as the up product into a tensor and a serial sigmoid and stream sum on main, not\n"
              "one pool phase over columns of all the streams (default 1; same bits).\n"
+             "MODEL_SME_S16_LUT=0: int16 SME operands of 2-4 bit weights converted by arithmetic for every weight, not through low-\n"
+             "and high-byte tables per 4-row group (default 1; same bits).\n"
              "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
              "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
              "products and mix (default 1; same bits).\n"
@@ -6381,7 +6383,7 @@ int main(int argc, char **argv)
     sme_capped_epilogue = setting("SME_CAPPED", 0, 1);
 #endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
-    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
+    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_s16_lut = setting("SME_S16_LUT", fused_s16_lut, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
 #if MODEL_HYPER_STREAMS
     sme_hyper = setting("SME_HYPER", 0, 1);
 #endif

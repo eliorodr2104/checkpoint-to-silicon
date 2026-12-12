@@ -23,6 +23,7 @@ struct fused_scratch {
 static _Thread_local struct fused_scratch *fused_scratch;
 static bool sme_fused = true;  // MODEL_SME_FUSED=0: the panel path
 static bool fused_tables = true;  // MODEL_SME_TABLES=0: int8 operands without tables (table_groups)
+static bool fused_s16_lut = true;  // MODEL_SME_S16_LUT=0: int16 operands by arithmetic for every weight (dequant_groups), as before
 static bool fused_luti = true;    // MODEL_SME_LUTI=0: 4-bit table-format codes through table_span instead of LUTI4
 
 // The int32 sums of the panel's 32 rows over word columns [q0, q1) of every token tile, token-major.
@@ -114,6 +115,60 @@ static inline __attribute__((always_inline)) void table_groups(const unsigned ch
         }
 }
 
+// dequant_groups for int16 operands through tables, as table_groups is for int8: a tile group's 4 rows x 2^bits int16
+// values, each computed as dequant_groups computes it (fma, round to nearest even, saturating narrow), split into a low and
+// a high byte table (2-4 bits: 1, 2 or 4 table registers each), then two TBL per block of 16 codes, zipped back into
+// int16 and placed by the same uzp as dequant_groups: the same words for 2^bits / 64 of the float work.
+static inline __attribute__((always_inline)) void table16_groups(const unsigned char *base, size_t stride, unsigned bits,
+                                                                 unsigned g0, unsigned g1, const struct panel_rows *r,
+                                                                 uint32_t *out)
+{
+    const size_t group = 4 * (2 + 8 * bits);
+    const unsigned levels = 1u << bits;
+    static const uint8_t lanes[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+    const uint8x16_t row = vshlq_u8(vld1q_u8(lanes), vdupq_n_s8((int8_t)bits));
+    float32x4_t codes[4];  // 0..15 as floats, 4 per vector
+    for (unsigned v = 0; v < levels / 4; ++v) {
+        const float c[4] = {(float)(4 * v), (float)(4 * v + 1), (float)(4 * v + 2), (float)(4 * v + 3)};
+        codes[v] = vld1q_f32(c);
+    }
+    for (unsigned g = g0; g < g1; ++g)
+        for (unsigned tile = 0; tile < 8; ++tile) {
+            const unsigned char *t = base + 4 * tile * stride + 8 + g * group;
+            float32x4_t lows, scales;
+            tile_header(t, r->units[tile], &lows, &scales);
+            const float32x4_t lo = vmulq_f32(vsubq_f32(lows, r->middle[tile]), r->inverse[tile]), step = vmulq_f32(scales, r->inverse[tile]);
+            const float los[4] = {vgetq_lane_f32(lo, 0), vgetq_lane_f32(lo, 1), vgetq_lane_f32(lo, 2), vgetq_lane_f32(lo, 3)};
+            const float steps[4] = {vgetq_lane_f32(step, 0), vgetq_lane_f32(step, 1), vgetq_lane_f32(step, 2), vgetq_lane_f32(step, 3)};
+            _Alignas(16) int16_t table[64];  // row r at r << bits
+            for (unsigned i = 0; i < 4; ++i)
+                for (unsigned v = 0; v < levels / 4; ++v)
+                    vst1_s16(table + (i << bits) + 4 * v,
+                             vqmovn_s32(vcvtnq_s32_f32(vfmaq_f32(vdupq_n_f32(los[i]), vdupq_n_f32(steps[i]), codes[v]))));
+            uint8x16_t low[4], high[4];  // entries 16 k .. 16 k + 15: low bytes, high bytes
+            for (unsigned k = 0; k < levels / 4; ++k) {
+                const uint8x16x2_t both = vld2q_u8((const uint8_t *)table + 32 * k);
+                low[k] = both.val[0], high[k] = both.val[1];
+            }
+#pragma clang loop unroll(full)
+            for (unsigned b = 0; b < 16; ++b) {
+                const uint8x16_t index = vorrq_u8(tile_block(t + 8, bits, b), row);
+                uint8x16_t l, h;
+                if (bits == 2) l = vqtbl1q_u8(low[0], index), h = vqtbl1q_u8(high[0], index);
+                else if (bits == 3)
+                    l = vqtbl2q_u8((uint8x16x2_t){{low[0], low[1]}}, index), h = vqtbl2q_u8((uint8x16x2_t){{high[0], high[1]}}, index);
+                else
+                    l = vqtbl4q_u8((uint8x16x4_t){{low[0], low[1], low[2], low[3]}}, index),
+                    h = vqtbl4q_u8((uint8x16x4_t){{high[0], high[1], high[2], high[3]}}, index);
+                // words: row r, columns (0, 1) then (2, 3)
+                const uint32x4_t w01 = vreinterpretq_u32_u8(vzip1q_u8(l, h)), w23 = vreinterpretq_u32_u8(vzip2q_u8(l, h));
+                uint32_t *o = out + (size_t)(32 * (g - g0) + 2 * b) * 32 + 4 * tile;
+                vst1q_u32(o, vuzp1q_u32(w01, w23));
+                vst1q_u32(o + 32, vuzp2q_u32(w01, w23));
+            }
+        }
+}
+
 // Matrix k's panel: per span, convert, multiply, and fold into part as sme_rows does (sum 0 x scale 0, then fma per span).
 static inline __attribute__((always_inline)) void fused_matrix(const struct phase *p, unsigned k, unsigned panel,
                                                                unsigned bits, float (*part)[32], float *scales,
@@ -129,6 +184,7 @@ static inline __attribute__((always_inline)) void fused_matrix(const struct phas
     for (unsigned s = 0; s < in->spans; ++s) {
         if (in->narrow && bits <= 5 && fused_tables) table_groups(base, stride, bits, s * groups, (s + 1) * groups, &r, f->panel);
         else if (in->narrow) dequant_groups(base, stride, bits, true, s * groups, (s + 1) * groups, &r, f->panel);
+        else if (bits >= 2 && bits <= 4 && fused_s16_lut) table16_groups(base, stride, bits, s * groups, (s + 1) * groups, &r, f->panel);
         else dequant_groups(base, stride, bits, false, s * groups, (s + 1) * groups, &r, f->panel);
         fused_span(f->panel, in, s * in->span / per, (s + 1) * in->span / per, f->sums);
         for (unsigned t = 0; t < in->tokens; ++t) {

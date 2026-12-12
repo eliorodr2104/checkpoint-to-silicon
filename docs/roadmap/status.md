@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (33)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (34)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -35,6 +35,7 @@
 - [RUN-AUDIT-PLE-PIPELINE](runtime.md#run-audit-ple-pipeline) · P1 · Read PLE table rows one chunk ahead in prefill
 - [RUN-AUDIT-ROUTE-LISTS](runtime.md#run-audit-route-lists) · P1 · Pooled BF16 route selection and stable per-expert route lists
 - [RUN-AUDIT-ROUTER-TASKS](runtime.md#run-audit-router-tasks) · P1 · Decode router: more than four tasks for the 256-row product
+- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
 - [RUN-AUDIT-SHARED-OVERLAP](runtime.md#run-audit-shared-overlap) · P1 · Shared expert while routed expert reads are in flight
 - [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
 - [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) · P0 · Use compact expert formats within the resident memory budget
@@ -63,7 +64,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (12)
+## Planned · In programma · Previsto (11)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -73,7 +74,6 @@
 - [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
 - [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
-- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
 - [RUN-FINAL-DEFAULTS](runtime.md#run-final-defaults) · P1 · Ship every model with the fastest measured configuration on by default
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
 - [RUN-PREFILL-TAIL](runtime.md#run-prefill-tail) · P1 · Cut the tail of short SME prefill phases

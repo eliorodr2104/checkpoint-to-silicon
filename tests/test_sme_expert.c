@@ -102,6 +102,12 @@ static void check_format(unsigned g, unsigned d, unsigned tokens, double toleran
            tokens, sme_int16 & INPUT_GATE_UP ? 16 : 8, e_neon, e_sme);
     assert(!memcmp(fused, panel, (size_t)tokens * sizeof(*fused)));  // integer sums: both paths give the same bits
     assert(e_neon <= tolerance_neon && e_sme <= tolerance_sme);
+    if (sme_int16 & INPUT_GATE_UP) {  // int16 operands of 2-4 bit codes come through low/high byte tables or arithmetic: the same words
+        fused_s16_lut = false;
+        expert(&c, where, tokens, panel);
+        fused_s16_lut = true;
+        assert(!memcmp(fused, panel, (size_t)tokens * sizeof(*fused)));
+    }
     if (!(sme_int16 & INPUT_GATE_UP)) {  // int8 operands expand 2-5 bit codes through tables or arithmetic: the same integers
         fused_tables = false;
         expert(&c, where, tokens, panel);
