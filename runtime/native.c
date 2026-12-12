@@ -5288,6 +5288,20 @@ static void trace_logits(struct compiled_model *model, unsigned *ids, unsigned p
     check(fflush(stdout) == 0, "could not flush logits");
 }
 
+// MODEL_DUMP_LOGITS=FILE (debugging, off by default): after each prefill, append the logits at the last prompt position
+// (the ones the first generated token is chosen from): u32 MODEL_READOUT, u32 prompt tokens, then MODEL_READOUT FP32 values.
+// tools/final_test.sh's numerics step compares them between prefill variants.
+static void dump_prompt_logits(const float *logits, unsigned prompt)
+{
+    const char *path = getenv("MODEL_DUMP_LOGITS");
+    if (!path || !*path) return;
+    FILE *file = fopen(path, "ab");
+    check(file != NULL, "MODEL_DUMP_LOGITS: cannot open the file");
+    const uint32_t head[2] = {MODEL_READOUT, prompt};
+    check(fwrite(head, sizeof(head), 1, file) == 1 && fwrite(logits, sizeof(float), MODEL_READOUT, file) == MODEL_READOUT
+          && fclose(file) == 0, "MODEL_DUMP_LOGITS: write failed");
+}
+
 // serve keeps the weights resident: the pool reads one byte of every page (parallel faults, so the first request
 // does not take them one by one), then mlock wires them, so an idle server under memory pressure keeps its pages
 // (MODEL_LOCK=0: no mlock). A refused mlock is reported and serve runs on.
@@ -5543,6 +5557,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     hybrid_prefill = false;
 #endif
     double prefill_ms = milliseconds() - start;
+    if (!replay) dump_prompt_logits(model->work->logits, prompt);
 #if MODEL_PLE_FORMAT
     const uint64_t ple_reads_before_decode = ple_table.stats.reads, ple_bytes_before_decode = ple_table.stats.bytes;
 #endif
@@ -5963,6 +5978,7 @@ int main(int argc, char **argv)
              "MODEL_BENCH_DEMAND_TRACE=FILE: capture expert and QSA demand in up to 16 NEON/FP16 decode steps.\n"
              "MODEL_BENCH_ROUTER_PROBE=1: capture early successor-router predictions in a demand trace on scheduled MoE packages.\n"
              "MODEL_ROUTE_DUMP=FILE: append each decode MoE application's experts, weights and FFN input (f16) for offline studies.\n"
+             "MODEL_DUMP_LOGITS=FILE: append the logits at each prompt's last position after its prefill (u32 readout, u32 tokens, FP32 values).\n"
              "logits: raw FP32 vocabulary scores after the prefix and each supplied continuation token.\n"
              "serve: stays loaded (weights mapped once, also for the GPU) and answers requests until EOF, each\n"
              "\"generate MAX_TOKENS\" or \"bench PREFILL_TOKENS\" followed by its token count and IDs; every\n"

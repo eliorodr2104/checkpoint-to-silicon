@@ -2,7 +2,8 @@
 # final_test.sh: il test unico su Qwen4-Mixed-16G (M4, 16 GB). Lancialo quando il Mac e' libero.
 #
 #   tools/final_test.sh                       tutto (circa 60-75 minuti, RAM del modello mai oltre 10 GiB)
-#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,membw,computepeak,kernels,capture,energy,analyze)
+#   tools/final_test.sh --steps matrix,profile   solo alcuni passi (link,matrix,check,profile,membw,computepeak,kernels,numerics,capture,energy,analyze)
+#   tools/final_test.sh --steps link,numerics    quanto i logit dell'ultima posizione del prompt di ogni variante del prefill si discostano dal default, con il NEON come scala (circa 12 minuti)
 #   tools/final_test.sh --steps link,membw,computepeak,kernels   tetti di banda e di calcolo della CPU, profilo per kernel e prefill SME/NEON/GPU/split/hybrid (circa 50 minuti)
 #   tools/final_test.sh --steps link,matrix --mem 10G --rounds 2   solo il matrix a 10G, ABBA ripetuto due volte (circa 15 minuti)
 #   tools/final_test.sh --keep                non cancella il build linkato alla fine
@@ -13,6 +14,7 @@
 #        > computepeak (tetto di calcolo della CPU in GFLOP/s, NEON e SME, tools/computepeak.c, circa 3 minuti, nessun modello)
 #        > kernels (per classe di kernel: ms/token, MB/token, GB/s, % del tetto; prefill SME contro NEON a 64/512/2000 token con % del
 #          tetto di calcolo e dove va il tempo fuori dai kernel; poi prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token con token e energia)
+#        > numerics (logit dopo il prefill di prompt da 512 e 2000 token in 5 domini: default, NEON e ogni interruttore di FLAG_ARMS; max |diff|, KL, top-1)
 #        > capture (rotte degli esperti per gli studi offline) > energy (NEON/SME e thread, joule per token, senza sudo)
 #        > analyze (prefisso su traccia e miss per profondita' di layer, dal file di rotte)
 # Risultati: build/final-test/<data>/ (report.md, *.json, routes.bin). build/ e' ignorata da git.
@@ -52,7 +54,7 @@ has() { case ",$STEPS," in *",$1,"*) return 0 ;; esac; return 1; }
 # ---------------------------------------------------------------- python: misure, riepiloghi, analisi
 cat > "$OUT/ft.py" <<'PY'
 #!/usr/bin/env python3
-import collections, json, mmap, os, re, struct, subprocess, sys, threading, time
+import array, collections, json, math, mmap, os, re, struct, subprocess, sys, threading, time
 
 BIN = os.environ.get('FT_BIN', '')
 OUT = os.environ['FT_OUT']
@@ -396,13 +398,17 @@ PTOKENS = 32  # generated tokens compared across the prefill arms
 KSTEPS = 96
 
 
+def tokenize(text):
+    out = subprocess.run([os.environ['FT_C2SI'], 'tokenize', f'{WORK}/model.tokenizer.json', '--segments', '-'],
+                         input=json.dumps([{'text': text, 'control': False}]), capture_output=True, text=True, check=True).stdout.split()
+    return out[1:1 + int(out[0])]
+
+
 def kernel_prompt(n):
     """A prompt line (count, then ids) of n tokens: the start of a wiki test slice, tokenized with the model's tokenizer."""
     if os.environ.get('FT_FAKE'): return f'{n} ' + ' '.join(str(1000 + i * 17 % 5000) for i in range(n))
     text = open(f'{os.environ["FT_CORPORA"]}/wiki-test.txt', errors='ignore').read()[20000:20000 + 48000]
-    out = subprocess.run([os.environ['FT_C2SI'], 'tokenize', f'{WORK}/model.tokenizer.json', '--segments', '-'],
-                         input=json.dumps([{'text': text, 'control': False}]), capture_output=True, text=True, check=True).stdout.split()
-    ids = out[1:1 + int(out[0])]
+    ids = tokenize(text)
     if len(ids) < n: sys.exit(f'kernels: il testo da {len(text)} caratteri da solo {len(ids)} token, ne servono {n}')
     return f'{n} ' + ' '.join(ids[:n])
 
@@ -633,6 +639,129 @@ def render_prefill_arms(n, res, dead):
     report('')
 
 
+# ------------------------------------------------------------------ numerics
+# The held-out test corpora of the quality gate's five domains (the ones tools/route_study/prompts.py cuts its prompts from, same offsets;
+# wiki as in kernel_prompt, so the 512-token wiki prompt is the one of the kernels step), one prompt of each NLENS length per domain, consecutive
+# windows of one tokenization.
+NDOMAINS = (('wiki', 'wiki-test.txt', 20000), ('it', 'it-test.conllu', 0), ('code', 'code-test.txt', 3000), ('math', 'math-test.txt', 0),
+            ('reasoning', 'reasoning-test.txt', 0))
+NLENS = tuple(int(x) for x in os.environ.get('FT_NUMERICS_LENS', '512,2000').split(','))
+CLOSE, FAR = 0.5, 2.0  # a variant's mean KL against NEON's: under CLOSE it is closer to the default than NEON is, over FAR it is farther
+
+
+def numerics_prompts():
+    out, need = [], sum(NLENS)
+    for name, file, skip in NDOMAINS:
+        if os.environ.get('FT_FAKE'): ids = [str(1000 + i * (17 + len(name)) % 5000) for i in range(need)]
+        else:
+            text = open(f'{os.environ["FT_CORPORA"]}/{file}', errors='ignore').read()
+            if file.endswith('.conllu'): text = ' '.join(re.findall(r'# text = (.*)', text))
+            ids = tokenize(text[skip:skip + 12 * need])
+            if len(ids) < need: sys.exit(f'numerics: {file} dopo {skip} caratteri da solo {len(ids)} token, ne servono {need}')
+        at = 0
+        for n in NLENS:
+            out.append((name, n, f'{n} ' + ' '.join(ids[at:at + n])))
+            at += n
+    return out
+
+
+def read_logits(path):
+    """The records MODEL_DUMP_LOGITS appends: u32 readout, u32 prompt tokens, readout FP32 values (little endian)."""
+    data, at, recs = open(path, 'rb').read(), 0, []
+    while at < len(data):
+        readout, n = struct.unpack_from('<II', data, at)
+        v = array.array('f')
+        v.frombytes(data[at + 8:at + 8 + 4 * readout])
+        recs.append((n, v))
+        at += 8 + 4 * readout
+    return recs
+
+
+def logit_gap(ref, var):
+    """How far one prompt's last-position logits `var` are from `ref`: the largest absolute difference, KL(softmax ref || softmax var) in nats,
+    whether the top-1 token is the same, the rank of ref's top-1 in var (1: the same), and ref's top-1 margin over its second."""
+    idx = [i for i, (a, b) in enumerate(zip(ref, var)) if math.isfinite(a) and math.isfinite(b)]
+    r, v = [ref[i] for i in idx], [var[i] for i in idx]
+
+    def log_softmax(x):
+        m = max(x)
+        z = m + math.log(math.fsum(math.exp(t - m) for t in x))
+        return [t - z for t in x]
+
+    lp, lq = log_softmax(r), log_softmax(v)
+    top = max(range(len(r)), key=r.__getitem__)
+    return dict(max_abs=max(abs(a - b) for a, b in zip(r, v)), kl=max(0.0, math.fsum(math.exp(a) * (a - b) for a, b in zip(lp, lq))),
+                same_top=max(range(len(v)), key=v.__getitem__) == top, rank=1 + sum(1 for t in v if t > v[top]),
+                margin=r[top] - max(t for i, t in enumerate(r) if i != top))
+
+
+def numerics_verdict(kl, kl_neon):
+    if kl == 0: return 'identico bit a bit al default'
+    if kl_neon == 0: return 'PIU LONTANO dal default del NEON (che ne e identico)'
+    ratio = kl / kl_neon
+    return f'piu vicino al default del NEON ({1 / ratio:.1f}x meno KL)' if ratio < CLOSE else \
+           f'lontano dal default quanto il NEON ({ratio:.1f}x il suo KL)' if ratio <= FAR else f'PIU LONTANO dal default del NEON ({ratio:.1f}x il suo KL)'
+
+
+def numerics():
+    """Prefill variants against the default on the logits at the last prompt position (MODEL_DUMP_LOGITS), over NDOMAINS x NLENS prompts: the
+    default (S), NEON (N), every FLAG_ARMS switch, and the default again (R: the run-to-run noise, which must be 0). One process per arm,
+    every prompt a request with MODEL_REUSE=0, so each prefill starts from an empty cache."""
+    prompts = numerics_prompts()
+    request = ''.join(f'generate 1\n{line}\n' for _, _, line in prompts)
+    arms = (('S', 'default (SME)', dict(MODEL_PREFILL='cpu')), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon'))) + tuple(
+        (k, name, dict(MODEL_PREFILL='cpu', **env)) for k, name, env in FLAG_ARMS) + (('R', 'default di nuovo (rumore di fondo)', dict(MODEL_PREFILL='cpu')),)
+    logits = {}
+    for key, name, extra in arms:
+        path = f'{OUT}/numerics_{key}.bin'
+        if os.path.exists(path): os.remove(path)
+        log(f'numerics: {key} {name} ({len(prompts)} prompt)')
+        r, secs, s0, s1, noisy = run_serve(dict(BASE, MODEL_MEMORY='8G', MODEL_REUSE='0', MODEL_DUMP_LOGITS=path, **extra), request, f'numerics {key}')
+        recs = read_logits(path) if os.path.exists(path) else []
+        if len(recs) != len(prompts) or len(parse(r.stdout)) != len(prompts):
+            log(f'    ERRORE: {len(recs)} logit e {len(parse(r.stdout))} risposte su {len(prompts)}; stderr: {r.stderr[-300:]}')
+            continue
+        logits[key] = recs
+        log(f'    {secs:.0f} s')
+    report(f'\n## Numerica del prefill: logit all\'ultima posizione del prompt contro il default ({len(prompts)} prompt: {len(NDOMAINS)} domini x {", ".join(map(str, NLENS))} token, 8G)\n')
+    report('Ogni arm fa il prefill degli stessi prompt (corpora di test del gate di qualita) e scrive i logit da cui sceglie il primo token (MODEL_DUMP_LOGITS). '
+           'Sono confrontati con quelli del default S: differenza assoluta massima su tutto il vocabolario, KL(default || variante) in nat, se il token piu probabile e lo stesso '
+           'e il rango che il suo ha nella variante. Il NEON e un percorso numericamente equivalente: e la scala di quanto differiscono due percorsi "uguali". '
+           'R e il default rilanciato: deve dare 0, altrimenti il prefill non e deterministico e le altre righe vanno lette con quel rumore.\n')
+    if 'S' not in logits:
+        report('Il default non ha prodotto logit: niente da confrontare.')
+        return
+    gaps = {k: [logit_gap(a[1], b[1]) for a, b in zip(logits['S'], recs)] for k, recs in logits.items() if k != 'S'}
+    mean = lambda xs: sum(xs) / len(xs)
+    report('| arm | top-1 uguale | rango peggiore | max abs diff logit | KL medio (nat) | KL massimo (nat) | giudizio |')
+    report('|---|---|---|---|---|---|---|')
+    for key, name, _ in arms:
+        if key == 'S': continue
+        g = gaps.get(key)
+        if g is None: report(f'| {key} {name} | n/d | | | | | nessuna corsa valida |'); continue
+        kl = mean([x['kl'] for x in g])
+        verdict = 'la scala (percorso equivalente)' if key == 'N' else numerics_verdict(kl, mean([x['kl'] for x in gaps['N']]) if 'N' in gaps else 0)
+        report(f'| {key} {name} | {sum(x["same_top"] for x in g)}/{len(g)} | {max(x["rank"] for x in g)} | {max(x["max_abs"] for x in g):.2e} | {kl:.2e} | '
+               f'{max(x["kl"] for x in g):.2e} | {verdict} |')
+    report('\nDettaglio per prompt (margine = distacco tra il primo e il secondo token del default: un top-1 che cambia con un margine minuscolo e un pareggio, non un errore):\n')
+    report('| arm | dominio | token | margine default | top-1 | rango | max abs diff | KL (nat) |')
+    report('|---|---|---|---|---|---|---|---|')
+    for key, name, _ in arms:
+        for (dom, n, _), x in zip(prompts, gaps.get(key, [])):
+            report(f'| {key} | {dom} | {n} | {x["margin"]:.3f} | {"uguale" if x["same_top"] else "DIVERSO"} | {x["rank"]} | {x["max_abs"]:.2e} | {x["kl"]:.2e} |')
+    report('')
+    if 'N' in gaps:
+        klN = mean([x['kl'] for x in gaps['N']])
+        for key, name, _ in arms:
+            if key in ('S', 'N', 'R') or key not in gaps: continue
+            g = gaps[key]
+            report(f'- **{key} {name}**: {numerics_verdict(mean([x["kl"] for x in g]), klN)} (KL medio {mean([x["kl"] for x in g]):.2e} contro {klN:.2e} del NEON, '
+                   f'max abs diff {max(x["max_abs"] for x in g):.2e} contro {max(x["max_abs"] for x in gaps["N"]):.2e}, top-1 uguale in {sum(x["same_top"] for x in g)}/{len(g)} '
+                   f'contro {sum(x["same_top"] for x in gaps["N"])}/{len(gaps["N"])}).')
+    if 'R' in gaps and any(x['kl'] or x['max_abs'] for x in gaps['R']):
+        report('\n**ATTENZIONE**: il default rilanciato da logit diversi: il prefill non e deterministico, quindi le differenze sopra includono quel rumore.')
+
+
 # ------------------------------------------------------------------ capture
 def capture():
     path = f'{OUT}/routes.bin'
@@ -825,9 +954,10 @@ def analyze(path=None, label='rotte catturate'):
 
 # Fake binaries for the selftest: the lines are the ones runtime/native.c prints (same format strings).
 FAKE_MODEL = r"""#!/usr/bin/env python3
-import os, sys
+import os, random, struct, sys
 lines = sys.stdin.read().split('\n')
 steps, n = int(lines[0].split()[1]), int(lines[1].split()[0])
+requests = [(int(lines[2 * i].split()[1]), int(lines[2 * i + 1].split()[0])) for i in range(len(lines) // 2)]
 mode = os.environ.get('MODEL_PREFILL', 'cpu')
 k = 2.0 if mode == 'neon' else 1.0  # NEON prefill: twice the time of SME
 k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
@@ -839,6 +969,19 @@ serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwi
 for t in toks: print('TOKEN', t)
 prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with the switch
 print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
+for more_steps, more_n in requests[1:]:  # more requests (the numerics step): tokens and METRICS only
+    for i in range(more_steps): print('TOKEN', 1000 + i)
+    print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d}' % (25 * more_steps, 0.5 * more_n * k, more_n))
+path = os.environ.get('MODEL_DUMP_LOGITS')  # the logits at each prompt's last position: the same base for every arm, plus noise of the arm's size
+if path:
+    eps = 0.0
+    if mode == 'neon': eps = 1e-3  # NEON prefill: other sums
+    if os.environ.get('MODEL_SME_HYPER'): eps = 2e-4  # closer to the default than NEON is
+    if os.environ.get('MODEL_SME_SHARED'): eps = 5e-3  # farther
+    with open(path, 'ab') as f:
+        for i, (_, count) in enumerate(requests):
+            base, noise = random.Random(count + i), random.Random(7 * i + int(eps * 1e6))
+            f.write(struct.pack('<II', 64, count) + struct.pack('<64f', *[base.gauss(0, 3) + noise.gauss(0, eps) for _ in range(64)]))
 e = sys.stderr
 if mode == 'gpu' and os.environ.get('FAKE_NO_GPU'): e.write('metal: no GPU path for this model (fake); it runs on the CPU\n')
 e.write('profile: kernel name=expert_gate_up:4b calls=48.0 mb=800.000 wall_us=10000.0 worker_us=50000.0 gbps=80.0 gbps_worker=16.0\n')
@@ -905,6 +1048,7 @@ def selftest_kernels():
     computepeak()
     kernels()
     check_flags('8G')
+    numerics()
     text = open(f'{OUT}/report.md').read()
     want = ['**Tetto: 100.0 GB/s** (seq, 4 thread)',
             '| neon_usdot_i8 | 3000 | 4 | registers |', '| sme_s16 | 2000 | 1 | dense M=512 |',
@@ -928,9 +1072,15 @@ def selftest_kernels():
             'Prefill totale: S 1000 ms, h 880 ms (-12.0%)', '| hyper:bf16 | 200.0 | 450 | 80.0 | 1125 | 0.40 |',
             '| S default | si |  |', '| h hyper su SME (MODEL_SME_HYPER=1) | NO | 10 |',
             '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
-            '| serial | 250.0 | 500.0 |']
+            '| serial | 250.0 | 500.0 |',
+            ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
+    assert re.search(r'^\| h hyper su SME \| .* \| piu vicino al default del NEON \(\d+\.\dx meno KL\) \|$', text, re.M), text[-3000:]
+    assert os.path.exists(f'{OUT}/numerics_S.bin') and 'ATTENZIONE' not in text
     assert os.path.exists(f'{OUT}/kernels_64_S1.txt') and os.path.exists(f'{OUT}/kernels_2000_N2.txt') and os.path.exists(f'{OUT}/prefill_arms.jsonl')
     assert 'thermal: before 100%' in open(f'{OUT}/kernels_64_S1.txt').read()
     log('selftest kernels: report e tabelle come previsti')
@@ -973,7 +1123,7 @@ def selftest():
 
 
 if __name__ == '__main__':
-    {'matrix': matrix, 'check': check, 'profile': profile, 'membw': membw, 'computepeak': computepeak, 'kernels': kernels, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
+    {'matrix': matrix, 'check': check, 'profile': profile, 'membw': membw, 'computepeak': computepeak, 'kernels': kernels, 'numerics': numerics, 'capture': capture, 'energy': energy, 'analyze': analyze, 'selftest': selftest}[sys.argv[1]]()
 PY
 export FT_MEMS=${FT_MEMS:-8G,6G,10G} FT_ROUNDS=${FT_ROUNDS:-1}
 export FT_OUT=$OUT FT_WORK=$WORK FT_BIN=$WORK/model FT_ENERGY=$WORK/energy FT_MEMBW=$WORK/membw FT_COMPUTEPEAK=$WORK/computepeak FT_C2SI=$REPO/build/c2si FT_CORPORA=$CORPORA
@@ -1030,7 +1180,7 @@ if has link; then
   echo "link ok"
 fi
 NEEDS_MODEL=0
-for st in matrix check profile kernels capture energy; do has $st && NEEDS_MODEL=1; done
+for st in matrix check profile kernels numerics capture energy; do has $st && NEEDS_MODEL=1; done
 [ $NEEDS_MODEL = 0 ] || [ -x "$WORK/model" ] || { echo "manca $WORK/model: lancia anche il passo link"; exit 1; }
 
 has matrix  && { step "matrix: 5 configurazioni x 3 memorie x ABBA (circa 25 minuti)"; python3 "$OUT/ft.py" matrix; }
@@ -1045,6 +1195,9 @@ has computepeak && { step "computepeak: tetto di calcolo della CPU, NEON e SME, 
 has kernels && { step "kernels: profilo per kernel a 8G (64/512/2000 token, SME contro NEON, ABBA, circa 12 minuti) e prefill cpu/neon/gpu/split/hybrid a 512/2000/4096 token (circa 30 minuti)"
                  make -C "$REPO" build/c2si 2>&1 | tail -1
                  python3 "$OUT/ft.py" kernels; }
+has numerics && { step "numerics: logit dopo il prefill, default contro NEON e ogni interruttore, 5 domini x 512/2000 token (circa 12 minuti)"
+                 make -C "$REPO" build/c2si 2>&1 | tail -1
+                 python3 "$OUT/ft.py" numerics; }
 has capture && { step "capture: rotte degli esperti per gli studi offline (circa 6 minuti)"; python3 "$OUT/ft.py" capture; }
 has energy  && { step "energy: NEON/SME e thread, joule per token (circa 10 minuti)"; python3 "$OUT/ft.py" energy; }
 has analyze && [ -f "$OUT/routes.bin" ] && { step "analyze: prefisso su traccia e miss per layer (circa 3 minuti)"; python3 "$OUT/ft.py" analyze; }
