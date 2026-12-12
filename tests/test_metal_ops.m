@@ -24,7 +24,7 @@ static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> device, id<MTLLib
         exit(1);
     }
     NSError *error = nil;
-    id<MTLComputePipelineState> state = metal_pipeline(device, function, archive, MTLPipelineOptionFailOnBinaryArchiveMiss, &error);
+    id<MTLComputePipelineState> state = metal_pipeline(device, function, archive, archive ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone, &error);
     if (!state) {
         fprintf(stderr, "test_metal_ops: pipeline %s on %s: %s (%ld): %s\n", name.UTF8String, device.name.UTF8String,
                 error.domain.UTF8String, (long)error.code, error.localizedDescription.UTF8String);
@@ -263,6 +263,9 @@ int main(int argc, char **argv)
         return 2;
     }
     @autoreleasepool {
+        NSError *missing = nil;
+        assert(!metal_pipeline(nil, nil, nil, MTLPipelineOptionFailOnBinaryArchiveMiss, &missing) && missing);
+        if (argc == 2 && !strcmp(argv[1], "--missing-archive")) return 0;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
             fputs("test_metal_ops: no Metal device\n", stderr);
@@ -280,6 +283,13 @@ int main(int argc, char **argv)
             NSData *data = [NSData dataWithContentsOfFile:@(argv[1])];
             archive = metal_open_archive(device, data.bytes, data.length);
             if (!archive) return 1;
+            assert(library.functionNames.count);
+            // Empty archive with a real function. A portable compilation fallback would succeed.
+            id<MTLBinaryArchive> empty = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
+            assert(empty);
+            id<MTLFunction> fn = [library newFunctionWithName:library.functionNames.firstObject];
+            assert(!metal_pipeline(device, fn, empty, MTLPipelineOptionFailOnBinaryArchiveMiss, &error) && error);
+            for (NSString *name in library.functionNames) load_pipeline(device, library, name);
         }
         assert(library && queue);
         enum { W = 133, T = 3, S = METAL_RESIDUAL_SOURCES, Q = 3, ROW = T * W };

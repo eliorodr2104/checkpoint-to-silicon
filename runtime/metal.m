@@ -131,7 +131,12 @@ static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString *na
 {
     NSError *error = nil;
     id<MTLFunction> function = [library newFunctionWithName:name];
-    id<MTLComputePipelineState> state = function ? metal_pipeline(device, function, archive, MTLPipelineOptionNone, &error) : nil;
+#if MODELC_METAL_ARCHIVE
+    const MTLPipelineOption options = MTLPipelineOptionFailOnBinaryArchiveMiss;
+#else
+    const MTLPipelineOption options = MTLPipelineOptionNone;
+#endif
+    id<MTLComputePipelineState> state = function ? metal_pipeline(device, function, archive, options, &error) : nil;
     if (!state) open_failure = "pipeline";
     if (!state) fprintf(stderr, "metal: no pipeline for %s: %s\n", name.UTF8String, error ? error.localizedDescription.UTF8String : "no such function");
     return state;
@@ -154,7 +159,10 @@ static id<MTLLibrary> open_library(void)
     id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
     if (!library) fprintf(stderr, "metal library: %s\n", error.localizedDescription.UTF8String);
 #if MODELC_METAL_ARCHIVE
-    if (library) archive = metal_open_archive(device, metallib_start, size);
+    if (library && !(archive = metal_open_archive(device, metallib_start, size))) {
+        open_failure = "archive";
+        return nil;
+    }
 #endif
     return library;
 }

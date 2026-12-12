@@ -128,7 +128,7 @@ runtime-check:
 	$(CC) -mcpu=native -fblocks -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -fsyntax-only runtime/metal.m runtime/metal_loop.m
 
 build/metal_ops.metallib: runtime/metal_ops.metal runtime/metal_ops.h runtime/metal_experts.metal runtime/metal_experts.h | build
-	xcrun metal -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
+	$(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal) -O3 -std=metal3.1 -fno-fast-math -ffp-contract=off $< -o $@
 
 build/test_metal_ops: tests/test_metal_ops.m runtime/metal_ops.h runtime/metal_experts.h runtime/metal_pipeline.h runtime/metal_loop.h runtime/metal_loop.m | build
 	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $< runtime/metal_loop.m -framework Metal -framework Foundation -o $@

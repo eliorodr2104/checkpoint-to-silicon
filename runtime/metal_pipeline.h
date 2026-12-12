@@ -35,6 +35,11 @@ static id<MTLBinaryArchive> metal_open_archive(id<MTLDevice> device, const void 
 static id<MTLComputePipelineState> metal_pipeline(id<MTLDevice> device, id<MTLFunction> function,
                                                    id<MTLBinaryArchive> archive, MTLPipelineOption options, NSError **error)
 {
+    if (!archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
+        if (error) *error = [NSError errorWithDomain:@"C2Si.Metal" code:1
+                              userInfo:@{NSLocalizedDescriptionKey: @"required Metal binary archive missing"}];
+        return nil;
+    }
     if (!archive) return [device newComputePipelineStateWithFunction:function error:error];
     MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
     desc.computeFunction = function;

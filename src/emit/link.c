@@ -159,7 +159,7 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
     run_program(metal, NULL, NULL);
     const char *arch = getenv("MODELC_METAL_ARCH");
     if (arch && *arch) {
-        const char *pack[] = {"/bin/sh", RUNTIME_DIR "/metal_archive.sh", r->metallib, r->metallib, arch, compiler, NULL};
+        const char *pack[] = {"/bin/sh", RUNTIME_DIR "/metal_archive.sh", r->metallib, r->metallib, arch, compiler, dense ? "fast" : "precise", NULL};
         run_program(pack, NULL, NULL);
     }
     free(compiler);
@@ -269,13 +269,20 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
         RUNTIME_DIR "/../src/frontend/safetensors.c", RUNTIME_DIR "/../src/reference/dspark_block.c",
         RUNTIME_DIR "/../src/reference/dspark_head.c", RUNTIME_DIR "/../src/reference/tech_dspark.c", "-framework", "Accelerate", NULL};
     const char *const *base = r->metal_object ? clang : cpu_only;
-    if (dspark) {
-        const char *command[sizeof(clang) / sizeof(*clang) + sizeof(dspark_sources) / sizeof(*dspark_sources)];
-        size_t used = 0;
-        while (base[used]) command[used] = base[used], ++used;
-        memcpy(command + used, dspark_sources, sizeof(dspark_sources));
-        run_program(command, NULL, NULL);
-    } else run_program(base, NULL, NULL);
+    char *manifest = path_join(r->scratch, "prefill.metallib.manifest");
+    const char *variants[] = {"-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__mtlvariants", "-Xlinker", manifest};
+    const char *command[sizeof(clang) / sizeof(*clang) + sizeof(dspark_sources) / sizeof(*dspark_sources)
+                        + sizeof(variants) / sizeof(*variants)];
+    size_t used = 0;
+    while (base[used]) command[used] = base[used], ++used;
+    if (r->metal_object && file_exists(manifest)) {
+        memcpy(command + used, variants, sizeof variants);
+        used += sizeof variants / sizeof(*variants);
+    }
+    command[used] = NULL;
+    if (dspark) memcpy(command + used, dspark_sources, sizeof(dspark_sources));
+    run_program(command, NULL, NULL);
+    free(manifest);
     fprintf(stderr, "time: link: %.1f s\n", seconds() - start);
     unlink(schedule_copy);
     unlink(forward_copy);
@@ -314,7 +321,12 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
 
 void runtime_free(struct runtime *r)
 {
-    if (r->metal_object) unlink(r->metallib), unlink(r->metal_object);
+    if (r->metal_object) {
+        char *manifest = path_join(r->scratch, "prefill.metallib.manifest");
+        unlink(manifest);
+        free(manifest);
+        unlink(r->metallib), unlink(r->metal_object);
+    }
     rmdir(r->scratch);
     free(r->metallib), free(r->metal_object), free(r->scratch);
     memset(r, 0, sizeof(*r));
