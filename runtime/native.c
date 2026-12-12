@@ -206,6 +206,8 @@ static unsigned row_of(unsigned id) { return id; }
 static struct metal_request metal_request = {.backend = "cpu"};
 #if GPU_PREFILL || MODEL_GPU_HYBRID
 #include "metal.h"
+#include "metal_workspace.h"
+static const char *metal_refusal;
 #endif
 #if MODEL_GPU_HYBRID
 #include "metal_plan.h"
@@ -444,7 +446,14 @@ static struct {
     unsigned simulate_at, simulate_level;  // MODEL_PRESSURE
 } memory;
 
-#if defined(MODEL_EXPERTS) || GPU_PREFILL
+#if GPU_PREFILL || MODEL_GPU_HYBRID
+static bool metal_pressure(void)
+{
+    return (memory.level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) != 0;
+}
+#endif
+
+#if defined(MODEL_EXPERTS) || GPU_PREFILL || MODEL_GPU_HYBRID
 static void memory_watch_pressure(void)
 {
     static dispatch_source_t source;
@@ -4668,7 +4677,7 @@ static bool open_gpu(const struct compiled_model *model, bool bounded_setup)
     const struct gpu_model m = {weight_start, OPERAND_BYTES, MODEL_LAYERS, MODEL_WIDTH, MODEL_HIDDEN, MODEL_HEADS, MODEL_KV,
                                 MODEL_ROTATION_BLOCK_WIDTH, MODEL_ROTATION_BLOCK_HIDDEN, rotation_width, rotation_hidden,
                                 model->work->frequency, layers, TUNE_GPU_GROUPS, TUNE_GPU_SHORT, TUNE_GPU_SPLIT, TUNE_GPU_STAGING};
-    size_t budget = SIZE_MAX;
+    size_t budget = memory.bounded ? memory_room() : SIZE_MAX;
     if (bounded_setup && memory.bounded) {
         const size_t room = memory_room(), first = kv_resident_bytes(model, kv_round_end(model, 1));
         const size_t extra = first > memory.kv ? first - memory.kv : 0;
@@ -4690,9 +4699,11 @@ static size_t shadow_bytes(unsigned end)
 
 static void *shadow_open(struct compiled_model *model, unsigned position, unsigned T)
 {
-    memory_charge(shadow_bytes(position + T));
     shadow_context = (position + T + 8191) / 8192 * 8192, shadow_from = position, shadow_tokens = T;
-    shadow = kv_reserve(cache_bytes(shadow_context, KV_FP16));
+    shadow = mmap(NULL, cache_bytes(shadow_context, KV_FP16), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+                  VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0);
+    if (shadow == MAP_FAILED) { shadow = NULL; metal_refusal = "allocation"; return NULL; }
+    memory_charge(shadow_bytes(position + T));
     const unsigned closed = position / KIVI_GROUP * KIVI_GROUP;
     for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
         check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
@@ -4737,19 +4748,45 @@ static size_t gpu_spans(void *cache, unsigned context, unsigned format, unsigned
     return ((size_t)end * MODEL_KV * sizeof(kv_t) + CACHE_PAGE - 1) & ~(size_t)(CACHE_PAGE - 1);
 }
 
+// Reserve only after both the temporary rows and KV growth fit. A failed
+// mapping leaves the pass untouched, so the existing CPU path can take over.
+static void *metal_temporary(const struct compiled_model *model, unsigned rows, unsigned position, unsigned end)
+{
+    const size_t page = vm_page_size, bytes = (size_t)rows * MODEL_WIDTH * sizeof(float);
+    const size_t kv = kv_resident_bytes(model, kv_round_end(model, end));
+    struct metal_workspace plan = {page, SIZE_MAX, memory.bounded ? memory_room() : SIZE_MAX, 0, metal_pressure()};
+    size_t rounded;
+    if (!metal_reserve(&plan, 1, bytes, &rounded)
+        || !metal_reserve(&plan, 1, kv > memory.kv ? kv - memory.kv : 0, NULL)
+        || (model->format == KV_COMPACT && !metal_reserve(&plan, 1, shadow_bytes(position + rows), NULL))) {
+        metal_refusal = plan.pressure ? "pressure" : "budget";
+        return NULL;
+    }
+    void *ptr = memory.bounded ? mmap(NULL, rounded, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+                                       VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0) : malloc(bytes);
+    if (!ptr || ptr == MAP_FAILED) { metal_refusal = "allocation"; return NULL; }
+    memory_charge(rounded);
+    return ptr;
+}
+
 // The decoder layers on the GPU for ids[0..T) from position: x gets the T hidden states before the output norm.
 static float (*gpu_layers(struct compiled_model *model, const unsigned *ids, unsigned T, unsigned position))[MODEL_WIDTH]
 {
-    float (*x)[MODEL_WIDTH] = temporary_workspace((size_t)T * sizeof(*x));
-    check(x != NULL, "GPU allocation failed");
+    float (*x)[MODEL_WIDTH] = metal_temporary(model, T, position, position + T);
+    if (!x) return NULL;
     for (unsigned t = 0; t < T; ++t) embed(ids[t], x[t]);
     for (unsigned l = 0; l < MODEL_LAYERS; ++l) kivi_rewrite(l, position);  // codes again in the next block_step
     kv_grow(model, position + T);
     const bool compact = model->format == KV_COMPACT;
     void *cache = compact ? shadow_open(model, position, T) : model->work->cache, *keys[MODEL_LAYERS], *values[MODEL_LAYERS];
+    if (!cache) { temporary_workspace_free(x, (size_t)T * sizeof(*x)); return NULL; }
     const size_t bytes = compact ? gpu_spans(cache, shadow_context, KV_FP16, position + T, keys, values)
                                  : gpu_spans(cache, model->context, model->format, position + T, keys, values);
-    gpu_forward(x[0], T, position, keys, values, bytes);
+    if (!gpu_forward(x[0], T, position, keys, values, bytes)) {
+        if (compact) shadow_close();
+        temporary_workspace_free(x, (size_t)T * sizeof(*x));
+        return NULL;
+    }
     for (unsigned l = 0; l < MODEL_LAYERS && compact; ++l) shadow_pack(model, l);
     if (compact) shadow_close();
     return x;
@@ -4803,20 +4840,25 @@ static struct adaptive_prefill_choice adaptive_request(const struct compiled_mod
 // waiting for the GPU's keys and values of that layer (block_step). Only the last token's logits land in w->logits.
 // Then the share moves a quarter of the way to the one that would have balanced the two units' token rates; the
 // CPU's rate leaves out its waits, so a slow GPU moves tokens to the CPU and a busy CPU moves them to the GPU.
-static void split_layers(struct compiled_model *model, const unsigned *ids, unsigned count, unsigned g, unsigned position)
+static bool split_layers(struct compiled_model *model, const unsigned *ids, unsigned count, unsigned g, unsigned position)
 {
-    float (*x)[MODEL_WIDTH] = temporary_workspace((size_t)g * sizeof(*x));
-    check(x != NULL, "GPU allocation failed");
+    float (*x)[MODEL_WIDTH] = metal_temporary(model, g, position, position + count);
+    if (!x) return false;
     for (unsigned t = 0; t < g; ++t) embed(ids[t], x[t]);
     for (unsigned l = 0; l < MODEL_LAYERS; ++l) kivi_rewrite(l, position);
     kv_grow(model, position + count);
     const bool compact = model->format == KV_COMPACT;
     void *cache = compact ? shadow_open(model, position, g) : model->work->cache;  // packed by block_step
     void *keys[MODEL_LAYERS], *values[MODEL_LAYERS];
+    if (!cache) { temporary_workspace_free(x, (size_t)g * sizeof(*x)); return false; }
     const size_t bytes = compact ? gpu_spans(cache, shadow_context, KV_FP16, position + g, keys, values)
                                  : gpu_spans(cache, model->context, model->format, position + g, keys, values);
     const double start = milliseconds();
-    check(gpu_begin(x[0], g, position, keys, values, bytes), "split pass too long for the GPU");
+    if (!gpu_begin(x[0], g, position, keys, values, bytes)) {
+        if (compact) shadow_close();
+        temporary_workspace_free(x, (size_t)g * sizeof(*x));
+        return false;
+    }
     split_waiting = true, split_wait_ms = 0;
     for (unsigned i = g; i < count;) {
         const unsigned T = count - i < BLOCK ? count - i : BLOCK;
@@ -4827,10 +4869,11 @@ static void split_layers(struct compiled_model *model, const unsigned *ids, unsi
     const double cpu = milliseconds() - start - split_wait_ms, gpu = gpu_end(x[0], g);
     temporary_workspace_free(x, (size_t)g * sizeof(*x));
     if (compact) shadow_close();
-    if (share_fixed || !(cpu > 0 && gpu > 0)) return;
+    if (share_fixed || !(cpu > 0 && gpu > 0)) return true;
     const double gpu_rate = g / gpu, cpu_rate = (count - g) / cpu;
     gpu_share += (gpu_rate / (gpu_rate + cpu_rate) - gpu_share) / 4;
     gpu_share = gpu_share < 0.1 ? 0.1 : gpu_share > 0.95 ? 0.95 : gpu_share;  // both units keep a slice to be measured
+    return true;
 }
 #endif
 
@@ -4846,14 +4889,14 @@ static void prefill(struct compiled_model *model, const unsigned *ids, unsigned 
 #if GPU_PREFILL
     const unsigned split = count > 1 ? split_count(count) : 0;
     if (split) {
-        split_layers(model, ids, count, split, position);
-        return;
-    }
-    if (count == 1 ? gpu_decode : !adaptive_cpu_prefill && gpu_bulk(count)) {
+        if (split_layers(model, ids, count, split, position)) return;
+    } else if (count == 1 ? gpu_decode : !adaptive_cpu_prefill && gpu_bulk(count)) {
         float (*x)[MODEL_WIDTH] = gpu_layers(model, ids, count, position);
-        readout_rows(x + count - 1, 1, model->work->logits);
-        temporary_workspace_free(x, (size_t)count * sizeof(*x));
-        return;
+        if (x) {
+            readout_rows(x + count - 1, 1, model->work->logits);
+            temporary_workspace_free(x, (size_t)count * sizeof(*x));
+            return;
+        }
     }
 #endif
     static int wanted = -1;
@@ -4983,7 +5026,7 @@ static void score_plan(struct compiled_model *model, unsigned *ids)
     // MODEL_SCORE_STEP=1: one token at a time through the decode path (MODEL_DECODE applies), as generation runs.
     const bool stepwise = SETTING("SCORE_STEP") != NULL;
 #if MODEL_GPU_HYBRID
-    hybrid_prefill = hybrid_available && !stepwise;
+    hybrid_prefill = hybrid_available && !stepwise && !metal_pressure();
 #endif
     // MODEL_SCORE_TOP=FILE: the reference's most likely tokens per position (their count, then per token the ids and
     // log-probabilities), from the compiler's gate. Each ROW line then adds the KL from the reference on those tokens
@@ -5032,6 +5075,7 @@ static void score_plan(struct compiled_model *model, unsigned *ids)
         if (gpu_row && (hidden_rows = split_count(count - 1))) hidden = gpu_layers(model, ids, hidden_rows, 0);
         else if (gpu_row && gpu_threshold && count - 1 >= gpu_threshold)
             hidden = gpu_layers(model, ids, count - 1, 0), hidden_rows = count - 1;
+        if (!hidden) hidden_rows = 0;
 #endif
         for (unsigned i = 0, T; i + 1 < count; i += T) {
             T = stepwise ? 1 : count - 1 - i < BLOCK ? count - 1 - i : BLOCK;
@@ -5567,7 +5611,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #if MODEL_GPU_HYBRID
     hybrid_residual_batches = hybrid_message_batches = hybrid_bf16_batches = hybrid_conv_batches = 0;
     hybrid_expert_batches = hybrid_attention_full_batches = hybrid_attention_ring_batches = hybrid_attention_fallbacks = 0;
-    hybrid_prefill = hybrid_available;
+    hybrid_prefill = hybrid_available && !metal_pressure();
 #endif
 #if GPU_PREFILL
     adaptive_cpu_prefill = choice.cpu;
@@ -5575,11 +5619,16 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     // Bound the sample to prefill, including early dense returns and excluding GPU decode.
     struct gpu_hybrid_metrics metal = {0};
 #if GPU_PREFILL || MODEL_GPU_HYBRID
+    metal_refusal = NULL;
+#if MODEL_GPU_HYBRID
+    if (hybrid_available && !hybrid_prefill) metal_refusal = "pressure";
+#endif
     (void)gpu_hybrid_take_metrics();
 #endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
 #if GPU_PREFILL || MODEL_GPU_HYBRID
     metal = gpu_hybrid_take_metrics();
+    if (metal_refusal) metal.failure = metal_refusal;
 #endif
 #ifdef MODEL_EXPERTS
     if (bench_routes) {
@@ -6466,7 +6515,9 @@ int main(int argc, char **argv)
         }
         if (tier.skip > 0) budget = 0;
 #endif
+        if (hybrid_ops) memory_watch_pressure();
         const struct gpu_hybrid_config config = {
+            .pressure = metal_pressure(),
             .weights = weight_start, .weight_bytes = OPERAND_BYTES, .budget = budget, .expert_headroom = expert_headroom,
             .width = MODEL_WIDTH, .hidden = MODEL_HIDDEN, .capacity = BLOCK, .expert_capacity = expert_capacity,
             .residual = hybrid_ops & HYBRID_RESIDUAL, .message = hybrid_ops & HYBRID_MESSAGE,

@@ -29,7 +29,8 @@ void gpu_rope(const float *frequency, float gain);
 // keys[l], values[l]: layer l's FP16 keys and values in the CPU's KV cache, `kv` halves per position, page aligned.
 // Each is wrapped without a copy for `bytes` (a page multiple covering position + T positions): Metal wires what a
 // command buffer uses, so it gets only the positions in use, never the cache's reservation.
-void gpu_forward(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
+// Returns false before submission if a cache view cannot be borrowed.
+bool gpu_forward(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
 // The same pass without waiting (one split pass, T <= 512, else false): gpu_wait_layer returns once the keys and values
 // of that layer are in the cache, gpu_end waits for the pass, writes x as gpu_forward does and returns the ms from
 // gpu_begin to the GPU's end.
@@ -42,6 +43,7 @@ struct gpu_hybrid_config {
     const unsigned char *weights;
     size_t weight_bytes, budget, expert_headroom;
     unsigned width, hidden, capacity, expert_capacity;
+    bool pressure;
     bool residual, message, message_full, bf16, convolution, attention, attention_full, experts;
 };
 // Returns charged workspace bytes, or zero when the selected Metal ops could not open. Core weights are borrowed.

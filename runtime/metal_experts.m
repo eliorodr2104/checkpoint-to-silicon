@@ -21,8 +21,9 @@ static size_t gpu_hybrid_experts_open(id<MTLLibrary> library, unsigned width, un
     if (packed_row > limit / 2 || packed_down > limit) return 0;
     const size_t gate_up = 2 * ((packed_row + 15) & ~(size_t)15);
     const size_t down = (packed_down + 15) & ~(size_t)15;
-    const size_t packed = ((gate_up > down ? gate_up : down) + page - 1) & ~(page - 1);
-    if (packed > limit || packed > budget) return 0;
+    struct metal_workspace plan = {page, limit, budget, 0, false};
+    size_t packed, activation, output;
+    if (!metal_reserve(&plan, 1, gate_up > down ? gate_up : down, &packed)) return 0;
     const size_t activation_row = 2 * (size_t)dim + (size_t)(dim / 64) * sizeof(struct metal_expert_stats);
     const size_t gate_up_columns = 2 * (size_t)hidden;
     const size_t output_row = (gate_up_columns > width ? gate_up_columns : width) * sizeof(float);
@@ -32,19 +33,17 @@ static size_t gpu_hybrid_experts_open(id<MTLLibrary> library, unsigned width, un
     // Both buffers are charged in whole pages. Find the largest slice without reserving more than the block needs.
     while (lo < hi) {
         const size_t rows = lo + (hi - lo + 1) / 2;
-        const size_t activation = (rows * activation_row + page - 1) & ~(page - 1);
-        const size_t output = (rows * output_row + page - 1) & ~(page - 1);
-        if (activation <= budget - packed && output <= budget - packed - activation) lo = rows;
+        struct metal_workspace attempt = plan;
+        if (metal_reserve(&attempt, rows, activation_row, NULL) && metal_reserve(&attempt, rows, output_row, NULL)) lo = rows;
         else hi = rows - 1;
     }
-    if (lo < 2) return 0;
-    const size_t activation = (lo * activation_row + page - 1) & ~(page - 1);
-    const size_t output = (lo * output_row + page - 1) & ~(page - 1);
+    if (lo < 2 || !metal_reserve(&plan, lo, activation_row, &activation)
+        || !metal_reserve(&plan, lo, output_row, &output)) return 0;
     id<MTLComputePipelineState> project = pipeline(library, @"affine_expert_project");
     if (!project || !project.threadExecutionWidth || project.maxTotalThreadsPerThreadgroup < project.threadExecutionWidth)
         return 0;
     const char *batch = getenv("MODEL_METAL_BATCH");
-    expert_batching = (!batch || strcmp(batch, "0")) && packed <= limit / 2 && packed <= (budget - activation - output) / 2;
+    expert_batching = (!batch || strcmp(batch, "0")) && packed <= limit / 2 && packed <= budget - plan.used;
     id<MTLBuffer> weights = [device newBufferWithLength:expert_batching ? 2 * packed : packed options:MTLResourceStorageModeShared];
     if (!weights && expert_batching) {
         expert_batching = false;
