@@ -1110,7 +1110,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         }
     }
     fprintf(out, "    {1, {%u}, %u, {{%zu, %u}}, false},\n};\n", words->padded, c->width, head_at->offset, head_at->bits);
-    if (indexed) fputs("#define MODEL_GPU 0\n#define MODEL_GPU_LACKS \"sparse index attention uses CPU\"\n", out);
+    if (indexed) emit_indexed_gpu_rule(out, c);
     else emit_gpu_rule(out, c, q->bits, q->count);
     char *experts_path = checked_malloc(strlen(weights_path) + sizeof(".experts"));
     strcat(strcpy(experts_path, weights_path), ".experts");

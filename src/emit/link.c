@@ -2,6 +2,7 @@
 // clang. The payload lands in a read-only __MODEL,__weights section; the Metal prefill kernels, built for the model's
 // dimensions, in __TEXT,__metallib.
 #include "link.h"
+#include "metal_selection.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -129,17 +130,17 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
         if (!strncmp(line, "#define MODEL_", 14)) memcpy(defines + used, line, length), used += length;
         line += length;
     }
-    const bool indexed = strstr(text, "#define MODEL_QSA 1\n") != NULL;
-    const bool dense = !indexed && strstr(text, "#define MODEL_GPU 1") != NULL;
     const char *enable_hybrid = getenv("MODELC_METAL_HYBRID");
-    const bool hybrid = !indexed && enable_hybrid && !strcmp(enable_hybrid, "1") && strstr(text, "#define MODEL_GPU_HYBRID 1");
+    const struct metal_selection selection = metal_selection(text, enable_hybrid && !strcmp(enable_hybrid, "1"));
+    const bool dense = selection.dense, hybrid = selection.hybrid;
     if (!dense && !hybrid) {
         free(r->metallib), free(r->metal_object), free(defines), free(text);
         r->metallib = r->metal_object = NULL;
         return;
     }
     char *dims = path_join(r->scratch, "model_dims.h");
-    write_file(dims, defines, used);
+    // Operation kernels have a dynamic ABI. Never replay superseded definitions into their compilation.
+    write_file(dims, defines, dense ? used : 0);
     free(defines);
     free(text);
 

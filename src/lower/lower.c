@@ -393,9 +393,9 @@ static void metal_plan(FILE *out, bool full, unsigned mask)
                  "#define MODEL_METAL_OP_MASK %u\n", full, mask != 0, mask);
 }
 
-void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count)
+static void emit_metal(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count, bool indexed)
 {
-    const char *lacks = metal_lacks(c, bits, count);
+    const char *lacks = indexed ? "sparse index attention uses CPU" : metal_lacks(c, bits, count);
     fprintf(schedule, "#define MODEL_GPU %d\n#define MODEL_GPU_LACKS \"%s\"\n", !lacks, lacks ? lacks : "");
     if (!lacks) { metal_plan(schedule, true, 0); return; }
     const bool general = lower_general_kind(c);
@@ -413,9 +413,11 @@ void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *
             expert |= o->tech == TECH_MOE;
         }
     }
+    // QSA owns attention and its cache. A block router is independent of both.
+    if (indexed) attention = false;
     const unsigned mask = (residual ? HYBRID_RESIDUAL : 0)
                         | (message ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
-                        | (message || attention ? HYBRID_BF16 : 0)
+                        | (message || attention || (indexed && expert) ? HYBRID_BF16 : 0)
                         | (convolution ? HYBRID_CONV : 0) | (expert ? HYBRID_EXPERT : 0)
                         | (attention ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0);
     metal_plan(schedule, false, mask);
@@ -423,6 +425,16 @@ void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *
         fprintf(schedule, "#define MODEL_GPU_HYBRID 1\n#define MODEL_GPU_HYBRID_RESIDUAL %d\n#define MODEL_GPU_HYBRID_MESSAGE %d\n"
                           "#define MODEL_GPU_HYBRID_CONV %d\n#define MODEL_GPU_HYBRID_EXPERT %d\n#define MODEL_GPU_HYBRID_ATTENTION %d\n",
                 residual, message, convolution, expert, attention);
+}
+
+void emit_gpu_rule(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count)
+{
+    emit_metal(schedule, c, bits, count, false);
+}
+
+void emit_indexed_gpu_rule(FILE *schedule, const struct composition *c)
+{
+    emit_metal(schedule, c, NULL, 0, true);
 }
 
 // schedule.h: per block kind its weight struct and table, then the prefetch plan.

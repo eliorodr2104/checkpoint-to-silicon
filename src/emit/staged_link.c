@@ -223,9 +223,13 @@ static void upgrade_qsa(const struct composition *c, char *const paths[LINK_INPU
                       "#undef MODEL_CONTEXT\n#define MODEL_CONTEXT %u\n"
                       "#define MODEL_QSA 1\n#define MODEL_QSA_HAS_ADDENDUM 1\n"
                       "#undef MODEL_GPU\n#undef MODEL_GPU_HYBRID\n#undef MODEL_GPU_LACKS\n"
-                      "#define MODEL_GPU 0\n#define MODEL_GPU_LACKS \"sparse index attention uses CPU\"\n"
-                      "static const struct qsa_c model_qsa_addendum[MODEL_KV_LAYERS] = {\n",
+                      "#undef MODEL_GPU_HYBRID_RESIDUAL\n#undef MODEL_GPU_HYBRID_MESSAGE\n#undef MODEL_GPU_HYBRID_CONV\n"
+                      "#undef MODEL_GPU_HYBRID_EXPERT\n#undef MODEL_GPU_HYBRID_ATTENTION\n"
+                      "#undef MODEL_METAL_PLAN_VERSION\n#undef MODEL_METAL_CPU_FALLBACK\n#undef MODEL_METAL_HAS_FULL_DRIVER\n"
+                      "#undef MODEL_METAL_HAS_OPS\n#undef MODEL_METAL_OP_MASK\n",
             c->layers, c->width, c->context);
+    emit_indexed_gpu_rule(schedule, c);
+    fputs("static const struct qsa_c model_qsa_addendum[MODEL_KV_LAYERS] = {\n", schedule);
 
     unsigned positional = 0, recurrent = 0, rows[RECIPE_BLOCKS] = {0};
     uint64_t plan = 0;

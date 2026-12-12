@@ -1,5 +1,6 @@
 #include "../src/lower/lower.h"
 #include "../runtime/metal_plan.h"
+#include "../src/emit/metal_selection.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,4 +35,19 @@ int main(void)
     check_plan(&c, HYBRID_EXPERT);
     block.count = 3;
     check_plan(&c, HYBRID_EXPERT | HYBRID_BF16 | HYBRID_ATTENTION | HYBRID_ATTENTION_FULL);
+    char *text = NULL;
+    size_t bytes;
+    FILE *f = open_memstream(&text, &bytes);
+    fputs("#define MODEL_GPU 1\n#define MODEL_GPU_HYBRID 1\n#undef MODEL_GPU\n#undef MODEL_GPU_HYBRID\n"
+          "#define MODEL_QSA 1\n", f);
+    emit_indexed_gpu_rule(f, &c);
+    fclose(f);
+    assert(strstr(text, "#define MODEL_METAL_OP_MASK 20\n"));
+    assert(strstr(text, "#define MODEL_GPU_HYBRID_ATTENTION 0\n"));
+    assert(!metal_selection(text, false).hybrid && !metal_selection(text, true).dense);
+    assert(metal_selection(text, true).hybrid);
+    assert(!metal_selection("#define MODEL_GPU_HYBRID 1\n#undef MODEL_GPU_HYBRID\n", true).hybrid);
+    assert(!metal_selection("#define MODEL_GPU 10\n", true).dense);
+    assert(!metal_selection("#define MODEL_GPU 1\n#define MODEL_QSA 1\n", true).dense);
+    free(text);
 }
