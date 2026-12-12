@@ -183,6 +183,37 @@ static void check_routes(void)
     puts("test_expert_io: route lists and pooled BF16 selection give the scan's bytes");
 }
 
+#if SME_PREFILL
+// MODEL_SME_ACT_REUSE through moe_block: the layer's tokens prepared once and placed per expert give the bytes of every
+// SME expert gathering and preparing its own rows, with both experts on SME (every token of the layer is in one of
+// them) and with one on SME and one in the NEON group (its tokens fewer than sme_tokens, so only some rows are needed).
+static void check_act_reuse(void)
+{
+    assert(sme_fused);
+    static row_t input[TOKENS], reuse[TOKENS], again[TOKENS];
+    static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned i = 0; i < MODEL_WIDTH; ++i)
+            input[t][i] = (t & 1 ? -1.0f : 1.0f) * (1 + (int)((i * 3 + t) % 11)) / 13;
+    const bool was_sme = use_sme, was_fused = sme_fused, was_reuse = sme_act_reuse;
+    const unsigned was_tokens = sme_tokens;
+    use_sme = true;
+    for (unsigned half = 0; half < 2; ++half)  // both experts on SME; only the larger (T odd: (T + 1) / 2 tokens, the other T / 2)
+        for (unsigned T = 33; T <= TOKENS; T += 2) {
+            sme_tokens = half ? (T + 1) / 2 : 1;
+            const uint64_t batches = sme_expert_batches;
+            for (unsigned on = 0; on < 2; ++on) {
+                sme_act_reuse = on;
+                reset_slots(0, sizeof(packed));
+                moe_block(&moe_fixture, &router, NULL, 0, 0, input, T, on ? reuse : again, hidden, up, 0);
+            }
+            assert(sme_expert_batches > batches && !memcmp(reuse, again, T * sizeof(*reuse)));
+        }
+    use_sme = was_sme, sme_fused = was_fused, sme_act_reuse = was_reuse, sme_tokens = was_tokens;
+    puts("test_expert_io: SME experts on tokens prepared once per layer give the bytes of per-expert preparation");
+}
+#endif
+
 static void shared_matrix(uint16_t *w, unsigned count, unsigned salt)
 {
     for (unsigned j = 0; j < count; ++j) {
@@ -838,6 +869,9 @@ int main(int argc, char **argv)
     assert(tier.slots != MAP_FAILED);
     check_shared();
     check_routes();
+#if SME_PREFILL
+    check_act_reuse();
+#endif
     compare(1);
     compare(7);
     compare(TOKENS);

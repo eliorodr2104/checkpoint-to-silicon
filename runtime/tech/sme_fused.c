@@ -357,16 +357,21 @@ static void chain_rows(unsigned row0)
 
 // The activations (one pool phase, as for the panel path, unless gate/up's units prepared them), then one unit per
 // panel.
+// An input the caller already placed in fused_input (an SME expert reusing its tokens' prepared rows, tech/moe.c): the
+// call whose x is fused_x_ready, with that shape, skips its activation phase, as for `chain_ready` above.
+static struct sme_input fused_input;
+static const float *fused_x_ready;
+
 static void sme_fused_many(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                            const float *x, unsigned cols, unsigned tokens, bool gated, bool narrow, const struct moe_c *capped)
 {
-    static struct sme_input input;
-    struct sme_input *in = &input;
+    struct sme_input *in = &fused_input;
     const bool ready = x == chain_ready && chain.in.cols == cols && chain.in.tokens == tokens && chain.in.narrow == narrow;
-    chain_ready = NULL;
+    const bool placed = x == fused_x_ready && fused_input.cols == cols && fused_input.tokens == tokens && fused_input.narrow == narrow;
+    chain_ready = fused_x_ready = NULL;
     uint64_t at = sme_stage(SME_STAGES, 0);
     if (ready) in = &chain.in;
-    else {
+    else if (!placed) {
         sme_shape(in, cols, tokens, narrow);
         struct phase *p = next_phase();
         p->task = sme_dequant;

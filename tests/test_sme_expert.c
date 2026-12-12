@@ -138,6 +138,84 @@ static void check_expert_rows(void)
     assert(n > 2 * EXPERT_SPAN_ROWS && !memcmp(gathered[0], gathered[1], sizeof(gathered[0])) && !memcmp(out[0], out[1], sizeof(out[0])));
 }
 
+
+// MODEL_SME_ACT_REUSE: a layer's tokens prepared once (expert_prepare_span) and placed into an expert's tiles
+// (expert_place_span) hold the words, scales and sums sme_prepare makes from the gathered rows, and the expert run on them
+// gives the same bytes as the expert on the gathered rows, int16 and int8 operands, plain and softcapped, 33 and 67 rows
+// of overlapping selections (a token in several experts). The expert's x is garbage on the placed runs: nothing reads it.
+static void check_act_reuse(void)
+{
+    static float gathered[TOKENS][W], garbage[TOKENS][W], old_out[3][TOKENS][W], new_out[3][TOKENS][W];
+    static float old_hidden[TOKENS][F], old_up[TOKENS][F], new_hidden[TOKENS][F], new_up[TOKENS][F];
+    static struct sme_input reference;
+    static unsigned list[TOKENS], token[TOKENS];
+    static const float sentinel = 7.5f;
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned c = 0; c < W; ++c) garbage[t][c] = sentinel;
+    // layer inputs with a spread of magnitudes (and a zero row: scale 1 and zero words)
+    for (unsigned t = 0; t < TOKENS; ++t)
+        for (unsigned c = 0; c < W; ++c) x[t][c] = t == 9 ? 0 : ((int)random_below(2001) - 1000) / 1000.f * (1 + t % 5 * 3);
+    const unsigned g = 4, d = 3;
+    unsigned char *p = fill(extent, g, false, F, W);
+    p = fill(p, g, false, F, W);
+    fill(p, d, false, W, F);
+    const struct expert_collection collection = {1, 1, F, 0, NULL, NULL};
+    struct moe_c c = {.experts = &collection};
+    const struct weight where = at_address(extent, expert_compute_format(expert_projection_v1(g, d)));
+    tasks(idle, 1);
+    assert(workers);
+    const unsigned counts[] = {33, 67, 40};
+    for (unsigned capped = 0; capped < 2; ++capped)
+        for (unsigned narrow = 0; narrow < 2; ++narrow)
+            for (unsigned k = 0; k < sizeof(counts) / sizeof(*counts); ++k) {
+                const unsigned n = counts[k];
+                sme_int16 = narrow ? 0 : 15;
+                c.gate_cap = capped ? 2.5f : 0, c.up_cap = capped ? 3.5f : 0;
+                sme_capped_epilogue = capped;
+                // n distinct tokens in a scrambled order, the rest of the layer unused by this expert
+                unsigned needed = 0;
+                for (unsigned t = 0; t < TOKENS; ++t) list[needed++] = t;
+                for (unsigned j = 0; j < n; ++j) token[j] = (j * 37 + k * 11) % TOKENS;
+                for (unsigned a = 0; a < n; ++a)
+                    for (unsigned b = a + 1; b < n; ++b)
+                        if (token[a] == token[b]) token[b] = (token[b] + 1) % TOKENS, b = a;
+                for (unsigned j = 0; j < n; ++j) memcpy(gathered[j], x[token[j]], sizeof(x[0]));
+                // the tiles: sme_prepare on the gathered rows against the prepared rows placed
+                const unsigned groups = (n + 31) / 32 * 8;
+                sme_shape(&reference, W, n, narrow);
+                for (unsigned q = 0; q < groups; ++q) sme_prepare(&reference, gathered[0], 4 * q);
+                sme_shape(&fused_input, W, 1, narrow);
+                expert_prepare_job.x = x, expert_prepare_job.list = list;
+                span_run(expert_prepare_span, NULL, needed, 4);
+                sme_shape(&fused_input, W, n, narrow);
+                struct expert_place place = {token, n};
+                span_run(expert_place_span, &place, groups, 2);
+                const unsigned words = narrow ? W / 4 : W / 2;
+                for (unsigned tile = 0; tile < (n + 31) / 32; ++tile)
+                    for (unsigned q = 0; q < words; ++q)
+                        assert(!memcmp(reference.words[tile][q], fused_input.words[tile][q], sizeof(reference.words[0][0])));
+                for (unsigned t = 0; t < groups * 4; ++t) {
+                    assert(!memcmp(reference.scale[t], fused_input.scale[t], reference.spans * sizeof(float)));
+                    assert(reference.sum[t] == fused_input.sum[t] || (t >= n && !fused_input.sum[t]));
+                }
+                // the expert on both
+                moe_sme_expert(&c, where, gathered[0], n, old_hidden[0], old_up[0], old_out[0][0]);
+                sme_shape(&fused_input, W, n, narrow);
+                span_run(expert_place_span, &place, groups, 2);
+                fused_x_ready = garbage[0];
+                moe_sme_expert(&c, where, garbage[0], n, new_hidden[0], new_up[0], new_out[0][0]);
+                assert(!fused_x_ready);
+                assert(!memcmp(old_hidden, new_hidden, (size_t)n * sizeof(old_hidden[0])));
+                assert(!memcmp(old_up, new_up, (size_t)n * sizeof(old_up[0])));
+                assert(!memcmp(old_out[0], new_out[0], (size_t)n * sizeof(old_out[0][0])));
+            }
+    sme_int16 = 15, sme_capped_epilogue = false;
+    // a ready flag for another x is ignored: the call prepares its own input
+    fused_x_ready = garbage[0];
+    moe_sme_expert(&c, where, gathered[0], 33, old_hidden[0], old_up[0], old_out[0][0]);
+    assert(!fused_x_ready);
+}
+
 int main(void)
 {
 #if SME_PREFILL
@@ -163,7 +241,8 @@ int main(void)
         assert(sme_panel_capacity == (size_t)2 * F * W * 2 && sme_panel_capacity >= (size_t)W * F * 2);
     }
     check_expert_rows();
-    puts("test_sme_expert: gather and accumulate of an expert's rows in the pool = on main; mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
+    check_act_reuse();
+    puts("test_sme_expert: gather and accumulate of an expert's rows in the pool = on main; rows prepared once per layer and placed = prepared per expert; mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
 #else
     puts("test_sme_expert: SME2 kernels unavailable");
 #endif
