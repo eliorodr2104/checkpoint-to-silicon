@@ -3,9 +3,9 @@
 #include "hyper.c"
 
 #if SME_PREFILL
-// MODEL_SME_HYPER=1: a pass of SME_TOKENS tokens or more does the read's three BF16 products (down and inject on one input,
+// MODEL_SME_HYPER (on by default, =0 for NEON): a pass of SME_TOKENS tokens or more does the read's three BF16 products (down and inject on one input,
 // then up) as FP32 outer products on SME, the weights widened exactly, instead of NEON dot products. The sums come in
-// another order than NEON's, so other last bits: off by default.
+// another order than NEON's, so other last bits: on by default where there is SME.
 static bool sme_hyper;
 #endif
 
@@ -130,7 +130,7 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
     span_run(hyper_norm_span, &pass, T, HYPER_SPAN_TOKENS);
     kscope_set(K_HYPER, KBITS_BF16);
 #if SME_PREFILL
-    const bool sme = sme_hyper;  // bf16_multiply takes SME for T >= sme_tokens and NEON below
+    const bool sme = sme_hyper && use_sme && T >= sme_tokens;  // decode (T = 1) and shorter passes keep the NEON path and MODEL_HYPER_FUSE
 #else
     const bool sme = false;
 #endif
