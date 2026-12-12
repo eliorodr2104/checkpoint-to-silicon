@@ -311,7 +311,7 @@ static void bf16_multiply(unsigned count, const size_t *offset, const unsigned *
         for (unsigned k = 0; k < count; ++k) elements += (double)rows[k] * cols;
         struct phase *p = next_phase();  // tasks(bf16_sme_task, ...) with the weight bytes and multiply-adds
         *p = (struct phase){.task = bf16_sme_task, .first = {bf.first[count]}, .task_bytes = elements * sizeof(uint16_t),
-                            .flops = 2.0 * elements * T};
+                            .flops = 2.0 * elements * T, .balance = true};
         run_pool(p);
         return;
     }

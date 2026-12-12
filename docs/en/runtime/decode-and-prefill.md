@@ -14,11 +14,12 @@ With many tokens, each pass can use a packed weight panel for several positions.
 
 A gated DeltaNet layer carries a recurrent matrix from one token to the next. Set `MODEL_DELTANET_DIRECT_TOKENS=N` to apply the single-token update in order to each token in prefill blocks of up to N tokens. Larger blocks use the chunked scan. Both compute the same recurrence, but group floating-point operations differently. The default is 1. Measure the crossover for the deployed head width and block length. [Scan comparison](../../measurements/qwen4-tiny-compile.json)
 
-## Prefill switches that change the arithmetic
+## Prefill switches, off by default
 
-These switches are off by default because they sum in another order than the default path, so the last bits of the activations, and rarely a token near a tie, can differ. Each one is measured against the default by `tools/final_test.sh`: `--steps link,check` compares the first tokens after a 512-token prompt, `--steps link,kernels` runs the profile and the prefill arm in ABBA order.
+Each switch is measured against the default by `tools/final_test.sh`; the ones that sum in another order can change the last bits of the activations, and rarely a token near a tie, the others change only the timing: `--steps link,check` compares the first tokens after a 512-token prompt, `--steps link,kernels` runs the profile and the prefill arm in ABBA order.
 
 - `MODEL_SME_HYPER=1`: the three BF16 products of each hyper-connection read (down and inject on one input, then up) run as FP32 outer products on SME for passes of `SME_TOKENS` tokens or more, with the weights widened exactly, instead of NEON dot products. The matrices tile well: down is 256 rows by 8,192 columns (eight 32-row panels), up is 8,192 rows by 256 columns. Decode is untouched. [Driver](../../../runtime/tech/hyper_driver.c) · [SME BF16 product](../../../runtime/tech/bf16.c)
+- `MODEL_SME_BALANCE=1`: in the last units of an SME prefill phase (fused expert and dense panels, BF16 products), a worker thread whose units run more than 1.5 times slower than the fastest thread's, and whose next unit would end after the others could finish what is left at the rate the phase has had so far, leaves those units to them. The main thread never leaves, so every unit still runs. The results are identical; only the time the main thread waits at the end of each phase (`tail` in the kernel profile) should change. [Pool](../../../runtime/native.c) · [Test](../../../tests/test_pool_balance.c)
 
 ## Decode advances the same program a token at a time
 

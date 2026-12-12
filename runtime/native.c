@@ -1456,6 +1456,7 @@ struct phase {
     struct best { float value; unsigned row; } *best;  // readout of up to TILE_TOKENS tokens: unit c keeps the
                                                        // maximum logit of token t and its row at best[c * tokens + t]
     bool sme_split;                    // an SME phase (fused_unit): split by sme_shares
+    bool balance;                      // an SME prefill phase: run_phase may let slow threads leave its last units (sme_balance)
     struct ahead ahead;                // the next pool phase, count 0: none
     unsigned ahead_rows[POOL_MAX + 1];  // thread w prefetches rows [ahead_rows[w], ahead_rows[w + 1]) of it
     double task_bytes;  // task phases: the weight bytes they read, for MODEL_PROFILE
@@ -1533,6 +1534,41 @@ static bool claim(unsigned w, uint64_t tag, bool front, unsigned *unit)
     }
 }
 
+static uint64_t virtual_counter(void);
+
+// MODEL_SME_BALANCE=1: an SME prefill phase's units are long (tens of microseconds) and a thread on an E core runs them
+// several times slower than one on a P core, so the main thread, out of units, waits for the last unit a slow thread
+// started (the phase's tail). In the last units of the phase a thread whose mean unit time is over 1.5 times the shortest
+// seen in this phase, and whose next unit would end after the others could finish what is left at the rate the phase has
+// had so far, leaves those units to them. The main thread never leaves, so every unit still runs: it claims until none is
+// left, whatever the others decided.
+static bool sme_balance;
+static _Atomic uint64_t phase_began, phase_best;  // the virtual counter at the phase's start; the shortest mean unit time yet
+static _Atomic uint64_t balance_leaves;            // threads that left units to others, over the run (tests)
+
+static unsigned units_unclaimed(uint64_t tag)
+{
+    unsigned left = 0;
+    for (unsigned w = 0; w <= workers; ++w) {
+        const uint64_t v = atomic_load_explicit(&slices[w].word, memory_order_relaxed);
+        const unsigned f = (unsigned)(v >> SLICE_FRONT & SLICE_FIELD), b = (unsigned)(v & SLICE_FIELD);
+        if (v >> SLICE_TAG == tag && f < b) left += b - f;
+    }
+    return left;
+}
+
+static bool leaves_the_rest(uint64_t tag, unsigned total, uint64_t unit_ticks, unsigned done)
+{
+    const uint64_t mine = unit_ticks / done;
+    uint64_t best = atomic_load_explicit(&phase_best, memory_order_relaxed);
+    while (mine < best && !atomic_compare_exchange_weak_explicit(&phase_best, &best, mine, memory_order_relaxed, memory_order_relaxed)) {}
+    if (mine <= best + best / 2) return false;
+    const unsigned left = units_unclaimed(tag);
+    if (!left || left >= 2 * (workers + 1)) return false;
+    const uint64_t elapsed = virtual_counter() - atomic_load_explicit(&phase_began, memory_order_relaxed);
+    return mine * (total - left) > (uint64_t)left * elapsed;
+}
+
 static void run_phase(uint64_t seen, unsigned me)
 {
     const uint32_t generation = (uint32_t)(seen >> 32);
@@ -1540,9 +1576,28 @@ static void run_phase(uint64_t seen, unsigned me)
     const struct phase *p = phases + (generation & 1);
     unsigned unit, done = 0;
     const uint64_t timed = phase_timed ? mach_absolute_time() : 0;
-    while (claim(me, tag, true, &unit)) run_unit(p, unit), ++done;
-    for (unsigned i = 1; i <= workers; ++i)
-        while (claim((me + i) % (workers + 1), tag, false, &unit)) run_unit(p, unit), ++done;
+    if (sme_balance && p->balance) {
+        const unsigned total = p->first[p->count];
+        uint64_t ticks = 0;
+        for (unsigned i = 0; i < workers + 1; ++i) {
+            const unsigned owner = (me + i) % (workers + 1);
+            for (;;) {
+                if (me && done && leaves_the_rest(tag, total, ticks, done)) {
+                    atomic_fetch_add_explicit(&balance_leaves, 1, memory_order_relaxed);
+                    goto finished;
+                }
+                if (!claim(owner, tag, !i, &unit)) break;
+                const uint64_t began = virtual_counter();
+                run_unit(p, unit);
+                ticks += virtual_counter() - began, ++done;
+            }
+        }
+    } else {
+        while (claim(me, tag, true, &unit)) run_unit(p, unit), ++done;
+        for (unsigned i = 1; i <= workers; ++i)
+            while (claim((me + i) % (workers + 1), tag, false, &unit)) run_unit(p, unit), ++done;
+    }
+finished:
     atomic_store_explicit(&ran[me].word, (uint64_t)generation << 32 | done, memory_order_relaxed);
     if (done && timed) busy[me].ticks += mach_absolute_time() - timed;  // before the release below: main reads it after
     if (done) atomic_fetch_add_explicit(&completed, done, memory_order_release);
@@ -1679,6 +1734,7 @@ static struct phase *next_phase(void)
     struct phase *p = phases + (((uint32_t)(atomic_load(&ticket) >> 32) + 1) & 1);
     p->task = NULL;
     p->sme_split = false;
+    p->balance = false;
     p->ahead.count = 0;
     p->task_bytes = p->flops = 0;
     return p;
@@ -2003,6 +2059,10 @@ static void run_pool(const struct phase *p)
     float *own = p->sme_split ? sme_shares : shares;
     split(own, units, 1, edge);
     atomic_store_explicit(&completed, 0, memory_order_relaxed);
+    if (sme_balance && p->balance) {
+        atomic_store_explicit(&phase_best, UINT64_MAX, memory_order_relaxed);
+        atomic_store_explicit(&phase_began, virtual_counter(), memory_order_relaxed);
+    }
     uint64_t start = ((atomic_load(&ticket) >> 32) + 1) << 32;
     check(phases + ((start >> 32) & 1) == p && units <= SLICE_FIELD, "phase slot mismatch");
     const uint64_t tag = (start >> 32) & ((1u << (64 - SLICE_TAG)) - 1);
@@ -5988,6 +6048,8 @@ int main(int argc, char **argv)
              "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
              "MODEL_SME_HYPER=1: hyper-connection products of SME_TOKENS tokens or more as FP32 outer products on SME\n"
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_BALANCE=1: in the last units of an SME prefill phase, threads slower than the fastest leave them to it\n"
+             "(default 0; same results, other timing).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -6295,6 +6357,7 @@ int main(int argc, char **argv)
 #if MODEL_HYPER_STREAMS
     sme_hyper = setting("SME_HYPER", 0, 1);
 #endif
+    sme_balance = setting("SME_BALANCE", 0, 1);
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;

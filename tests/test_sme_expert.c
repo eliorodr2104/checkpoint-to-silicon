@@ -127,14 +127,17 @@ int main(void)
     // gate/up g, down d: 3/4, 4/2, 2/3 mixed affine; 1/3, 3/1 ternary in either position; 3/3 and 1/1 scalar (regression).
     // A full 70-token pass (two tiles and a partial one) and a short one, int16 and int8 operands.
     const unsigned formats[][2] = {{3, 4}, {4, 2}, {2, 3}, {1, 3}, {3, 1}, {3, 3}, {4, 4}, {1, 1}};
-    for (unsigned narrow = 0; narrow < 2; ++narrow) {
-        sme_int16 = narrow ? 0 : 15;
-        for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i)
-            for (unsigned shape = 0; shape < 2; ++shape)
-                check_format(formats[i][0], formats[i][1], shape ? 5 : TOKENS, narrow ? 0.03 : 0.003, 0.03);
-        // The panels hold int16 operands of 32-row panels whatever the width: both shapes are sized by rows x cols.
-        assert(sme_panel_capacity == (size_t)2 * F * W * 2 && sme_panel_capacity >= (size_t)W * F * 2);
-    }
+    // MODEL_SME_BALANCE changes only the timing: the fused phases (checked against the panel path bit for bit) run with it too.
+    for (unsigned balance = 0; balance < 2; ++balance)
+        for (unsigned narrow = 0; narrow < 2; ++narrow) {
+            sme_balance = balance;
+            sme_int16 = narrow ? 0 : 15;
+            for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i)
+                for (unsigned shape = 0; shape < 2; ++shape)
+                    check_format(formats[i][0], formats[i][1], shape ? 5 : TOKENS, narrow ? 0.03 : 0.003, 0.03);
+            // The panels hold int16 operands of 32-row panels whatever the width: both shapes are sized by rows x cols.
+            assert(sme_panel_capacity == (size_t)2 * F * W * 2 && sme_panel_capacity >= (size_t)W * F * 2);
+        }
     puts("test_sme_expert: mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
 #else
     puts("test_sme_expert: SME2 kernels unavailable");
