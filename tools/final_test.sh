@@ -383,7 +383,7 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill and decode switches, off by default ('e', 'd', 'o', 'r', 'p', 't' and 'a' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill and decode switches, off by default ('e', 'd', 'o', 'r', 'p', 't', 'a' and 'm' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
@@ -395,6 +395,7 @@ FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('p', 'letture PLE un blocco alla volta con main in attesa, come prima', dict(MODEL_PLE_PIPELINE='0')),
              ('t', 'prodotto del router del decode in quattro compiti, come prima', dict(MODEL_ROUTER_TASKS='0')),
              ('a', 'attivazioni SME preparate di nuovo per ogni esperto, come prima', dict(MODEL_SME_ACT_REUSE='0')),
+             ('m', 'unione dei chunk dell\'attenzione sul thread principale, come prima', dict(MODEL_ATTN_MERGE_POOL='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
@@ -1110,6 +1111,7 @@ def selftest_kernels():
             '| p letture PLE un blocco alla volta con main in attesa, come prima (MODEL_PLE_PIPELINE=0) | si |  |',
             '| t prodotto del router del decode in quattro compiti, come prima (MODEL_ROUTER_TASKS=0) | si |  |', 'decode, prodotto del router del decode in quattro compiti',
             '| a attivazioni SME preparate di nuovo per ogni esperto, come prima (MODEL_SME_ACT_REUSE=0) | si |  |',
+            "| m unione dei chunk dell'attenzione sul thread principale, come prima (MODEL_ATTN_MERGE_POOL=0) | si |  |",
             '| serial | 250.0 | 500.0 |',
             ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
             '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',

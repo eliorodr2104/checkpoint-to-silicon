@@ -6067,6 +6067,8 @@ int main(int argc, char **argv)
              "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
              "MODEL_SME_ACT_REUSE=0: every SME expert gathers its tokens' rows and rotates and quantizes them again, not once per token\n"
              "per layer visit (default 1; same bits).\n"
+             "MODEL_ATTN_MERGE_POOL=0: the chunk merge of chunked prefill attention (indexed layers) on the main thread, not in the pool\n"
+             "(default 1; same bits).\n"
              "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
              "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
              "products and mix (default 1; same bits).\n"
@@ -6389,6 +6391,7 @@ int main(int argc, char **argv)
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
 #endif
     elementwise_pool = setting("ELEMENTWISE", 1, 1);
+    attention_merge_pool = setting("ATTN_MERGE_POOL", 1, 1);
 #ifdef MODEL_EXPERTS
     shared_overlap = setting("SHARED_OVERLAP", 1, 1);
     route_lists = setting("ROUTE_LISTS", 1, 1);

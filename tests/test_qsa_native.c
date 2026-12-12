@@ -273,10 +273,52 @@ static void check_spill(const char *directory)
     assert(!unsetenv("MODEL_KV_SPILL"));
 }
 
+static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
+
+// MODEL_ATTN_MERGE_POOL: the chunk merge over (token, KV head) groups in the pool gives the main thread's bytes, with
+// empty chunks (zero denominator, a maximum of -inf: tokens near the start and indexed tiles), sinks on and off, and a
+// block under 16 tokens (always on main).
+static void check_merge(void)
+{
+    enum { BLOCK_TOKENS = 37, CHUNKS = 5 };
+    static struct partial partials[BLOCK_TOKENS * MODEL_KV_HEADS * CHUNKS];
+    static float sinks[BLOCK_TOKENS * MODEL_HEADS], serial[BLOCK_TOKENS][MODEL_Q], pooled[BLOCK_TOKENS][MODEL_Q];
+    uint32_t seed = 7;
+    const unsigned tokens[] = {1, 15, 16, 17, BLOCK_TOKENS};
+    for (unsigned i = 0; i < sizeof(partials) / sizeof(*partials); ++i)
+        for (unsigned h = 0; h < GROUP_HEADS; ++h) {
+            seed = seed * 1664525u + 1013904223u;
+            const bool empty = i % CHUNKS >= 1 + i / (MODEL_KV_HEADS * CHUNKS) % CHUNKS;  // later chunks empty for early tokens
+            partials[i].maximum[h] = empty ? -INFINITY : ((int)(seed >> 24) - 128) / 16.f;
+            partials[i].denominator[h] = empty ? 0 : 1 + (seed >> 12 & 255) / 64.f;
+            for (unsigned j = 0; j < MODEL_HEAD_WIDTH; ++j) {
+                seed = seed * 1664525u + 1013904223u;
+                partials[i].sum[h][j] = ((int)(seed >> 24) - 128) / 32.f;
+            }
+        }
+    for (unsigned i = 0; i < sizeof(sinks) / sizeof(*sinks); ++i) sinks[i] = ((int)(i * 37 % 41) - 20) / 8.f;
+    tasks(idle, 1);
+    assert(workers);
+    for (unsigned l = 0; l < sizeof(tokens) / sizeof(*tokens); ++l)
+        for (unsigned sink = 0; sink < 2; ++sink) {
+            struct phase p = {.partials = partials, .chunks = CHUNKS, .sinks = sink ? sinks : NULL};
+            const uint64_t before = atomic_load(&ticket) >> 32;
+            attention_merge_pool = false;
+            merge_attention(&p, tokens[l], serial[0]);
+            assert((atomic_load(&ticket) >> 32) == before);
+            attention_merge_pool = true;
+            merge_attention(&p, tokens[l], pooled[0]);
+            assert(!memcmp(serial, pooled, tokens[l] * sizeof(serial[0])));
+            assert((atomic_load(&ticket) >> 32) == before + (tokens[l] >= 16));  // a pool phase from 16 tokens
+        }
+    attention_merge_pool = true;
+}
+
 int main(int argc, char **argv)
 {
     assert((const void *)&operands == (const void *)weight_start);
     assert(!qsa_enabled);
+    check_merge();
     qsa_enabled = true;
     for (unsigned n = 1; n <= 1048576u; n *= 2) {
         const unsigned span = qsa_attention_span(n);

@@ -421,31 +421,53 @@ static void attend_group(const struct phase *p, unsigned task)
             atomic_fetch_add_explicit(&detail_ticks[DETAIL_ATTENTION_QK + i], stage[i], memory_order_relaxed);
 }
 
-// Softmax over all chunks of each (token, query head): rescale every chunk to the common maximum.
+// Softmax over all chunks of each (token, query head): rescale every chunk to the common maximum. One (token, KV head)
+// group at a time: its GROUP_HEADS heads read only that group's chunks and write only their own rows of mixed.
+static void merge_group(const struct phase *p, unsigned t, unsigned group, float *mixed)
+{
+    const struct partial *chunk = p->partials + (size_t)(t * MODEL_KV_HEADS + group) * p->chunks;
+    for (unsigned h = 0; h < GROUP_HEADS; ++h) {
+        const float sink = p->sinks ? p->sinks[(size_t)t * MODEL_HEADS + group * GROUP_HEADS + h] : -INFINITY;
+        float top = sink, total = 0;  // a sink: one more logit without a value
+        for (unsigned c = 0; c < p->chunks; ++c) top = fmaxf(top, chunk[c].maximum[h]);
+        if (p->sinks) total = expf(sink - top);
+        float32x4_t acc[MODEL_HEAD_WIDTH / 4];
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j) acc[j] = vdupq_n_f32(0);
+        for (unsigned c = 0; c < p->chunks; ++c) {
+            if (chunk[c].denominator[h] == 0) continue;  // chunk beyond this token's position
+            float factor = expf(chunk[c].maximum[h] - top);
+            total += chunk[c].denominator[h] * factor;
+            for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j)
+                acc[j] = vfmaq_n_f32(acc[j], vld1q_f32(chunk[c].sum[h] + 4 * j), factor);
+        }
+        float *out = mixed + (size_t)t * MODEL_Q + (group * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
+        for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j) vst1q_f32(out + 4 * j, vmulq_n_f32(acc[j], 1 / total));
+    }
+}
+
+// MODEL_ATTN_MERGE_POOL=0: the merge of a block of 16 tokens or more on the main thread alone, as it always was. On: over
+// the (token, KV head) groups in the pool after the chunk phase; the groups share nothing, so the same bytes.
+static bool attention_merge_pool = true;
+static struct {
+    const struct phase *p;
+    float *mixed;
+} merge_job;
+
+static void merge_span(void *context, unsigned first, unsigned last)
+{
+    (void)context;
+    for (unsigned i = first; i < last; ++i) merge_group(merge_job.p, i / MODEL_KV_HEADS, i % MODEL_KV_HEADS, merge_job.mixed);
+}
+
 static void merge_attention(const struct phase *p, unsigned T, float *mixed)
 {
     const uint64_t mark = attention_detail_start();
-    for (unsigned t = 0; t < T; ++t)
-        for (unsigned group = 0; group < MODEL_KV_HEADS; ++group) {
-            const struct partial *chunk = p->partials + (size_t)(t * MODEL_KV_HEADS + group) * p->chunks;
-            for (unsigned h = 0; h < GROUP_HEADS; ++h) {
-                const float sink = p->sinks ? p->sinks[(size_t)t * MODEL_HEADS + group * GROUP_HEADS + h] : -INFINITY;
-                float top = sink, total = 0;  // a sink: one more logit without a value
-                for (unsigned c = 0; c < p->chunks; ++c) top = fmaxf(top, chunk[c].maximum[h]);
-                if (p->sinks) total = expf(sink - top);
-                float32x4_t acc[MODEL_HEAD_WIDTH / 4];
-                for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j) acc[j] = vdupq_n_f32(0);
-                for (unsigned c = 0; c < p->chunks; ++c) {
-                    if (chunk[c].denominator[h] == 0) continue;  // chunk beyond this token's position
-                    float factor = expf(chunk[c].maximum[h] - top);
-                    total += chunk[c].denominator[h] * factor;
-                    for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j)
-                        acc[j] = vfmaq_n_f32(acc[j], vld1q_f32(chunk[c].sum[h] + 4 * j), factor);
-                }
-                float *out = mixed + (size_t)t * MODEL_Q + (group * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
-                for (unsigned j = 0; j < MODEL_HEAD_WIDTH / 4; ++j) vst1q_f32(out + 4 * j, vmulq_n_f32(acc[j], 1 / total));
-            }
-        }
+    if (attention_merge_pool && elementwise_pool && T >= 16) {
+        merge_job.p = p, merge_job.mixed = mixed;
+        span_run(merge_span, NULL, T * MODEL_KV_HEADS, 16);
+    } else
+        for (unsigned t = 0; t < T; ++t)
+            for (unsigned group = 0; group < MODEL_KV_HEADS; ++group) merge_group(p, t, group, mixed);
     detail_end(DETAIL_ATTENTION_MERGE, mark);
 }
 
