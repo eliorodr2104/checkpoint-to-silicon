@@ -18,6 +18,7 @@
 #include "../../runtime/tech/ngram_hash.h"
 #include "../quant/quant.h"
 #include "lower.h"
+#include "moe_visit.h"
 #include "expert_schedule.h"
 #include "norm_emit.h"
 #include "quant_emit.h"
@@ -677,13 +678,7 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                     o->p.write.partial ? "true" : "false", c->residual.block);
             break;
         case TECH_MOE:
-            if (o->p.moe.shared_hidden)
-                fprintf(f, "    moe_shared_arm(&%s, &w->%s_shared, b[%u], T);\n", constant, field, o->in[0]);
-            fprintf(f, "    moe_block(&%s, &w->%s, r->next, r->next_layer, r->layer, b[%u], T, b[%u], moe_hidden, moe_up, r->plan + %u);\n",
-                    constant, field, o->in[0], o->out[0], plan_in);
-            if (o->p.moe.shared_hidden)
-                fprintf(f, "    moe_add_shared(&%s, &w->%s_shared, b[%u], T, b[%u]);\n",
-                        constant, field, o->in[0], o->out[0]);
+            emit_moe_visit(f, constant, field, o->in[0], o->out[0], plan_in, o->p.moe.shared_hidden != 0);
             break;
         default: break;
         }

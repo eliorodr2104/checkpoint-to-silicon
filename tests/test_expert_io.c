@@ -307,6 +307,18 @@ static void check_shared(void)
         moe_add_shared(&moe, &shared, input, ROWS, streamed);
         assert(!memcmp(result, streamed, sizeof(result)) && shared_job.state == SHARED_NONE);
     }
+    // Compile both the freshly emitted visit and the retained one after link repair.
+    for (unsigned fresh = 0; fresh < 2; ++fresh) {
+        shared_overlap = true;
+        reset_slots(1, 0);
+        const struct { struct moe_w router; struct shared_moe_w router_shared; } weights = {router, shared}, *w = &weights;
+        const struct { const struct moe_w *next; unsigned next_layer, layer, plan; } run = {&router, 0, 0, 0}, *r = &run;
+        row_t *b[4] = {NULL, input, NULL, streamed};
+        float (*moe_hidden)[MODEL_HIDDEN] = hidden, (*moe_up)[MODEL_HIDDEN] = up;
+        const unsigned T = ROWS;
+#include "shared_driver.h"
+        assert(!memcmp(result, streamed, sizeof(result)) && shared_job.state == SHARED_NONE);
+    }
     shared_overlap = true;
     {  // the early compute itself: only while a read is outstanding, once, and the result is added last
         static row_t late[ROWS], early[ROWS];

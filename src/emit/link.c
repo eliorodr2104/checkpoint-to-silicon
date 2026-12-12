@@ -3,6 +3,7 @@
 // dimensions, in __TEXT,__metallib.
 #include "link.h"
 #include "metal_selection.h"
+#include "shared_driver.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -77,15 +78,12 @@ static void copy_forward(const char *schedule_copy, const char *schedule, const 
         }
     }
     if (!driver) return;
-    if (!q4.count) {
-        write_file(path, driver, size);
-        return;
-    }
     FILE *generated = fopen(path, "wb");
     check(generated, "cannot write %s", path);
-    emit_q4_forward(generated, &q4);
-    check(fwrite(driver, 1, size, generated) == size && fputs("\n#endif\n", generated) >= 0 && fclose(generated) == 0,
-          "cannot write %s", path);
+    if (q4.count) emit_q4_forward(generated, &q4);
+    check(copy_shared_driver(generated, driver, size) && (!q4.count || fputs("\n#endif\n", generated) >= 0)
+          && fclose(generated) == 0, "cannot write %s", path);
+    if (!q4.count) return;
     FILE *settings = fopen(schedule_copy, "ab");
     check(settings && fputs("\n#define MODEL_EMITTED_Q4 1\n", settings) >= 0 && fclose(settings) == 0,
           "cannot write %s", schedule_copy);
