@@ -116,7 +116,24 @@ static void check_router_rows(void)
         router_logits(weights[0], x, ROWS, bf16, true, decoded);
         assert((atomic_load(&ticket) >> 32) == before + (workers > 0));
         assert(!memcmp(serial, decoded, sizeof(decoded)));
+        // The old unit (four tasks for 256 rows) and the new one give the same bytes; both count their pool phase.
+        float old_unit[ROWS];
+        router_tasks = false;
+        router_logits(weights[0], x, ROWS, bf16, true, old_unit);
+        router_tasks = true;
+        assert(!memcmp(serial, old_unit, sizeof(old_unit)));
     }
+    // The unit is whole BF16 four-row groups and covers the rows; the measured geometry (256 rows) was 64 rows and four tasks
+    // on ten threads and is now sixteen tasks of 16 rows.
+    for (unsigned w = 1; w <= 15; ++w)
+        for (unsigned rows = 8; rows <= 1100; rows += 3) {
+            const unsigned unit = router_unit(rows, w), tasks = (rows + unit - 1) / unit;
+            assert(unit && unit % 4 == 0 && tasks * unit >= rows && tasks <= 2 * (w + 1));
+        }
+    assert(router_unit(256, 9) == 16 && 256 / router_unit(256, 9) == 16);
+    router_tasks = false;
+    assert(router_unit(256, 9) == 64 && 256 / router_unit(256, 9) == 4);
+    router_tasks = true;
     puts("test_sme_ring: FP16 and BF16 router rows are bit-identical with decode dispatch");
 }
 

@@ -2217,12 +2217,58 @@ static inline __attribute__((always_inline)) void dequant_panel(const unsigned c
     dequant_groups(base, stride, bits, narrow, 0, cols / QUANT_GROUP, &r, out);
 }
 
+// One token's rotated int16 (narrow: int8) activations, row-major in pairs (cols / 2 words, narrow cols / 4), with one
+// scale per span and the sum of the rotated input. Per token and nothing else: an input prepared once is the same
+// whichever tile and position it is placed at (sme_place), which is how an SME expert reuses a token's row.
+static inline void sme_prepare_row(const struct sme_input *in, const float *x, uint32_t *pairs, float *scales, float *sum_out)
+{
+    const unsigned cols = in->cols;
+    float rotated[MAX_COLS];
+    memcpy(rotated, x, cols * sizeof(float));
+    rotate_input(rotated, cols);
+    float32x4_t sum = vdupq_n_f32(0);
+    for (unsigned c = 0; c < in->spans; ++c) {
+        const float *v = rotated + c * in->span;
+        float32x4_t peak = vdupq_n_f32(0);
+        for (unsigned j = 0; j < in->span; j += 4) {
+            const float32x4_t a = vld1q_f32(v + j);
+            peak = vmaxq_f32(peak, vabsq_f32(a)), sum = vaddq_f32(sum, a);
+        }
+        float top = vmaxvq_f32(peak), scale = top > 0 ? top / in->levels : 1, inverse = 1 / scale;
+        scales[c] = scale;
+        for (unsigned j = 0; j < in->span; j += 8) {
+            int32x4_t i0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j), inverse));
+            int32x4_t i1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j + 4), inverse));
+            const int16x8_t h = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+            if (in->narrow) vst1_s8((int8_t *)pairs + c * in->span + j, vqmovn_s16(h));
+            else vst1q_s16((int16_t *)pairs + c * in->span + j, h);
+        }
+    }
+    *sum_out = vaddvq_f32(sum);
+}
+
+// Four tokens' rows transposed 4 tokens x 4 words at a time into tile t0 / 32 of in->words, at columns t0 % 32.
+static inline void sme_place(struct sme_input *in, const uint32_t *const rows[4], unsigned t0)
+{
+    const unsigned words = in->narrow ? in->cols / 4 : in->cols / 2;
+    uint32_t (*out)[32] = in->words[t0 / 32];
+    for (unsigned q = 0; q < words; q += 4) {
+        uint32x4_t a = vld1q_u32(rows[0] + q), b = vld1q_u32(rows[1] + q);
+        uint32x4_t c = vld1q_u32(rows[2] + q), d = vld1q_u32(rows[3] + q);
+        uint64x2_t ab0 = vreinterpretq_u64_u32(vtrn1q_u32(a, b)), ab1 = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
+        uint64x2_t cd0 = vreinterpretq_u64_u32(vtrn1q_u32(c, d)), cd1 = vreinterpretq_u64_u32(vtrn2q_u32(c, d));
+        vst1q_u32(out[q] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab0, cd0)));
+        vst1q_u32(out[q + 1] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab1, cd1)));
+        vst1q_u32(out[q + 2] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab0, cd0)));
+        vst1q_u32(out[q + 3] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab1, cd1)));
+    }
+}
+
 // Rotated int16 (narrow: int8) activations of tokens t0..t0+3, one scale per token and span, transposed 4 tokens
 // x 4 words at a time; tokens past the block are zero.
 static void sme_prepare(struct sme_input *in, const float *x, unsigned t0)
 {
-    const unsigned cols = in->cols, words = in->narrow ? cols / 4 : cols / 2;
-    float rotated[MAX_COLS];
+    const unsigned words = in->narrow ? in->cols / 4 : in->cols / 2;
     uint32_t pairs[4][MAX_COLS / 2];
     for (unsigned u = 0; u < 4; ++u) {
         if (t0 + u >= in->tokens) {
@@ -2231,39 +2277,10 @@ static void sme_prepare(struct sme_input *in, const float *x, unsigned t0)
             in->sum[t0 + u] = 0;
             continue;
         }
-        memcpy(rotated, x + (size_t)(t0 + u) * cols, cols * sizeof(float));
-        rotate_input(rotated, cols);
-        float32x4_t sum = vdupq_n_f32(0);
-        for (unsigned c = 0; c < in->spans; ++c) {
-            const float *v = rotated + c * in->span;
-            float32x4_t peak = vdupq_n_f32(0);
-            for (unsigned j = 0; j < in->span; j += 4) {
-                const float32x4_t a = vld1q_f32(v + j);
-                peak = vmaxq_f32(peak, vabsq_f32(a)), sum = vaddq_f32(sum, a);
-            }
-            float top = vmaxvq_f32(peak), scale = top > 0 ? top / in->levels : 1, inverse = 1 / scale;
-            in->scale[t0 + u][c] = scale;
-            for (unsigned j = 0; j < in->span; j += 8) {
-                int32x4_t i0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j), inverse));
-                int32x4_t i1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j + 4), inverse));
-                const int16x8_t h = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
-                if (in->narrow) vst1_s8((int8_t *)pairs[u] + c * in->span + j, vqmovn_s16(h));
-                else vst1q_s16((int16_t *)pairs[u] + c * in->span + j, h);
-            }
-        }
-        in->sum[t0 + u] = vaddvq_f32(sum);
+        sme_prepare_row(in, x + (size_t)(t0 + u) * in->cols, pairs[u], in->scale[t0 + u], &in->sum[t0 + u]);
     }
-    uint32_t (*out)[32] = in->words[t0 / 32];
-    for (unsigned q = 0; q < words; q += 4) {
-        uint32x4_t a = vld1q_u32(pairs[0] + q), b = vld1q_u32(pairs[1] + q);
-        uint32x4_t c = vld1q_u32(pairs[2] + q), d = vld1q_u32(pairs[3] + q);
-        uint64x2_t ab0 = vreinterpretq_u64_u32(vtrn1q_u32(a, b)), ab1 = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
-        uint64x2_t cd0 = vreinterpretq_u64_u32(vtrn1q_u32(c, d)), cd1 = vreinterpretq_u64_u32(vtrn2q_u32(c, d));
-        vst1q_u32(out[q] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab0, cd0)));
-        vst1q_u32(out[q + 1] + t0 % 32, vreinterpretq_u32_u64(vtrn1q_u64(ab1, cd1)));
-        vst1q_u32(out[q + 2] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab0, cd0)));
-        vst1q_u32(out[q + 3] + t0 % 32, vreinterpretq_u32_u64(vtrn2q_u64(ab1, cd1)));
-    }
+    const uint32_t *const rows[4] = {pairs[0], pairs[1], pairs[2], pairs[3]};
+    sme_place(in, rows, t0);
 }
 
 // Chunks [0, first[0]): activations of 4 tokens each; then panels of 32 rows, matrix k from first[k].
@@ -2641,14 +2658,27 @@ static void sme_down_outliers(const struct weight *weight, float *y, unsigned ro
 }
 #endif
 
+#if SME_PREFILL
+// MODEL_SME_DELTA4=1: four ungated matrices of 32-row panels on the fused SME path (the phase holds four weights; the
+// materialized panels three). DeltaNet's input projection submits four (qkv, z and two small ones); numerics: SME
+// operands where NEON had the residual-free int8 products.
+static bool sme_delta4;
+// Whether a phase of `count` matrices of `rows` rows goes to SME: the path holds three matrices of 32-row panels.
+static bool sme_takes(unsigned count, const unsigned *rows, bool gated, enum input kind)
+{
+    bool panels = count <= 3 || (sme_delta4 && sme_fused && count == 4 && !gated && kind == INPUT_OTHER);
+    for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
+    return panels;
+}
+#endif
+
 static void quant_multiply_run(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
 #if SME_PREFILL
-    bool panels = count <= 3;  // the SME path holds three matrices of 32-row panels
-    for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
-    if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && panels) {
-        const bool narrow = !(sme_int16 & kind);
+    if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && sme_takes(count, rows, gated, kind)) {
+        // Four matrices (DeltaNet's input projection, MODEL_SME_DELTA4): the precision of q/k/v, the nearest input in the mask.
+        const bool narrow = !(sme_int16 & (count == 4 ? INPUT_QKV : kind));
         if (sme_outliers && narrow && kind == INPUT_DOWN && count == 1 && !gated && tokens > 1
             && ((weight[0].bits >= 2 && weight[0].bits <= 6) || weight[0].bits == 8))
             sme_down_outliers(weight, y[0], rows[0], x, cols, tokens);
@@ -6042,12 +6072,23 @@ int main(int argc, char **argv)
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_SME_SHARED=1: the shared expert's BF16 products of SME_TOKENS tokens or more as FP32 outer products on\n"
              "SME (default 0: NEON; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_DELTA4=1: DeltaNet's four-matrix input projection of SME_TOKENS tokens or more on the fused SME path in the\n"
+             "precision of q/k/v (default 0: NEON; other numbers).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SHARED_OVERLAP=0: the shared expert's products after the routed experts, not while their reads are in flight\n"
              "(default 1; same bits).\n"
              "MODEL_ROUTE_LISTS=0: prefill's BF16 router selection on the main thread and a scan of every route per expert,\n"
              "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
+             "MODEL_SME_ACT_REUSE=0: every SME expert gathers its tokens' rows and rotates and quantizes them again, not once per token\n"
+             "per layer visit (default 1; same bits).\n"
+             "MODEL_ATTN_MERGE_POOL=0: the chunk merge of chunked prefill attention (indexed layers) on the main thread, not in the pool\n"
+             "(default 1; same bits).\n"
+             "MODEL_HYPER_FUSE=0: decode's hyper read as the up product into a tensor and a serial sigmoid and stream sum on main, not\n"
+             "one pool phase over columns of all the streams (default 1; same bits).\n"
+             "MODEL_SME_S16_LUT=0: int16 SME operands of 2-4 bit weights converted by arithmetic for every weight, not through low-\n"
+             "and high-byte tables per 4-row group (default 1; same bits).\n"
+             "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
              "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
              "products and mix (default 1; same bits).\n"
              "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
@@ -6357,21 +6398,30 @@ int main(int argc, char **argv)
     sme_capped_epilogue = setting("SME_CAPPED", 0, 1);
 #endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
-    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
+    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_s16_lut = setting("SME_S16_LUT", fused_s16_lut, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
 #if MODEL_HYPER_STREAMS
     sme_hyper = setting("SME_HYPER", 0, 1);
 #endif
 #if SME_PREFILL
     sme_shared = setting("SME_SHARED", 0, 1);
+    sme_delta4 = setting("SME_DELTA4", 0, 1);
 #endif
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
 #endif
     elementwise_pool = setting("ELEMENTWISE", 1, 1);
+    attention_merge_pool = setting("ATTN_MERGE_POOL", 1, 1);
+#if MODEL_HYPER_STREAMS
+    hyper_fuse = setting("HYPER_FUSE", 1, 1);
+#endif
 #ifdef MODEL_EXPERTS
     shared_overlap = setting("SHARED_OVERLAP", 1, 1);
     route_lists = setting("ROUTE_LISTS", 1, 1);
+    router_tasks = setting("ROUTER_TASKS", 1, 1);
+#if SME_PREFILL
+    sme_act_reuse = setting("SME_ACT_REUSE", 1, 1);
+#endif
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);

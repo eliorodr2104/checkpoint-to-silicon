@@ -96,6 +96,22 @@ static void router_rows_task(const struct phase *p, unsigned u)
                 left < router_decode.unit ? left : router_decode.unit, router_decode.bf16, router_decode.scores + start);
 }
 
+// Rows per decode task, always a whole number of BF16 four-row groups. The old unit divided the rows by the lane count
+// (4 with three or more workers) and then multiplied by four again: 64 rows and four tasks for 256 rows, so four threads
+// of ten read the router (3.7 active in the profile). Now about two tasks per thread: sixteen 16-row (64 KiB) tasks for
+// 256 rows on ten threads, and a thread that finishes early claims more. Each row keeps its own reduction.
+static bool router_tasks = true;
+
+static unsigned router_unit(unsigned rows, unsigned pool_workers)
+{
+    if (!router_tasks) {
+        const unsigned lanes = pool_workers < 3 ? pool_workers + 1 : 4;
+        return (rows + 4 * lanes - 1) / (4 * lanes) * 4;
+    }
+    const unsigned groups = (rows + 3) / 4, wanted = 2 * (pool_workers + 1), tasks = wanted < groups ? wanted : groups;
+    return (groups + tasks - 1) / tasks * 4;
+}
+
 static void router_logits(const uint16_t *weights, const float *x, unsigned rows, bool bf16, bool decode, float *p)
 {
     const size_t bytes = (size_t)rows * MODEL_WIDTH * sizeof(*weights);
@@ -108,8 +124,7 @@ static void router_logits(const uint16_t *weights, const float *x, unsigned rows
         kscope = outer;
         return;
     }
-    const unsigned lanes = workers < 3 ? workers + 1 : 4;
-    const unsigned unit = (rows + 4 * lanes - 1) / (4 * lanes) * 4;  // leave the BF16 four-row groups intact
+    const unsigned unit = router_unit(rows, workers);
     router_decode = (typeof(router_decode)){weights, x, p, rows, unit, bf16};
     struct phase *phase = next_phase();
     *phase = (struct phase){.task = router_rows_task, .first = {(rows + unit - 1) / unit}, .task_bytes = (double)bytes};
@@ -213,6 +228,66 @@ static void expert_add_span(void *context, unsigned first, unsigned last)
 }
 
 #define EXPERT_SPAN_ROWS 16
+
+// MODEL_SME_ACT_REUSE=0: every SME expert gathers its tokens' FP32 rows and its activation phase rotates and quantizes
+// them again (a token chosen by several experts of the layer does that once per expert). On: each token routed to an SME
+// expert is rotated and quantized once per layer visit (expert_prepare_span, the same sme_prepare_row), and an expert only
+// places those rows into its tiles (expert_place_span, the same sme_place) instead of gathering and preparing: the same
+// words, scales and sums, so the same bits, and one pool phase less per expert. The rows live in the storage the gather
+// used (a row is smaller than an FP32 row), so no scratch is added.
+static bool sme_act_reuse = true;
+struct sme_row {
+    uint32_t pairs[MODEL_WIDTH / 2];             // int16 (narrow: int8) activations, row-major
+    float scale[MODEL_WIDTH / QUANT_GROUP], sum;  // per span, and the sum of the rotated input
+};
+static union {
+    float gathered[BLOCK][MODEL_WIDTH];
+    struct sme_row rows[BLOCK];
+} expert_scratch;
+
+static struct {
+    const float (*x)[MODEL_WIDTH];
+    const unsigned *list;
+} expert_prepare_job;
+
+static void expert_prepare_span(void *context, unsigned first, unsigned last)
+{
+    (void)context;
+    for (unsigned j = first; j < last; ++j) {
+        const unsigned t = expert_prepare_job.list[j];
+        struct sme_row *r = expert_scratch.rows + t;
+        sme_prepare_row(&fused_input, expert_prepare_job.x[t], r->pairs, r->scale, &r->sum);
+    }
+}
+
+// Items are groups of 4 tokens of the expert, up to whole tiles of 32 (the tokens past n are zero, as sme_prepare leaves them).
+struct expert_place {
+    const unsigned *token;
+    unsigned n;
+};
+
+static void expert_place_span(void *context, unsigned first, unsigned last)
+{
+    const struct expert_place *e = context;
+    static const uint32_t zero[MODEL_WIDTH / 2];
+    for (unsigned g = first; g < last; ++g) {
+        const uint32_t *rows[4];
+        for (unsigned u = 0; u < 4; ++u) {
+            const unsigned t = 4 * g + u;
+            if (t < e->n) {
+                const struct sme_row *r = expert_scratch.rows + e->token[t];
+                rows[u] = r->pairs;
+                memcpy(fused_input.scale[t], r->scale, fused_input.spans * sizeof(float));
+                fused_input.sum[t] = r->sum;
+            } else {
+                rows[u] = zero;
+                memset(fused_input.scale[t], 0, fused_input.spans * sizeof(float));
+                fused_input.sum[t] = 0;
+            }
+        }
+        sme_place(&fused_input, rows, 4 * g);
+    }
+}
 #endif
 
 // Rows per unit: about unit_bytes of weights in whole tiles, a divisor of `block` when it is set. bits: the group's
@@ -777,7 +852,12 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                       float (*up)[MODEL_HIDDEN], unsigned plan)
 {
     static struct route routes[BLOCK];
+#if SME_PREFILL
+    float (*const gathered)[MODEL_WIDTH] = expert_scratch.gathered;
+    static float down[BLOCK][MODEL_WIDTH];
+#else
     static float gathered[BLOCK][MODEL_WIDTH], down[BLOCK][MODEL_WIDTH];
+#endif
     static unsigned token[BLOCK];
     static float weight[BLOCK];
     const struct expert_collection *experts = c->experts;
@@ -863,6 +943,28 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #endif
     count_uses(experts, layer, tokens, T);
     const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;
+#if SME_PREFILL
+    // Every token routed to an SME expert, rotated and quantized once for all the experts of this visit. Their gate/up is
+    // the fused phase (sme_fused, whole 32-row panels), the one that takes a placed input.
+    const bool act_reuse = sme_act_reuse && sme_fused && use_sme && F % 32 == 0 && T >= sme_tokens;
+    if (act_reuse) {
+        static unsigned list[BLOCK];
+        unsigned needed = 0;
+        for (unsigned t = 0; t < T; ++t)
+            for (unsigned k = 0; k < K; ++k)
+                if (tokens[routes[t].expert[k]] >= sme_tokens) {
+                    list[needed++] = t;
+                    break;
+                }
+        if (needed) {
+            sme_shape(&fused_input, MODEL_WIDTH, 1, !(sme_int16 & INPUT_GATE_UP));
+            expert_prepare_job.x = x, expert_prepare_job.list = list;
+            const struct kscope outer = kscope_set(K_OTHER, 0);
+            span_run(expert_prepare_span, NULL, needed, 4);
+            kscope = outer;
+        }
+    }
+#endif
     group.c = c;
     group.in = T == 1 ? &group_x : &group_in;
     group_in.cols = MODEL_WIDTH, group_in.residual = residual;
@@ -917,11 +1019,18 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
             const struct expert_rows rows = {rows_token, rows_weight, x, gathered, out, down};
             const struct kscope outer = kscope_set(K_OTHER, 0);
-            span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+            struct expert_place place = {rows_token, n};
+            if (act_reuse) {
+                sme_shape(&fused_input, MODEL_WIDTH, n, !(sme_int16 & INPUT_GATE_UP));
+                span_run(expert_place_span, &place, (n + 31) / 32 * 8, 2);
+            } else
+                span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
             shared_ahead(pending[i]);
             expert_wait(pending[i]);
+            if (act_reuse) fused_x_ready = gathered[0];  // gate/up's first SME call takes fused_input as it is
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
+            fused_x_ready = NULL;
             kscope_set(K_OTHER, 0);
             span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;

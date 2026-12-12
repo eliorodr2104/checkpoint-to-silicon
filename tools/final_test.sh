@@ -383,16 +383,22 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill switches, off by default ('e', 'd', 'o', 'r' and 'p' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill and decode switches, off by default ('h', 's' and '4' change the numbers; 'e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('s', 'esperto condiviso su SME', dict(MODEL_SME_SHARED='1')),
+             ('4', 'proiezione di ingresso DeltaNet a quattro matrici su SME', dict(MODEL_SME_DELTA4='1')),
              ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              ('d', 'scansione DeltaNet diretta a un\'unita per thread, come prima', dict(MODEL_DELTANET_HEAD_UNITS='0')),
              ('o', 'esperto condiviso dopo gli esperti instradati, come prima', dict(MODEL_SHARED_OVERLAP='0')),
              ('r', 'selezione del router sul thread principale e scansione delle rotte per esperto, come prima', dict(MODEL_ROUTE_LISTS='0')),
              ('p', 'letture PLE un blocco alla volta con main in attesa, come prima', dict(MODEL_PLE_PIPELINE='0')),
+             ('t', 'prodotto del router del decode in quattro compiti, come prima', dict(MODEL_ROUTER_TASKS='0')),
+             ('a', 'attivazioni SME preparate di nuovo per ogni esperto, come prima', dict(MODEL_SME_ACT_REUSE='0')),
+             ('m', 'unione dei chunk dell\'attenzione sul thread principale, come prima', dict(MODEL_ATTN_MERGE_POOL='0')),
+             ('f', 'lettura hyper del decode con prodotto up, sigmoide e somma in passi separati, come prima', dict(MODEL_HYPER_FUSE='0')),
+             ('l', 'operandi int16 SME convertiti con aritmetica per ogni peso, come prima', dict(MODEL_SME_S16_LUT='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
@@ -503,6 +509,26 @@ def render_flags(n, runs):
         report(f'| parte | S ms | {key} ms |\n|---|---|---|')
         for x in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail'): report(f'| {x} | {a["out"][x]:.1f} | {b["out"][x]:.1f} |')
         report('')
+        # The decode side of the same arms: the switches that touch the token (router tasks, gate/up units) show here, per kernel, ms per token.
+        dec = {}
+        for k in ('S', key):
+            vs = [v for v in runs[k] if v['prof']['decode'] and v['prof']['total']]
+            if not vs: break
+            dec[k] = dict(token=sum(v['prof']['total']['token_us'] for v in vs) / len(vs) / 1000,
+                          rows={x: mean_of([v['prof']['decode'][x] for v in vs if x in v['prof']['decode']], ('wall_us', 'worker_us', 'mb'))
+                                for x in sorted({x for v in vs for x in v['prof']['decode']})})
+        if len(dec) == 2:
+            a, b = dec['S'], dec[key]
+            report(f'#### Prompt di {n} token: decode, {name} ({flag_env(env)}, {key}) contro il default (S)\n')
+            report(f'Token: S {a["token"]:.2f} ms, {key} {b["token"]:.2f} ms ({100 * (b["token"] / a["token"] - 1):+.1f}%).\n')
+            report(f'| kernel | S ms/token | S thread attivi | {key} ms/token | {key} thread attivi | {key} / S |')
+            report('|---|---|---|---|---|---|')
+            act = lambda r: f'{r["worker_us"] / r["wall_us"]:.1f}' if r and r['wall_us'] else '-'
+            for x in sorted(set(a['rows']) | set(b['rows']), key=lambda x: -a['rows'].get(x, {}).get('wall_us', 0)):
+                ra, rb = a['rows'].get(x), b['rows'].get(x)
+                ratio = f'{rb["wall_us"] / ra["wall_us"]:.2f}' if ra and rb and ra['wall_us'] else '-'
+                report(f'| {x} | {ra["wall_us"] / 1000 if ra else 0:.2f} | {act(ra)} | {rb["wall_us"] / 1000 if rb else 0:.2f} | {act(rb)} | {ratio} |')
+            report('')
 
 
 def render_kernels(n, runs, DECODE, PREFILL):
@@ -1086,9 +1112,15 @@ def selftest_kernels():
             '| o esperto condiviso dopo gli esperti instradati, come prima (MODEL_SHARED_OVERLAP=0) | si |  |',
             '| r selezione del router sul thread principale e scansione delle rotte per esperto, come prima (MODEL_ROUTE_LISTS=0) | si |  |',
             '| p letture PLE un blocco alla volta con main in attesa, come prima (MODEL_PLE_PIPELINE=0) | si |  |',
+            '| t prodotto del router del decode in quattro compiti, come prima (MODEL_ROUTER_TASKS=0) | si |  |', 'decode, prodotto del router del decode in quattro compiti',
+            '| a attivazioni SME preparate di nuovo per ogni esperto, come prima (MODEL_SME_ACT_REUSE=0) | si |  |',
+            "| m unione dei chunk dell'attenzione sul thread principale, come prima (MODEL_ATTN_MERGE_POOL=0) | si |  |",
+            '| f lettura hyper del decode con prodotto up, sigmoide e somma in passi separati, come prima (MODEL_HYPER_FUSE=0) | si |  |',
+            '| l operandi int16 SME convertiti con aritmetica per ogni peso, come prima (MODEL_SME_S16_LUT=0) | si |  |',
+            '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME (MODEL_SME_DELTA4=1) | si |  |',
             '| serial | 250.0 | 500.0 |',
             ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
-            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     missing = [w for w in want if w not in text]

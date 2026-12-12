@@ -26,19 +26,32 @@ static void hyper_mid(const struct hyper_p *p, float *d, unsigned T)
     for (size_t i = 0; i < (size_t)T * p->rank; i += 4) vst1q_f32(d + i, tech_silu(vmulq_n_f32(vld1q_f32(d + i), inverse)));
 }
 
-static void hyper_read(const struct hyper_p *p, const float *Hn, const float *m, unsigned T, float *x, float *inject)
+// x[i0 + i] = (sum over streams of sigmoid(m[s * stride + i]) Hn[s W + i0 + i], in stream order) / n for i < count, count % 4 == 0:
+// m holds the mix of the columns [i0, i0 + count) of each stream, stride apart (the whole tensor: i0 = 0, stride W).
+static inline void hyper_read_columns(const struct hyper_p *p, const float *hn, const float *m, unsigned stride, unsigned i0,
+                                      unsigned count, float *x)
 {
     const unsigned n = p->streams, W = p->width;
     const float inverse = 1.0f / n;
+    for (unsigned i = 0; i < count; i += 4) {
+        float32x4_t sum = vmulq_f32(tech_sigmoid(vld1q_f32(m + i)), vld1q_f32(hn + i0 + i));
+        for (unsigned s = 1; s < n; ++s) sum = vfmaq_f32(sum, tech_sigmoid(vld1q_f32(m + s * stride + i)), vld1q_f32(hn + s * W + i0 + i));
+        vst1q_f32(x + i0 + i, vmulq_n_f32(sum, inverse));
+    }
+}
+
+static inline void hyper_inject_row(const struct hyper_p *p, float *inject)
+{
+    const float inverse = 1.0f / p->streams;
+    for (unsigned s = 0; s < p->streams; ++s) inject[s] = 2 / (1 + expf(-inject[s] * inverse));
+}
+
+static void hyper_read(const struct hyper_p *p, const float *Hn, const float *m, unsigned T, float *x, float *inject)
+{
+    const unsigned n = p->streams, W = p->width;
     for (unsigned t = 0; t < T; ++t) {
-        const float *hn = Hn + (size_t)t * n * W, *mt = m + (size_t)t * n * W;
-        for (unsigned i = 0; i < W; i += 4) {
-            float32x4_t sum = vmulq_f32(tech_sigmoid(vld1q_f32(mt + i)), vld1q_f32(hn + i));
-            for (unsigned s = 1; s < n; ++s) sum = vfmaq_f32(sum, tech_sigmoid(vld1q_f32(mt + s * W + i)), vld1q_f32(hn + s * W + i));
-            vst1q_f32(x + (size_t)t * W + i, vmulq_n_f32(sum, inverse));
-        }
-        if (inject)
-            for (unsigned s = 0; s < n; ++s) inject[t * n + s] = 2 / (1 + expf(-inject[t * n + s] * inverse));
+        hyper_read_columns(p, Hn + (size_t)t * n * W, m + (size_t)t * n * W, W, 0, W, x + (size_t)t * W);
+        if (inject) hyper_inject_row(p, inject + t * n);
     }
 }
 

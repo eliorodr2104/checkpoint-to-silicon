@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (29)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (35)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -29,10 +29,16 @@
 - [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed) · P0 · Build and qualify Qwen4 with compiler-selected mixed precision
 - [MODEL-QWEN4](models.md#model-qwen4) · P0 · Generic Qwen4-35B-A3B composition
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
+- [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
 - [RUN-AUDIT-DELTA-HEADS](runtime.md#run-audit-delta-heads) · P1 · DeltaNet direct scan with one unit per value head
+- [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
+- [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
 - [RUN-AUDIT-PLE-PIPELINE](runtime.md#run-audit-ple-pipeline) · P1 · Read PLE table rows one chunk ahead in prefill
 - [RUN-AUDIT-ROUTE-LISTS](runtime.md#run-audit-route-lists) · P1 · Pooled BF16 route selection and stable per-expert route lists
+- [RUN-AUDIT-ROUTER-TASKS](runtime.md#run-audit-router-tasks) · P1 · Decode router: more than four tasks for the 256-row product
+- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
 - [RUN-AUDIT-SHARED-OVERLAP](runtime.md#run-audit-shared-overlap) · P1 · Shared expert while routed expert reads are in flight
+- [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
 - [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) · P0 · Use compact expert formats within the resident memory budget
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-EXPERT-SCHEDULER](runtime.md#run-expert-scheduler) · P1 · Schedule expert reads against their consumption time
@@ -59,7 +65,7 @@
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
-## Planned · In programma · Previsto (17)
+## Planned · In programma · Previsto (10)
 
 - [CMP-CLOSED-LOOP](compiler.md#cmp-closed-loop) · P1 · Update the cost model from qualified runtime measurements
 - [CMP-DRAFT](compiler.md#cmp-draft) · P2 · Compile and quantize a speculative drafter
@@ -68,13 +74,6 @@
 - [CMP-TERNARY-FIT](compiler.md#cmp-ternary-fit) · P0 · Fit ternary thresholds, rotations and sparse residuals
 - [CMP-TERNARY-KERNELS](compiler.md#cmp-ternary-kernels) · P0 · Generate and select native kernels for four ternary representations
 - [MODEL-SUSTAINED](models.md#model-sustained) · P1 · Measure sustained generation with growing context
-- [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
-- [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
-- [RUN-AUDIT-GATEUP-UNITS](runtime.md#run-audit-gateup-units) · P1 · Fewer atomics in 4-bit expert gate/up decode units
-- [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
-- [RUN-AUDIT-ROUTER-TASKS](runtime.md#run-audit-router-tasks) · P1 · Decode router: more than four tasks for the 256-row product
-- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
-- [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
 - [RUN-FINAL-DEFAULTS](runtime.md#run-final-defaults) · P1 · Ship every model with the fastest measured configuration on by default
 - [RUN-IO-ENERGY](runtime.md#run-io-energy) · P2 · Estimate the energy cost of streaming expert weights
 - [RUN-PREFILL-TAIL](runtime.md#run-prefill-tail) · P1 · Cut the tail of short SME prefill phases
@@ -99,11 +98,12 @@
 - [RUN-EXPERT-PREDICTOR](runtime.md#run-expert-predictor) · P3 · Learn next-layer expert prefetch from captured routes
 - [RUN-FORMAT](runtime.md#run-format) · P3 · LUTI4-ready weights and ANE feasibility
 
-## Deferred · Rinviato · Aplazado (3)
+## Deferred · Rinviato · Aplazado (4)
 
 - [CTX-QUALIFY](models.md#ctx-qualify) · P3 · Long-context model qualification
 - [MODEL-LOOP-ADAPTER](models.md#model-loop-adapter) · P3 · Compile a trained recurrent-depth adapter on a qualified base checkpoint
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
+- [RUN-AUDIT-GATEUP-UNITS](runtime.md#run-audit-gateup-units) · P1 · Fewer atomics in 4-bit expert gate/up decode units
 
 ## Complete · Concluso · Terminado (8)
 
