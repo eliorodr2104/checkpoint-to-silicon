@@ -93,6 +93,35 @@ static void reference_project(const uint16_t *weights, const float *x, float *y,
     }
 }
 
+static void tiled_bf16(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    enum { C = 37, R = 47, T = 35 };
+    float x[C * T], expected[R];
+    uint16_t w[C * R];
+    for (unsigned i = 0; i < C * T; ++i) x[i] = sinf(i + .25f);
+    id<MTLBuffer> input = data(d, x, sizeof x);
+    const unsigned rows[] = {1, 4, 32, R};
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned n = rows[j];
+        bf16_weights(w, n, C, 5 + j);
+        w[0] = 0x4800;  // outside the finite FP16 range
+        id<MTLBuffer> weights = [d newBufferWithBytes:w length:n * C * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> output = [d newBufferWithLength:(T * n + 1) * 4 options:MTLResourceStorageModeShared];
+        float *y = output.contents;
+        y[T * n] = -71;
+        struct metal_bf16_args a = {C,n,T};
+        dispatch(d, q, lib, @"bf16_project_tiled_f32", @[weights,input,output], &a, sizeof a,
+                 MTLSizeMake((n + 31) / 32, (T + 31) / 32, 1), true);
+        for (unsigned t = 0; t < T; ++t) {
+            reference_project(w, x + t * C, expected, n, C);
+            for (unsigned r = 0; r < n; ++r)
+                assert(fabsf(y[t * n + r] - expected[r]) <= 1e-5f * (1 + fabsf(expected[r])));
+        }
+        assert(y[T * n] == -71);
+    }
+    puts("test_metal_ops: tiled FP32 BF16 projections match CPU including short rows and ragged tiles");
+}
+
 static void ordered_bf16(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
 {
     enum { C = 24, R = 7, T = 3 };
@@ -329,6 +358,7 @@ int main(int argc, char **argv)
             for (NSString *name in library.functionNames) load_pipeline(device, library, name);
         }
         assert(library && queue);
+        tiled_bf16(device, queue, library);
         ordered_bf16(device, queue, library);
         enum { W = 133, T = 3, S = METAL_RESIDUAL_SOURCES, Q = 3, ROW = T * W };
         const float eps = 1e-6f;

@@ -6522,6 +6522,7 @@ int main(int argc, char **argv)
             .width = MODEL_WIDTH, .hidden = MODEL_HIDDEN, .capacity = BLOCK, .expert_capacity = expert_capacity,
             .residual = hybrid_ops & HYBRID_RESIDUAL, .message = hybrid_ops & HYBRID_MESSAGE,
             .message_full = hybrid_ops & HYBRID_MESSAGE_FULL,
+            .bf16_tiled = (hybrid_ops & HYBRID_BF16) && setting("METAL_BF16_TILED", 0, 1),
             .bf16 = hybrid_ops & HYBRID_BF16, .convolution = hybrid_ops & HYBRID_CONV,
             .attention = hybrid_ops & HYBRID_ATTENTION, .attention_full = hybrid_ops & HYBRID_ATTENTION_FULL,
             .experts = hybrid_ops & HYBRID_EXPERT,

@@ -287,7 +287,8 @@ static bool hybrid_failed;
 
 static id<MTLBuffer> hybrid_sources, hybrid_rows, hybrid_scratch;
 static id<MTLComputePipelineState> hybrid_residual, hybrid_norm, hybrid_project, hybrid_mix, hybrid_conv, hybrid_attention;
-static id<MTLComputePipelineState> hybrid_ordered_project, hybrid_qk;
+static id<MTLComputePipelineState> hybrid_ordered_project, hybrid_qk, tiled_project;
+static bool tiled_bf16;
 
 static bool metal_pass_join(struct metal_pass *pass, enum metal_op op, unsigned dispatches);
 static bool hybrid_finish(struct metal_pass *pass, enum metal_op op, unsigned dispatches)
@@ -321,6 +322,8 @@ size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
         id<MTLComputePipelineState> residual = config->message_full || config->residual ? pipeline(library, @"block_residual_read") : nil;
         id<MTLComputePipelineState> norm = config->message_full ? pipeline(library, @"rms_norm_pair_f32") : nil;
         id<MTLComputePipelineState> proj = config->message_full ? pipeline(library, @"bf16_project_f32") : nil;
+        id<MTLComputePipelineState> tiled = config->bf16_tiled ? pipeline(library, @"bf16_project_tiled_f32") : nil;
+        if (config->bf16_tiled && !supports_group(tiled)) return 0;
         id<MTLComputePipelineState> ordered = config->bf16 || config->message ? pipeline(library, @"bf16_project_ordered_f32") : nil;
         id<MTLComputePipelineState> mix = config->message_full ? pipeline(library, @"message_mix_f32") : nil;
         id<MTLComputePipelineState> conv = config->convolution ? pipeline(library, @"depthwise_conv_f32") : nil;
@@ -354,6 +357,7 @@ size_t gpu_hybrid_open(const struct gpu_hybrid_config *config)
         hybrid_attention = attention;
         hybrid_qk = qk;
         hybrid_ordered_project = ordered;
+        tiled_project = tiled, tiled_bf16 = config->bf16_tiled;
         hybrid_width = config->width, hybrid_capacity = config->capacity, hybrid_weight_bytes = config->weight_bytes;
         return reserved + experts;
     }
@@ -495,6 +499,19 @@ bool gpu_hybrid_conv(const float *input, const float *ring, unsigned ring_rows, 
     }
 }
 
+static void encode_tiled(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
+                         size_t input, size_t output, unsigned cols, unsigned rows, unsigned tokens)
+{
+    const struct metal_bf16_args args = {cols, rows, tokens};
+    [encoder setComputePipelineState:tiled_project];
+    [encoder setBuffer:weights offset:delta + weight atIndex:0];
+    [encoder setBuffer:staging offset:input atIndex:1];
+    [encoder setBuffer:staging offset:output atIndex:2];
+    [encoder setBytes:&args length:sizeof(args) atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake((rows + 31) / 32, (tokens + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(METAL_OP_THREADS, 1, 1)];
+}
+
 static void metal_encode_ordered(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging, size_t weight,
                              size_t input, size_t output, struct metal_bf16_ordered_args args)
 {
@@ -560,9 +577,11 @@ bool gpu_hybrid_bf16(const float *input, unsigned cols, unsigned T, unsigned cou
         unsigned char *stage = hybrid_rows.contents;
         hybrid_metrics.activation_stage += input_bytes;
         memcpy(stage, input, input_bytes);
-        [encoder setComputePipelineState:hybrid_ordered_project];
-        for (unsigned i = 0; i < count; ++i)
-            metal_encode_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
+        if (!tiled_bf16) [encoder setComputePipelineState:hybrid_ordered_project];
+        for (unsigned i = 0; i < count; ++i) {
+            if (tiled_bf16) encode_tiled(encoder, hybrid_rows, offset[i], 0, offsets[i], cols, rows[i], T);
+            else metal_encode_ordered(encoder, hybrid_rows, offset[i], 0, offsets[i], (struct metal_bf16_ordered_args){cols, rows[i], T, sme});
+        }
         if (!hybrid_finish(&pass, M_BF16, count)) return false;
         for (unsigned i = 0; i < count; ++i) memcpy(out[i], stage + offsets[i], (size_t)rows[i] * T * sizeof(float));
         return true;

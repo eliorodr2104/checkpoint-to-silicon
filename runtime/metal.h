@@ -43,7 +43,7 @@ struct gpu_hybrid_config {
     const unsigned char *weights;
     size_t weight_bytes, budget, expert_headroom;
     unsigned width, hidden, capacity, expert_capacity;
-    bool pressure;
+    bool pressure, bf16_tiled;
     bool residual, message, message_full, bf16, convolution, attention, attention_full, experts;
 };
 // Returns charged workspace bytes, or zero when the selected Metal ops could not open. Core weights are borrowed.

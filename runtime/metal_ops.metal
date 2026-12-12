@@ -78,6 +78,46 @@ kernel void bf16_project_f32(device const ushort *weights [[buffer(0)]], device 
     }
 }
 
+// Four SIMD groups each compute a 16 x 16 quadrant. Zero-fill both panels
+// before the collective loads, then scatter only live cells from the last tile.
+kernel void bf16_project_tiled_f32(device const ushort *weights [[buffer(0)]], device const float *input [[buffer(1)]],
+                                    device float *output [[buffer(2)]], constant metal_bf16_args &p [[buffer(3)]],
+                                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float w[32 * 16], x[32 * 16], result[32 * 32];
+    const uint r0 = tile.x * 32, t0 = tile.y * 32, r = (sg % 2) * 16, t = (sg / 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (ulong base = 0; base < p.cols; base += 16) {
+        for (uint i = tid; i < 512; i += METAL_OP_THREADS) {
+            const uint row = r0 + i / 16, token = t0 + i / 16;
+            const ulong c = base + i % 16;
+            w[i] = row < p.rows && c < p.cols ? as_type<float>(uint(weights[(ulong)row * p.cols + c]) << 16) : 0;
+            x[i] = token < p.tokens && c < p.cols ? input[(ulong)token * p.cols + c] : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < 16; k += 8) {
+            simdgroup_float8x8 a[2], b[2];
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_load(a[i], x + (t + 8 * i) * 16 + k, 16);
+                simdgroup_load(b[i], w + (r + 8 * i) * 16 + k, 16, ulong2(0), true);
+            }
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], result + (t + 8 * i) * 32 + r + 8 * j, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024; i += METAL_OP_THREADS) {
+        const uint row = r0 + i % 32, token = t0 + i / 32;
+        if (row < p.rows && token < p.tokens) output[(ulong)token * p.rows + row] = result[i];
+    }
+}
+
 // Match the CPU projection selected for this pass. SME accumulates one FMA chain, the NEON kernel two float4 chains.
 kernel void bf16_project_ordered_f32(device const ushort *weights [[buffer(0)]], device const float *input [[buffer(1)]],
                                      device float *output [[buffer(2)]], constant metal_bf16_ordered_args &p [[buffer(3)]],
