@@ -23,7 +23,7 @@
 # della corsa successiva lo script aspetta (fino a 10 minuti) che il Mac si raffreddi.
 
 set -u -o pipefail
-REPO=/Users/mac/Projects/Personal/active/C2Si
+REPO=$(cd "$(dirname "$0")/.." && pwd)
 MC=/Users/mac/Projects/Personal/active/modelc
 STG=$MC/data/builds/qwen4-mixed/staged-16p0
 WORK=$STG/finaltest
@@ -46,6 +46,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "$SELFTEST" = 1 ]; then
+  mkdir -p "$REPO/build"
+  OUT=$(mktemp -d "$REPO/build/selftest.XXXXXX") || exit 1
+fi
 mkdir -p "$OUT"
 START=$(date +%s)
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -110,6 +114,7 @@ def cool(limit=600):
 
 
 def sysinfo():
+    if os.environ.get('FT_FAKE'): return dict(load=0, free=80, swap=0, level=1, **thermal())
     free = re.search(r'free percentage: (\d+)%', subprocess.run(['memory_pressure', '-Q'], capture_output=True, text=True).stdout)
     swap = re.search(r'used = ([\d.]+)M', subprocess.run(['sysctl', '-n', 'vm.swapusage'], capture_output=True, text=True).stdout)
     lvl = subprocess.run(['sysctl', '-n', 'kern.memorystatus_vm_pressure_level'], capture_output=True, text=True).stdout.strip()
@@ -401,10 +406,31 @@ FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('l', 'operandi int16 SME convertiti con aritmetica per ogni peso, come prima', dict(MODEL_SME_S16_LUT='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
-PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
-                ('G', 'gpu', dict(MODEL_PREFILL='gpu')), ('P', 'split', dict(MODEL_PREFILL='split')),
-                ('H', 'hybrid', dict(MODEL_PREFILL='hybrid'))) + tuple(
+METAL_ARMS = (('G', 'gpu', dict(MODEL_PREFILL='gpu')), ('P', 'split', dict(MODEL_PREFILL='split')),
+              ('H', 'hybrid', dict(MODEL_PREFILL='hybrid', MODEL_HYBRID_OPS='4')),
+              ('E', 'hybrid esperti', dict(MODEL_PREFILL='hybrid', MODEL_HYBRID_OPS='16')),
+              ('B', 'hybrid BF16 + esperti', dict(MODEL_PREFILL='hybrid', MODEL_HYBRID_OPS='20')))
+PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon'))) + METAL_ARMS + tuple(
                 (k, f'cpu + {name} ({flag_env(env)})', dict(MODEL_PREFILL='cpu', **env)) for k, name, env in FLAG_ARMS)
+
+
+def metal_failure(env, requests):
+    mode = env.get('MODEL_PREFILL')
+    if mode not in ('gpu', 'split', 'hybrid'): return ''
+    if not requests: return 'nessuna risposta'
+    mask = int(env.get('MODEL_HYBRID_OPS', 0))
+    for req in requests:
+        m = req['m']
+        if m.get('metal_fallback_reason'): return m['metal_fallback_reason']
+        if not m.get('metal_available'): return 'questa build non ha un percorso GPU'
+        if m.get('metal_requested_backend') != mode or m.get('metal_executed_backend') != mode:
+            return 'backend diverso'
+        if m.get('metal_dispatches', 0) <= 0 or m.get('metal_commands', 0) <= 0: return 'nessun lavoro Metal'
+        if mask and (m.get('metal_requested_mask') != mask or m.get('metal_executed_mask') != mask):
+            return 'copertura parziale'
+    return ''
+
+
 PTOKENS = 32  # generated tokens compared across the prefill arms
 KSTEPS = 96
 
@@ -447,7 +473,8 @@ def kernels():
     PREFILL = ('calls', 'mb', 'ms', 'worker_ms', 'gflops')
     arms = [('S', 'default (prefill SME)', {}), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon'))]
     arms += [(k, f'default + {name} ({flag_env(env)})', env) for k, name, env in FLAG_ARMS]
-    flags = [a[0] for a in FLAG_ARMS]
+    arms += list(METAL_ARMS)
+    flags = [a[0] for a in FLAG_ARMS + METAL_ARMS]
     order = ['S'] + flags + ['N', 'N'] + flags[::-1] + ['S']
     report(f'\n## Profilo per kernel a 8G (MODEL_PROFILE=kernels, {KSTEPS} token generati per corsa; ABBA: S N N S per ogni lunghezza, con gli interruttori di FLAG_ARMS dentro: S h N N h S)\n')
     report('Il profilo rallenta un po la corsa: i tok/s qui non vanno confrontati con quelli delle altre tabelle. '
@@ -464,6 +491,10 @@ def kernels():
             env = dict(BASE, MODEL_MEMORY='8G', MODEL_PROFILE='kernels', **extra)
             r, secs, s0, s1, noisy = run_serve(env, f'generate {KSTEPS}\n{line}\n', f'kernels {n} {key}')
             reqs, prof = parse(r.stdout), parse_profile(r.stderr)
+            failure = metal_failure(extra, reqs)
+            if failure:
+                report(f'- {key} {n} escluso: {failure}')
+                continue
             if len(reqs) != 1 or not prof['decode'] or not prof['total']:
                 log(f'    ERRORE: {len(reqs)} risposte, righe kernel {len(prof["decode"])}; stderr: {r.stderr[-300:]}')
                 continue
@@ -471,13 +502,16 @@ def kernels():
             lines.append(f'thermal: before {s0["limit"]}% after {s1["limit"]}% min {s1["limit_min"]}%')
             open(f'{OUT}/kernels_{n}_{key}{len(runs[key]) + 1}.txt', 'w').write('\n'.join(lines))
             m = reqs[0]['m']
-            runs[key].append(dict(prof=prof, noisy=noisy, therm=[s0['limit'], s1['limit'], s1['limit_min']], tok_s=1000 * len(reqs[0]['tokens']) / m['decode_ms'], prefill_ms=m.get('prefill_ms')))
+            runs[key].append(dict(prof=prof, metal={k:v for k,v in m.items() if k.startswith('metal_')}, noisy=noisy, therm=[s0['limit'], s1['limit'], s1['limit_min']], tok_s=1000 * len(reqs[0]['tokens']) / m['decode_ms'], prefill_ms=m.get('prefill_ms')))
             log(f'    token {prof["total"]["token_us"] / 1000:.1f} ms | prefill {m.get("prefill_ms")} ms | {fmt(s1)}{"  <-- RUMOROSA" if noisy else ""}')
         with open(f'{OUT}/kernels_runs.jsonl', 'a') as f:
             for key, vs in runs.items():
-                for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], therm=v['therm'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'])) + '\n')
+                for v in vs: f.write(json.dumps(dict(prompt=n, arm=key, noisy=v['noisy'], therm=v['therm'], tok_s=v['tok_s'], prefill_ms=v['prefill_ms'], **v['prof'], **v['metal'])) + '\n')
         render_kernels(n, runs, DECODE, PREFILL)
         render_flags(n, runs)
+        for key, name, _ in METAL_ARMS:
+            for v in runs[key]:
+                report(f'- {key} {name} {n}: {v["prefill_ms"]} ms, {v["metal"]["metal_dispatches"]} dispatch')
     prefill_arms()
 
 
@@ -606,7 +640,7 @@ def render_kernels(n, runs, DECODE, PREFILL):
 def prefill_arms():
     """MODEL_PREFILL=cpu|neon|gpu|split|hybrid at PLENS prompt tokens, ABBA-style (each arm twice, in a palindromic order), profile off:
     prefill seconds, tok/s, the process's energy over the run when tools/energy.c is there, and whether the first PTOKENS generated tokens
-    equal the cpu arm's. An arm that falls back to the CPU in this build (stderr "no GPU path", or hybrid with no Metal command) is dropped."""
+    equal the cpu arm's. Metal requires completed prefill dispatches and the entire requested operation mask."""
     report(f'\n## Prefill per backend a 8G (MODEL_PREFILL=cpu|neon|gpu|split|hybrid, {PTOKENS} token generati, profilo spento; ordine ABBA)\n')
     report('GPU e CPU possono arrotondare in modo diverso: "diverge al token k" e un\'informazione, non un errore. '
            'Energia = joule del processo su tutta la corsa (prefill + i primi token), da tools/energy.c; n/d se non c\'e.\n')
@@ -614,8 +648,8 @@ def prefill_arms():
     order = order + order[::-1]
     by = {a[0]: a for a in PREFILL_ARMS}
     wrap = [ENERGY, '--json', '--'] if ENERGY and os.access(ENERGY, os.X_OK) else []
-    dead = {}
     for n in PLENS:
+        dead = {}
         line = kernel_prompt(n)
         res = collections.defaultdict(list)
         for i, key in enumerate(order, 1):
@@ -629,13 +663,10 @@ def prefill_arms():
                 if key != 'S': dead[key] = f'nessuna risposta ({r.stderr.strip().split(chr(10))[-1][:80] if r.stderr.strip() else "stderr vuoto"})'
                 continue
             m = reqs[0]['m']
-            if key in 'GP' and ('no GPU path' in r.stderr or 'Metal initialization unavailable' in r.stderr):
-                dead[key] = 'questa build non ha un percorso GPU (cade sulla CPU)'
-                log(f'    {key}: {dead[key]}, salto')
-                continue
-            if key == 'H' and not m.get('hybrid_metal_commands'):
-                dead[key] = 'nessun comando Metal eseguito (cade sulla CPU)'
-                log(f'    {key}: {dead[key]}, salto')
+            failure = metal_failure(extra, reqs)
+            if failure:
+                dead[key] = failure
+                res.pop(key, None)
                 continue
             en = re.search(r'^ENERGY (.*)$', r.stdout, re.M)
             joules = json.loads(en.group(1))['process']['joules'] if en else None
@@ -741,13 +772,17 @@ def numerics():
     prompts = numerics_prompts()
     request = ''.join(f'generate 1\n{line}\n' for _, _, line in prompts)
     arms = (('S', 'default (SME)', dict(MODEL_PREFILL='cpu')), ('N', 'prefill NEON', dict(MODEL_PREFILL='neon'))) + tuple(
-        (k, name, dict(MODEL_PREFILL='cpu', **env)) for k, name, env in FLAG_ARMS) + (('R', 'default di nuovo (rumore di fondo)', dict(MODEL_PREFILL='cpu')),)
+        (k, name, dict(MODEL_PREFILL='cpu', **env)) for k, name, env in FLAG_ARMS) + METAL_ARMS + (('R', 'default di nuovo (rumore di fondo)', dict(MODEL_PREFILL='cpu')),)
     logits = {}
     for key, name, extra in arms:
         path = f'{OUT}/numerics_{key}.bin'
         if os.path.exists(path): os.remove(path)
         log(f'numerics: {key} {name} ({len(prompts)} prompt)')
         r, secs, s0, s1, noisy = run_serve(dict(BASE, MODEL_MEMORY='8G', MODEL_REUSE='0', MODEL_DUMP_LOGITS=path, **extra), request, f'numerics {key}')
+        failure = metal_failure(extra, parse(r.stdout))
+        if failure:
+            report(f'- {key} escluso: {failure}')
+            continue
         recs = read_logits(path) if os.path.exists(path) else []
         if len(recs) != len(prompts) or len(parse(r.stdout)) != len(prompts):
             log(f'    ERRORE: {len(recs)} logit e {len(parse(r.stdout))} risposte su {len(prompts)}; stderr: {r.stderr[-300:]}')
@@ -808,14 +843,14 @@ def check_flags(mem):
     n, steps = 512, 32
     line = kernel_prompt(n)
     toks = {}
-    arms = (('S', 'default', {}),) + FLAG_ARMS
+    arms = (('S', 'default', {}),) + FLAG_ARMS + METAL_ARMS
     report(f'\n## Controllo token degli interruttori del prefill (prompt di {n} token, {steps} token generati, {mem})\n')
     report('| configurazione | token uguali al default | primo token diverso |')
     report('|---|---|---|')
     for key, name, env in arms:
         log(f'check prefill: {key} {name}')
         reqs = parse(run_serve(dict(BASE, MODEL_MEMORY=mem, **env), f'generate {steps}\n{line}\n', f'check prefill {key}')[0].stdout)
-        if reqs: toks[key] = reqs[0]['tokens']
+        if len(reqs) == 1 and not metal_failure(env, reqs): toks[key] = reqs[0]['tokens']
     ref = toks.get('S')
     for key, name, env in arms:
         t = toks.get(key)
@@ -985,7 +1020,7 @@ def analyze(path=None, label='rotte catturate'):
 
 # Fake binaries for the selftest: the lines are the ones runtime/native.c prints (same format strings).
 FAKE_MODEL = r"""#!/usr/bin/env python3
-import os, random, struct, sys
+import json, os, random, struct, sys
 lines = sys.stdin.read().split('\n')
 steps, n = int(lines[0].split()[1]), int(lines[1].split()[0])
 requests = [(int(lines[2 * i].split()[1]), int(lines[2 * i + 1].split()[0])) for i in range(len(lines) // 2)]
@@ -993,7 +1028,7 @@ mode = os.environ.get('MODEL_PREFILL', 'cpu')
 k = 2.0 if mode == 'neon' else 1.0  # NEON prefill: twice the time of SME
 k = {'gpu': 0.5, 'split': 0.4, 'hybrid': 0.9}.get(mode, k)
 toks = [1000 + i for i in range(steps)]
-if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
+if mode == 'split' and steps > 20: toks[20] += 1  # GPU rounding: diverges at token 20
 if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
 if os.environ.get('MODEL_SME_SHARED') and steps > 14: toks[14] += 1  # the shared expert on SME: another order of sums
 hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
@@ -1001,13 +1036,20 @@ shared = 0.5 if os.environ.get('MODEL_SME_SHARED') else 1.0  # the shared expert
 serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
 for t in toks: print('TOKEN', t)
 prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) - 0.05 * n * k * (1 - shared) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with its switch; the shared expert's, 50%
-print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
-for more_steps, more_n in requests[1:]:  # more requests (the numerics step): tokens and METRICS only
+mask = int(os.environ.get('MODEL_HYBRID_OPS', 0))
+def metrics(steps, n, prefill):
+    print('METRICS', json.dumps(dict(decode_ms=25 * steps, prefill_ms=prefill, prompt_tokens=n,
+          metal_available=not (mode == 'gpu' and os.environ.get('FAKE_NO_GPU')),
+          metal_requested_backend=mode, metal_executed_backend=mode, metal_commands=7, metal_dispatches=12,
+          metal_requested_mask=mask, metal_executed_mask=4 if mask == 20 else mask,
+          metal_fallback_reason='pipeline' if mask == 16 else '')))
+metrics(steps, n, prefill)
+for more_steps, more_n in requests[1:]:
     for i in range(more_steps): print('TOKEN', 1000 + i)
-    print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d}' % (25 * more_steps, 0.5 * more_n * k, more_n))
+    metrics(more_steps, more_n, 0.5 * more_n * k)
 path = os.environ.get('MODEL_DUMP_LOGITS')  # the logits at each prompt's last position: the same base for every arm, plus noise of the arm's size
 if path:
-    eps = 0.0
+    eps = 5e-2 if mode == 'gpu' else 0.0
     if mode == 'neon': eps = 1e-3  # NEON prefill: other sums
     if os.environ.get('MODEL_SME_HYPER'): eps = 2e-4  # closer to the default than NEON is
     if os.environ.get('MODEL_SME_SHARED'): eps = 5e-3  # farther
@@ -1123,6 +1165,12 @@ def selftest_kernels():
             '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
+    assert metal_failure(dict(MODEL_PREFILL='gpu'), [dict(m=dict(metal_requested_backend='gpu',
+           metal_executed_backend='gpu', metal_available=True, metal_commands=1, metal_dispatches=0))])
+    assert 'E escluso: pipeline' in text and 'B escluso: copertura parziale' in text
+    assert '| P split (MODEL_PREFILL=split) | NO | 20 |' in text
+    assert re.search(r'^\| G gpu \| .* PIU LONTANO', text, re.M)
+    assert 'H hybrid 64:' in text and 'H | wiki | 512' in text
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])
     assert re.search(r'^\| h hyper su SME \| .* \| piu vicino al default del NEON \(\d+\.\dx meno KL\) \|$', text, re.M), text[-3000:]
