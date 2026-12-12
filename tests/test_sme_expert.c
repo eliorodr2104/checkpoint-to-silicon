@@ -224,7 +224,8 @@ static void check_act_reuse(void)
 
 // MODEL_SME_DELTA4: DeltaNet's four-matrix input projection (INPUT_OTHER) on the fused SME path gives, per matrix, the bytes
 // of four separate SME products of the same input at the precision of q/k/v (integer sums are exact and the activations
-// are the same); off, or with a matrix that is not whole 32-row panels, or ungated-only, or the panel path: not taken.
+// are the same); off, or with a matrix that is not whole 32-row panels, or ungated-only, or the panel path: not taken. The flag
+// is on by default: with use_sme false (no SME) the NEON phase takes it and the bytes are those of the flag off.
 static void check_delta4(void)
 {
     const unsigned rows[4] = {96, 64, 32, 32}, bits[4] = {4, 3, 4, 2}, n = 40;
@@ -260,6 +261,17 @@ static void check_delta4(void)
             assert(!memcmp(four[k], one[k], (size_t)n * rows[k] * sizeof(float)));
             assert(four[k][0] != 0 || four[k][1] != 0);
         }
+    }
+    {   // no SME, flag on or off: the NEON phase, same bytes
+        static float neon_on[4][TOKENS * 96], neon_off[4][TOKENS * 96];
+        float *on[4] = {neon_on[0], neon_on[1], neon_on[2], neon_on[3]}, *off[4] = {neon_off[0], neon_off[1], neon_off[2], neon_off[3]};
+        use_sme = false;
+        sme_delta4 = true;
+        quant_multiply_many(4, weight, on, rows, x[0], W, n, false, INPUT_OTHER);
+        sme_delta4 = false;
+        quant_multiply_many(4, weight, off, rows, x[0], W, n, false, INPUT_OTHER);
+        for (unsigned k = 0; k < 4; ++k) assert(!memcmp(neon_on[k], neon_off[k], (size_t)n * rows[k] * sizeof(float)));
+        use_sme = true;
     }
     sme_delta4 = false, sme_int16 = 15;
     free(store);

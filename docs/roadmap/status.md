@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (35)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (34)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -31,7 +31,6 @@
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
 - [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
 - [RUN-AUDIT-DELTA-HEADS](runtime.md#run-audit-delta-heads) · P1 · DeltaNet direct scan with one unit per value head
-- [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
 - [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
 - [RUN-AUDIT-PLE-PIPELINE](runtime.md#run-audit-ple-pipeline) · P1 · Read PLE table rows one chunk ahead in prefill
 - [RUN-AUDIT-ROUTE-LISTS](runtime.md#run-audit-route-lists) · P1 · Pooled BF16 route selection and stable per-expert route lists
@@ -48,7 +47,7 @@
 - [RUN-METAL-FOUNDATIONS](runtime.md#run-metal-foundations) · P1 · Metal prefill coverage, command batching and memory
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
-## Implemented · Implementato · Implementado (16)
+## Implemented · Implementato · Implementado (17)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
@@ -61,6 +60,7 @@
 - [INK-PREFETCH](inkling.md#ink-prefetch) · P0 · Expert prefetch, slots and pressure
 - [INK-PREFILL](inkling.md#ink-prefill) · P0 · Fresh prefill, prefix reuse and hybrid Metal
 - [INK-VOCAB](inkling.md#ink-vocab) · P1 · Compact English/Italian readout
+- [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
 - [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
 - [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
