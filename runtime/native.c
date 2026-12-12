@@ -2658,14 +2658,27 @@ static void sme_down_outliers(const struct weight *weight, float *y, unsigned ro
 }
 #endif
 
+#if SME_PREFILL
+// MODEL_SME_DELTA4=1: four ungated matrices of 32-row panels on the fused SME path (the phase holds four weights; the
+// materialized panels three). DeltaNet's input projection submits four (qkv, z and two small ones); numerics: SME
+// operands where NEON had the residual-free int8 products.
+static bool sme_delta4;
+// Whether a phase of `count` matrices of `rows` rows goes to SME: the path holds three matrices of 32-row panels.
+static bool sme_takes(unsigned count, const unsigned *rows, bool gated, enum input kind)
+{
+    bool panels = count <= 3 || (sme_delta4 && sme_fused && count == 4 && !gated && kind == INPUT_OTHER);
+    for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
+    return panels;
+}
+#endif
+
 static void quant_multiply_run(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
 #if SME_PREFILL
-    bool panels = count <= 3;  // the SME path holds three matrices of 32-row panels
-    for (unsigned k = 0; k < count; ++k) panels &= rows[k] % 32 == 0;
-    if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && panels) {
-        const bool narrow = !(sme_int16 & kind);
+    if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && sme_takes(count, rows, gated, kind)) {
+        // Four matrices (DeltaNet's input projection, MODEL_SME_DELTA4): the precision of q/k/v, the nearest input in the mask.
+        const bool narrow = !(sme_int16 & (count == 4 ? INPUT_QKV : kind));
         if (sme_outliers && narrow && kind == INPUT_DOWN && count == 1 && !gated && tokens > 1
             && ((weight[0].bits >= 2 && weight[0].bits <= 6) || weight[0].bits == 8))
             sme_down_outliers(weight, y[0], rows[0], x, cols, tokens);
@@ -6059,6 +6072,8 @@ int main(int argc, char **argv)
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_SME_SHARED=1: the shared expert's BF16 products of SME_TOKENS tokens or more as FP32 outer products on\n"
              "SME (default 0: NEON; the sums come in another order, so other last bits).\n"
+             "MODEL_SME_DELTA4=1: DeltaNet's four-matrix input projection of SME_TOKENS tokens or more on the fused SME path in the\n"
+             "precision of q/k/v (default 0: NEON; other numbers).\n"
              "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
              "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SHARED_OVERLAP=0: the shared expert's products after the routed experts, not while their reads are in flight\n"
@@ -6389,6 +6404,7 @@ int main(int argc, char **argv)
 #endif
 #if SME_PREFILL
     sme_shared = setting("SME_SHARED", 0, 1);
+    sme_delta4 = setting("SME_DELTA4", 0, 1);
 #endif
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");

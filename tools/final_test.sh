@@ -383,11 +383,12 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill and decode switches, off by default ('e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill and decode switches, off by default ('h', 's' and '4' change the numbers; 'e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('s', 'esperto condiviso su SME', dict(MODEL_SME_SHARED='1')),
+             ('4', 'proiezione di ingresso DeltaNet a quattro matrici su SME', dict(MODEL_SME_DELTA4='1')),
              ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              ('d', 'scansione DeltaNet diretta a un\'unita per thread, come prima', dict(MODEL_DELTANET_HEAD_UNITS='0')),
              ('o', 'esperto condiviso dopo gli esperti instradati, come prima', dict(MODEL_SHARED_OVERLAP='0')),
@@ -1116,9 +1117,10 @@ def selftest_kernels():
             "| m unione dei chunk dell'attenzione sul thread principale, come prima (MODEL_ATTN_MERGE_POOL=0) | si |  |",
             '| f lettura hyper del decode con prodotto up, sigmoide e somma in passi separati, come prima (MODEL_HYPER_FUSE=0) | si |  |',
             '| l operandi int16 SME convertiti con aritmetica per ogni peso, come prima (MODEL_SME_S16_LUT=0) | si |  |',
+            '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME (MODEL_SME_DELTA4=1) | si |  |',
             '| serial | 250.0 | 500.0 |',
             ### numerics: NEON is the scale, hyper (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
-            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su SME | ', '| s esperto condiviso su SME | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su SME | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     missing = [w for w in want if w not in text]

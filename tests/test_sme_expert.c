@@ -222,6 +222,49 @@ static void check_act_reuse(void)
     assert(!fused_x_ready);
 }
 
+// MODEL_SME_DELTA4: DeltaNet's four-matrix input projection (INPUT_OTHER) on the fused SME path gives, per matrix, the bytes
+// of four separate SME products of the same input at the precision of q/k/v (integer sums are exact and the activations
+// are the same); off, or with a matrix that is not whole 32-row panels, or ungated-only, or the panel path: not taken.
+static void check_delta4(void)
+{
+    const unsigned rows[4] = {96, 64, 32, 32}, bits[4] = {4, 3, 4, 2}, n = 40;
+    size_t bytes = 0;
+    for (unsigned k = 0; k < 4; ++k) bytes += (size_t)rows[k] * quant_row_bytes(bits[k], W);
+    unsigned char *store = aligned_alloc(16, (bytes + 63) / 64 * 64);
+    assert(store);
+    struct weight weight[4];
+    unsigned char *at = store;
+    for (unsigned k = 0; k < 4; ++k) weight[k] = at_address(at, bits[k]), at = fill(at, bits[k], false, rows[k], W);
+    static float four[4][TOKENS * 96], one[4][TOKENS * 96];
+    float *y4[4] = {four[0], four[1], four[2], four[3]};
+    tasks(idle, 1);
+    assert(workers);
+    use_sme = true, sme_tokens = 1, sme_fused = true;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        sme_int16 = wide ? 15 : 0;
+        sme_delta4 = false;
+        assert(!sme_takes(4, rows, false, INPUT_OTHER));
+        sme_delta4 = true;
+        assert(sme_takes(4, rows, false, INPUT_OTHER) && sme_takes(3, rows, false, INPUT_OTHER));
+        assert(!sme_takes(4, rows, true, INPUT_OTHER) && !sme_takes(4, rows, false, INPUT_QKV));
+        const unsigned misaligned[4] = {96, 64, 32, 36};
+        assert(!sme_takes(4, misaligned, false, INPUT_OTHER));
+        sme_fused = false;
+        assert(!sme_takes(4, rows, false, INPUT_OTHER));
+        sme_fused = true;
+        memset(four, 0x55, sizeof(four));
+        quant_multiply_many(4, weight, y4, rows, x[0], W, n, false, INPUT_OTHER);
+        for (unsigned k = 0; k < 4; ++k) {
+            memset(one[k], 0x55, sizeof(one[k]));
+            quant_multiply_many(1, weight + k, &(float *){one[k]}, rows + k, x[0], W, n, false, INPUT_QKV);
+            assert(!memcmp(four[k], one[k], (size_t)n * rows[k] * sizeof(float)));
+            assert(four[k][0] != 0 || four[k][1] != 0);
+        }
+    }
+    sme_delta4 = false, sme_int16 = 15;
+    free(store);
+}
+
 int main(void)
 {
 #if SME_PREFILL
@@ -248,6 +291,7 @@ int main(void)
     }
     check_expert_rows();
     check_act_reuse();
+    check_delta4();
     puts("test_sme_expert: gather and accumulate of an expert's rows in the pool = on main; rows prepared once per layer and placed = prepared per expert; mixed-width and ternary experts on SME match exact weights, fused = panel, panels sized by shape");
 #else
     puts("test_sme_expert: SME2 kernels unavailable");
