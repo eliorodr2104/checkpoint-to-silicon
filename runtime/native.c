@@ -6048,6 +6048,7 @@ int main(int argc, char **argv)
              "(default 1; same bits).\n"
              "MODEL_ROUTE_LISTS=0: prefill's BF16 router selection on the main thread and a scan of every route per expert,\n"
              "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
+             "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
              "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
              "products and mix (default 1; same bits).\n"
              "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
@@ -6372,6 +6373,7 @@ int main(int argc, char **argv)
 #ifdef MODEL_EXPERTS
     shared_overlap = setting("SHARED_OVERLAP", 1, 1);
     route_lists = setting("ROUTE_LISTS", 1, 1);
+    router_tasks = setting("ROUTER_TASKS", 1, 1);
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);

@@ -96,6 +96,22 @@ static void router_rows_task(const struct phase *p, unsigned u)
                 left < router_decode.unit ? left : router_decode.unit, router_decode.bf16, router_decode.scores + start);
 }
 
+// Rows per decode task, always a whole number of BF16 four-row groups. The old unit divided the rows by the lane count
+// (4 with three or more workers) and then multiplied by four again: 64 rows and four tasks for 256 rows, so four threads
+// of ten read the router (3.7 active in the profile). Now about two tasks per thread: sixteen 16-row (64 KiB) tasks for
+// 256 rows on ten threads, and a thread that finishes early claims more. Each row keeps its own reduction.
+static bool router_tasks = true;
+
+static unsigned router_unit(unsigned rows, unsigned pool_workers)
+{
+    if (!router_tasks) {
+        const unsigned lanes = pool_workers < 3 ? pool_workers + 1 : 4;
+        return (rows + 4 * lanes - 1) / (4 * lanes) * 4;
+    }
+    const unsigned groups = (rows + 3) / 4, wanted = 2 * (pool_workers + 1), tasks = wanted < groups ? wanted : groups;
+    return (groups + tasks - 1) / tasks * 4;
+}
+
 static void router_logits(const uint16_t *weights, const float *x, unsigned rows, bool bf16, bool decode, float *p)
 {
     const size_t bytes = (size_t)rows * MODEL_WIDTH * sizeof(*weights);
@@ -108,8 +124,7 @@ static void router_logits(const uint16_t *weights, const float *x, unsigned rows
         kscope = outer;
         return;
     }
-    const unsigned lanes = workers < 3 ? workers + 1 : 4;
-    const unsigned unit = (rows + 4 * lanes - 1) / (4 * lanes) * 4;  // leave the BF16 four-row groups intact
+    const unsigned unit = router_unit(rows, workers);
     router_decode = (typeof(router_decode)){weights, x, p, rows, unit, bf16};
     struct phase *phase = next_phase();
     *phase = (struct phase){.task = router_rows_task, .first = {(rows + unit - 1) / unit}, .task_bytes = (double)bytes};
