@@ -1466,6 +1466,7 @@ static struct phase phases[2];
 static _Atomic uint64_t ticket;
 static _Atomic unsigned completed, sleepers;
 static unsigned workers;
+static __thread unsigned pool_index;  // 0 on main, the worker's index in the pool otherwise
 static bool pool_initialized;
 static uint64_t spin_ticks;
 static uint64_t wfet_spin_ticks;
@@ -1663,6 +1664,7 @@ __attribute__((target("wfxt"))) static void wait_wfet(uint64_t generation)
 static void *pool_worker(void *index)
 {
     const unsigned me = (unsigned)(uintptr_t)index;
+    pool_index = me;
     for (;;) {
         uint64_t v = atomic_load(&ticket);
         run_phase(v, me);
@@ -2100,6 +2102,40 @@ static void tasks(void (*task)(const struct phase *, unsigned), unsigned count)
     struct phase *p = next_phase();
     *p = (struct phase){.task = task, .first = {count}};
     run_pool(p);
+}
+
+// Elementwise prefill passes (hyper carry, DeltaNet convolution, gates and norm) over T tokens, or over channel groups
+// where tokens depend on each other, cut into a few ranges per thread. Every range reads and writes its own part, so the
+// result is bit for bit what one call over everything gives; MODEL_ELEMENTWISE=0 runs it on main alone, as before.
+static bool elementwise_pool = true;
+static struct {
+    void (*run)(void *context, unsigned first, unsigned last);
+    void *context;
+    unsigned count, units;
+} span_job;
+
+static void span_task(const struct phase *phase, unsigned unit)
+{
+    (void)phase;
+    span_job.run(span_job.context, (unsigned)((uint64_t)unit * span_job.count / span_job.units),
+                 (unsigned)((uint64_t)(unit + 1) * span_job.count / span_job.units));
+}
+
+// run(context, first, last) for the items [first, last) of count; a pass of fewer than `minimum` items stays on main.
+static void span_run(void (*run)(void *, unsigned, unsigned), void *context, unsigned count, unsigned minimum)
+{
+    if (!elementwise_pool || !workers || count < minimum || count < 2) {
+        const uint64_t at = kernel_begin();
+        run(context, 0, count);
+        kernel_end(at, 0, 0);
+        return;
+    }
+    const struct ahead keep = upcoming;  // the announcement is for the matrix phase that follows, not for this one
+    upcoming.count = 0;
+    span_job.run = run, span_job.context = context, span_job.count = count;
+    span_job.units = count < 4 * (workers + 1) ? count : 4 * (workers + 1);
+    tasks(span_task, span_job.units);
+    upcoming = keep;
 }
 
 // SME prefill (M4 and later). Per matrix phase the pool turns the codes into int16 panels with one scale and middle
@@ -6050,6 +6086,8 @@ int main(int argc, char **argv)
              "(default 0: NEON; the sums come in another order, so other last bits).\n"
              "MODEL_SME_BALANCE=1: in the last units of an SME prefill phase, threads slower than the fastest leave them to it\n"
              "(default 0; same results, other timing).\n"
+             "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
+             "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -6362,6 +6400,7 @@ int main(int argc, char **argv)
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
 #endif
+    elementwise_pool = setting("ELEMENTWISE", 1, 1);
 #ifdef MODEL_EXPERT_PROJECTION_V1
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);
 #endif

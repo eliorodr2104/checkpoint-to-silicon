@@ -58,6 +58,8 @@ static float gap(const float *got, const float *expected, size_t count)
     return difference / magnitude;
 }
 
+static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
+
 static float *forward(const struct hyper_p *p, const struct hyper_w *w, const row_t *embedded, unsigned tokens)
 {
     struct carry s = {.hyper = hyper_begin(embedded, tokens)};
@@ -141,6 +143,34 @@ int main(void)
         const float replay_error = gap(replay[0], expected[0], T * L);
         printf("test_hyper_native %s: relative logit error %.2g full, %.2g replay%s\n", pass ? "SME" : "NEON", relative,
                replay_error, pass ? "" : "; final row byte-identical");
+    }
+    // The elementwise passes in the pool (MODEL_ELEMENTWISE, default) leave the carry and the logits bit for bit those of
+    // main alone, on the NEON products and, where there is SME, the SME ones.
+    static float pooled_carry[T * N], serial_carry[T * N], pooled_logits[T][L], serial_logits[T][L];
+    tasks(idle, 1);  // starts the pool
+    for (unsigned pass = 0; pass < 2; ++pass) {
+#if SME_PREFILL
+        use_sme = pass, sme_hyper = pass;
+#else
+        if (pass) break;
+#endif
+        const uint64_t phases_before = atomic_load(&ticket) >> 32;
+        elementwise_pool = true;
+        float *carry = forward(p, w, embedded, T);
+        memcpy(pooled_carry, carry, sizeof(pooled_carry));
+        logits(p + 2, w + 2, carry, 0, T, pooled_logits[0]);
+        const uint64_t pooled_phases = (atomic_load(&ticket) >> 32) - phases_before;
+        elementwise_pool = false;
+        carry = forward(p, w, embedded, T);
+        memcpy(serial_carry, carry, sizeof(serial_carry));
+        logits(p + 2, w + 2, carry, 0, T, serial_logits[0]);
+        const uint64_t serial_phases = (atomic_load(&ticket) >> 32) - phases_before - pooled_phases;
+        elementwise_pool = true;
+        assert(!memcmp(pooled_carry, serial_carry, sizeof(serial_carry)));
+        assert(!memcmp(pooled_logits, serial_logits, sizeof(serial_logits)));
+        assert(!workers || pooled_phases > serial_phases);  // the passes did run in the pool
+        printf("test_hyper_native %s: pooled elementwise passes byte-identical (%llu pool phases, %llu on main alone)\n",
+               pass ? "SME" : "NEON", (unsigned long long)pooled_phases, (unsigned long long)serial_phases);
     }
     return 0;
 }

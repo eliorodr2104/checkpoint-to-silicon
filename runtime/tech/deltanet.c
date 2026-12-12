@@ -21,26 +21,34 @@
 
 static inline unsigned deltanet_width(const struct deltanet_p *p) { return 2 * p->qk_heads * p->dk + p->v_heads * p->dv; }
 
-static void deltanet_conv(const struct deltanet_p *p, const float *weight, float *ring, unsigned position, const float *in,
-                          unsigned T, float *out)
+// Channels [c0, c1) (multiples of 4) of deltanet_conv: every channel has its own taps and ring column, so ranges are
+// independent (tokens are not: a token's ring write is a later token's tap).
+static void deltanet_conv_channels(const struct deltanet_p *p, const float *weight, float *ring, unsigned position,
+                                   const float *in, unsigned T, float *out, unsigned c0, unsigned c1)
 {
     const unsigned C = deltanet_width(p), back = p->taps - 1;
     for (unsigned t = 0; t < T; ++t) {
         const unsigned at = position + t;
         float *y = out + (size_t)t * C;
         const float *w = weight + (size_t)back * C, *x = in + (size_t)t * C;
-        for (unsigned c = 0; c < C; c += 4) vst1q_f32(y + c, vmulq_f32(vld1q_f32(w + c), vld1q_f32(x + c)));
+        for (unsigned c = c0; c < c1; c += 4) vst1q_f32(y + c, vmulq_f32(vld1q_f32(w + c), vld1q_f32(x + c)));
         for (unsigned j = 0; j < back; ++j) {  // tap j reads position at - back + j
             if (at + j < back) continue;
             const unsigned q = at - back + j;
             const float *src = q >= position ? in + (size_t)(q - position) * C : ring + (size_t)(q % p->ring) * C;
             w = weight + (size_t)j * C;
-            for (unsigned c = 0; c < C; c += 4)
+            for (unsigned c = c0; c < c1; c += 4)
                 vst1q_f32(y + c, vfmaq_f32(vld1q_f32(y + c), vld1q_f32(w + c), vld1q_f32(src + c)));
         }
-        for (unsigned c = 0; c < C; c += 4) vst1q_f32(y + c, tech_silu(vld1q_f32(y + c)));
-        memcpy(ring + (size_t)(at % p->ring) * C, x, C * sizeof(float));
+        for (unsigned c = c0; c < c1; c += 4) vst1q_f32(y + c, tech_silu(vld1q_f32(y + c)));
+        memcpy(ring + (size_t)(at % p->ring) * C + c0, x + c0, (c1 - c0) * sizeof(float));
     }
+}
+
+static void deltanet_conv(const struct deltanet_p *p, const float *weight, float *ring, unsigned position, const float *in,
+                          unsigned T, float *out)
+{
+    deltanet_conv_channels(p, weight, ring, position, in, T, out, 0, deltanet_width(p));
 }
 
 static void deltanet_inputs(const struct deltanet_p *p, const float *a_log, const float *dt_bias, float *qkv, const float *a,

@@ -381,11 +381,12 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill switches that change the arithmetic and are off by default: key, name, environment. The kernels step measures each against the
+# Prefill switches, off by default ('e' is on by default and bit-identical: its arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su SME', dict(MODEL_SME_HYPER='1')),
              ('b', 'fasi SME bilanciate', dict(MODEL_SME_BALANCE='1')),
+             ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 PREFILL_ARMS = (('S', 'cpu (SME, il default)', dict(MODEL_PREFILL='cpu')), ('N', 'neon', dict(MODEL_PREFILL='neon')),
@@ -836,8 +837,9 @@ if mode == 'split': toks[20] += 1  # GPU rounding: diverges at token 20
 if os.environ.get('MODEL_SME_HYPER') and steps > 10: toks[10] += 1  # another order of sums: a token moves
 hyper = 0.4 if os.environ.get('MODEL_SME_HYPER') else 1.0
 tail = 0.5 if os.environ.get('MODEL_SME_BALANCE') else 1.0  # balanced phases: half the tail
+serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
 for t in toks: print('TOKEN', t)
-prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper)  # the hyper kernel's share, 40% of its time with the switch
+prefill = 0.5 * n * k - 0.1 * n * k * (1 - hyper) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 40% of its time with the switch
 print('METRICS {"decode_ms": %d, "prefill_ms": %.1f, "prompt_tokens": %d, "hybrid_metal_commands": %d}' % (25 * steps, prefill, n, 7 if mode == 'hybrid' else 0))
 e = sys.stderr
 if mode == 'gpu' and os.environ.get('FAKE_NO_GPU'): e.write('metal: no GPU path for this model (fake); it runs on the CPU\n')
@@ -851,7 +853,7 @@ e.write('profile: prefill-total tokens=%d ms=%.2f threads=4\n' % (n, prefill))
 e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.4 * n * k, 1.6 * n * k, 1000 / k))
 e.write('profile: prefill-kernel name=hyper:bf16 calls=160 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k * hyper, 0.4 * n * k * hyper, 450 / hyper))
 e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
-for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25), ('tail', 0.1 * tail)):
+for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25 * serial), ('tail', 0.1 * tail)):
     e.write('profile: prefill-outside name=%s ms=%.2f pct=%.1f\n' % (nm, 0.5 * n * k * share, 100 * share))
 """
 FAKE_MEMBW = r"""#!/usr/bin/env python3
@@ -928,6 +930,8 @@ def selftest_kernels():
             'Prefill totale: S 1000 ms, h 880 ms (-12.0%)', '| hyper:bf16 | 200.0 | 450 | 80.0 | 1125 | 0.40 |',
             '| S default | si |  |', '| h hyper su SME (MODEL_SME_HYPER=1) | NO | 10 |',
             '| b fasi SME bilanciate (MODEL_SME_BALANCE=1) | si |  |', 'Prefill totale: S 1000 ms, b 1000 ms (+0.0%)',
+            '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
+            '| serial | 250.0 | 500.0 |',
             '| tail | 100.0 | 50.0 |', '| tail | 100.0 | 100.0 |']
     missing = [w for w in want if w not in text]
     if missing: sys.exit('selftest kernels: nel report manca:\n  ' + '\n  '.join(missing) + '\n\n' + text[-6000:])

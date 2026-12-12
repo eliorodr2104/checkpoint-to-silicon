@@ -47,6 +47,8 @@ static float relative_error(const float *got, const float *expected, size_t coun
     return gap / maximum;
 }
 
+static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
+
 int main(void)
 {
     memory.bounded = true;
@@ -75,8 +77,20 @@ int main(void)
         for (unsigned j = 0; j < MODEL_WIDTH; ++j)
             input[t][j] = fixture(t * MODEL_WIDTH + j, t % 7 + 11);
     reference_deltanet(&shape, &reference, input[0], TOKENS, NULL, NULL, expected[0]);
+    tasks(idle, 1);  // starts the pool, so the elementwise passes and the scan's unit per head run in it
     delta_block(&config, &w, 0, input, TOKENS, 0, y, 0);
     const float chunk_gap = relative_error(y[0], expected[0], TOKENS * MODEL_WIDTH);
+    {  // MODEL_ELEMENTWISE=0 (main alone, a scan unit per thread): the same output and state, bit for bit
+        const size_t state_bytes = (H * D * D + C * (TAPS - 1)) * sizeof(float);
+        static row_t serial[TOKENS];
+        void *pooled_state = malloc(state_bytes);
+        memcpy(pooled_state, delta_state[0].storage, state_bytes);
+        elementwise_pool = false;
+        delta_block(&config, &w, 0, input, TOKENS, 0, serial, 0);
+        elementwise_pool = true;
+        assert(!memcmp(serial, y, sizeof(serial)) && !memcmp(pooled_state, delta_state[0].storage, state_bytes));
+        free(pooled_state);
+    }
     for (unsigned t = 0; t < TOKENS; ++t)
         delta_block(&config, &w, 1, input + t, 1, t, stepwise + t, 0);
     const float step_gap = relative_error(stepwise[0], expected[0], TOKENS * MODEL_WIDTH);

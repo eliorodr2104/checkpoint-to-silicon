@@ -43,6 +43,37 @@ static struct {
     bool direct;
 } delta_scan;
 
+// The prefill passes around the scan, in the pool (span_run) over channel groups (convolution) or tokens; each
+// is bit for bit one call over everything.
+#define DELTA_SPAN_TOKENS 16
+struct delta_pass {
+    const struct deltanet_p *p;
+    const float *weight, *a_log, *dt_bias, *z, *in;
+    float *ring, *qkv, *a, *b, *mixed, *out;
+    unsigned position, T;
+};
+
+static void delta_conv_span(void *context, unsigned first, unsigned last)
+{
+    const struct delta_pass *c = context;
+    deltanet_conv_channels(c->p, c->weight, c->ring, c->position, c->in, c->T, c->out, 4 * first, 4 * last);
+}
+
+static void delta_inputs_span(void *context, unsigned first, unsigned last)
+{
+    const struct delta_pass *c = context;
+    const size_t C = deltanet_width(c->p), H = c->p->v_heads;
+    deltanet_inputs(c->p, c->a_log, c->dt_bias, c->qkv + first * C, c->a + first * H, c->b + first * H, last - first,
+                    c->a + first * H, c->b + first * H);
+}
+
+static void delta_norm_span(void *context, unsigned first, unsigned last)
+{
+    const struct delta_pass *c = context;
+    const size_t V = (size_t)c->p->v_heads * c->p->dv;
+    deltanet_gated_norm(c->p, c->weight, c->mixed + first * V, c->z + first * V, last - first, c->mixed + first * V);
+}
+
 static void delta_heads(const struct phase *phase, unsigned unit)
 {
     (void)phase;
@@ -57,7 +88,7 @@ static void delta_heads(const struct phase *phase, unsigned unit)
                           delta_scan.mixed + (size_t)t * V, h0, h1);
     } else {
         deltanet_chunk(p, delta_scan.state, delta_scan.qkv, delta_scan.g, delta_scan.beta, delta_scan.T,
-                       delta_scan.mixed, h0, h1, delta_scan.scratch + (size_t)unit * delta_scan.scratch_stride);
+                       delta_scan.mixed, h0, h1, delta_scan.scratch + (size_t)pool_index * delta_scan.scratch_stride);
     }
 }
 
@@ -85,12 +116,15 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
 
     static struct scratch workspace;
     const struct deltanet_p limit = {.dk = MODEL_DELTANET_MAX_DK, .dv = MODEL_DELTANET_MAX_DV};
-    const unsigned shards = workers + 1 < H ? workers + 1 : H;
     const bool direct = T <= delta_direct_tokens;
+    // A prefill block's scan has a unit per value head, so threads that finish early take more (H over the threads
+    // leaves some a head short); a scratch per thread, whichever thread runs a unit.
+    const unsigned threads = workers + 1;
+    const unsigned shards = elementwise_pool && !direct && T >= DELTA_SPAN_TOKENS ? H : (threads < H ? threads : H);
     const size_t stride = direct ? 0 : deltanet_scratch(p);
     const size_t rows = 2 * ((size_t)C + V + H);
     const size_t capacity = (size_t)BLOCK * MODEL_DELTANET_ROW_FLOATS + POOL_MAX * deltanet_scratch(&limit);
-    float *mixed_qkv = scratch_workspace(&workspace, ((size_t)T * rows + shards * stride) * sizeof(float),
+    float *mixed_qkv = scratch_workspace(&workspace, ((size_t)T * rows + threads * stride) * sizeof(float),
                                          capacity * sizeof(float));
     float *qkv = mixed_qkv + (size_t)T * C, *z = qkv + (size_t)T * C, *mixed = z + (size_t)T * V;
     float *a = mixed + (size_t)T * V, *b = a + (size_t)T * H;
@@ -98,11 +132,12 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     const unsigned input_rows[] = {C, V, H, H};
     float *output[] = {mixed_qkv, z, a, b};
     delta_project(4, input_weight, input_rows, output, input[0], MODEL_WIDTH, T, plan);
-    const struct kscope prep = kscope_set(K_LINEAR_PREP, 0);  // MODEL_PROFILE=kernels: the main thread's convolution, gates and norm
-    uint64_t at = kernel_begin();
-    deltanet_conv(p, vector_f32(w->conv), state->storage + tiled, position, mixed_qkv, T, qkv);
-    deltanet_inputs(p, vector_f32(w->a_log), vector_f32(w->dt_bias), qkv, a, b, T, a, b);
-    kernel_end(at, 0, 0);
+    const struct kscope prep = kscope_set(K_LINEAR_PREP, 0);  // MODEL_PROFILE=kernels: the convolution, gates and norm
+    struct delta_pass pass = {.p = p, .weight = vector_f32(w->conv), .ring = state->storage + tiled, .position = position,
+                              .in = mixed_qkv, .T = T, .out = qkv};
+    span_run(delta_conv_span, &pass, C / 4, T >= DELTA_SPAN_TOKENS ? 1 : ~0u);  // channel groups: a token's ring write is a later token's tap
+    pass.a_log = vector_f32(w->a_log), pass.dt_bias = vector_f32(w->dt_bias), pass.qkv = qkv, pass.a = a, pass.b = b;
+    span_run(delta_inputs_span, &pass, T, DELTA_SPAN_TOKENS);
     kscope = prep;
     delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards, direct};
     const struct kscope core = kscope_set(K_LINEAR_CORE, 0);
@@ -112,9 +147,8 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     if (shards == 1) kernel_end(scan, 0, 0);
     kscope = core;
     kscope_set(K_LINEAR_PREP, 0);
-    at = kernel_begin();
-    deltanet_gated_norm(p, vector_f32(w->norm), mixed, z, T, mixed);
-    kernel_end(at, 0, 0);
+    pass.weight = vector_f32(w->norm), pass.mixed = mixed, pass.z = z;
+    span_run(delta_norm_span, &pass, T, DELTA_SPAN_TOKENS);
     kscope = prep;
     const unsigned width = MODEL_WIDTH;
     float *row = out[0];
