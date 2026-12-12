@@ -257,12 +257,12 @@ static void check_shared(void)
     const unsigned was_tokens = sme_tokens;
     sme_tokens = 1;
 #endif
-    // NEON dot products, and (first, so that the last result is NEON's for the decode comparison below) MODEL_SME_SHARED=1 on SME:
-    // the same oracle with the same tolerance.
+    // MODEL_SME_SHARED is on by default: on SME (first), and (so that the last result is NEON's for the decode comparison below)
+    // with the flag on and no SME, which is NEON dot products: the same oracle with the same tolerance.
     for (unsigned pass = 0; pass < (SME_PREFILL ? 2u : 1u); ++pass)
     for (unsigned gated = 0; gated < 2; ++gated) {
 #if SME_PREFILL
-        use_sme = sme_shared = pass == 0;
+        use_sme = pass == 0, sme_shared = true;
 #endif
         const struct shared_moe_w w = {.gate = shared.gate, .up = shared.up, .down = shared.down,
                                        .mix = gated ? shared.mix : SIZE_MAX};
@@ -285,6 +285,13 @@ static void check_shared(void)
         assert(largest > .001f && error <= largest * .0001f + .000001f);
     }
 #if SME_PREFILL
+    {   // the last run, flag on without SME, has the bytes of the flag off (the gate is in both)
+        const struct shared_moe_w w = {.gate = shared.gate, .up = shared.up, .down = shared.down, .mix = shared.mix};
+        sme_shared = false;
+        memcpy(streamed, routed, sizeof(streamed));
+        moe_add_shared(&moe, &w, input, ROWS, streamed);
+        assert(!memcmp(streamed, result, sizeof(result)));
+    }
     use_sme = was_sme, sme_shared = was_shared, sme_tokens = was_tokens;
 #endif
     // The last run used the gate. Decode with a single streamed slot and a different partition of the same tokens.

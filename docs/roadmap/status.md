@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (36)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (34)
 
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
@@ -46,10 +46,8 @@
 - [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
 - [RUN-METAL-FOUNDATIONS](runtime.md#run-metal-foundations) · P1 · Metal prefill coverage, command batching and memory
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
-- [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
-- [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
 
-## Implemented · Implementato · Implementado (14)
+## Implemented · Implementato · Implementado (16)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
@@ -63,6 +61,8 @@
 - [INK-PREFILL](inkling.md#ink-prefill) · P0 · Fresh prefill, prefix reuse and hybrid Metal
 - [INK-VOCAB](inkling.md#ink-vocab) · P1 · Compact English/Italian readout
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
+- [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
+- [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
 - [RUN-TOOLS](runtime.md#run-tools) · P2 · Clear Inkling behavior in tooling
 
