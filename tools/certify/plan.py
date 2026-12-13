@@ -87,7 +87,7 @@ def make_plan(o):
     diff = git('diff', 'HEAD', '--binary')
     tools = {}
     for name in ('c2si', 'energy', 'membw'):
-        tools[name] = record(o[name]) if Path(o[name]).is_file() else None
+        tools[name] = record(Path(o[name]).resolve()) if Path(o[name]).is_file() else None
     code = [HERE, HERE.parent / 'measurement']
     helpers = {str(f.relative_to(ROOT)): record(f) for d in code for f in d.rglob('*')
                if f.is_file() and '__pycache__' not in f.parts}
@@ -101,6 +101,14 @@ def make_plan(o):
                 evaluator=dict(commit=git('rev-parse', 'HEAD').decode().strip() or 'UNKNOWN',
                                dirty=bool(diff), diff_sha256=digest(diff), helpers_sha256=identity(helpers),
                                python=platform.python_version(), host=platform.platform()))
+    if 'numerical' in plan['tasks']:
+        from .reference import teacher
+        if not o['references'] or not (Path(o['references']) / 'gate/teacher-v1.bin').is_file():
+            plan['unavailable']['numerical'] = 'missing pinned gate/teacher-v1.bin and export JSON'
+        else:
+            plan['teacher'] = teacher(o['references'], report)
+            if not tools['c2si']:
+                plan['unavailable']['numerical'] = 'missing detached evaluator'
     return parse(canonical(plan))
 
 

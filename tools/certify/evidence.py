@@ -61,6 +61,9 @@ def worker(out, task, attempt):
 
 
 def evaluate(plan, task, where, attempt):
+    from .native import numerical
+    if task == 'numerical':
+        return numerical(plan, attempt)
     raise ValueError(f'{task} unavailable')
 
 

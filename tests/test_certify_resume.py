@@ -29,11 +29,13 @@ class Recovery(Fixture):
                 raise KeyboardInterrupt
             evidence.atomic(out/'private'/task/'result.json', {})
             return 'COMPLETE'
+        def available(o):
+            return dict(make_plan(o), unavailable={})
         with patch.object(evidence, 'execute', execute), self.assertRaises(KeyboardInterrupt):
-            evidence.run(a, self.o, make_plan)
-        _, state = evidence.restore(out, make_plan)
+            evidence.run(a, self.o, available)
+        _, state = evidence.restore(out, available)
         self.assertIn('numerical', state['complete'])
         self.assertEqual('INTERRUPTED', state['tasks']['gsm8k'])
         self.model.write_text('substituted')
         with self.assertRaises(ValueError):
-            evidence.restore(out, make_plan)
+            evidence.restore(out, available)
