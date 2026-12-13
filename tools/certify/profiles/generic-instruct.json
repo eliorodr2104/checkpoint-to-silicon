@@ -1,0 +1,33 @@
+{
+  "name": "generic-instruct",
+  "schema": "c2si-model-profile-v1",
+  "capabilities": {
+    "text_generation": true,
+    "chat": true,
+    "code": true,
+    "reasoning": true
+  },
+  "tokenizer": {
+    "source": "compiled_metadata"
+  },
+  "prompt": {
+    "format": "chat",
+    "template_source": "checkpoint",
+    "system_prompt": null,
+    "reasoning_effort": "off",
+    "preserve_thinking": false
+  },
+  "generation": {
+    "mode": "greedy",
+    "batch_size": 1,
+    "concurrency": 1,
+    "stop_ids_source": "runtime_info"
+  },
+  "benchmarks": {
+    "gsm8k": true,
+    "ifeval": true,
+    "mmlu_pro": true,
+    "gpqa_diamond": true,
+    "humaneval_plus": true
+  }
+}

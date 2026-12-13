@@ -2,6 +2,8 @@
 
 [English](../../en/measurements/protocol.md) · **Italiano** · [Español VE](../../es-VE/measurements/protocol.md)
 
+[Certificare un modello compilato](certification.md)
+
 Il punteggio del binario peggiora rispetto al checkpoint. La causa sta nei coefficienti salvati, nell’implementazione nativa o nella scelta degli input di prova? I confronti seguenti tengono fissa una parte alla volta, così ogni differenza ha un’interpretazione precisa.
 
 ## Le tre esecuzioni a confronto

@@ -1,0 +1,14 @@
+{
+  "schema": "c2si-protocol-v1",
+  "tier": "quick",
+  "estimate": "10–20 min",
+  "gate": false,
+  "tasks": {
+    "gsm8k": 12,
+    "ifeval": 12,
+    "mmlu_pro": 0
+  },
+  "warm_requests": 3,
+  "energy": false,
+  "diagnostics": false
+}

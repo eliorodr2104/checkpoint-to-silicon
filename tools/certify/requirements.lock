@@ -1,0 +1,2 @@
+# Direct pins only. Validate the transitive resolver output in a separate environment.
+-r requirements-eval.txt

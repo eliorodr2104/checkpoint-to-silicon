@@ -2,6 +2,8 @@
 
 [English](../../en/measurements/protocol.md) · [Italiano](../../it/measurements/protocol.md) · **Español VE**
 
+[Certificar un modelo compilado](certification.md)
+
 Supongamos que el ejecutable obtiene una puntuación peor que el checkpoint. ¿Se debe a los coeficientes guardados, a la ejecución nativa o a las entradas de la prueba? Las comparaciones siguientes mantienen fija una parte a la vez para poder interpretar cada diferencia.
 
 ## Las tres ejecuciones que se comparan
