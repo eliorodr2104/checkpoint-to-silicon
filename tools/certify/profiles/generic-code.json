@@ -1,0 +1,33 @@
+{
+  "name": "generic-code",
+  "schema": "c2si-model-profile-v1",
+  "capabilities": {
+    "text_generation": true,
+    "chat": false,
+    "code": true,
+    "reasoning": false
+  },
+  "tokenizer": {
+    "source": "compiled_metadata"
+  },
+  "prompt": {
+    "format": "raw",
+    "template_source": null,
+    "system_prompt": null,
+    "reasoning_effort": null,
+    "preserve_thinking": false
+  },
+  "generation": {
+    "mode": "greedy",
+    "batch_size": 1,
+    "concurrency": 1,
+    "stop_ids_source": "runtime_info"
+  },
+  "benchmarks": {
+    "gsm8k": true,
+    "ifeval": false,
+    "mmlu_pro": true,
+    "gpqa_diamond": true,
+    "humaneval_plus": true
+  }
+}

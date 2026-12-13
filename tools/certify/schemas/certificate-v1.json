@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema",
+    "run",
+    "artifact",
+    "compiler",
+    "runtime",
+    "machine",
+    "numerical",
+    "intelligence",
+    "performance",
+    "evidence_index_sha256",
+    "signer"
+  ],
+  "properties": {
+    "schema": {
+      "const": "c2si-quality-certificate-v1"
+    }
+  }
+}
