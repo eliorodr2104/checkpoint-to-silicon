@@ -48,6 +48,15 @@ class Gate(Fixture):
             result = numerical(plan, self.root)
         self.assertEqual(result['native_verdict'], 'FAIL')
         self.assertEqual((self.root / 'gate.stderr').read_bytes(), b'OVER')
+        from tools.certify.evidence import atomic
+        from tools.certify.verify import keygen, publish, verify
+        out, keys = self.root / 'out', self.root / 'keys'
+        atomic(out / 'private/numerical/result.json', result)
+        keygen(keys)
+        state = dict(started='fixture', complete={'numerical':True}, attempts=[],
+                     tasks={k:'COMPLETE' if k=='numerical' else 'FAILED' for k in plan['tasks']})
+        self.assertEqual(publish(out, plan, state, keys/'release'), 2)
+        verify(out/'public', keys/'allowed_signers')
 
     def test_native_fixture_when_built(self):
         import check_gate_detached as tiny

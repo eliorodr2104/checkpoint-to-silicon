@@ -150,6 +150,14 @@ def parser():
     p = sub.add_parser('resume')
     p.add_argument('--run', required=True)
     p.add_argument('--sign-key', default=KEYS / 'release')
+    sub.add_parser('keygen')
+    p = sub.add_parser('verify')
+    p.add_argument('--certificate', required=True)
+    p.add_argument('--trusted-signers', required=True)
+    p.add_argument('--private')
+    p.add_argument('--model')
+    p = sub.add_parser('report', aliases=['render'])
+    p.add_argument('--certificate', required=True)
     return cli
 
 
@@ -157,7 +165,20 @@ def main():
     a = parser().parse_args()
     try:
         o = options(a)
-        if a.command == 'doctor':
+        if a.command == 'keygen':
+            from .verify import keygen
+            keygen(KEYS)
+        elif a.command == 'verify':
+            from .verify import verify
+            verify(a.certificate, a.trusted_signers, a.model, a.private)
+        elif a.command in ('report','render'):
+            from .verify import validate, strict
+            from .render import render
+            p = Path(a.certificate)
+            c = strict(p / 'certificate.json' if p.is_dir() else p)
+            validate(c)
+            sys.stdout.buffer.write(render(c))
+        elif a.command == 'doctor':
             print(canonical(doctor(o)).decode())
         elif a.command == 'plan':
             plan = make_plan(o)
@@ -171,4 +192,4 @@ def main():
         return 130
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as e:
         print(f'{a.command}: {e}', file=sys.stderr)
-        return 4
+        return 6 if a.command in ("verify","keygen") else 4

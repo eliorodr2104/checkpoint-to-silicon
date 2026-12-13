@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -138,4 +139,9 @@ def run(a, o, make_plan):
                 atomic(out / 'state.json', state)
                 event(out, task, status)
         restore(out, make_plan)
-        return 3
+        from .verify import publish
+        try:
+            return publish(out, plan, state, a.sign_key)
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as e:
+            print(f'signing: {e}', file=sys.stderr)
+            return 6
