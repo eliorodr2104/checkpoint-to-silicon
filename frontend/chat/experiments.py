@@ -16,11 +16,24 @@ def draft_assets(binary, folder, requested):
                  if all((path / name).is_file() for name in ('config.json', 'mtp.safetensors', 'model.safetensors'))), None)
 
 
+def thread_count(binary, env):
+    """Per-launch thread count: C2SI_CHAT_THREADS, else the one-line BINARY.chat-threads file, else None (runtime default)."""
+    value = env.get('C2SI_CHAT_THREADS')
+    if value is None:
+        try:
+            value = binary.with_name(binary.name + '.chat-threads').read_text('ascii')[:16].strip()
+        except (OSError, UnicodeError):
+            return None
+    return int(value) if value.isascii() and value.isdecimal() and int(value) > 0 else None
+
+
 class DecoderSettings:
     def __init__(self, binary, folder, info, env):
         self.base_env = dict(env)
         self.modes = modes = {}
         self.spill_dir = env.get('C2SI_CHAT_KV_SPILL') or env.get('MODEL_KV_SPILL')
+        if env.get('C2SI_CHAT_NO_KV_SPILL') == '1':
+            self.spill_dir = None
         self.forward_lookup = info.get('forward_lookup_available') is True
         self.legacy_lookup_on_disk = info.get('legacy_lookup_disk5_available') is True
         self.lookup_formats = info.get('forward_lookup_kv_formats', 1)
@@ -30,6 +43,9 @@ class DecoderSettings:
             self.yarn_limit = 0
         self.dspark = draft_assets(binary, folder, env.get('MODEL_MTP_DIR')) if info.get('dspark') is True else None
         self.notices = []
+        threads = thread_count(binary, env)
+        if threads:
+            self.base_env['MODEL_THREADS'] = str(threads)
 
         if info.get('qsa_available') is True:
             enabled = env.get('C2SI_CHAT_QSA') == '1' or env.get('MODEL_QSA', env.get('QWEN_QSA')) == '1'
@@ -47,7 +63,12 @@ class DecoderSettings:
             formats = tuple(f'kv{i}' for i in range(6) if mask & (1 << i))
             configured = env.get('MODEL_KV')
             preferred = 0 if info.get('kv') == 5 and 'kv0' in formats else info.get('kv', 0)
-            current = 'disk5' if self.spill_dir and spill else f'kv{configured if configured is not None else preferred}'
+            # Compact disk KV is the default where the decoder supports it. An explicit shell KV or draft
+            # choice, or --no-kv-spill (C2SI_CHAT_NO_KV_SPILL=1), keeps the RAM format chosen today.
+            fastest = (spill and 'kv5' in formats and configured is None and env.get('MODEL_DRAFT', '0') in ('', '0')
+                       and not env.get('MODEL_MTP_DIR') and env.get('C2SI_CHAT_NO_KV_SPILL') != '1')
+            current = ('disk5' if self.spill_dir and spill or fastest
+                       else f'kv{configured if configured is not None else preferred}')
             options = formats + (('disk5',) if spill and 'kv5' in formats else ())
             if current not in options:
                 raise ValueError(f'Unsupported KV format for this decoder: {current}')
