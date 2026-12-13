@@ -100,14 +100,8 @@ static void router_rows_task(const struct phase *p, unsigned u)
 // (4 with three or more workers) and then multiplied by four again: 64 rows and four tasks for 256 rows, so four threads
 // of ten read the router (3.7 active in the profile). Now about two tasks per thread: sixteen 16-row (64 KiB) tasks for
 // 256 rows on ten threads, and a thread that finishes early claims more. Each row keeps its own reduction.
-static bool router_tasks = true;
-
 static unsigned router_unit(unsigned rows, unsigned pool_workers)
 {
-    if (!router_tasks) {
-        const unsigned lanes = pool_workers < 3 ? pool_workers + 1 : 4;
-        return (rows + 4 * lanes - 1) / (4 * lanes) * 4;
-    }
     const unsigned groups = (rows + 3) / 4, wanted = 2 * (pool_workers + 1), tasks = wanted < groups ? wanted : groups;
     return (groups + tasks - 1) / tasks * 4;
 }
@@ -229,13 +223,12 @@ static void expert_add_span(void *context, unsigned first, unsigned last)
 
 #define EXPERT_SPAN_ROWS 16
 
-// MODEL_SME_ACT_REUSE=0: every SME expert gathers its tokens' FP32 rows and its activation phase rotates and quantizes
-// them again (a token chosen by several experts of the layer does that once per expert). On: each token routed to an SME
-// expert is rotated and quantized once per layer visit (expert_prepare_span, the same sme_prepare_row), and an expert only
-// places those rows into its tiles (expert_place_span, the same sme_place) instead of gathering and preparing: the same
-// words, scales and sums, so the same bits, and one pool phase less per expert. The rows live in the storage the gather
-// used (a row is smaller than an FP32 row), so no scratch is added.
-static bool sme_act_reuse = true;
+// Each token routed to an SME expert is rotated and quantized once per layer visit (expert_prepare_span, the same
+// sme_prepare_row), and an expert only places those rows into its tiles (expert_place_span, the same sme_place) instead
+// of gathering its tokens' FP32 rows and preparing them again (a token chosen by several experts did that once per
+// expert): the same words, scales and sums, so the same bits, and one pool phase less per expert. The rows live in the
+// storage the gather used (a row is smaller than an FP32 row), so no scratch is added. The panel path (MODEL_SME_FUSED=0),
+// a hidden width that is not a multiple of 32 and blocks under sme_tokens still gather.
 struct sme_row {
     uint32_t pairs[MODEL_WIDTH / 2];             // int16 (narrow: int8) activations, row-major
     float scale[MODEL_WIDTH / QUANT_GROUP], sum;  // per span, and the sum of the rotated input
@@ -397,9 +390,7 @@ static void group_phases(unsigned plan, unsigned m, bool last)  // the experts g
 // block before moe_block) reserves its scratch while the layer holds no experts, since growing it later could shrink
 // the expert tier under a slot being read; shared_ahead computes it before a blocking wait. The contribution is
 // still added after every routed expert, in moe_add_shared, so the sums keep their order: the same bits.
-// MODEL_SHARED_OVERLAP=0 computes it where it always was, after moe_block. The SME path (MODEL_SME_SHARED) grows panels
-// while it computes, so it stays after moe_block.
-static bool shared_overlap = true;
+// The SME path (MODEL_SME_SHARED) grows panels while it computes, so it stays after moe_block.
 #if MODEL_MOE_SHARED_HIDDEN
 static struct shared_job {
     const struct moe_c *c;
@@ -816,8 +807,7 @@ static void route_dump_write(unsigned plan, unsigned layer, unsigned K, const st
 
 // A block's routes by expert: one stable list per expert of the (token, weight) pairs that chose it, token order then rank,
 // from one pass over the routes and the histogram's prefix sums, instead of one scan of every route per expert. The same
-// pairs in the same order as the scan. MODEL_ROUTE_LISTS=0 scans per expert, and selects each token's experts on main.
-static bool route_lists = true;
+// pairs in the same order as the scan.
 static struct {
     unsigned start[MODEL_EXPERTS + 1], token[BLOCK * MOE_K];
     float weight[BLOCK * MOE_K];
@@ -835,20 +825,11 @@ static void route_lists_build(const struct route *routes, unsigned T, unsigned K
         }
 }
 
-// Expert e's rows: how many, and their tokens and weights (the lists, or a scan into scan_token and scan_weight).
-static unsigned route_rows(unsigned e, const struct route *routes, unsigned T, unsigned K, unsigned *scan_token,
-                           float *scan_weight, const unsigned **token, const float **weight)
+// Expert e's rows: how many, and their tokens and weights.
+static unsigned route_rows(unsigned e, const unsigned **token, const float **weight)
 {
-    if (route_lists) {
-        *token = route_list.token + route_list.start[e], *weight = route_list.weight + route_list.start[e];
-        return route_list.start[e + 1] - route_list.start[e];
-    }
-    unsigned n = 0;
-    for (unsigned t = 0; t < T; ++t)
-        for (unsigned k = 0; k < K; ++k)
-            if (routes[t].expert[k] == e) scan_token[n] = t, scan_weight[n++] = routes[t].weight[k];
-    *token = scan_token, *weight = scan_weight;
-    return n;
+    *token = route_list.token + route_list.start[e], *weight = route_list.weight + route_list.start[e];
+    return route_list.start[e + 1] - route_list.start[e];
 }
 
 // Each BF16 router token's selection (moe_select) reads and writes only its own logits row and route: token ranges in
@@ -885,8 +866,6 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #else
     static float gathered[BLOCK][MODEL_WIDTH], down[BLOCK][MODEL_WIDTH];
 #endif
-    static unsigned token[BLOCK];
-    static float weight[BLOCK];
     const struct expert_collection *experts = c->experts;
     const unsigned E = experts->count, F = experts->hidden;
     const uint64_t demand_enter = demand_trace.decode ? demand_tick() : 0;
@@ -899,13 +878,10 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         bf16_multiply(1, &w->router, &rows, &y, x[0], MODEL_WIDTH, T);
         kscope = outer;
         const float *bias = w->bias == SIZE_MAX ? NULL : vector_f32(w->bias);
-        if (route_lists) {
-            route_select_job = (typeof(route_select_job)){c, layer, logits[0], bias, routes};
-            const struct kscope selecting = kscope_set(K_ROUTER, KBITS_BF16);
-            span_run(route_select_span, NULL, T, ROUTE_SPAN_TOKENS);
-            kscope = selecting;
-        } else
-            for (unsigned t = 0; t < T; ++t) moe_select(c, layer, logits[0] + (size_t)t * E, bias, routes + t);
+        route_select_job = (typeof(route_select_job)){c, layer, logits[0], bias, routes};
+        const struct kscope selecting = kscope_set(K_ROUTER, KBITS_BF16);
+        span_run(route_select_span, NULL, T, ROUTE_SPAN_TOKENS);
+        kscope = selecting;
     } else {
         moe.c = c, moe.w = w, moe.layer = layer, moe.x = x[0], moe.routes = routes;
         struct phase *p = next_phase();
@@ -957,7 +933,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         for (unsigned k = 0; k < K; ++k) ++tokens[routes[t].expert[k]];
     for (unsigned e = 0; e < E; ++e)
         if (tokens[e]) used[count++] = e;
-    if (route_lists) route_lists_build(routes, T, K, tokens, E);
+    route_lists_build(routes, T, K, tokens, E);
 #if SME_PREFILL
     // Panel growth can release cache pages. Reserve both shapes while this layer holds no experts.
     if (memory.bounded && use_sme && !sme_fused && T >= sme_tokens)
@@ -973,7 +949,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #if SME_PREFILL
     // Every token routed to an SME expert, rotated and quantized once for all the experts of this visit. Their gate/up is
     // the fused phase (sme_fused, whole 32-row panels), the one that takes a placed input.
-    const bool act_reuse = sme_act_reuse && sme_fused && use_sme && F % 32 == 0 && T >= sme_tokens;
+    const bool act_reuse = sme_fused && use_sme && F % 32 == 0 && T >= sme_tokens;
     if (act_reuse) {
         static unsigned list[BLOCK];
         unsigned needed = 0;
@@ -1027,12 +1003,12 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             group_flush(plan, out, false);
             const unsigned *rows_token;
             const float *rows_weight;
-            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+            const unsigned n = route_rows(e, &rows_token, &rows_weight);
             shared_ahead(pending[i]);
             expert_wait(pending[i]);
             // The route lists are contiguous in the same ascending expert order as used[].
             // Never delay an eligible dispatch to wait for a second expert.
-            if (route_lists && gpu_hybrid_expert_batching() && i + 1 < loaded) {
+            if (gpu_hybrid_expert_batching() && i + 1 < loaded) {
                 const unsigned next_id = used[i + 1], m = tokens[next_id];
                 if (m >= 2 && n + m <= capacity && !projected_expert(expert_extent(experts, layer, next_id).bits)
                     && where[i + 1].bits >= 2 && where[i + 1].bits <= 4
@@ -1057,7 +1033,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             group_flush(plan, out, false);
             const unsigned *rows_token;
             const float *rows_weight;
-            const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+            const unsigned n = route_rows(e, &rows_token, &rows_weight);
             const struct expert_rows rows = {rows_token, rows_weight, x, gathered, out, down};
             const struct kscope outer = kscope_set(K_OTHER, 0);
             struct expert_place place = {rows_token, n};
@@ -1078,14 +1054,14 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             continue;
         }
 #endif
-        (void)hidden, (void)up, (void)gathered, (void)down, (void)token, (void)weight, (void)F;
+        (void)hidden, (void)up, (void)gathered, (void)down, (void)F;
         if (group.rows + tokens[e] > BLOCK) group_flush(plan, out, false);
         const unsigned j = group.count++;
         group.expert[j] = e, group.where[j] = where[i], group.pending[j] = pending[i], group.first[j] = group.rows;
         group.in_row[j] = T == 1 ? 0 : group.rows;
         const unsigned *rows_token;
         const float *rows_weight;
-        const unsigned n = route_rows(e, routes, T, K, token, weight, &rows_token, &rows_weight);
+        const unsigned n = route_rows(e, &rows_token, &rows_weight);
         for (unsigned q = 0; q < n; ++q) {
             const unsigned r = group.rows++, t = rows_token[q];
             group.token[r] = t, group.weight[r] = rows_weight[q];
@@ -1132,7 +1108,6 @@ static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, 
     if (shared_job.state == SHARED_GPU) gpu_shared_join(shared_job.down, shared_job.mix);
 #endif
     shared_job.state = SHARED_NONE;
-    if (!shared_overlap) return;
     shared_prepare(c, w, x, T);
 #if MODEL_GPU_HYBRID
     if (hybrid_prefill && (hybrid_ops & HYBRID_SHARED) && T > 1

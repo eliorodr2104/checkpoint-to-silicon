@@ -100,14 +100,10 @@ static void check_format(unsigned g, unsigned d, unsigned tokens, double toleran
     const double e_sme = relative_error(fused[0], reference[0], (size_t)tokens * W);
     printf("test_sme_expert: gate/up %u down %u, %u tokens, int%u operands: relative error vs exact weights NEON %.2e SME %.2e\n", g, d,
            tokens, sme_int16 & INPUT_GATE_UP ? 16 : 8, e_neon, e_sme);
-    assert(!memcmp(fused, panel, (size_t)tokens * sizeof(*fused)));  // integer sums: both paths give the same bits
+    // Integer sums: both paths give the same bits. The panel path converts every weight by arithmetic (dequant_groups); the
+    // fused path takes int16 operands of 2-4 bit codes through low/high byte tables, which give the same words.
+    assert(!memcmp(fused, panel, (size_t)tokens * sizeof(*fused)));
     assert(e_neon <= tolerance_neon && e_sme <= tolerance_sme);
-    if (sme_int16 & INPUT_GATE_UP) {  // int16 operands of 2-4 bit codes come through low/high byte tables or arithmetic: the same words
-        fused_s16_lut = false;
-        expert(&c, where, tokens, panel);
-        fused_s16_lut = true;
-        assert(!memcmp(fused, panel, (size_t)tokens * sizeof(*fused)));
-    }
     if (!(sme_int16 & INPUT_GATE_UP)) {  // int8 operands expand 2-5 bit codes through tables or arithmetic: the same integers
         fused_tables = false;
         expert(&c, where, tokens, panel);
@@ -133,19 +129,19 @@ static void check_expert_rows(void)
     for (unsigned t = 0; t < TOKENS; ++t)
         for (unsigned c = 0; c < W; ++c) out[0][t][c] = out[1][t][c] = ((int)random_below(2001) - 1000) / 1000.f;
     tasks(idle, 1);
-    for (unsigned pooled = 0; pooled < 2; ++pooled) {
-        elementwise_pool = pooled;
-        const struct expert_rows rows = {token, weight, x, gathered[pooled], out[pooled], down};
-        span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
-        span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+    const struct expert_rows rows = {token, weight, x, gathered[0], out[0], down};
+    span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+    span_run(expert_add_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
+    for (unsigned j = 0; j < n; ++j) {  // the loops on main alone
+        memcpy(gathered[1][j], x[token[j]], sizeof(x[0]));
+        expert_add(out[1][token[j]], down[j], weight[j]);
     }
-    elementwise_pool = true;
     for (unsigned j = 0; j < n; ++j) assert(!memcmp(gathered[0][j], x[token[j]], sizeof(x[0])));
     assert(n > 2 * EXPERT_SPAN_ROWS && !memcmp(gathered[0], gathered[1], sizeof(gathered[0])) && !memcmp(out[0], out[1], sizeof(out[0])));
 }
 
 
-// MODEL_SME_ACT_REUSE: a layer's tokens prepared once (expert_prepare_span) and placed into an expert's tiles
+// Activations prepared once per layer visit: a layer's tokens prepared once (expert_prepare_span) and placed into an expert's tiles
 // (expert_place_span) hold the words, scales and sums sme_prepare makes from the gathered rows, and the expert run on them
 // gives the same bytes as the expert on the gathered rows, int16 and int8 operands, plain and softcapped, 33 and 67 rows
 // of overlapping selections (a token in several experts). The expert's x is garbage on the placed runs: nothing reads it.

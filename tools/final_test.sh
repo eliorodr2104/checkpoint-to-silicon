@@ -392,22 +392,12 @@ def peak_text(name, arm, gflops, peaks):
 # ------------------------------------------------------------------ kernels
 KLENS = (64, 512, 2000)
 PLENS = tuple(int(x) for x in os.environ.get('FT_PREFILL_LENS', '512,2000,4096').split(','))
-# Prefill and decode switches ('h', 's' and '4' are on by default and change the numbers (other order of sums): their arm is the off switch, the old NEON default; 'e', 'd', 'o', 'r', 'p', 't', 'a', 'm', 'f' and 'l' are on by default and bit-identical: their arm is the off switch, the old behaviour): key, name, environment. The kernels step measures each against the
+# Prefill and decode switches ('h', 's' and '4' are on by default and change the numbers (other order of sums): their arm is the off switch, the old NEON default; the bit-identical kill switches (elementwise passes, DeltaNet head units, shared overlap, route lists, PLE pipeline, router tasks, SME activation reuse, attention merge pool, hyper fuse, SME int16 tables) were removed once measured: key, name, environment. The kernels step measures each against the
 # default (S) in ABBA, with the profile on (per kernel) and off (prefill seconds and the first tokens); the check step compares their tokens
 # with the default's. A new switch is added here and nowhere else.
 FLAG_ARMS = (('h', 'hyper su NEON, come prima', dict(MODEL_SME_HYPER='0')),
              ('s', 'esperto condiviso su NEON, come prima', dict(MODEL_SME_SHARED='0')),
              ('4', 'proiezione di ingresso DeltaNet a quattro matrici su NEON, come prima', dict(MODEL_SME_DELTA4='0')),
-             ('e', 'passi elementwise su main, come prima', dict(MODEL_ELEMENTWISE='0')),
-             ('d', 'scansione DeltaNet diretta a un\'unita per thread, come prima', dict(MODEL_DELTANET_HEAD_UNITS='0')),
-             ('o', 'esperto condiviso dopo gli esperti instradati, come prima', dict(MODEL_SHARED_OVERLAP='0')),
-             ('r', 'selezione del router sul thread principale e scansione delle rotte per esperto, come prima', dict(MODEL_ROUTE_LISTS='0')),
-             ('p', 'letture PLE un blocco alla volta con main in attesa, come prima', dict(MODEL_PLE_PIPELINE='0')),
-             ('t', 'prodotto del router del decode in quattro compiti, come prima', dict(MODEL_ROUTER_TASKS='0')),
-             ('a', 'attivazioni SME preparate di nuovo per ogni esperto, come prima', dict(MODEL_SME_ACT_REUSE='0')),
-             ('m', 'unione dei chunk dell\'attenzione sul thread principale, come prima', dict(MODEL_ATTN_MERGE_POOL='0')),
-             ('f', 'lettura hyper del decode con prodotto up, sigmoide e somma in passi separati, come prima', dict(MODEL_HYPER_FUSE='0')),
-             ('l', 'operandi int16 SME convertiti con aritmetica per ogni peso, come prima', dict(MODEL_SME_S16_LUT='0')),
              )
 flag_env = lambda env: ' '.join(f'{a}={b}' for a, b in env.items())
 # Independent branches use their own switches. No legacy projections or routed work on Metal.
@@ -559,7 +549,7 @@ def render_flags(n, runs):
         report(f'| parte | S ms | {key} ms |\n|---|---|---|')
         for x in ('kernels', 'ssd_wait', 'ple_read', 'serial', 'tail'): report(f'| {x} | {a["out"][x]:.1f} | {b["out"][x]:.1f} |')
         report('')
-        # The decode side of the same arms: the switches that touch the token (router tasks, gate/up units) show here, per kernel, ms per token.
+        # The decode side of the same arms: the switches that touch the token (gate/up units) show here, per kernel, ms per token.
         dec = {}
         for k in ('S', key):
             vs = [v for v in runs[k] if v['prof']['decode'] and v['prof']['total']]
@@ -1061,9 +1051,8 @@ if os.environ.get('MODEL_SME_HYPER') == '0' and steps > 10: toks[10] += 1  # the
 if os.environ.get('MODEL_SME_SHARED') == '0' and steps > 14: toks[14] += 1  # the shared expert on NEON: another order of sums
 hyper = 2.5 if os.environ.get('MODEL_SME_HYPER') == '0' else 1.0  # the hyper products on NEON (the old behaviour, its switch is =0): 2.5 times the time of SME
 shared = 2.0 if os.environ.get('MODEL_SME_SHARED') == '0' else 1.0  # the shared expert's products on NEON: twice the time of SME
-serial = 2.0 if os.environ.get('MODEL_ELEMENTWISE') == '0' else 1.0  # elementwise passes on main alone: twice the serial time
 for t in toks: print('TOKEN', t)
-prefill = 0.5 * n * k + 0.1 * n * k * (hyper - 1) + 0.05 * n * k * (shared - 1) + 0.5 * n * k * 0.25 * (serial - 1)  # the hyper kernel's share, 2.5 times its time on NEON; the shared expert's, twice
+prefill = 0.5 * n * k + 0.1 * n * k * (hyper - 1) + 0.05 * n * k * (shared - 1)  # the hyper kernel's share, 2.5 times its time on NEON; the shared expert's, twice
 mask = int(os.environ.get('MODEL_HYBRID_OPS', 0))
 if os.environ.get('MODEL_METAL_SHARED') == '1': mask |= 256
 if os.environ.get('MODEL_METAL_HYPER') == '1': mask |= 512
@@ -1104,7 +1093,7 @@ e.write('profile: prefill-kernel name=expert_gate_up:4b calls=48 mb=700.0 ms=%.2
 e.write('profile: prefill-kernel name=hyper:bf16 calls=160 mb=700.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k * hyper, 0.4 * n * k * hyper, 450 / hyper))
 e.write('profile: prefill-kernel name=shared_gate_up:bf16 calls=80 mb=300.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.05 * n * k * shared, 0.2 * n * k * shared, 400 / shared))
 e.write('profile: prefill-kernel name=lm_head:4b calls=1 mb=14.0 ms=%.2f worker_ms=%.2f gbps=1.0 gflops=%.1f\n' % (0.1 * n * k, 0.4 * n * k, 100 / k))
-for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25 * serial), ('tail', 0.1)):
+for nm, share in (('kernels', 0.5), ('ssd_wait', 0.2), ('ple_read', 0.05), ('serial', 0.25), ('tail', 0.1)):
     e.write('profile: prefill-outside name=%s ms=%.2f pct=%.1f\n' % (nm, 0.5 * n * k * share, 100 * share))
 """
 FAKE_MEMBW = r"""#!/usr/bin/env python3
@@ -1188,20 +1177,10 @@ def selftest_kernels():
             '| S default | si |  |', '| h hyper su NEON, come prima (MODEL_SME_HYPER=0) | NO | 10 |',
             '| s esperto condiviso su NEON, come prima (MODEL_SME_SHARED=0) | NO | 14 |', '| s cpu + esperto condiviso su NEON, come prima (MODEL_SME_SHARED=0) | 1.10 (±0.00) | 1818 | 100 | diverge al token 14 |',
             'Prefill totale: S 1000 ms, s 1100 ms (+10.0%)', '| shared_gate_up:bf16 | 100.0 | 400 | 200.0 | 200 | 2.00 |',
-            '| e passi elementwise su main, come prima (MODEL_ELEMENTWISE=0) | si |  |', 'Prefill totale: S 1000 ms, e 1250 ms (+25.0%)',
-            "| d scansione DeltaNet diretta a un'unita per thread, come prima (MODEL_DELTANET_HEAD_UNITS=0) | si |  |",
-            '| o esperto condiviso dopo gli esperti instradati, come prima (MODEL_SHARED_OVERLAP=0) | si |  |',
-            '| r selezione del router sul thread principale e scansione delle rotte per esperto, come prima (MODEL_ROUTE_LISTS=0) | si |  |',
-            '| p letture PLE un blocco alla volta con main in attesa, come prima (MODEL_PLE_PIPELINE=0) | si |  |',
-            '| t prodotto del router del decode in quattro compiti, come prima (MODEL_ROUTER_TASKS=0) | si |  |', 'decode, prodotto del router del decode in quattro compiti',
-            '| a attivazioni SME preparate di nuovo per ogni esperto, come prima (MODEL_SME_ACT_REUSE=0) | si |  |',
-            "| m unione dei chunk dell'attenzione sul thread principale, come prima (MODEL_ATTN_MERGE_POOL=0) | si |  |",
-            '| f lettura hyper del decode con prodotto up, sigmoide e somma in passi separati, come prima (MODEL_HYPER_FUSE=0) | si |  |',
-            '| l operandi int16 SME convertiti con aritmetica per ogni peso, come prima (MODEL_SME_S16_LUT=0) | si |  |',
             '| 4 proiezione di ingresso DeltaNet a quattro matrici su NEON, come prima (MODEL_SME_DELTA4=0) | si |  |',
-            '| serial | 250.0 | 500.0 |',
-            ### numerics: NEON is the scale, the old hyper default (smaller noise) is closer, the elementwise pass and the repeated default are bit for bit
-            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su NEON, come prima | ', '| s esperto condiviso su NEON, come prima | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su NEON, come prima | ', '| e passi elementwise su main, come prima | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
+            '| serial | 250.0 | 250.0 |',
+            ### numerics: NEON is the scale, the old hyper default (smaller noise) is closer, the repeated default is bit for bit
+            '| N prefill NEON | ', 'la scala (percorso equivalente) |', '| h hyper su NEON, come prima | ', '| s esperto condiviso su NEON, come prima | ', '| 4 proiezione di ingresso DeltaNet a quattro matrici su NEON, come prima | ',
             '| R default di nuovo (rumore di fondo) | 10/10 | 1 | 0.00e+00 | 0.00e+00 | 0.00e+00 | identico bit a bit al default |',
             '| h | wiki | 512 | ', '| h | reasoning | 2000 | ']
     assert metal_failure(dict(MODEL_PREFILL='gpu'), [dict(m=dict(metal_requested_backend='gpu',

@@ -445,9 +445,8 @@ static void merge_group(const struct phase *p, unsigned t, unsigned group, float
     }
 }
 
-// MODEL_ATTN_MERGE_POOL=0: the merge of a block of 16 tokens or more on the main thread alone, as it always was. On: over
-// the (token, KV head) groups in the pool after the chunk phase; the groups share nothing, so the same bytes.
-static bool attention_merge_pool = true;
+// The merge of a block of 16 tokens or more runs over the (token, KV head) groups in the pool after the chunk phase; the
+// groups share nothing, so the bytes are those of the serial merge, which shorter blocks keep on main.
 static struct {
     const struct phase *p;
     float *mixed;
@@ -462,7 +461,7 @@ static void merge_span(void *context, unsigned first, unsigned last)
 static void merge_attention(const struct phase *p, unsigned T, float *mixed)
 {
     const uint64_t mark = attention_detail_start();
-    if (attention_merge_pool && elementwise_pool && T >= 16) {
+    if (T >= 16) {
         merge_job.p = p, merge_job.mixed = mixed;
         span_run(merge_span, NULL, T * MODEL_KV_HEADS, 16);
     } else

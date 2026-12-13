@@ -121,8 +121,9 @@ static void compare(unsigned T)
     assert(!forecast.pending && !forecast.rows);
 }
 
-// MODEL_ROUTE_LISTS: the per-expert lists are the scan's pairs in the scan's order, and a block with a BF16 router (its
-// selection in the pool from 16 tokens, tied scores included) gives the bytes of the scan with the selection on main.
+// The per-expert route lists are the scan's pairs in the scan's order (the scan is written out here), and a block with a BF16
+// router (its selection in the pool from 16 tokens, tied scores included) gives the bytes of the selection on main alone and
+// of the tokens run one at a time.
 static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
 
 static void check_routes(void)
@@ -131,8 +132,6 @@ static void check_routes(void)
     tasks(idle, 1);  // starts the pool (MODEL_THREADS=2), so span_run really splits the selection
     assert(workers);
     static struct route routes[TOKENS];
-    static unsigned lists[E][TOKENS], scanned[TOKENS];
-    static float weights[E][TOKENS], scanned_weight[TOKENS];
     static const unsigned lengths[] = {1, 2, 31, 32, 33, TOKENS};
     for (unsigned pattern = 0; pattern < 3; ++pattern)  // mixed, only the last expert (the others empty), only the first
         for (unsigned l = 0; l < sizeof(lengths) / sizeof(*lengths); ++l) {
@@ -144,48 +143,44 @@ static void check_routes(void)
                     routes[t].weight[k] = 1.f / (1 + t + k);
                     ++tokens[routes[t].expert[k]];
                 }
-            route_lists = true;
             route_lists_build(routes, T, K, tokens, E);
-            unsigned counts[E];
             for (unsigned e = 0; e < E; ++e) {
                 const unsigned *token;
                 const float *weight;
-                counts[e] = route_rows(e, routes, T, K, scanned, scanned_weight, &token, &weight);
-                assert(counts[e] == tokens[e]);
-                memcpy(lists[e], token, counts[e] * sizeof(*token)), memcpy(weights[e], weight, counts[e] * sizeof(*weight));
+                const unsigned n = route_rows(e, &token, &weight);
+                unsigned scanned = 0;  // every route in token order, then rank
+                for (unsigned t = 0; t < T; ++t)
+                    for (unsigned k = 0; k < K; ++k)
+                        if (routes[t].expert[k] == e) {
+                            assert(scanned < n && token[scanned] == t && weight[scanned] == routes[t].weight[k]);
+                            ++scanned;
+                        }
+                assert(n == tokens[e] && scanned == n);
             }
-            route_lists = false;
-            for (unsigned e = 0; e < E; ++e) {
-                const unsigned *token;
-                const float *weight;
-                assert(route_rows(e, routes, T, K, scanned, scanned_weight, &token, &weight) == counts[e]);
-                assert(!memcmp(token, lists[e], counts[e] * sizeof(*token)) && !memcmp(weight, weights[e], counts[e] * sizeof(*weight)));
-            }
-            route_lists = true;
         }
     struct moe_c bf16 = moe_fixture;
     bf16.bf16_router = true;
-    static row_t input[TOKENS], scan[TOKENS], listed[TOKENS];
+    static row_t input[TOKENS], block[TOKENS], single[TOKENS];
     static float hidden[BLOCK][MODEL_HIDDEN], up[BLOCK][MODEL_HIDDEN];
     for (unsigned t = 0; t < TOKENS; ++t)
         for (unsigned i = 0; i < MODEL_WIDTH; ++i)
             input[t][i] = t % 4 == 3 && i == 0 ? 0 : (t & 1 ? -1.0f : 1.0f) * (1 + (int)((i + t) % 7)) / 9;  // t % 4 == 3: tied scores
     for (unsigned l = 0; l < sizeof(lengths) / sizeof(*lengths); ++l) {
         const unsigned T = lengths[l];
-        for (unsigned lists_on = 0; lists_on < 2; ++lists_on) {
-            route_lists = lists_on;
+        reset_slots(0, sizeof(packed));
+        moe_block(&bf16, &router, NULL, 0, 0, input, T, block, hidden, up, 0);
+        for (unsigned t = 0; t < T; ++t) {  // one token at a time: its selection and its expert groups on main alone
             reset_slots(0, sizeof(packed));
-            moe_block(&bf16, &router, NULL, 0, 0, input, T, lists_on ? listed : scan, hidden, up, 0);
+            moe_block(&bf16, &router, NULL, 0, 0, input + t, 1, single + t, hidden, up, 0);
         }
-        assert(!memcmp(scan, listed, T * sizeof(*scan)));
+        assert(!memcmp(block, single, T * sizeof(*block)));
     }
-    route_lists = true;
     puts("test_expert_io: route lists and pooled BF16 selection give the scan's bytes");
 }
 
 #if SME_PREFILL
-// MODEL_SME_ACT_REUSE through moe_block: the layer's tokens prepared once and placed per expert give the bytes of every
-// SME expert gathering and preparing its own rows, with both experts on SME (every token of the layer is in one of
+// The layer's tokens prepared once and placed per expert (the fused SME path) give the bytes of every SME expert gathering
+// and preparing its own rows (the panel path, MODEL_SME_FUSED=0; its integer sums are the fused path's), with both experts on SME (every token of the layer is in one of
 // them) and with one on SME and one in the NEON group (its tokens fewer than sme_tokens, so only some rows are needed).
 static void check_act_reuse(void)
 {
@@ -195,7 +190,7 @@ static void check_act_reuse(void)
     for (unsigned t = 0; t < TOKENS; ++t)
         for (unsigned i = 0; i < MODEL_WIDTH; ++i)
             input[t][i] = (t & 1 ? -1.0f : 1.0f) * (1 + (int)((i * 3 + t) % 11)) / 13;
-    const bool was_sme = use_sme, was_fused = sme_fused, was_reuse = sme_act_reuse;
+    const bool was_sme = use_sme, was_fused = sme_fused;
     const unsigned was_tokens = sme_tokens;
     use_sme = true;
     for (unsigned half = 0; half < 2; ++half)  // both experts on SME; only the larger (T odd: (T + 1) / 2 tokens, the other T / 2)
@@ -203,13 +198,13 @@ static void check_act_reuse(void)
             sme_tokens = half ? (T + 1) / 2 : 1;
             const uint64_t batches = sme_expert_batches;
             for (unsigned on = 0; on < 2; ++on) {
-                sme_act_reuse = on;
+                sme_fused = on;
                 reset_slots(0, sizeof(packed));
                 moe_block(&moe_fixture, &router, NULL, 0, 0, input, T, on ? reuse : again, hidden, up, 0);
             }
             assert(sme_expert_batches > batches && !memcmp(reuse, again, T * sizeof(*reuse)));
         }
-    use_sme = was_sme, sme_fused = was_fused, sme_act_reuse = was_reuse, sme_tokens = was_tokens;
+    use_sme = was_sme, sme_fused = was_fused, sme_tokens = was_tokens;
     puts("test_expert_io: SME experts on tokens prepared once per layer give the bytes of per-expert preparation");
 }
 #endif
@@ -295,28 +290,26 @@ static void check_shared(void)
     use_sme = was_sme, sme_shared = was_shared, sme_tokens = was_tokens;
 #endif
     // The last run used the gate. Decode with a single streamed slot and a different partition of the same tokens.
-    // MODEL_SHARED_OVERLAP (the default): armed before moe_block as the generated block does, so the shared branch may run
-    // while a read is in flight, and is added last. The same bytes as computing it after moe_block, in decode and in a block.
+    // Armed before moe_block as the generated block does, so the shared branch may run while a read is in flight, and is added
+    // last. The same bytes as computing it after moe_block (not armed: moe_add_shared prepares and computes it), in decode and in a block.
     for (unsigned overlap = 0; overlap < 2; ++overlap) {
-        shared_overlap = overlap;
         reset_slots(1, 0);
         memset(streamed, 0, sizeof(streamed));
         for (unsigned t = 0; t < ROWS; ++t) {
-            moe_shared_arm(&moe, &shared, input + t, 1);
+            if (overlap) moe_shared_arm(&moe, &shared, input + t, 1);
             moe_block(&moe, &router, NULL, 0, 0, input + t, 1, streamed + t, hidden, up, 0);
             moe_add_shared(&moe, &shared, input + t, 1, streamed + t);
         }
         assert(!memcmp(result, streamed, sizeof(result)));
         reset_slots(1, 0);
         memset(streamed, 0, sizeof(streamed));
-        moe_shared_arm(&moe, &shared, input, ROWS);
+        if (overlap) moe_shared_arm(&moe, &shared, input, ROWS);
         moe_block(&moe, &router, &router, 0, 0, input, ROWS, streamed, hidden, up, 0);
         moe_add_shared(&moe, &shared, input, ROWS, streamed);
         assert(!memcmp(result, streamed, sizeof(result)) && shared_job.state == SHARED_NONE);
     }
     // Compile both the freshly emitted visit and the retained one after link repair.
     for (unsigned fresh = 0; fresh < 2; ++fresh) {
-        shared_overlap = true;
         reset_slots(1, 0);
         const struct { struct moe_w router; struct shared_moe_w router_shared; } weights = {router, shared}, *w = &weights;
         const struct { const struct moe_w *next; unsigned next_layer, layer, plan; } run = {&router, 0, 0, 0}, *r = &run;
@@ -326,7 +319,6 @@ static void check_shared(void)
 #include "shared_driver.h"
         assert(!memcmp(result, streamed, sizeof(result)) && shared_job.state == SHARED_NONE);
     }
-    shared_overlap = true;
     {  // the early compute itself: only while a read is outstanding, once, and the result is added last
         static row_t late[ROWS], early[ROWS];
         _Atomic uint32_t flag = 1;
@@ -341,11 +333,6 @@ static void check_shared(void)
         assert(shared_job.state == SHARED_DONE);
         moe_add_shared(&moe, &shared, input, ROWS, early);
         assert(!memcmp(late, early, sizeof(late)) && shared_job.state == SHARED_NONE);
-        shared_overlap = false;
-        moe_shared_arm(&moe, &shared, input, ROWS);
-        shared_ahead(&flag);
-        assert(shared_job.state == SHARED_NONE);  // off: nothing computed before moe_add_shared
-        shared_overlap = true;
     }
     assert(memory.scratch == page_bytes((size_t)ROWS * (2 * F + WIDTH + 1) * sizeof(float)));
     scratch_release_all();
