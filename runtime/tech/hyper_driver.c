@@ -83,12 +83,10 @@ static float *hyper_begin(const row_t *input, unsigned T)
     return H;
 }
 
-// MODEL_HYPER_FUSE=0: a one-token read (decode) computes the up product into `mix` in a pool phase and then runs the sigmoid
-// and the stream sum on main, serially (the `hyper_mix` row, 81 reads a token). On: one pool phase whose units are 8 columns
-// of all the streams: each computes its up rows with the same dot_bf16_rows, applies the same sigmoid and ordered stream
-// sum (hyper_read_columns) and stores x, so no mix tensor and no serial pass; the same bits. Only where the up product
-// is a pool phase (weights x tokens above BF16_MAIN), without MODEL_SME_HYPER; prefill and the other cases are unchanged.
-static bool hyper_fuse = true;
+// A one-token read (decode) is one pool phase whose units are 8 columns of all the streams: each computes its up rows
+// with dot_bf16_rows, applies the sigmoid and the ordered stream sum (hyper_read_columns) and stores x, so there is no
+// mix tensor and no serial pass (the `hyper_mix` row, 81 reads a token). Only where the up product is a pool phase
+// (weights x tokens above BF16_MAIN), without MODEL_SME_HYPER; prefill and the other cases take the read below.
 static size_t hyper_fuse_elements = BF16_MAIN;  // the pool threshold (tests lower it)
 #define HYPER_FUSE_COLUMNS 8
 static struct {
@@ -111,7 +109,7 @@ static void hyper_fused_task(const struct phase *phase, unsigned u)
 
 static bool hyper_fuse_applies(const struct hyper_p *p, unsigned T, bool sme)
 {
-    return hyper_fuse && T == 1 && !sme && workers && p->streams <= MODEL_HYPER_STREAMS && p->width % 4 == 0 && p->rank % 8 == 0 &&
+    return T == 1 && !sme && workers && p->streams <= MODEL_HYPER_STREAMS && p->width % 4 == 0 && p->rank % 8 == 0 &&
            (size_t)p->streams * p->width * p->rank > hyper_fuse_elements;
 }
 

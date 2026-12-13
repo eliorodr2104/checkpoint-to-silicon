@@ -10,7 +10,7 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (35)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (25)
 
 - [CMP-CERTIFY](compiler.md#cmp-certify) · P0 · Signed quality certificates for compiled models
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
@@ -30,25 +30,15 @@
 - [MODEL-QWEN4-MIXED](models.md#model-qwen4-mixed) · P0 · Build and qualify Qwen4 with compiler-selected mixed precision
 - [MODEL-QWEN4](models.md#model-qwen4) · P0 · Generic Qwen4-35B-A3B composition
 - [RUN-ADAPTIVE-PLAN](runtime.md#run-adaptive-plan) · P2 · Choose among precompiled schedules under load
-- [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
-- [RUN-AUDIT-DELTA-HEADS](runtime.md#run-audit-delta-heads) · P1 · DeltaNet direct scan with one unit per value head
-- [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
-- [RUN-AUDIT-PLE-PIPELINE](runtime.md#run-audit-ple-pipeline) · P1 · Read PLE table rows one chunk ahead in prefill
-- [RUN-AUDIT-ROUTE-LISTS](runtime.md#run-audit-route-lists) · P1 · Pooled BF16 route selection and stable per-expert route lists
-- [RUN-AUDIT-ROUTER-TASKS](runtime.md#run-audit-router-tasks) · P1 · Decode router: more than four tasks for the 256-row product
-- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
-- [RUN-AUDIT-SHARED-OVERLAP](runtime.md#run-audit-shared-overlap) · P1 · Shared expert while routed expert reads are in flight
-- [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
 - [RUN-COMPACT-EXPERTS](runtime.md#run-compact-experts) · P0 · Use compact expert formats within the resident memory budget
 - [RUN-EXPERT-LOCALITY](runtime.md#run-expert-locality) · P1 · Predict expert prefetch from routing transitions
 - [RUN-EXPERT-SCHEDULER](runtime.md#run-expert-scheduler) · P1 · Schedule expert reads against their consumption time
 - [RUN-IO-DEADLINE](runtime.md#run-io-deadline) · P1 · Schedule expert reads against the time of consumption
 - [RUN-LOOP-RETENTION](runtime.md#run-loop-retention) · P1 · Retain experts according to upcoming visits to shared weights
-- [RUN-METAL-BRANCHES](runtime.md#run-metal-branches) · P1 · Shared expert and hyper reads on Metal
 - [RUN-METAL-FOUNDATIONS](runtime.md#run-metal-foundations) · P1 · Metal prefill coverage, command batching and memory
 - [RUN-PREFETCH-BUDGET](runtime.md#run-prefetch-budget) · P1 · Select the expert prefetch horizon for the available runtime memory
 
-## Implemented · Implementato · Implementado (17)
+## Implemented · Implementato · Implementado (27)
 
 - [CMP-AUDIT](compiler.md#cmp-audit) · P2 · Exact compiler kernels and tiled factor option
 - [CMP-CACHE](compiler.md#cmp-cache) · P1 · Reuse calibration, sensitivity, tune and artifacts
@@ -61,8 +51,18 @@
 - [INK-PREFETCH](inkling.md#ink-prefetch) · P0 · Expert prefetch, slots and pressure
 - [INK-PREFILL](inkling.md#ink-prefill) · P0 · Fresh prefill, prefix reuse and hybrid Metal
 - [INK-VOCAB](inkling.md#ink-vocab) · P1 · Compact English/Italian readout
+- [RUN-AUDIT-ATTN-MERGE](runtime.md#run-audit-attn-merge) · P1 · Merge attention chunks inside the owning worker in prefill
+- [RUN-AUDIT-DELTA-HEADS](runtime.md#run-audit-delta-heads) · P1 · DeltaNet direct scan with one unit per value head
 - [RUN-AUDIT-DELTA4-SME](runtime.md#run-audit-delta4-sme) · P1 · Fourth matrix in fused SME for the DeltaNet input projection
+- [RUN-AUDIT-HYPER-FUSE](runtime.md#run-audit-hyper-fuse) · P1 · Fuse the BF16 hyper up-projection with the stream mix
+- [RUN-AUDIT-PLE-PIPELINE](runtime.md#run-audit-ple-pipeline) · P1 · Read PLE table rows one chunk ahead in prefill
+- [RUN-AUDIT-ROUTE-LISTS](runtime.md#run-audit-route-lists) · P1 · Pooled BF16 route selection and stable per-expert route lists
+- [RUN-AUDIT-ROUTER-TASKS](runtime.md#run-audit-router-tasks) · P1 · Decode router: more than four tasks for the 256-row product
+- [RUN-AUDIT-S16-LUT](runtime.md#run-audit-s16-lut) · P1 · Exact affine lookup conversion for SME s16 panels
+- [RUN-AUDIT-SHARED-OVERLAP](runtime.md#run-audit-shared-overlap) · P1 · Shared expert while routed expert reads are in flight
+- [RUN-AUDIT-SME-ACT-REUSE](runtime.md#run-audit-sme-act-reuse) · P1 · Reuse rotated SME activations across experts in prefill
 - [RUN-MEMORY](runtime.md#run-memory) · P0 · Total runtime memory and pressure
+- [RUN-PREFILL-ELEMENTWISE](runtime.md#run-prefill-elementwise) · P1 · Run the elementwise prefill passes in the pool
 - [RUN-PREFILL-HYPER](runtime.md#run-prefill-hyper) · P1 · Hyper-connection products on SME in prefill
 - [RUN-PREFILL-SHARED](runtime.md#run-prefill-shared) · P1 · Shared-expert BF16 products on SME in prefill
 - [RUN-RING](runtime.md#run-ring) · P2 · Deterministic sliding-window SME attention
@@ -108,13 +108,15 @@
 - [MODEL-QWEN3](models.md#model-qwen3) · P3 · Qwen3-30B-A3B size, memory and quality
 - [RUN-AUDIT-GATEUP-UNITS](runtime.md#run-audit-gateup-units) · P1 · Fewer atomics in 4-bit expert gate/up decode units
 
-## Complete · Concluso · Terminado (8)
+## Complete · Concluso · Terminado (10)
 
 - [CMP-PREFIX-TRACE](compiler.md#cmp-prefix-trace) · P2 · Choose the resident prefix from a decode trace
 - [INK-GATE](inkling.md#ink-gate) · P0 · Five-panel native gate and code quality
 - [INK-LOOP](inkling.md#ink-loop) · P1 · Loop visits versus expert widths
 - [INK-MTP-DATA](inkling.md#ink-mtp-data) · P1 · Official DSpark weights
 - [RUN-LOG](runtime.md#run-log) · P2 · Quiet serve startup
+- [RUN-METAL-BRANCHES](runtime.md#run-metal-branches) · P1 · Shared expert and hyper reads on Metal (measured: no-go for Qwen4 prefill)
 - [RUN-METAL](runtime.md#run-metal) · P1 · Offline builds past MTLCompilerService XPC 141
 - [RUN-PREFILL-BALANCE](runtime.md#run-prefill-balance) · P1 · Let slow threads leave the last units of an SME phase (measured, closed, removed)
+- [RUN-PREFILL-EXPERT-ROWS](runtime.md#run-prefill-expert-rows) · P1 · Gather and accumulate an SME expert's rows in the pool (kept); an SME threshold for small experts (measured, closed, removed)
 - [RUN-TESTS](runtime.md#run-tests) · P2 · Fixture failures and reference values

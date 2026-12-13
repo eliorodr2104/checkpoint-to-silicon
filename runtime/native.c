@@ -2054,8 +2054,7 @@ static void tasks(void (*task)(const struct phase *, unsigned), unsigned count)
 
 // Elementwise prefill passes (hyper carry, DeltaNet convolution, gates and norm) over T tokens, or over channel groups
 // where tokens depend on each other, cut into a few ranges per thread. Every range reads and writes its own part, so the
-// result is bit for bit what one call over everything gives; MODEL_ELEMENTWISE=0 runs it on main alone, as before.
-static bool elementwise_pool = true;
+// result is bit for bit what one call over everything gives. A pass below `minimum` items, or without workers, runs on main.
 static struct {
     void (*run)(void *context, unsigned first, unsigned last);
     void *context;
@@ -2072,7 +2071,7 @@ static void span_task(const struct phase *phase, unsigned unit)
 // run(context, first, last) for the items [first, last) of count; a pass of fewer than `minimum` items stays on main.
 static void span_run(void (*run)(void *, unsigned, unsigned), void *context, unsigned count, unsigned minimum)
 {
-    if (!elementwise_pool || !workers || count < minimum || count < 2) {
+    if (!workers || count < minimum || count < 2) {
         const uint64_t at = kernel_begin();
         run(context, 0, count);
         kernel_end(at, 0, 0);
@@ -6133,25 +6132,6 @@ int main(int argc, char **argv)
              "outer products on SME (default 1 where there is SME; the sums come in another order, so other last bits).\n"
              "MODEL_SME_DELTA4=0: DeltaNet's four-matrix input projection of SME_TOKENS tokens or more on NEON, not on the fused SME\n"
              "path in the precision of q/k/v (default 1 where there is SME; the sums come in another order, so other numbers).\n"
-             "MODEL_ELEMENTWISE=0: prefill's elementwise passes (hyper carry, DeltaNet convolution, gates, norm) on the main\n"
-             "thread alone, and the DeltaNet scan in one unit per thread (default 1: split in the pool; same bits).\n"
-             "MODEL_SHARED_OVERLAP=0: the shared expert's products after the routed experts, not while their reads are in flight\n"
-             "(default 1; same bits).\n"
-             "MODEL_ROUTE_LISTS=0: prefill's BF16 router selection on the main thread and a scan of every route per expert,\n"
-             "not the pooled selection and one stable route list per expert (default 1; same bits).\n"
-             "MODEL_SME_ACT_REUSE=0: every SME expert gathers its tokens' rows and rotates and quantizes them again, not once per token\n"
-             "per layer visit (default 1; same bits).\n"
-             "MODEL_ATTN_MERGE_POOL=0: the chunk merge of chunked prefill attention (indexed layers) on the main thread, not in the pool\n"
-             "(default 1; same bits).\n"
-             "MODEL_HYPER_FUSE=0: decode's hyper read as the up product into a tensor and a serial sigmoid and stream sum on main, not\n"
-             "one pool phase over columns of all the streams (default 1; same bits).\n"
-             "MODEL_SME_S16_LUT=0: int16 SME operands of 2-4 bit weights converted by arithmetic for every weight, not through low-\n"
-             "and high-byte tables per 4-row group (default 1; same bits).\n"
-             "MODEL_ROUTER_TASKS=0: decode's router product in four tasks, not about two per thread (default 1; same bits).\n"
-             "MODEL_PLE_PIPELINE=0: prefill reads each chunk of PLE-table rows with main waiting, not one chunk ahead of the\n"
-             "products and mix (default 1; same bits).\n"
-             "MODEL_DELTANET_HEAD_UNITS=0: the direct DeltaNet scan (MODEL_DELTANET_DIRECT_TOKENS, default BLOCK on QSA builds) in\n"
-             "one unit per thread instead of one per value head (default 1; same bits).\n"
              "MODEL_SME_DECODE=0: decode scores of int8 keys by SDOT instead of SMOPA (same bits); MODEL_SME_INT8_FROM=N:\n"
              "SME prefill attention scores in int8 from N cached positions (default 8192; 0: always).\n"
              "Eco: taskpolicy -b qwen ... runs on the E cores, ~45 tok/s at ~1/6 of the energy.\n"
@@ -6294,7 +6274,6 @@ int main(int argc, char **argv)
     // QSA can turn small changes in the recurrent inputs into a different sparse mask.
     delta_direct_tokens = setting("DELTANET_DIRECT_TOKENS", MODEL_QSA ? BLOCK : 1, BLOCK);
     check(delta_direct_tokens, "MODEL_DELTANET_DIRECT_TOKENS: use at least one token");
-    delta_head_units = setting("DELTANET_HEAD_UNITS", 1, 1);
 #endif
     memory_open();
     bool bench = !strcmp(argv[1], "bench");
@@ -6391,7 +6370,6 @@ int main(int argc, char **argv)
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
 #if MODEL_PLE_FORMAT
     ple_open();
-    ple_pipeline = setting("PLE_PIPELINE", 1, 1);
     ple_prefetch.measure = SETTING("PLE_PREFETCH") && (bench || generate || serve);
     if (setting("PLE_PREFETCH", 0, 1) && ple_prefetch.measure) {
         unsigned order[MODEL_PLE_LAYERS], count = 0;
@@ -6462,7 +6440,7 @@ int main(int argc, char **argv)
     sme_capped_epilogue = setting("SME_CAPPED", 0, 1);
 #endif
     sme_fused = setting("SME_FUSED", sme_fused, 1), sme_chain = setting("SME_CHAIN", sme_chain, 1);
-    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_s16_lut = setting("SME_S16_LUT", fused_s16_lut, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
+    fused_tables = setting("SME_TABLES", fused_tables, 1), fused_luti = setting("SME_LUTI", fused_luti, 1);
 #if MODEL_HYPER_STREAMS
     sme_hyper = setting("SME_HYPER", 1, 1);
 #endif
@@ -6473,19 +6451,6 @@ int main(int argc, char **argv)
     sme_decode = sme && setting("SME_DECODE", 1, 1), sme8_from = setting("SME_INT8_FROM", sme8_from, MODEL_CONTEXT + 1);
     if (SETTING("SME_TOKENS")) sme_tokens = number(SETTING("SME_TOKENS"), BLOCK, "invalid MODEL_SME_TOKENS");
     else if (!speed && !strcmp(prefill_on, "auto")) sme_tokens = TUNE_SME_TOKENS_ECO;
-#endif
-    elementwise_pool = setting("ELEMENTWISE", 1, 1);
-    attention_merge_pool = setting("ATTN_MERGE_POOL", 1, 1);
-#if MODEL_HYPER_STREAMS
-    hyper_fuse = setting("HYPER_FUSE", 1, 1);
-#endif
-#ifdef MODEL_EXPERTS
-    shared_overlap = setting("SHARED_OVERLAP", 1, 1);
-    route_lists = setting("ROUTE_LISTS", 1, 1);
-    router_tasks = setting("ROUTER_TASKS", 1, 1);
-#if SME_PREFILL
-    sme_act_reuse = setting("SME_ACT_REUSE", 1, 1);
-#endif
 #endif
 #ifdef MODEL_EXPERT_PROJECTION_V1
     if (strcmp(prefill_on, "neon")) fputs("experts: mixed projection widths use NEON or SME, not the GPU; other operations keep their backend\n", stderr);

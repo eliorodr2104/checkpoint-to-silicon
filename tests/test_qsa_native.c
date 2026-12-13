@@ -275,7 +275,7 @@ static void check_spill(const char *directory)
 
 static void idle(const struct phase *phase, unsigned unit) { (void)phase, (void)unit; }
 
-// MODEL_ATTN_MERGE_POOL: the chunk merge over (token, KV head) groups in the pool gives the main thread's bytes, with
+// The chunk merge over (token, KV head) groups in the pool (from 16 tokens) gives the bytes of the serial loop, with
 // empty chunks (zero denominator, a maximum of -inf: tokens near the start and indexed tiles), sinks on and off, and a
 // block under 16 tokens (always on main).
 static void check_merge(void)
@@ -303,15 +303,13 @@ static void check_merge(void)
         for (unsigned sink = 0; sink < 2; ++sink) {
             struct phase p = {.partials = partials, .chunks = CHUNKS, .sinks = sink ? sinks : NULL};
             const uint64_t before = atomic_load(&ticket) >> 32;
-            attention_merge_pool = false;
-            merge_attention(&p, tokens[l], serial[0]);
+            for (unsigned t = 0; t < tokens[l]; ++t)
+                for (unsigned group = 0; group < MODEL_KV_HEADS; ++group) merge_group(&p, t, group, serial[0]);
             assert((atomic_load(&ticket) >> 32) == before);
-            attention_merge_pool = true;
             merge_attention(&p, tokens[l], pooled[0]);
             assert(!memcmp(serial, pooled, tokens[l] * sizeof(serial[0])));
             assert((atomic_load(&ticket) >> 32) == before + (tokens[l] >= 16));  // a pool phase from 16 tokens
         }
-    attention_merge_pool = true;
 }
 
 int main(int argc, char **argv)

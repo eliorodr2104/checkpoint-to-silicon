@@ -23,7 +23,6 @@ struct fused_scratch {
 static _Thread_local struct fused_scratch *fused_scratch;
 static bool sme_fused = true;  // MODEL_SME_FUSED=0: the panel path
 static bool fused_tables = true;  // MODEL_SME_TABLES=0: int8 operands without tables (table_groups)
-static bool fused_s16_lut = true;  // MODEL_SME_S16_LUT=0: int16 operands by arithmetic for every weight (dequant_groups), as before
 static bool fused_luti = true;    // MODEL_SME_LUTI=0: 4-bit table-format codes through table_span instead of LUTI4
 
 // The int32 sums of the panel's 32 rows over word columns [q0, q1) of every token tile, token-major.
@@ -184,7 +183,7 @@ static inline __attribute__((always_inline)) void fused_matrix(const struct phas
     for (unsigned s = 0; s < in->spans; ++s) {
         if (in->narrow && bits <= 5 && fused_tables) table_groups(base, stride, bits, s * groups, (s + 1) * groups, &r, f->panel);
         else if (in->narrow) dequant_groups(base, stride, bits, true, s * groups, (s + 1) * groups, &r, f->panel);
-        else if (bits >= 2 && bits <= 4 && fused_s16_lut) table16_groups(base, stride, bits, s * groups, (s + 1) * groups, &r, f->panel);
+        else if (bits >= 2 && bits <= 4) table16_groups(base, stride, bits, s * groups, (s + 1) * groups, &r, f->panel);
         else dequant_groups(base, stride, bits, false, s * groups, (s + 1) * groups, &r, f->panel);
         fused_span(f->panel, in, s * in->span / per, (s + 1) * in->span / per, f->sums);
         for (unsigned t = 0; t < in->tokens; ++t) {

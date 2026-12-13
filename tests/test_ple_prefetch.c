@@ -138,9 +138,9 @@ int main(int argc, char **argv)
            ple_prefetch.stats.used, ple_prefetch.stats.lead_ms, demand_ms, ple_prefetch.stats.wait_ms,
            ple_prefetch.bytes, page_bytes(ple_prefetch.bytes));
 
-    // Prefill blocks of several chunks (MODEL_PLE_PIPELINE): chunk i + 1 is read while chunk i's products and mix run. The rows
-    // read, the embeddings, the carry and the layer's state (hash context, convolution ring) are those of reading each chunk with
-    // main waiting, across a block of 35 tokens (16 + 16 + 3, repeated and EOS ids), the next 19 at position 35, and a block that
+    // Prefill blocks of several chunks: chunk i + 1 is read while chunk i's products and mix run. The rows read, the embeddings,
+    // the carry and the layer's state (hash context, convolution ring) are those of one call per chunk (a single chunk reads with
+    // main waiting), across a block of 35 tokens (16 + 16 + 3, repeated and EOS ids), the next 19 at position 35, and a block that
     // is one chunk exactly.
     {
         enum { BLOCKS = 3, MOST = 35 };
@@ -152,13 +152,16 @@ int main(int argc, char **argv)
         unsigned prefill[MOST];
         for (unsigned i = 0; i < MOST; ++i) prefill[i] = i % 11 == 7 ? 0 : (i * 37 + 11) % 250 + (i % 5 == 0 ? 0 : i % 3);
         for (unsigned pipelined = 0; pipelined < 2; ++pipelined) {
-            ple_pipeline = pipelined;
             const typeof(ple_table.stats) before = ple_table.stats;
             for (unsigned b = 0; b < BLOCKS; ++b) {
                 for (unsigned t = 0; t < lengths[b]; ++t)
                     for (unsigned i = 0; i < W; ++i) chunked[pipelined][b][t][i] = (i + t) * .125f;
-                for (unsigned layer = 0; layer < 2; ++layer)  // both layers, as one injecting visit after another
-                    ple_inject(&shape, &weights, layer, prefill, lengths[b], starts[b], chunked[pipelined][b][0]);
+                const unsigned step = pipelined ? lengths[b] : NGRAM_PUBLISHED_TOKENS;  // one call, or one per chunk
+                for (unsigned first = 0; first < lengths[b]; first += step) {
+                    const unsigned n = lengths[b] - first < step ? lengths[b] - first : step;
+                    for (unsigned layer = 0; layer < 2; ++layer)  // both layers, as one injecting visit after another
+                        ple_inject(&shape, &weights, layer, prefill + first, n, starts[b] + first, chunked[pipelined][b][first]);
+                }
                 const struct ple_state *state = ple_state + ple_layer_index(0);
                 assert(state->bytes <= sizeof(rings[0][0]));
                 memcpy(rings[pipelined][b], state->ring, state->bytes);
@@ -166,7 +169,6 @@ int main(int argc, char **argv)
             }
             reads[pipelined] = ple_table.stats.reads - before.reads, rows[pipelined] = ple_table.stats.rows - before.rows;
         }
-        ple_pipeline = true;
         assert(!memcmp(chunked[0], chunked[1], sizeof(chunked[0])) && !memcmp(rings[0], rings[1], sizeof(rings[0])) &&
                !memcmp(contexts[0], contexts[1], sizeof(contexts[0])) && reads[0] == reads[1] && rows[0] == rows[1] && rows[1]);
     }

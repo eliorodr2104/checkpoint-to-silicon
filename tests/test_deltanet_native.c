@@ -80,37 +80,28 @@ int main(void)
     tasks(idle, 1);  // starts the pool, so the elementwise passes and the scan's unit per head run in it
     delta_block(&config, &w, 0, input, TOKENS, 0, y, 0);
     const float chunk_gap = relative_error(y[0], expected[0], TOKENS * MODEL_WIDTH);
-    {  // MODEL_ELEMENTWISE=0 (main alone, a scan unit per thread): the same output and state, bit for bit
-        const size_t state_bytes = (H * D * D + C * (TAPS - 1)) * sizeof(float);
-        static row_t serial[TOKENS];
+    const size_t state_bytes = (H * D * D + C * (TAPS - 1)) * sizeof(float);
+    {  // the pool's split of the passes and of the scan's units gives the same bytes on every run, output and state
+        static row_t again[TOKENS];
         void *pooled_state = malloc(state_bytes);
         memcpy(pooled_state, delta_state[0].storage, state_bytes);
-        elementwise_pool = false;
-        delta_block(&config, &w, 0, input, TOKENS, 0, serial, 0);
-        elementwise_pool = true;
-        assert(!memcmp(serial, y, sizeof(serial)) && !memcmp(pooled_state, delta_state[0].storage, state_bytes));
+        delta_block(&config, &w, 0, input, TOKENS, 0, again, 0);
+        assert(!memcmp(again, y, sizeof(again)) && !memcmp(pooled_state, delta_state[0].storage, state_bytes));
         free(pooled_state);
     }
-    for (unsigned t = 0; t < TOKENS; ++t)
+    for (unsigned t = 0; t < TOKENS; ++t)  // one token at a time: the passes stay on main, one scan unit per head
         delta_block(&config, &w, 1, input + t, 1, t, stepwise + t, 0);
+    void *stepwise_state = malloc(state_bytes);
+    memcpy(stepwise_state, delta_state[1].storage, state_bytes);
     const float step_gap = relative_error(stepwise[0], expected[0], TOKENS * MODEL_WIDTH);
 
     delta_direct_tokens = TOKENS;
     delta_block(&config, &w, 0, input, TOKENS, 0, suffix, 0);
     assert(!memcmp(suffix, stepwise, sizeof(suffix)));
     assert(delta_scan.direct && delta_scan.shards == (workers ? H : 1));  // a unit per value head, however many threads
-    {  // MODEL_DELTANET_HEAD_UNITS=0 (a direct unit per thread): the same output and state, bit for bit
-        const size_t state_bytes = (H * D * D + C * (TAPS - 1)) * sizeof(float);
-        static row_t coarse[TOKENS];
-        void *heads_state = malloc(state_bytes);
-        memcpy(heads_state, delta_state[0].storage, state_bytes);
-        delta_head_units = false;
-        delta_block(&config, &w, 0, input, TOKENS, 0, coarse, 0);
-        assert(delta_scan.shards == (workers + 1 < H ? workers + 1 : H));
-        delta_head_units = true;
-        assert(!memcmp(coarse, suffix, sizeof(coarse)) && !memcmp(heads_state, delta_state[0].storage, state_bytes));
-        free(heads_state);
-    }
+    // The pooled direct scan (a unit per value head) ends in the state of the token-by-token run, bit for bit.
+    assert(!memcmp(stepwise_state, delta_state[0].storage, state_bytes));
+    free(stepwise_state);
     delta_direct_tokens = 1;
 
     state_wrote(0, TOKENS);

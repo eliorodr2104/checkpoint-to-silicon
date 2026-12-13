@@ -8,7 +8,6 @@ struct delta_state {
 };
 static struct delta_state delta_state[MODEL_DELTANET_STATES];
 static unsigned delta_direct_tokens = 1;
-static bool delta_head_units = true;  // MODEL_DELTANET_HEAD_UNITS=0: the direct scan keeps one unit per thread
 
 static void delta_project(unsigned count, const struct weight *weight, const unsigned *rows, float *const *y,
                           const float *input, unsigned columns, unsigned T, unsigned plan)
@@ -122,7 +121,7 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     // leaves some a head short); a scratch per thread, whichever thread runs a unit. The direct scan (QSA builds) keeps
     // each head's tokens in order inside its unit, so it splits the same way.
     const unsigned threads = workers + 1;
-    const unsigned shards = elementwise_pool && (!direct || delta_head_units) && T >= DELTA_SPAN_TOKENS ? H : (threads < H ? threads : H);
+    const unsigned shards = T >= DELTA_SPAN_TOKENS ? H : (threads < H ? threads : H);
     const size_t stride = direct ? 0 : deltanet_scratch(p);
     const size_t rows = 2 * ((size_t)C + V + H);
     const size_t capacity = (size_t)BLOCK * MODEL_DELTANET_ROW_FLOATS + POOL_MAX * deltanet_scratch(&limit);

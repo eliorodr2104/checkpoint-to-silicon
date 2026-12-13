@@ -12,8 +12,6 @@ struct ple_state {
 static struct ngram_table ple_table;
 static struct ple_state ple_state[MODEL_PLE_LAYERS];
 static struct scratch ple_scratch;
-// MODEL_PLE_PIPELINE=0: a prefill block's table rows are read chunk by chunk with main waiting for each, as before.
-static bool ple_pipeline = true;
 
 // A single buffer is shared between all injecting layers of the accepted token.
 static struct {
@@ -234,7 +232,7 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
 #endif
     // A block of more than one chunk reads chunk i + 1 in the background while chunk i's products and mix run, into a
     // second set of the buffers the reads fill; the hashing (which advances the context) still goes chunk by chunk, in order.
-    const bool pipeline = ple_pipeline && T > cap;
+    const bool pipeline = T > cap;
     size_t twin_per_token = (size_t)E * sizeof(float);
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
     twin_per_token += (size_t)E * sizeof(uint16_t);
