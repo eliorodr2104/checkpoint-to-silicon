@@ -11,9 +11,11 @@ from pathlib import Path
 from .identity import (HERE, ROOT, LIMIT, artifact, canonical, digest, identity, inventory,
                        memory, parse, read, record, require, schema)
 
+from .evalplus_adapter import REASON
+
 KEYS = Path(os.getenv('C2SI_CERT_KEY_DIR', ROOT / '.certify-keys')).absolute()
 BLOCKED = {'gpqa_diamond': 'GPQA requires separate authorization and a qualified loader',
-           'humaneval_plus': 'HumanEval+ requires isolated EvalPlus execution, disabled'}
+           'humaneval_plus': REASON}
 PATHS = ('model', 'candidate_report', 'references', 'profile', 'cache', 'c2si', 'energy', 'membw')
 
 
@@ -111,6 +113,10 @@ def make_plan(o):
                 plan['unavailable']['numerical'] = 'missing detached evaluator'
     from .datasets import bind
     bind(plan)
+    if o['references']:
+        root = Path(o['references'])
+        plan['intelligence_references'] = {prefix + '/' + k:v for prefix in ('intelligence','reported')
+                                           for k,v in inventory(root / prefix).items()}
     return parse(canonical(plan))
 
 

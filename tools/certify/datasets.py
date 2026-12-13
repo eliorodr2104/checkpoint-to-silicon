@@ -9,7 +9,7 @@ from .identity import identity, inventory, read, require, record
 from .evidence import atomic
 from .statistics import sample
 
-SUPPORTED = {'gsm8k'}
+SUPPORTED = {'gsm8k', 'ifeval', 'mmlu_pro'}
 TOTALS = dict(gsm8k=1319, ifeval=541, mmlu_pro=12032)
 
 
@@ -55,7 +55,7 @@ def population(tasks):
     docs = []
     for key, task in sorted(tasks.items()):
         for i, doc in enumerate(task.eval_docs):
-            docs.append(dict(id=identity(doc), task=key, index=i, subject=doc.get('category', key)))
+            docs.append(dict(id=identity(doc), task=key, index=i, subject=doc.get('category', key).lower().replace(' ', '_')))
     return docs
 
 
@@ -106,6 +106,8 @@ def bind(plan):
         docs = read(root / (t + '.json'))
         require(len(docs) == TOTALS[t], 'wrong dataset size')
         dataset = identity(sorted(d['id'] for d in docs))
+        from collections import Counter
         selected = sample(t, docs, dataset, plan['seed'], plan['tasks'][t])
         plan['samples'][t] = dict(seed=plan['seed'], dataset_sha256=dataset, population=len(docs),
-                                  items=selected, item_set_sha256=identity(sorted(d['id'] for d in selected)))
+                                  items=selected, strata=dict(Counter(d['subject'] for d in docs)),
+                                  item_set_sha256=identity(sorted(d['id'] for d in selected)))

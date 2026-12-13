@@ -83,6 +83,26 @@ def validate(c):
             require(set(g) == {'rows', *a['domains']} and g['rows'] == rows, 'invalid gate domains')
             for domain in a['domains']:
                 require(g[domain]['tokens'] == rows*511, 'invalid token totals')
+    for r in c['intelligence'].values():
+        if r['status'] != 'COMPLETE':
+            continue
+        cv = r['coverage']
+        require(0 < cv['n'] <= cv['population'] and type(cv['seed']) is int
+                and (cv['kind'] == 'full') == (cv['n'] == cv['population']), 'invalid subset coverage')
+        require(r['metrics'][r['metric']]['n'] == cv['n'], 'incorrect evaluated total')
+        for metric in r['metrics'].values():
+            lo,hi = map(float, metric['ci95'])
+            score = float(metric['score'])
+            require(0 <= score <= 1 and 0 <= lo <= hi <= 1 and metric['method'], 'invalid accuracy')
+            if 'correct' in metric:
+                require(abs(metric['correct']/metric['n'] - score) < 1e-10, 'incorrect derived score')
+        for ref in [r['comparison'], *r['references']]:
+            if ref['kind'] in ('NO_REFERENCE','NOT_COMPARABLE'):
+                require(ref.get('delta') is None, 'incompatible delta')
+            else:
+                require(ref['source'] and ref['origin'] in ('MEASURED','REPORTED')
+                        and abs(float(ref['delta']) + float(ref['reference']['score']) -
+                                float(r['metrics'][r['metric']]['score'])) < 1e-9, 'invalid comparison')
     tasks = dict(c['intelligence'], numerical=n, performance=c['performance'])
     for name in c['run']['scheduled']:
         r = tasks[name]

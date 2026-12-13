@@ -116,7 +116,18 @@ def score(lm, task, selected, where):
     docs = task.eval_docs
     chosen = [(s['index'], docs[s['index']]) for s in selected]
     require(all(identity(doc) == s['id'] for (_,doc),s in zip(chosen, selected)), 'dataset projection mismatch')
-    with patch.object(task, 'doc_iterator', lambda *args, **kw: iter(chosen)):
+    from contextlib import ExitStack
+    demonstrations = []
+    sampler = getattr(task, 'sampler', None)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(task, 'doc_iterator', lambda *args, **kw: iter(chosen)))
+        if sampler is not None and hasattr(sampler, 'sample'):
+            original = sampler.sample
+            def tracked(*a, **kw):
+                result = original(*a, **kw)
+                demonstrations.append([identity(d) for d in result])
+                return result
+            stack.enter_context(patch.object(sampler, 'sample', tracked))
         task.build_all_requests(limit=None, rank=0, world_size=1, apply_chat_template=lm.renderer is not None,
                                 chat_template=lm.apply_chat_template, tokenizer_name=lm.pin)
     requests = list(task.instances)
@@ -135,7 +146,8 @@ def score(lm, task, selected, where):
                 missing.append(filt)
             for k, v in task.process_results(doc, [value]).items():
                 metrics[f'{k},{filt}'] = [int(x) for x in v] if isinstance(v, (list, tuple)) else int(v)
-        row = dict(**s, metrics=metrics, unparsed=missing,
+        demos = demonstrations[len(rows)] if len(demonstrations) == len(chosen) else []
+        row = dict(**s, demonstrations=demos, metrics=metrics, unparsed=missing,
                    **{k:response[k] for k in ('plan_sha256','request_sha256','prompt_sha256','output_sha256',
                                                'settings','generated_tokens_raw','generated_tokens_scored')})
         atomic(where / 'items' / (s['id'] + '.json'), row)

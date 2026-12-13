@@ -27,7 +27,7 @@ class TestAdapter(Fixture):
         super().setUp()
         self.fake = Fake()
         self.session = Session('fake', clock=iter(range(100)).__next__, start=lambda *a, **k:self.fake)
-        self.plan = dict(seed=1729, profile=dict(prompt=dict(format='raw')), samples=dict(gsm8k=dict(
+        self.plan = dict(seed=1729, profile=dict(prompt=dict(format='raw'),generation={}), samples=dict(gsm8k=dict(
             seed=1729, population=12, items=[1])))
         self.lm = Adapter(self.plan, 'gsm8k', self.session, Tokenizer(),
                           dict(vocab_size=256, context_limit=514, stop_ids=[]), self.root)
