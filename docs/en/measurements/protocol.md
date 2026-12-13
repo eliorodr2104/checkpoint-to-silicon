@@ -2,6 +2,8 @@
 
 **English** · [Italiano](../../it/measurements/protocol.md) · [Español VE](../../es-VE/measurements/protocol.md)
 
+[Certifying a compiled model](certification.md)
+
 Imagine a compiled model produces a worse score than its checkpoint. Is the damage in the stored coefficients, the generated implementation, or the test inputs? The comparisons below hold one part fixed at a time so that each difference has a useful interpretation.
 
 ## Trace the three paths

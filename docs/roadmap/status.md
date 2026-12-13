@@ -10,8 +10,9 @@
 - [CMP-PLE-PRECISION](compiler.md#cmp-ple-precision) · P1 · Compress n-gram lookup tables at matched quality
 - [CMP-SENS](compiler.md#cmp-sens) · P1 · Cheaper MoE sensitivity and loop calibration
 
-## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (34)
+## Awaiting measurements · In attesa delle misure · Pendiente de mediciones (35)
 
+- [CMP-CERTIFY](compiler.md#cmp-certify) · P0 · Signed quality certificates for compiled models
 - [CMP-COST-MODEL](compiler.md#cmp-cost-model) · P1 · Measure the execution cost of an expert format
 - [CMP-COST](compiler.md#cmp-cost) · P1 · Build cost at fixed memory and quality
 - [CMP-INCREMENTAL-SEARCH](compiler.md#cmp-incremental-search) · P1 · Recompile the affected calibration regions and their dependents

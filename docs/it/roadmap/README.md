@@ -2,6 +2,8 @@
 
 [English](../../en/roadmap/README.md) · **Italiano** · [Español VE](../../es-VE/roadmap/README.md)
 
+[CMP-CERTIFY](../../roadmap/compiler.md#cmp-certify) · Certificare un modello compilato
+
 [Sfoglia per stato](../../roadmap/status.md) · [Risultati delle misure](../measurements/results.md) · [Tutti gli ID del documento originale, da P0 a P3](../../roadmap/README.md#architectural-review)
 
 C2Si ha compilato per stadi l’eseguibile testuale di Qwen4-35B-A3B e ha verificato una risposta nella TUI. Le misure native brevi coprono prompt da 64 e 256 token. Resta da eseguire il gate indipendente rispetto al riferimento BF16. [Verifica funzionale del 35B](../../measurements/qwen4-standalone.json) · [Misure native](../../measurements/qwen4-native-3g.json)

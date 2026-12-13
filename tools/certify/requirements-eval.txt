@@ -8,4 +8,4 @@ Jinja2==3.1.6
 nltk==3.9.2
 langdetect==1.0.9
 immutabledict==4.2.1
-# EvalPlus disabled. The design pins only HumanEval+ DATA v0.1.10.
+# Optional evalplus==0.3.1 is disabled and UNVERIFIED. The design pins only HumanEval+ DATA v0.1.10.

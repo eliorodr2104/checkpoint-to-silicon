@@ -2,6 +2,8 @@
 
 **English** · [Italiano](../../it/roadmap/README.md) · [Español VE](../../es-VE/roadmap/README.md)
 
+[CMP-CERTIFY](../../roadmap/compiler.md#cmp-certify) · Certifying a compiled model
+
 [Browse by status](../../roadmap/status.md) · [Measurement results](../measurements/results.md) · [Original review IDs and P0–P3 mapping](../../roadmap/README.md#architectural-review)
 
 C2Si compiled the Qwen4-35B-A3B text executable in stages and verified one reply in the terminal chat. Short native benchmarks cover 64- and 256-token prompts. The independent gate against the BF16 teacher is pending. [35B functional check](../../measurements/qwen4-standalone.json) · [Native measurements](../../measurements/qwen4-native-3g.json)

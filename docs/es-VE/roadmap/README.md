@@ -2,6 +2,8 @@
 
 [English](../../en/roadmap/README.md) · [Italiano](../../it/roadmap/README.md) · **Español VE**
 
+[CMP-CERTIFY](../../roadmap/compiler.md#cmp-certify) · Certificar un modelo compilado
+
 [Consultar por estado](../../roadmap/status.md) · [Resultados de las mediciones](../measurements/results.md) · [Todos los IDs de la revisión original, de P0 a P3](../../roadmap/README.md#architectural-review)
 
 C2Si compiló por etapas el ejecutable de texto de Qwen4-35B-A3B y verificó una respuesta en la interfaz de terminal. Las mediciones nativas cortas cubren solicitudes de 64 y 256 tokens. Queda pendiente la evaluación independiente con la referencia BF16. [Prueba funcional del 35B](../../measurements/qwen4-standalone.json) · [Mediciones nativas](../../measurements/qwen4-native-3g.json)
