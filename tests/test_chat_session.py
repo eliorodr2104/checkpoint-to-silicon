@@ -376,7 +376,7 @@ class SessionTest(unittest.TestCase):
         info = {'context_limit': 512, 'qsa_available': True, 'qsa': False, 'kv': 5,
                 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5}
         with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
-              patch.dict(session.os.environ, {}, clear=True),
+              patch.dict(session.os.environ, {'MODEL_KV': '0'}, clear=True),
               patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
               patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(info)))):
             chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
@@ -496,11 +496,63 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_YARN', env)
         self.assertNotIn('MODEL_DELTANET_DIRECT_TOKENS', env)
 
+    def test_disk5_is_the_default_where_the_decoder_supports_it(self):
+        info = {'kv': 5, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
+                'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
+                'forward_lookup_disk5_available': True, 'dspark': True}
+        binary = self.folder / 'bin'
+        decoder = session.DecoderSettings(binary, self.folder, info, {})
+        self.assertEqual(decoder.modes['kv'], ('disk5', ('kv0', 'kv4', 'kv5', 'disk5')))
+        env = decoder.environment()
+        self.assertEqual((env['MODEL_KV'], env['MODEL_REUSE'], env['MODEL_KV_SPILL']),
+                         ('5', '0', tempfile.gettempdir()))
+        self.assertNotIn('MODEL_THREADS', env)
+        # The default draft mode stays valid and a draft that needs RAM KV still reports the hint.
+        self.assertEqual(decoder.modes['draft'][0], 'off')
+        decoder.modes = decoder.select('draft', 'lookup2')
+        self.assertEqual(decoder.environment()['MODEL_DRAFT'], '2')
+        decoder.modes = decoder.select('draft', 'off')
+        decoder.modes = decoder.select('kv', 'kv4')
+        self.assertNotIn('MODEL_KV_SPILL', decoder.environment())
+        self.assertRaisesRegex(ValueError, 'cannot use kv4. Choose kv0, kv5, disk5',
+                               decoder.environment, decoder.select('draft', 'lookup2'))
+        # Opt-out, explicit shell choices and decoders without kv5 or spill keep the RAM format.
+        for name, env_in, changed in (
+                ('opt-out', {'C2SI_CHAT_NO_KV_SPILL': '1', 'C2SI_CHAT_KV_SPILL': '/x'}, {}),
+                ('explicit KV', {'MODEL_KV': '4'}, {}),
+                ('explicit draft', {'MODEL_DRAFT': '2'}, {}),
+                ('no spill', {}, {'kv_spill_available': False}),
+                ('no kv5', {}, {'kv_formats': 17})):
+            with self.subTest(name):
+                other = session.DecoderSettings(binary, self.folder, info | changed, env_in)
+                self.assertNotEqual(other.modes['kv'][0], 'disk5')
+                self.assertNotIn('MODEL_KV_SPILL', other.environment())
+        # An explicit directory still wins over the system temp default, and disk5 stays selectable after an opt-out.
+        self.assertEqual(session.DecoderSettings(binary, self.folder, info, {'C2SI_CHAT_KV_SPILL': '/d'})
+                         .environment()['MODEL_KV_SPILL'], '/d')
+        optout = session.DecoderSettings(binary, self.folder, info, {'C2SI_CHAT_NO_KV_SPILL': '1'})
+        self.assertIn('disk5', optout.modes['kv'][1])
+
+    def test_thread_count_comes_from_the_env_or_a_sidecar_file_only(self):
+        info = {'kv': 0, 'kv_formats': 1}
+        binary = self.folder / 'bin'
+        make = lambda env: session.DecoderSettings(binary, self.folder, info, env).environment().get('MODEL_THREADS')
+        self.assertIsNone(make({}))
+        self.assertEqual(make({'C2SI_CHAT_THREADS': '6'}), '6')
+        self.assertEqual(make({'MODEL_THREADS': '3'}), '3')
+        self.assertEqual(make({'C2SI_CHAT_THREADS': '6', 'MODEL_THREADS': '3'}), '6')
+        for bad in ('0', 'x', '-2', ''):
+            self.assertIsNone(make({'C2SI_CHAT_THREADS': bad}))
+        sidecar = self.folder / 'bin.chat-threads'
+        sidecar.write_text('5\n')
+        self.assertEqual(make({}), '5')
+        self.assertEqual(make({'C2SI_CHAT_THREADS': '7'}), '7')
+
     def test_lookup_lists_compatible_cache_formats_and_preserves_yarn_context(self):
         info = {'kv': 4, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
                 'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
                 'forward_lookup_disk5_available': True, 'yarn_original': 256}
-        decoder = session.DecoderSettings(self.folder / 'bin', self.folder, info, {})
+        decoder = session.DecoderSettings(self.folder / 'bin', self.folder, info, {'MODEL_KV': '4'})
         self.assertRaisesRegex(ValueError, 'cannot use kv4. Choose kv0, kv5, disk5',
                                decoder.environment, decoder.select('draft', 'lookup2'))
         decoder.modes = decoder.select('kv', 'disk5')

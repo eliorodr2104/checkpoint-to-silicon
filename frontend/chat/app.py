@@ -129,8 +129,10 @@ def main():
     parser.add_argument('--effort', choices=('none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
                         help='request a reasoning effort supported by the selected model')
     parser.add_argument('--qsa', action='store_true', help='enable the sparse index on compatible decoders')
-    parser.add_argument('--kv-spill', nargs='?', const='', metavar='DIR',
-                        help='use compact KV format 5 with a temporary disk cache on compatible decoders (default directory: system temp)')
+    spill = parser.add_mutually_exclusive_group()
+    spill.add_argument('--kv-spill', nargs='?', const='', metavar='DIR',
+                       help='compact KV format 5 with a temporary disk cache, already the default on compatible decoders (default directory: system temp)')
+    spill.add_argument('--no-kv-spill', action='store_true', help='keep the KV cache in RAM instead of the compact disk cache default')
     parser.add_argument('--list', action='store_true', help='list available decoders and exit')
     args = parser.parse_args()
     roots = args.models_dir or [ROOT / 'data/builds', ROOT / 'build']
@@ -152,6 +154,8 @@ def main():
         parser.error('interactive chat needs a terminal')
     if args.qsa:
         os.environ['C2SI_CHAT_QSA'] = '1'
+    if args.no_kv_spill:
+        os.environ['C2SI_CHAT_NO_KV_SPILL'] = '1'
     if args.kv_spill is not None:
         directory = Path(args.kv_spill or tempfile.gettempdir()).resolve()
         if not directory.is_dir():
