@@ -91,7 +91,7 @@ def make_plan(o):
     code = [HERE, HERE.parent / 'measurement']
     helpers = {str(f.relative_to(ROOT)): record(f) for d in code for f in d.rglob('*')
                if f.is_file() and '__pycache__' not in f.parts}
-    for path in ('tools/certify.sh', 'frontend/chat/template.py'):
+    for path in ('tools/certify.sh', 'frontend/chat/template.py', 'frontend/chat/qwen4.py', 'tools/tokenizer_cli.py'):
         helpers[path] = record(ROOT / path)
     env = {'MODEL_' + k: '0' for k in ('LOCK', 'DRAFT', 'PREFETCH', 'REUSE', 'SKIP')}
     env['MODEL_MEMORY'] = f'{budget // 1024}K'
@@ -109,6 +109,8 @@ def make_plan(o):
             plan['teacher'] = teacher(o['references'], report)
             if not tools['c2si']:
                 plan['unavailable']['numerical'] = 'missing detached evaluator'
+    from .datasets import bind
+    bind(plan)
     return parse(canonical(plan))
 
 
@@ -126,7 +128,7 @@ def doctor(o):
 def parser():
     cli = argparse.ArgumentParser(prog='tools/certify.sh')
     sub = cli.add_subparsers(dest='command', required=True)
-    for cmd in ('plan', 'doctor', 'run'):
+    for cmd in ('plan', 'doctor', 'run', 'prepare'):
         p = sub.add_parser(cmd)
         p.add_argument('--profile', default=HERE / 'profiles/generic-instruct.json')
         p.add_argument('--tier', choices=['quick', 'standard', 'full'], default='standard')
@@ -165,7 +167,10 @@ def main():
     a = parser().parse_args()
     try:
         o = options(a)
-        if a.command == 'keygen':
+        if a.command == 'prepare':
+            from .datasets import prepare
+            prepare(o)
+        elif a.command == 'keygen':
             from .verify import keygen
             keygen(KEYS)
         elif a.command == 'verify':

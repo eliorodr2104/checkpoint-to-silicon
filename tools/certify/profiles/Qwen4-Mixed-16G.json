@@ -12,7 +12,8 @@
   },
   "prompt": {
     "format": "chat",
-    "template_source": "checkpoint",
+    "template_source": "native_segments",
+    "protocol": "qwen4-text-v1",
     "system_prompt": null,
     "reasoning_effort": "off",
     "preserve_thinking": false

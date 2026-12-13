@@ -65,6 +65,9 @@ def evaluate(plan, task, where, attempt):
     from .native import numerical
     if task == 'numerical':
         return numerical(plan, attempt)
+    if task in plan['samples']:
+        from .lm_eval_adapter import evaluate as harness
+        return harness(plan, task, where, attempt)
     raise ValueError(f'{task} unavailable')
 
 

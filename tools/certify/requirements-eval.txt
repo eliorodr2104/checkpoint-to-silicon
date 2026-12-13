@@ -1,0 +1,11 @@
+# Proposed direct pins, all UNVERIFIED offline. Resolve a separate Python 3.11
+# environment and inspect transitive dependencies and total size before install.
+# Design sections 5–7 identify the interfaces, not tested package releases.
+lm-eval==0.4.10
+datasets==3.6.0
+tokenizers==0.21.4
+Jinja2==3.1.6
+nltk==3.9.2
+langdetect==1.0.9
+immutabledict==4.2.1
+# EvalPlus disabled. The design pins only HumanEval+ DATA v0.1.10.

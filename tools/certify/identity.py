@@ -132,6 +132,9 @@ def artifact(model, report, profile):
     if prompt['format'] == 'chat':
         config = read(str(model) + '.tokenizer_config.json')
         source = config.get('chat_template')
+        if prompt['template_source'] == 'native_segments':
+            require(config['c2si_chat_protocol'] == prompt['protocol'], 'chat protocol mismatch')
+            source = prompt['protocol']
         if not isinstance(source, str):
             source = Path(str(model) + '.chat_template.jinja').read_text()
         template = digest(source.encode())
