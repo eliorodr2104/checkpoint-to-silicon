@@ -22,7 +22,7 @@ Link with `MODELC_METAL_HYBRID=1`. The lowered graph determines eligibility. Wit
 - `MODEL_METAL_SHARED=1` submits gate, up, optional sigmoid gate, SiLU and down together before routing. The CPU adds the contribution last. This requires the shared branch to be armed before `moe_block`, which the generated block always does.
 - `MODEL_METAL_HYPER=1` runs stream RMS, down, optional injection, scaled SiLU, up and stream mixing in one command per read. The final merge respects the selected rows. The CPU retains the carry and writes.
 
-The last two options select their own tiled products. [Go/no-go B](../../roadmap/runtime.md#run-metal-branches) keeps `MODEL_HYBRID_OPS=0` and routed experts on CPU. GS pairs GPU shared with NEON hyper, GSH with SME hyper, and GH pairs GPU hyper with SME shared. Check the named dispatch counts and fallback reasons. Energy covers the full process run including generation. System totals also include other workloads.
+The last two options select their own tiled products. [Go/no-go B](../../roadmap/runtime.md#run-metal-branches) keeps `MODEL_HYBRID_OPS=0` and routed experts on CPU. GS pairs GPU shared with NEON hyper, GSH with SME hyper, and GH pairs GPU hyper with SME shared. Check the named dispatch counts and fallback reasons. Energy covers the full process run including generation. System totals also include other workloads. The measurement of 2026-12-13 was a no-go for Qwen4 prefill: none of the three arms beat the CPU default by 3% (GSH ties it at 2,000 tokens and loses 2.6% at 4,096; GH saves energy at 4,096 tokens but is 12% slower), so these branches stay off by default ([verdict](../../design/metal-prefill.md#go-no-go-b-verdict)).
 
 ```sh
 MODELC_METAL_ARCH=applegpu_g16g make metal-test

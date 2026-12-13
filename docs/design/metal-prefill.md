@@ -1703,3 +1703,44 @@ The main opportunity on the base M4 is to exploit GPU compute while SME and SSD 
 
 Codex session ID: 01a26a6f-3e6c-7fa2-af35-5e53760428a5
 Resume in Codex: codex resume 01a26a6f-3e6c-7fa2-af35-5e53760428a5
+
+<a id="go-no-go-b-verdict"></a>
+
+## 7. Addendum, 13 December 2026: Go/no-go B verdict
+
+**Verdict: no-go for Qwen4 prefill.** No GPU arm reaches the proposed 3% repeatable improvement over the best numerically acceptable CPU configuration, and the one arm that saves energy does so at a latency cost that the acceptance rule forbids.
+
+### Evidence
+
+Two real-model runs on the base M4 at commit `aab1746`, both with an 8 GiB budget, the profile off, ABBA order and 32 generated tokens. They are in the git-ignored `build/final-test/`:
+
+- `20261212-2255/report.md`: CPU only (the Metal arms were unavailable). Default S: 4.80 / 13.37 / 29.45 s at 512 / 2,000 / 4,096 tokens.
+- `20261213-0059/report.md`: the same plus the Go/no-go B arms. All arms below come from this run; S is its default CPU arm.
+
+The comparison is the default S (SME hyper and SME shared expert, the best numerically acceptable CPU configuration, routed experts on CPU) against the three arms, all with `MODEL_PREFILL=hybrid`, `MODEL_HYBRID_OPS=0` and routed experts on CPU: GS (GPU shared expert, NEON hyper), GSH (GPU shared expert, SME hyper) and GH (GPU hyper, SME shared expert).
+
+| Arm | Prefill 512 tokens | 2,000 tokens | 4,096 tokens | Process energy 512 / 2,000 / 4,096 |
+|---|---|---|---|---|
+| S (CPU default) | 4.33 s | 14.13 s (±0.88) | 28.23 s | 55 / 166 / 359 J |
+| GS | 5.85 s (+35.1%) | 16.68 s (+18.0%) | 34.76 s (+23.1%) | 82 / 241 / 506 J |
+| GSH | 5.47 s (+26.3%) | 14.17 s (+0.3%) | 28.95 s (+2.6%) | 60 / 171 / 361 J |
+| GH | 5.93 s (+37.0%) | 16.36 s (+15.8%) | 31.63 s (+12.0%) | 55 / 158 / 337 J |
+
+No run was flagged noisy (0 of 2 in every row). The S value at 2,000 tokens is the noisiest cell (±0.88 s); the CPU-only run measured 13.37 s (±0.15 s) for the same arm, against which GSH would be 6.0% slower. Energy is the process's joules over the whole run, prefill plus the first tokens; the system totals were not available (`n/d`), so the energy figures alone do not prove a GPU saving.
+
+Coverage and numerics, both positive:
+
+- Every GPU arm completed Metal work: at 64 tokens GS and GSH ran 200 dispatches in 40 commands, GH 485 in 81, and none was excluded for CPU fallback or partial coverage.
+- Logits after 512- and 2,000-token prompts over five domains, against the default: top-1 equal 10/10 for all three arms; mean KL 4.20e-3 (GS), 4.61e-3 (GSH) and 5.24e-3 nat (GH), that is 0.7, 0.8 and 0.9 times the NEON prefill's 5.74e-3, the scale of an equivalent arithmetic path. The first 32 generated tokens differ from the default's somewhere in every arm and length (for example from token 6 at 512 tokens in all three), which the harness reports as information, not as an error.
+
+### Reading against the acceptance rule
+
+- **GS** loses 18% to 35% of latency and 41% to 49% of energy. It differs from GSH only in the hyper product (NEON instead of SME), and the SME hyper recovers most of the gap, so the GPU shared expert alone is not what makes GS slow; GSH shows what it is worth.
+- **GSH** is the best arm and still does not win: +26.3% at 512 tokens, +0.3% at 2,000 (a tie inside the noise of S) and +2.6% at 4,096 tokens, with 0.6% to 9.1% more energy. A repeatable 3% improvement needs the opposite sign.
+- **GH** saves process energy at the longer prompts (-4.8% at 2,000 and -6.1% at 4,096 tokens, equal at 512) but costs 12.0% to 37.0% of latency. The rule allows an energy advantage only without latency regression, so it does not qualify.
+
+### Consequences
+
+- Phases IV to VII of this design (routed experts and the CPU/GPU split, dense projections, stateful GPU computation, automatic selection) stay unstarted for Qwen4. The measured evidence is that the independent offloads, the best case for overlap, do not beat SME on this machine, which is risk 1 of section 6 in its unfavourable form.
+- The generic infrastructure of phases I to III stays in the tree and off by default: `MODEL_PREFILL`, `MODEL_HYBRID_OPS`, `MODEL_METAL_SHARED`, `MODEL_METAL_HYPER` and `MODEL_METAL_BF16_TILED`, with their tests and the final-test arms. It is expected to matter for dense models, where large dense projections make up more of the prefill than they do in this MoE model; that has not been measured.
+- Not established: why the GPU shared expert does not pay for itself at 512 tokens (queue overhead, scratch residency, CPU interference or missing overlap were not profiled), and how the arms behave at other memory budgets. The design's own caution applies: investigate those before spending more on small offloads.
