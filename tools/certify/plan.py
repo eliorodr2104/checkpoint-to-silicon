@@ -94,8 +94,8 @@ def make_plan(o):
     for path in ('tools/certify.sh', 'frontend/chat/template.py'):
         helpers[path] = record(ROOT / path)
     env = {'MODEL_' + k: '0' for k in ('LOCK', 'DRAFT', 'PREFETCH', 'REUSE', 'SKIP')}
-    env['MODEL_MEMORY'] = str(budget)
-    plan.update(options=o, artifact=candidate, runtime=env, unset='all other MODEL_*, MODELC_*, QWEN_*',
+    env['MODEL_MEMORY'] = f'{budget // 1024}K'
+    plan.update(options=o, budget_bytes=budget, artifact=candidate, runtime=env, unset='all other MODEL_*, MODELC_*, QWEN_*',
                 report=record(o['candidate_report']), profile_file=record(o['profile']),
                 producer=report.get('build_provenance', 'UNKNOWN'), tools=tools,
                 evaluator=dict(commit=git('rev-parse', 'HEAD').decode().strip() or 'UNKNOWN',
@@ -139,6 +139,9 @@ def parser():
         if cmd == 'run':
             p.add_argument('--out', required=True)
             p.add_argument('--sign-key', default=KEYS / 'release')
+    p = sub.add_parser('resume')
+    p.add_argument('--run', required=True)
+    p.add_argument('--sign-key', default=KEYS / 'release')
     return cli
 
 
@@ -152,7 +155,12 @@ def main():
             plan = make_plan(o)
             print(canonical(dict(plan=plan, plan_sha256=identity(plan))).decode())
         else:
-            raise ValueError('execution unavailable')
+            import signal
+            from .evidence import run
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
+            return run(a, o, make_plan)
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as e:
         print(f'{a.command}: {e}', file=sys.stderr)
         return 4
