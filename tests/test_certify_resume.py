@@ -24,6 +24,7 @@ class Recovery(Fixture):
         with (
             patch.object(guard.subprocess, "Popen", return_value=p),
             patch.object(guard, "usage", return_value=(guard.LIMIT, None)),
+            patch.object(guard, "power", return_value="AC Power"),
             patch.object(guard.os, "killpg") as kill,
         ):
             with self.assertRaises(guard.Safety):

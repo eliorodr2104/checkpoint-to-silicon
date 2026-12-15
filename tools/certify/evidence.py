@@ -129,6 +129,9 @@ def run(a, o, make_plan):
     out = Path(a.run if a.command == "resume" else a.out).absolute()
     if a.command == "run":
         plan = make_plan(o)
+        if plan.get("evaluator", {}).get("dirty") and not getattr(a, "allow_dirty", False):
+            print("run: the working tree has uncommitted changes; commit them or pass --allow-dirty", file=sys.stderr)
+            return 7
         out.mkdir(parents=True)
         for directory in ("private", "scratch", "inputs"):
             (out / directory).mkdir()

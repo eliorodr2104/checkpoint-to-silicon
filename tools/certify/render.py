@@ -62,7 +62,7 @@ def build(plan, state, results, index, fingerprint):
                 "plan.json",
                 settings=plan["runtime"],
                 profile_sha256=identity(plan["profile"]),
-                revision="UNKNOWN",
+                revision="UNAVAILABLE: the runtime exposes no revision; identify it by the executable sha256 under artifact.files.binary",
                 group_ceiling_bytes=plan["ceiling_bytes"],
             ),
             "references": measured(
@@ -74,7 +74,7 @@ def build(plan, state, results, index, fingerprint):
                 "plan.json",
                 dependencies=plan["dependencies"],
                 dataset_manifest=plan.get("cache_manifest"),
-                tuning_overlap="UNKNOWN",
+                tuning_overlap=plan.get("tuning_overlap", "UNKNOWN"),
                 prompt=plan["profile"]["prompt"]["format"],
                 reasoning_effort=plan["profile"]["prompt"].get("reasoning_effort"),
             ),

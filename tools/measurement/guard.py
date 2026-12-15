@@ -120,11 +120,22 @@ def allowance(requested, used):
     return f"{room}K"
 
 
+def power():
+    found = re.search("drawing from '([^']+)'", output("pmset", "-g", "batt"))
+    return found[1] if found else None
+
+
 def supervise(args, env, log, stats):
     p = subprocess.Popen(args, start_new_session=True, env=env, stdout=log, stderr=log)
     peak, high = 0, None
+    # One power reading a minute for the whole attempt: a start-only snapshot misses a charger pulled later.
+    sources, next_power = {}, 0.0
     try:
         while p.poll() is None:
+            if time.monotonic() >= next_power:
+                source = str(power())
+                sources[source] = sources.get(source, 0) + 1
+                next_power = time.monotonic() + 60
             try:
                 rss, phys = usage(p.pid, os.getpid())
             except Safety:
@@ -139,7 +150,7 @@ def supervise(args, env, log, stats):
             time.sleep(0.1 if peak > 9 * GIB else 0.3)
         return p.returncode
     finally:
-        stats.update(peak_group_rss_bytes=peak, peak_group_footprint_bytes=high)
+        stats.update(peak_group_rss_bytes=peak, peak_group_footprint_bytes=high, power_samples=sources)
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:

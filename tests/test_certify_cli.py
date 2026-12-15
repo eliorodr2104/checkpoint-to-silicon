@@ -37,7 +37,7 @@ class Cli(Fixture):
         ]
         self.command("keygen")
         planned = parse(self.command("plan", *args).stdout)
-        p = self.command("run", *args, "--out", out, status=3)
+        p = self.command("run", *args, "--allow-dirty", "--out", out, status=3)
         self.assertIn(b"isolated EvalPlus", p.stderr)
         self.assertIn(b"authorization", p.stderr)
         self.assertEqual(read(out / "state.json")["plan_sha256"], planned["plan_sha256"])

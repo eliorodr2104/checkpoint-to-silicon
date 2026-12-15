@@ -37,7 +37,7 @@ PATHS = ("model", "candidate_report", "references", "profile", "cache", "c2si", 
 
 def options(a):
     d = vars(a).copy()
-    for k in ("command", "out", "sign_key", "metadata_only"):
+    for k in ("command", "out", "sign_key", "metadata_only", "allow_dirty"):
         d.pop(k, None)
     if d.get("model") and "candidate_report" in d and not d["candidate_report"]:
         d["candidate_report"] = str(d["model"]) + ".json"
@@ -120,6 +120,14 @@ def setup(o):
     }
 
 
+def overlap(report):
+    """Whether benchmark items could have tuned the compiler. Unprovable without recorded cohort ids."""
+    ids = (report.get("search_cohort") or {}).get("ids_sha256"), (report.get("workload_cohorts") or {}).get("gate_ids_sha256")
+    if None in ids:
+        return "UNKNOWN: the compiler report records no search or gate cohort ids, so item overlap cannot be checked"
+    return "UNKNOWN: cohort ids are recorded but no overlap checker exists"
+
+
 def make_plan(o):
     plan = setup(o)
     budget = memory(o["memory"])
@@ -155,6 +163,7 @@ def make_plan(o):
         report=record(o["candidate_report"]),
         profile_file=record(o["profile"]),
         producer=report.get("build_provenance", "UNKNOWN"),
+        tuning_overlap=overlap(report),
         tools=tools,
         evaluator={
             "commit": git("rev-parse", "HEAD").decode().strip() or "UNKNOWN",
@@ -257,6 +266,7 @@ def parser():
         if cmd == "plan":
             p.add_argument("--metadata-only", action="store_true", help="always enabled")
         if cmd == "run":
+            p.add_argument("--allow-dirty", action="store_true", help="certify a tree with uncommitted changes")
             p.add_argument("--out", required=True)
             p.add_argument("--sign-key", default=KEYS / "release")
     p = sub.add_parser("resume")
