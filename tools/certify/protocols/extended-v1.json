@@ -1,0 +1,14 @@
+{
+  "schema": "c2si-protocol-v1",
+  "tier": "extended",
+  "estimate": "9–10 h for the three benchmarks (run with --only gsm8k,ifeval,mmlu_pro)",
+  "gate": true,
+  "tasks": {
+    "gsm8k": 500,
+    "ifeval": 541,
+    "mmlu_pro": 700
+  },
+  "warm_requests": 100,
+  "energy": true,
+  "diagnostics": false
+}

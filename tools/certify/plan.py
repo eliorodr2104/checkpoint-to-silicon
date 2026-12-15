@@ -245,7 +245,7 @@ def parser():
     for cmd in ("plan", "doctor", "run", "prepare"):
         p = sub.add_parser(cmd)
         p.add_argument("--profile", default=HERE / "profiles/generic-instruct.json")
-        p.add_argument("--tier", choices=["quick", "standard", "full"], default="standard")
+        p.add_argument("--tier", choices=["quick", "standard", "extended", "full"], default="standard")
         p.add_argument("--seed", type=int, default=1729)
         p.add_argument("--cache", default=ROOT / "build/certify-data")
         for binary in ("c2si", "energy", "membw"):
