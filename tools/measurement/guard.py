@@ -40,6 +40,12 @@ def snapshot(idle=False):
         "swap": number(r"used = ([\d.]+)M", output("sysctl", "-n", "vm.swapusage")),
         "pressure": number(r"(\d+)", output("sysctl", "-n", "kern.memorystatus_vm_pressure_level")),
     }
+    # Recent macOS prints only "No ... warning level has been recorded" while nothing is throttled, so the
+    # three values are absent. That means full speed and every CPU, not unknown. Real limits print the values.
+    if "No thermal warning" in therm and "No performance warning" in therm:
+        s["limit"] = 100 if s["limit"] is None else s["limit"]
+        s["sched"] = 100 if s["sched"] is None else s["sched"]
+        s["cpus"] = os.cpu_count() if s["cpus"] is None else s["cpus"]
     if idle:
         pct = number(r"([\d.]+)% idle", output("top", "-l", "2", "-n", "0", "-s", "1"))
         s["busy"] = 100 - pct if pct is not None else None
