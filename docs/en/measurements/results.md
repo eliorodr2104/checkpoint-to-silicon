@@ -113,3 +113,17 @@ A runtime-only relink took 13.73 s with the original weights. At 4 GiB and four 
 ## Why does the RAM cap change Inkling throughput?
 
 On a fixed sequence of 16 prompt and 16 continuation tokens the retained M4 binary decoded 5.19, 8.96 and 15.02 tok/s at 4, 6 and 8 GiB respectively. Time waiting for expert reads fell from 2.30 to 0.32 seconds. The assembly and phase counters explain which reads can overlap with computation. [Instructions, counters and reproduction](../../measurements/inkling-runtime.md)
+
+## How does the Qwen4-Mixed-16G certificate compare with third-party scores?
+
+The certificate scored the compiled build on seeded subsets (seed 1729, chat prompt, reasoning off, 8 GiB). A standard run used 100 GSM8K, 100 IFEval and 140 MMLU-Pro items. A later extended run was stopped after GSM8K and IFEval: MMLU-Pro lost about three hours of work and no public certificate exists. The standard sample is contained in the extended one. No BF16 run on the same items exists, so every certificate comparison is `NO_REFERENCE`. The 106 GB original does not run on this Mac.
+
+| Benchmark | Standard (n) | Extended (n) | Original BF16, third parties | Same model at 4 bit, third parties |
+|---|---|---|---|---|
+| GSM8K strict | 97.0% (91.5–99.0), 100 | 96.2% (94.1–97.6), 500 | 93.3, 95.3, 97.2 | 96.9–97.1 |
+| IFEval prompt-strict | 80.0% (71.1–86.7), 100 | 79.9% (76.3–83.0), 541 | 77.4, 79.3, 79.9 | none found |
+| MMLU-Pro | 75.7% (69.3–82.1), 140 | interrupted | 73.2, 78.2, 81.9 | none found |
+
+The third-party values come from community model cards and forum posts that differ in harness, shots, token cap and sample, so they set a range and not a baseline. The only matched pairs are GSM8K on 1,319 items: 97.19% BF16 against 97.12% NVFP4 and 96.89% INT4. [Values and sources](../../measurements/qwen4-certificate-vs-third-party-m4.json)
+
+All three scores sit inside the range reported for the original. GSM8K at 500 items is 1.0 points below the 97.2% full-set BF16 figure, with an interval that includes it. The intervals cannot exclude a loss of about three points on GSM8K, four on IFEval or nine on MMLU-Pro (the last from the small standard sample). The direct measurement against the original is the numerical gate: perplexity changed by -0.2% to +3.2% across five domains, within the 5% limit, with KL 0.04–0.12 nat and top-1 agreement 82–93%. [Certification](certification.md)

@@ -113,3 +113,17 @@ Il relink ha richiesto 13,73 s riutilizzando i pesi originali della build. Con 4
 ## Perché il limite di RAM cambia la velocità di Inkling?
 
 Sul binario M4 conservato, con gli stessi 16 token di prompt e 16 passi di continuazione, il decode passa da 5,19 tok/s a 4 GiB a 8,96 a 6 GiB e 15,02 a 8 GiB. Nel frattempo l’attesa degli esperti scende da 2,30 a 0,32 secondi. Il disassemblato identifica le chiamate di lettura e di attesa che collegano questi due risultati. [Istruzioni, contatori e riproduzione](inkling-runtime.md)
+
+## Come si confronta il certificato di Qwen4-Mixed-16G con i punteggi di terzi?
+
+Il certificato ha valutato la build compilata su sottoinsiemi con seed (1729, prompt chat, ragionamento disattivato, 8 GiB). Una corsa standard ha usato 100 esempi GSM8K, 100 IFEval e 140 MMLU-Pro. Una corsa estesa successiva è stata fermata dopo GSM8K e IFEval: MMLU-Pro ha perso circa tre ore di lavoro e non esiste un certificato pubblico. Il campione standard è contenuto in quello esteso. Non esiste una corsa BF16 sugli stessi esempi, quindi ogni confronto del certificato è `NO_REFERENCE`. L’originale da 106 GB non gira su questo Mac.
+
+| Benchmark | Standard (n) | Esteso (n) | Originale BF16, terzi | Stesso modello a 4 bit, terzi |
+|---|---|---|---|---|
+| GSM8K strict | 97,0% (91,5–99,0), 100 | 96,2% (94,1–97,6), 500 | 93,3, 95,3, 97,2 | 96,9–97,1 |
+| IFEval prompt-strict | 80,0% (71,1–86,7), 100 | 79,9% (76,3–83,0), 541 | 77,4, 79,3, 79,9 | non trovato |
+| MMLU-Pro | 75,7% (69,3–82,1), 140 | interrotto | 73,2, 78,2, 81,9 | non trovato |
+
+I valori di terzi vengono da schede della community e post di forum che differiscono per harness, shot, limite di token e campione, quindi indicano un intervallo e non una base di confronto. Le uniche coppie appaiate sono GSM8K su 1.319 esempi: 97,19% BF16 contro 97,12% NVFP4 e 96,89% INT4. [Valori e fonti](../../measurements/qwen4-certificate-vs-third-party-m4.json)
+
+I tre punteggi stanno dentro l’intervallo riportato per l’originale. GSM8K a 500 esempi è 1,0 punti sotto il 97,2% del BF16 sul set completo, con un intervallo che lo include. Gli intervalli non escludono una perdita di circa tre punti su GSM8K, quattro su IFEval o nove su MMLU-Pro (l’ultimo dal piccolo campione standard). La misura diretta contro l’originale è il gate numerico: la perplessità varia da -0,2% a +3,2% su cinque domini, entro il limite del 5%, con KL 0,04–0,12 nat e accordo top-1 dell’82–93%. [Certificazione](certification.md)

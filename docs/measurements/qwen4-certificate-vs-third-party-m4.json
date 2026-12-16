@@ -1,0 +1,42 @@
+{
+ "build": "Qwen4-Mixed-16G, Apple M4 16 GB, MODEL_MEMORY 8G, chat prompt, reasoning off, seed 1729",
+ "certificates": {
+  "standard": {"run": "standard-20261215-1941", "evaluator_commit": "cfa007c", "tree": "dirty", "status": "STANDARD_PARTIAL, candidate only (no reference)"},
+  "performance": {"run": "performance-20261216", "evaluator_commit": "3a91283", "tree": "clean"},
+  "extended": {"run": "extended-20261216", "evaluator_commit": "e940a9b", "tree": "clean", "status": "interrupted: gsm8k and ifeval complete, mmlu_pro lost after about 3 h 13 min, no public certificate"}
+ },
+ "candidate_scores": {
+  "gsm8k_strict": {
+   "standard_n100": {"score": 0.970, "ci95_wilson": [0.9155, 0.9897]},
+   "extended_n500": {"score": 0.962, "correct": 481, "ci95_wilson": [0.9414, 0.9755], "flexible": 0.964}
+  },
+  "ifeval_prompt_strict": {
+   "standard_n100": {"score": 0.800, "ci95_wilson": [0.7112, 0.8666]},
+   "extended_n541": {"score": 0.7985, "correct": 432, "ci95_wilson": [0.7627, 0.8302], "prompt_loose": 0.8244, "inst_strict": 0.8597}
+  },
+  "mmlu_pro": {
+   "standard_n140": {"score": 0.7571, "correct": 106, "ci95_bootstrap": [0.6929, 0.8214], "law": 0.3, "other": 0.5},
+   "extended_n700": null
+  }
+ },
+ "numerical_gate_vs_bf16_teacher": {
+  "note": "the only paired measurement against the original: delta perplexity, prefill 64 rows and decode 16 rows, z 1.645, limit 5%",
+  "prefill_delta_ppl_pct": {"en": 0.874, "it": 0.343, "code": 3.15, "math": 1.37, "reasoning": -0.218},
+  "decode_delta_ppl_pct": {"en": 1.026, "it": 0.411, "code": 2.726, "math": 2.426, "reasoning": 0.333},
+  "kl_nat_range": [0.042, 0.122],
+  "top1_agreement_pct_range": [82.5, 92.9],
+  "verdict": "PASS"
+ },
+ "third_party_original_bf16": {
+  "caveat": "community numbers read from web pages on 2026-12-16, unverified, harness and prompts differ from ours, none paired with our items",
+  "nvidia_forum_391253": {"gsm8k_n1319": 0.9719, "harness": "not stated"},
+  "richardyoung_rebel": {"mmlu_pro_5shot_n3014": 0.782, "gsm8k_5shot_n1319": 0.933, "ifeval_prompt_strict_n541": 0.799, "harness": "lm-eval on vLLM, 2048 tokens, thinking off, greedy"},
+  "blaschkelabs_lowdrift": {"mmlu_pro_0shot_n600": 0.732, "gsm8k_n300": 0.953, "ifeval_prompt_strict_n541": 0.774, "harness": "thinking off, 1024 tokens, capped answers count wrong"},
+  "kataguru_sovereign_stock": {"mmlu_pro_n1008": 0.8185, "gsm8k_n1319": 0.9708, "ifeval_prompt_strict_n541": 0.793, "harness": "NVFP4 Blackwell, so not pure BF16"}
+ },
+ "third_party_4bit_same_model": {
+  "nvidia_forum_391253": {"nvfp4_gsm8k_n1319": 0.9712, "autoround_int4_w4a16_g128_gsm8k": 0.9689, "boolq_bf16_vs_int4": [0.9131, 0.9086], "hellaswag_bf16_vs_int4": [0.9122, 0.9081]},
+  "bowmanslayer_w4a16_n50_per_suite": {"gsm8k": 0.96, "mmlu_pro": 0.84, "baseline": "none"}
+ },
+ "not_found": "no published paired BF16 versus quantized MMLU-Pro or IFEval for Qwen4-35B-A3B; the official model card lists none of the three benchmarks"
+}

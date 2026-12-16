@@ -115,3 +115,17 @@ El enlace del runtime tomó 13,73 s con los pesos originales de la compilación.
 ## ¿Cómo afecta el límite de RAM a Inkling?
 
 Con los mismos 16 tokens de entrada y 16 pasos de continuación, el ejecutable conservado del M4 alcanzó 5,19 tok/s con 4 GiB, 8,96 con 6 GiB y 15,02 con 8 GiB durante la decodificación. La espera por los pesos de los expertos pasó de 2,30 a 0,32 segundos. El desensamblado muestra dónde se solicitan esos datos y dónde espera el hilo de cálculo. [Instrucciones, contadores y reproducción](inkling-runtime.md)
+
+## ¿Cómo se compara el certificado de Qwen4-Mixed-16G con puntuaciones de terceros?
+
+El certificado evaluó la compilación sobre subconjuntos con semilla (1729, prompt de chat, razonamiento desactivado, 8 GiB). Una ejecución estándar usó 100 ejemplos de GSM8K, 100 de IFEval y 140 de MMLU-Pro. Una ejecución extendida posterior se detuvo tras GSM8K e IFEval: MMLU-Pro perdió unas tres horas de trabajo y no existe un certificado público. La muestra estándar está contenida en la extendida. No existe una ejecución BF16 sobre los mismos ejemplos, así que toda comparación del certificado es `NO_REFERENCE`. El original de 106 GB no corre en este Mac.
+
+| Benchmark | Estándar (n) | Extendido (n) | Original BF16, terceros | Mismo modelo a 4 bits, terceros |
+|---|---|---|---|---|
+| GSM8K strict | 97,0% (91,5–99,0), 100 | 96,2% (94,1–97,6), 500 | 93,3, 95,3, 97,2 | 96,9–97,1 |
+| IFEval prompt-strict | 80,0% (71,1–86,7), 100 | 79,9% (76,3–83,0), 541 | 77,4, 79,3, 79,9 | no encontrado |
+| MMLU-Pro | 75,7% (69,3–82,1), 140 | interrumpido | 73,2, 78,2, 81,9 | no encontrado |
+
+Los valores de terceros provienen de fichas de la comunidad y mensajes de foros que difieren en harness, shots, límite de tokens y muestra, de modo que indican un rango y no una base. Los únicos pares comparables son GSM8K sobre 1.319 ejemplos: 97,19% BF16 frente a 97,12% NVFP4 y 96,89% INT4. [Valores y fuentes](../../measurements/qwen4-certificate-vs-third-party-m4.json)
+
+Las tres puntuaciones están dentro del rango publicado para el original. GSM8K con 500 ejemplos queda 1,0 puntos bajo el 97,2% del BF16 en el conjunto completo, con un intervalo que lo incluye. Los intervalos no descartan una pérdida de unos tres puntos en GSM8K, cuatro en IFEval o nueve en MMLU-Pro (esto último con la muestra estándar pequeña). La medición directa contra el original es la puerta numérica: la perplejidad varía de -0,2% a +3,2% en cinco dominios, dentro del límite del 5%, con KL 0,04–0,12 nat y acuerdo top-1 del 82–93%. [Certificación](certification.md)
