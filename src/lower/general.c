@@ -47,7 +47,7 @@ static size_t offset_of(const struct binding *b)
 // The slots read as matrix products outside the matrix list: stored as the checkpoint has them, BF16.
 static bool product_slot(enum slot s)
 {
-    return s == SLOT_QSA_QK || s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
+    return s == SLOT_QSA_QK || s == SLOT_QSA_K || s == SLOT_QSA_WEIGHTS || s == SLOT_SINK || s == SLOT_RELATIVE || s == SLOT_K_DYNAMIC || s == SLOT_V_DYNAMIC || s == SLOT_ROUTER
            || s == SLOT_MESSAGE_DOWN || s == SLOT_MESSAGE_FORGET || s == SLOT_MESSAGE_GAIN
            || s == SLOT_SHARED_GATE || s == SLOT_SHARED_UP || s == SLOT_SHARED_DOWN || s == SLOT_SHARED_EXPERT_GATE
            || s == SLOT_NGRAM_KEY || s == SLOT_NGRAM_VALUE
@@ -194,7 +194,8 @@ static void put_op(struct payload *p, const struct quantized_model *q, const str
     if (o->tech == TECH_DELTANET) put_delta_convs(p, c, o, layer);
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
         if (s == SLOT_DELTA_K_CONV || s == SLOT_DELTA_V_CONV) continue;  // in q's (put_delta_convs)
-        const bool norm_offset = s == SLOT_HYPER_NORM || s == SLOT_QSA_Q_NORM || s == SLOT_QSA_K_NORM
+        const bool weighted = o->tech == TECH_ATTENTION && o->p.attention.index_layer_norm;  // LayerNorm weights as stored
+        const bool norm_offset = s == SLOT_HYPER_NORM || (!weighted && (s == SLOT_QSA_Q_NORM || s == SLOT_QSA_K_NORM))
                                  || (s >= SLOT_NGRAM_KEY_NORM && s <= SLOT_NGRAM_CONV_NORM)
                                  || (o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         put(p, q, c, op_binding(c, o, layer, s), s, layer, words, norm_offset);
@@ -471,8 +472,10 @@ static void check_general(const struct composition *c)
                   "lower: stream read %s: expected the carry in and a row out", o->label);
             check(o->tech != TECH_STREAM_WRITE || (o->in[0] && o->out[0] == BUFFER_CARRY && o->p.stream.streams == c->residual.streams),
                   "lower: stream write %s: expected a row in and the carry out", o->label);
-            check(o->tech != TECH_ATTENTION || !o->p.attention.index_heads || (hyper && !o->p.attention.taps),
-                  "lower: sparse indexing requires independent hyper text attention states");
+            check(o->tech != TECH_ATTENTION || !o->p.attention.index_heads
+                      || (!o->p.attention.taps && (o->p.attention.index_layer_norm ? o->p.attention.index_group == 1 : hyper)),
+                  "lower: sparse indexing requires independent text attention states: a LayerNorm'ed index of groups of 1, "
+                  "or the hyper carry's rotated index");
             check(o->tech != TECH_FFN || (o->in[0] && o->out[0] && o->p.ffn.hidden % 4 == 0),
                   "lower: FFN %s: expected row buffers and whole tiles", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
@@ -893,7 +896,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     // The shapes: one query shape for every attention, KV heads dividing the largest (stored repeated up to it).
     unsigned heads = 0, head = 0, kv_heads = 0, relative = 1, dynamic = 1, window = 0, taps = 0, hidden = 0, rank = 0;
     const struct attention_p *rope = NULL;
-    bool indexed = false;
+    bool indexed = false, weighted_index = false;
     unsigned delta_dk = 0, delta_dv = 0;
     size_t delta_workspace = 0;
     unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0, shared_hidden = 0, ffn_hidden = 0;
@@ -921,6 +924,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
             indexed |= a->index_heads != 0;
+            weighted_index |= a->index_heads && a->index_layer_norm;
             check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
             if (a->rope != ROPE_NONE) {
                 check(!rope || (a->theta == rope->theta && rotary_dimensions(a) == rotary_dimensions(rope)),
@@ -1037,6 +1041,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     else emit_dspark(out, m);
     if (ffn_hidden) fprintf(out, "#define MODEL_FFN_HIDDEN %u\n", ffn_hidden);
     if (indexed) fputs("#define MODEL_QSA 1\n", out);
+    if (weighted_index) fputs("#define MODEL_QSA_WEIGHTED 1\n", out);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
     if (latent_moe) fputs("#define MODEL_MOE_LATENT 1\n", out);
     if (m->ple) emit_ple(out, m, weights_path, ple_hash, published);
@@ -1234,11 +1239,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     weight_of(out, c, o, l, SLOT_GATE);
                     for (int j = 0; j < 9; ++j) fputs(", ", out), vector_of(out, c, o, l, v[j]);
                     fputs("}", out);
-                    if (a->index_heads) {
+                    if (a->index_heads) {  // qsa_c: weighted, the key's BF16 rows as qk and the quantized query
+                        const bool weighted = a->index_layer_norm;
+                        const struct placed *query = placed_of(bound(c, o, l, SLOT_QSA_Q));
+                        static const enum slot bf16[] = {SLOT_QSA_K, SLOT_QSA_WEIGHTS};
+                        static const enum slot f32[] = {SLOT_QSA_Q_NORM, SLOT_QSA_K_NORM, SLOT_QSA_Q_NORM_BIAS, SLOT_QSA_K_NORM_BIAS};
+                        bool valid = weighted ? query && query->bits : !query;
+                        for (unsigned j = 0; weighted && j < 2; ++j) valid &= placed_of(bound(c, o, l, bf16[j])) && !placed_of(bound(c, o, l, bf16[j]))->bits;
+                        for (unsigned j = 0; weighted && j < 4; ++j) valid &= placed_of(bound(c, o, l, f32[j])) && !placed_of(bound(c, o, l, f32[j]))->bits;
+                        check(valid, "lower: attention %s: a weighted index needs its quantized query, BF16 key and head weight "
+                              "projections and its LayerNorms; a rotated one its packed BF16 q | k", o->label);
                         fprintf(out, ", {%u, %u, %u, %u, ", a->index_heads, a->index_dim, a->index_group, a->index_budget);
-                        vector_of(out, c, o, l, SLOT_QSA_QK), fputs(", ", out);
+                        vector_of(out, c, o, l, weighted ? SLOT_QSA_K : SLOT_QSA_QK), fputs(", ", out);
                         vector_of(out, c, o, l, SLOT_QSA_Q_NORM), fputs(", ", out);
-                        vector_of(out, c, o, l, SLOT_QSA_K_NORM), fputs("}", out);
+                        vector_of(out, c, o, l, SLOT_QSA_K_NORM), fputs(", ", out);
+                        weight_of(out, c, o, l, SLOT_QSA_Q);
+                        for (unsigned j = 2; j < 4; ++j) fputs(", ", out), vector_of(out, c, o, l, f32[j]);
+                        fputs(", ", out), vector_of(out, c, o, l, SLOT_QSA_WEIGHTS);
+                        fprintf(out, ", %.9ef}", weighted ? a->index_eps : 0);
                     }
                     break;
                 }

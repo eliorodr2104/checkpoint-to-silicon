@@ -48,7 +48,18 @@ struct attention_w {
     struct weight gate;
     size_t sink, relative, q_scale, relative_scale, relative_proj, k_conv, v_conv, k_dynamic, v_dynamic;
 };
-struct qsa_c { unsigned heads, dim, group, budget; size_t qk, q_norm, k_norm; };
+// A sparse index (tech/qsa_driver.c): per token the budget / group key groups its heads score highest, shared by heads.
+// Rotated (q.bits 0): one BF16 q | k projection qk, RMSNorm (q_norm, k_norm) and the rotary prefix. Weighted (q.bits):
+// queries a quantized projection q of the input LayerNorm'ed (q_norm, q_bias), keys the BF16 projection qk
+// [dim][width] LayerNorm'ed (k_norm, k_bias), per-token head weights the BF16 projection weights [heads][width], no
+// rotation, groups of 1; eps the LayerNorms'.
+struct qsa_c {
+    unsigned heads, dim, group, budget;
+    size_t qk, q_norm, k_norm;
+    struct weight q;
+    size_t q_bias, k_bias, weights;
+    float eps;
+};
 struct delta_w {
     struct weight qkv, z, a, b, out;  // bits 0: a BF16 matrix kept in the core payload
     size_t conv, a_log, dt_bias, norm;
@@ -187,8 +198,8 @@ static unsigned row_of(unsigned id) { return id; }
 #undef GPU_PREFILL
 #define GPU_PREFILL 0
 #endif
-#if MODEL_QSA && (GPU_PREFILL || !defined(MODEL_GENERAL_ROTARY_PAIRS) || defined(MODEL_YARN_ORIGINAL))
-#error QSA requires the fixed rotary CPU attention driver
+#if MODEL_QSA && (GPU_PREFILL || defined(MODEL_YARN_ORIGINAL))
+#error QSA requires the fixed rotary or unrotated CPU attention driver
 #endif
 #if !GPU_HYBRID || !MODEL_GPU_HYBRID
 #undef MODEL_GPU_HYBRID

@@ -5,6 +5,9 @@ _Static_assert(ATTENTION_TILE == QSA_MASK_BITS, "QSA uses one mask word per atte
 #ifndef MODEL_QSA_MAX_ROWS
 #define MODEL_QSA_MAX_ROWS (MODEL_Q + MODEL_KV)
 #endif
+#ifndef MODEL_QSA_WEIGHTED
+#define MODEL_QSA_WEIGHTED 0  // lower: 1 with a weighted index (its queries, head weights and normed input in the scratch)
+#endif
 
 static struct qsa_state {
     const struct qsa_c *index;
@@ -45,6 +48,7 @@ static void qsa_cache_reset(void)
 static void qsa_normalize_rotate(float *x, unsigned dim, const float *scale, float eps, unsigned position)
 {
     rms_row(x, dim, eps, scale, x);
+#ifdef MODEL_GENERAL_ROTARY_PAIRS
     for (unsigned j = 0; j < MODEL_GENERAL_ROTARY_PAIRS; ++j) {
         const unsigned k = j + MODEL_GENERAL_ROTARY_PAIRS;
         const float angle = position * model_frequency[j], c = cosf(angle), s = sinf(angle);
@@ -52,11 +56,25 @@ static void qsa_normalize_rotate(float *x, unsigned dim, const float *scale, flo
         x[j] = a * c - b * s;
         x[k] = b * c + a * s;
     }
+#else
+    (void)position;
+#endif
+}
+
+// A weighted index's LayerNorm of n values in place, as src/reference/tech_attention.c's layer_norm.
+static void qsa_layer_norm(float *x, unsigned n, const float *weight, const float *bias, float eps)
+{
+    double mean = 0, variance = 0;
+    for (unsigned i = 0; i < n; ++i) mean += x[i];
+    mean /= n;
+    for (unsigned i = 0; i < n; ++i) variance += (x[i] - mean) * (x[i] - mean);
+    const float inverse = (float)(1 / sqrt(variance / n + eps));
+    for (unsigned i = 0; i < n; ++i) x[i] = (float)(x[i] - mean) * inverse * weight[i] + bias[i];
 }
 
 static struct {
     const struct qsa_c *index;
-    const float *keys, *q_norm;
+    const float *keys, *q_norm, *weights;  // weights: a weighted index's [token][head], else NULL
     float *qk;
     unsigned position, rows, stride;
     float eps;
@@ -70,12 +88,19 @@ static void qsa_select_row(const struct phase *p, unsigned t)
     const struct qsa_c *index = qsa_batch.index;
     const unsigned position = qsa_batch.position + t;
     float *query = qsa_batch.qk + (size_t)t * qsa_batch.rows;
-    if ((position + 1) / index->group > index->budget / index->group)
+    const float *weights = qsa_batch.weights ? qsa_batch.weights + (size_t)t * index->heads : NULL;
+    if (!weights && (position + 1) / index->group > index->budget / index->group)
         for (unsigned h = 0; h < index->heads; ++h)
             qsa_normalize_rotate(query + (size_t)h * index->dim, index->dim, qsa_batch.q_norm, qsa_batch.eps, position);
-    check(qsa_select_groups(query, NULL, qsa_batch.keys, index->heads, index->dim, index->group, index->budget,
+    check(qsa_select_groups(query, weights, qsa_batch.keys, index->heads, index->dim, index->group, index->budget,
                             position + 1, qsa_batch.work + (size_t)t * (index->budget / index->group),
                             qsa_batch.mask + (size_t)t * qsa_batch.stride, dot_f32), "QSA: nonfinite index score");
+}
+
+// An operand of `bytes` at `at` inside the core payload, aligned to `align`.
+static bool qsa_operand(size_t at, size_t bytes, size_t align)
+{
+    return at <= OPERAND_BYTES && bytes <= OPERAND_BYTES - at && !(at % align);
 }
 
 static void qsa_prepare(struct phase *options, const struct qsa_c *index, const float *input, float eps,
@@ -84,14 +109,25 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
     static struct scratch projection_scratch, mask_scratch, rank_scratch;
     check(state < MODEL_KV_LAYERS && position <= MODEL_CONTEXT && T && T <= BLOCK && T <= MODEL_CONTEXT - position,
           "QSA: invalid state or context");
-    const size_t rows = ((size_t)index->heads + 1) * index->dim;
-    check(index->heads && index->dim && !(index->dim % 4) && index->dim / 2 >= MODEL_GENERAL_ROTARY_PAIRS &&
-          index->group && index->group <= MODEL_CONTEXT && index->budget >= index->group && rows <= MODEL_QSA_MAX_ROWS,
+    const bool weighted = index->q.bits != 0;
+    const size_t HD = (size_t)index->heads * index->dim;
+    const size_t rows = weighted ? index->dim : HD + index->dim;  // qk's BF16 rows: the key's, after the rotated queries
+#ifdef MODEL_GENERAL_ROTARY_PAIRS
+    const bool rotary = index->dim / 2 >= MODEL_GENERAL_ROTARY_PAIRS;
+#else
+    const bool rotary = false;
+#endif
+    check(index->heads && index->dim && !(index->dim % 4) && (weighted || rotary) && index->group
+              && (!weighted || index->group == 1) && index->group <= MODEL_CONTEXT && index->budget >= index->group
+              && rows <= MODEL_QSA_MAX_ROWS && (!weighted || (MODEL_QSA_WEIGHTED && HD + index->heads <= MODEL_QSA_MAX_ROWS)),
           "QSA: invalid index geometry");
-    const size_t projection_bytes = rows * MODEL_WIDTH * sizeof(uint16_t), norm_bytes = (size_t)index->dim * sizeof(float);
-    check(index->qk <= OPERAND_BYTES && projection_bytes <= OPERAND_BYTES - index->qk && !(index->qk % sizeof(uint16_t)) &&
-          index->q_norm <= OPERAND_BYTES && norm_bytes <= OPERAND_BYTES - index->q_norm && !(index->q_norm % sizeof(float)) &&
-          index->k_norm <= OPERAND_BYTES && norm_bytes <= OPERAND_BYTES - index->k_norm && !(index->k_norm % sizeof(float)),
+    const size_t norm_bytes = (size_t)index->dim * sizeof(float), input_bytes = MODEL_WIDTH * sizeof(float);
+    check(qsa_operand(index->qk, rows * MODEL_WIDTH * sizeof(uint16_t), sizeof(uint16_t))
+              && qsa_operand(index->k_norm, norm_bytes, sizeof(float))
+              && (weighted ? qsa_operand(index->q_norm, input_bytes, sizeof(float)) && qsa_operand(index->q_bias, input_bytes, sizeof(float))
+                                 && qsa_operand(index->k_bias, norm_bytes, sizeof(float))
+                                 && qsa_operand(index->weights, (size_t)index->heads * MODEL_WIDTH * sizeof(uint16_t), sizeof(uint16_t))
+                           : qsa_operand(index->q_norm, norm_bytes, sizeof(float))),
           "QSA: index operands outside the core payload");
     struct qsa_state *saved = qsa_states + state;
     const unsigned end = position + T;
@@ -106,12 +142,15 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
     memory_charge(page_bytes(groups * norm_bytes) - page_bytes(qsa_key_bytes(saved)));
     const unsigned limit = index->budget / index->group;
     const bool select = groups > limit;
-    const unsigned projected_rows = select ? (unsigned)rows : index->dim;
-    // Until the budget is reached every group is retained. Only the keys will be needed later.
-    const unsigned skip_rows = (unsigned)rows - projected_rows;
-    float *qk = scratch_workspace(&projection_scratch, (size_t)T * projected_rows * sizeof(float),
-                                   (size_t)BLOCK * MODEL_QSA_MAX_ROWS * sizeof(float));
-    const struct bf16_job job = {bf16_rows(index->qk) + (size_t)skip_rows * MODEL_WIDTH, input, qk, projected_rows};
+    // Until the budget is reached every group is retained. Only the keys will be needed later. A weighted index's
+    // queries and head weights follow its keys in the scratch: [T][dim] keys, [T][heads x dim] queries, [T][heads]
+    // weights, [T][width] the LayerNorm'ed input.
+    const unsigned projected_rows = weighted || !select ? index->dim : (unsigned)rows;
+    const size_t extra = weighted && select ? HD + index->heads + MODEL_WIDTH : 0;
+    float *qk = scratch_workspace(&projection_scratch, (size_t)T * (projected_rows + extra) * sizeof(float),
+                                   (size_t)BLOCK * (MODEL_QSA_MAX_ROWS + (MODEL_QSA_MAX_ROWS + MODEL_WIDTH) * MODEL_QSA_WEIGHTED)
+                                       * sizeof(float));
+    const struct bf16_job job = {bf16_rows(index->qk) + (size_t)(rows - projected_rows) * MODEL_WIDTH, input, qk, projected_rows};
     // Keep the index projection's accumulation order fixed across prefill and decode.
     const struct kscope outer = kscope_set(K_INDEXER, KBITS_BF16);
     bf16_neon(1, &job, MODEL_WIDTH, T);
@@ -121,8 +160,10 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
         const unsigned p = position + t, g = p / index->group;
         float *key = saved->keys + (size_t)g * index->dim;
         const float *projected_key = qk + (size_t)t * projected_rows + (projected_rows - index->dim);
-        if (qsa_pool_key(key, saved->sum, projected_key, index->dim, index->group, p))
-            qsa_normalize_rotate(key, index->dim, k_norm, eps, g * index->group);
+        if (qsa_pool_key(key, saved->sum, projected_key, index->dim, index->group, p)) {
+            if (weighted) qsa_layer_norm(key, index->dim, k_norm, vector_f32(index->k_bias), index->eps);
+            else qsa_normalize_rotate(key, index->dim, k_norm, eps, g * index->group);
+        }
         if (qsa_trial[state])
             memcpy(qsa_trial[state] + (size_t)t * index->dim, saved->sum, norm_bytes);
     }
@@ -132,11 +173,27 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
     const unsigned stride = (end + QSA_MASK_BITS - 1) / QSA_MASK_BITS;
     options->qsa_stride = stride;
     if (!select) return;
+    float *queries = qk, *weights = NULL;
+    unsigned query_rows = projected_rows;
+    if (weighted) {  // queries from the LayerNorm'ed input (a quantized matrix), head weights from the input
+        queries = qk + (size_t)T * index->dim, weights = queries + (size_t)T * HD, query_rows = (unsigned)HD;
+        float *normed = weights + (size_t)T * index->heads;
+        memcpy(normed, input, (size_t)T * input_bytes);
+        for (unsigned t = 0; t < T; ++t)
+            qsa_layer_norm(normed + (size_t)t * MODEL_WIDTH, MODEL_WIDTH, vector_f32(index->q_norm), vector_f32(index->q_bias), index->eps);
+        kscope_set(K_INDEXER, index->q.bits);
+        quant_multiply_many(1, &index->q, &queries, &query_rows, normed, MODEL_WIDTH, T, false, INPUT_OTHER);
+        const struct bf16_job head = {bf16_rows(index->weights), input, weights, index->heads};
+        kscope_set(K_INDEXER, KBITS_BF16);
+        bf16_neon(1, &head, MODEL_WIDTH, T);
+        kscope = outer;
+    }
     uint16_t *mask = scratch_workspace(&mask_scratch, (size_t)T * stride * sizeof(*mask), BLOCK * tiles * sizeof(*mask));
     struct qsa_rank *work = scratch_workspace(&rank_scratch, (size_t)T * limit * sizeof(*work),
                                               (size_t)BLOCK * MODEL_CONTEXT * sizeof(*work));
-    qsa_batch = (typeof(qsa_batch)){.index = index, .keys = saved->keys, .q_norm = vector_f32(index->q_norm), .qk = qk,
-                                   .position = position, .rows = projected_rows, .stride = stride, .eps = eps, .mask = mask, .work = work};
+    qsa_batch = (typeof(qsa_batch)){.index = index, .keys = saved->keys, .q_norm = vector_f32(index->q_norm), .weights = weights,
+                                   .qk = queries, .position = position, .rows = query_rows, .stride = stride, .eps = eps,
+                                   .mask = mask, .work = work};
     kscope_set(K_INDEXER, 0);
     per_token(qsa_select_row, T);
     kscope = outer;

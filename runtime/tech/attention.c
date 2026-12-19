@@ -1482,7 +1482,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
     options.qsa_partials = index != NULL;
     if (qsa_enabled && index) {
         check(!ring && !c->d_rel && !c->taps && !c->sink && !c->qk_clip && !c->log_floor &&
-              (c->options & ATTENTION_FIXED_ROPE) && qh == kh && qh == vh,
+              (index->q.bits || (c->options & ATTENTION_FIXED_ROPE)) && qh == kh && qh == vh,
               "QSA: unsupported attention options or input binding");
         qsa_prepare(&options, index, qh[0], c->eps, state, position, T);
     }

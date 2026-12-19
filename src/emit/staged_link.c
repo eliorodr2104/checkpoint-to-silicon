@@ -417,7 +417,7 @@ static void upgrade_qsa(const struct composition *c, char *const paths[LINK_INPU
             offsets[s - SLOT_QSA_QK] = append_qsa_weight(&payload, b->tensor, s != SLOT_QSA_QK);
         }
         const struct attention_p *p = &attention->p.attention;
-        fprintf(schedule, "    [%u] = {%u, %u, %u, %u, %zu, %zu, %zu},\n",
+        fprintf(schedule, "    [%u] = {%u, %u, %u, %u, %zu, %zu, %zu, {0, 0}, SIZE_MAX, SIZE_MAX, SIZE_MAX, 0},\n",
                 positional++, p->index_heads, p->index_dim, p->index_group, p->index_budget, offsets[0], offsets[1], offsets[2]);
     }
     check(!strncmp(line, "};", 2) && positional, "link-staged: unexpected extra states in legacy driver");

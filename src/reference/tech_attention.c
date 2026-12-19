@@ -235,20 +235,32 @@ static void layer_norm(float *x, size_t T, size_t width, const float *weight, co
 
 // The index with its own projections (index_layer_norm): queries from the LayerNorm'ed input, keys LayerNorm'ed, both
 // without RoPE, and per-head weights of the query; a key per position (group 1).
+// normed: the LayerNorm'ed input of the index queries (index_input).
 static void sparse_attention_weighted(const struct attention_p *p, const struct matrix *w, const float *x, size_t T,
-                                      const float *q, const float *k, const float *v, float *out)
+                                      const float *normed, const float *q, const float *k, const float *v, float *out)
 {
-    const size_t W = A(QSA_Q)->columns, D = p->index_dim, H = p->index_heads;
+    const size_t D = p->index_dim, H = p->index_heads;
     check(p->index_group == 1 && T <= QSA_MAX_CONTEXT, "reference: invalid weighted sparse attention");
-    float *normed = buffer(T * W), *queries = buffer(T * H * D), *keys = buffer(T * D), *weights = buffer(T * H);
-    memcpy(normed, x, T * W * sizeof(float));
-    layer_norm(normed, T, W, A(QSA_Q_NORM)->data, A(QSA_Q_NORM_BIAS)->data, p->index_eps);
+    float *queries = buffer(T * H * D), *keys = buffer(T * D), *weights = buffer(T * H);
     tech_linear(normed, T, A(QSA_Q), NULL, queries);
     tech_linear(x, T, A(QSA_K), NULL, keys);
     layer_norm(keys, T, D, A(QSA_K_NORM)->data, A(QSA_K_NORM_BIAS)->data, p->index_eps);
     tech_linear(x, T, A(QSA_WEIGHTS), NULL, weights);
     parallel_for(T, 8, &(struct sparse_rows){p, queries, keys, q, k, v, out, T, H * D, weights}, sparse_attention_rows);
-    free(normed), free(queries), free(keys), free(weights);
+    free(queries), free(keys), free(weights);
+}
+
+// A weighted index's query input, the LayerNorm'ed x (tapped: TAP_INDEX, its quantized projection's input), or NULL.
+static float *index_input(const struct attention_p *p, const struct matrix *w, const float *x, size_t T,
+                          const struct interpret_taps *taps)
+{
+    if (!p->index_heads || !p->index_layer_norm) return NULL;
+    const size_t W = A(QSA_Q)->columns;
+    float *normed = buffer(T * W);
+    memcpy(normed, x, T * W * sizeof(float));
+    layer_norm(normed, T, W, A(QSA_Q_NORM)->data, A(QSA_Q_NORM_BIAS)->data, p->index_eps);
+    if (taps && taps->tap) taps->tap(taps->context, TAP_INDEX, normed, T, W);
+    return normed;
 }
 
 static void attention_rope(const struct attention_p *p, const struct matrix *w, const float *x, size_t T, float *out,
@@ -304,7 +316,8 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
         parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), qn, kn, qy, ky}, rope_rows);
     }
     parallel_for(T, 16, &(struct rope_job){p, rotary, qn, kn, q, k}, rope_rows);
-    if (sparse && p->index_layer_norm) sparse_attention_weighted(p, w, x, T, q, k, v, mixed);
+    float *normed = sparse || (taps && taps->tap) ? index_input(p, w, x, T, taps) : NULL;
+    if (sparse && p->index_layer_norm) sparse_attention_weighted(p, w, x, T, normed, q, k, v, mixed);
     else if (sparse) sparse_attention(p, w, rotary, x, T, q, k, v, mixed);
     for (size_t a = 0; !sparse && a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
         const float *qa = q + a * D, *ka = k + (a / group) * D, *va = v + (a / group) * D;
@@ -321,7 +334,7 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
                     0, mixed + a * D, (int)Q);
         blas += seconds() - t0;
     }
-    free(qy), free(ky);
+    free(qy), free(ky), free(normed);
     if (gate)
         for (size_t j = 0; j < T * Q; ++j) mixed[j] *= sigmoid(gate[j]);
     if (taps && taps->tap) taps->tap(taps->context, TAP_O, mixed, T, Q);
