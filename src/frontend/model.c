@@ -133,7 +133,7 @@ static void read_config(struct model *m, const struct recipe *recipe, const stru
 {
     const char *type = recipe->model_type;
     m->model_type = checked_strdup(type);
-    const bool nested = json_get(config, "text_config") && !json_get(config, "hidden_size");
+    const bool nested = !json_get(config, "hidden_size");  // a text_config, or a params.json
     check(nested == (recipe->checkpoint_layout != CHECKPOINT_ROLE_TAGGED),
           "%s: configuration dimensions disagree with the declared checkpoint layout", path);
     if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
@@ -283,11 +283,13 @@ void model_open(struct model *model, const char *directory)
     memset(model, 0, sizeof(*model));
     model->directory = checked_strdup(directory);
     char *path = path_join(directory, "config.json");
+    const bool params = !file_exists(path);  // a Mistral-native checkpoint: params.json, no config.json
+    if (params) free(path), path = path_join(directory, "params.json");
     char *text = read_text(path, NULL);
     const char *error = NULL;
     struct json *config = json_parse(text, &error);
     check(config && config->type == JSON_OBJECT, "%s: %s", path, error ? error : "not an object");
-    const struct recipe *recipe = mixer_recipe(config);
+    const struct recipe *recipe = params ? params_recipe(config) : mixer_recipe(config);
     if (!recipe) recipe = recipe_for_type(json_string(config, "model_type", ""));
     read_config(model, recipe, config, path);
     model->tokenizer_source = tokenizer_source_load(directory);

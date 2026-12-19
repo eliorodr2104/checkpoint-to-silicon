@@ -16,7 +16,8 @@ struct model;
 struct tensor;
 
 enum tech { TECH_EMBED, TECH_NORM, TECH_ATTENTION, TECH_CONV, TECH_FFN, TECH_MOE, TECH_READ, TECH_WRITE, TECH_MESSAGE,
-            TECH_UNEMBED, TECH_HYPER_READ, TECH_HYPER_WRITE, TECH_DELTANET, TECH_NGRAM, TECH_COUNT };
+            TECH_UNEMBED, TECH_HYPER_READ, TECH_HYPER_WRITE, TECH_DELTANET, TECH_NGRAM, TECH_STREAM_READ, TECH_STREAM_WRITE,
+            TECH_COUNT };
 
 // Binding slots, grouped by technology (slot_first[tech] .. slot_first[tech + 1]); an op's slot s is binding
 // op->first + s - slot_first[op->tech] of its layer's row. Absent tensors leave the binding empty.
@@ -26,11 +27,13 @@ enum slot {
     SLOT_Q, SLOT_K, SLOT_V, SLOT_O, SLOT_Q_BIAS, SLOT_K_BIAS, SLOT_V_BIAS, SLOT_O_BIAS, SLOT_Q_NORM, SLOT_K_NORM,
     SLOT_GATE, SLOT_SINK, SLOT_RELATIVE, SLOT_Q_SCALE, SLOT_RELATIVE_SCALE, SLOT_RELATIVE_PROJ,  // output gate, ...
     SLOT_K_CONV, SLOT_V_CONV, SLOT_K_DYNAMIC, SLOT_V_DYNAMIC,             // k/v short convolutions
-    SLOT_QSA_QK, SLOT_QSA_Q_NORM, SLOT_QSA_K_NORM,                       // compressed sparse index
+    SLOT_QSA_QK, SLOT_QSA_Q_NORM, SLOT_QSA_K_NORM,                       // compressed sparse index: packed q|k, or
+    SLOT_QSA_Q, SLOT_QSA_K, SLOT_QSA_WEIGHTS, SLOT_QSA_Q_NORM_BIAS, SLOT_QSA_K_NORM_BIAS,  // separate, LayerNorms, head weights
     SLOT_CONV_WEIGHT,
     SLOT_FFN_GATE, SLOT_FFN_UP, SLOT_FFN_DOWN,
     SLOT_ROUTER, SLOT_ROUTER_BIAS, SLOT_EXPERT_GATE, SLOT_EXPERT_UP, SLOT_EXPERT_DOWN, SLOT_EXPERT_GATE_UP,
     SLOT_SHARED_GATE, SLOT_SHARED_UP, SLOT_SHARED_DOWN, SLOT_SHARED_EXPERT_GATE,
+    SLOT_LATENT_DOWN, SLOT_LATENT_NORM, SLOT_LATENT_UP,                    // routed experts in a latent width
     SLOT_READ_QUERIES,
     SLOT_WRITE_NONE,                                                       // writes bind nothing
     SLOT_MESSAGE_DOWN, SLOT_MESSAGE_FORGET, SLOT_MESSAGE_GAIN, SLOT_MESSAGE_QUERY,
@@ -39,7 +42,9 @@ enum slot {
     SLOT_HYPER_WRITE_NONE,
     SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_B, SLOT_DELTA_A, SLOT_DELTA_CONV, SLOT_DELTA_A_LOG,
     SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM, SLOT_DELTA_OUT,
+    SLOT_DELTA_Q, SLOT_DELTA_K, SLOT_DELTA_V, SLOT_DELTA_Q_CONV, SLOT_DELTA_K_CONV, SLOT_DELTA_V_CONV,  // or separate
     SLOT_NGRAM_KEY, SLOT_NGRAM_VALUE, SLOT_NGRAM_KEY_NORM, SLOT_NGRAM_QUERY_NORM, SLOT_NGRAM_CONV_NORM, SLOT_NGRAM_CONV,
+    SLOT_STREAM_READ_LOGIT, SLOT_STREAM_NORM, SLOT_STREAM_WRITE_LOGIT, SLOT_STREAM_RETENTION,
     SLOT_COUNT
 };
 extern const enum slot slot_first[TECH_COUNT + 1];
@@ -70,7 +75,11 @@ static inline bool binding_rounds_input(const struct binding *b)
 
 enum rope { ROPE_NONE, ROPE_PLAIN, ROPE_SCALED_LINEAR, ROPE_SCALED_BANDS };
 enum router_score { SCORE_SOFTMAX, SCORE_SIGMOID };
-enum residual { RESIDUAL_SUM, RESIDUAL_BLOCK_ATTENTION, RESIDUAL_HYPER };
+// The carry: one sum, block states, or streams x width (hyper: read and written through learned mixes of the streams;
+// streams: through fixed per-stream weights, stream_p).
+enum residual { RESIDUAL_SUM, RESIDUAL_BLOCK_ATTENTION, RESIDUAL_HYPER, RESIDUAL_STREAMS };
+// The FFN and expert activation: SwiGLU (gate, up, down), or the square of c tanh(relu(h) / c) (up, down; clamp c).
+enum activation { ACT_SWIGLU, ACT_RELU2_TANH };
 
 struct norm_p { float eps; };
 struct attention_p {
@@ -92,10 +101,14 @@ struct attention_p {
     unsigned rotary_dim;                        // rotary prefix of each head; zero: the whole head
     bool qk_norm_offset;                         // Q/K RMS weights store multiplier minus 1
     unsigned index_heads, index_dim, index_group, index_budget;  // 0 heads: no sparse index
+    // The index's own projections: q from LayerNorm(x) (weight and bias), k LayerNorm'ed after its projection, per
+    // query head weights from x (SLOT_QSA_WEIGHTS) on the scores; else the packed q|k with RMSNorms (SLOT_QSA_QK).
+    bool index_layer_norm;
+    float index_eps;                             // the index's LayerNorms
     bool q_gate_packed;                           // SLOT_Q holds alternate head-sized query and output-gate rows
 };
 struct conv_p { unsigned channels, taps; };
-struct ffn_p { unsigned hidden; };
+struct ffn_p { unsigned hidden; enum activation activation; float clamp; };
 struct moe_p {
     unsigned experts, top_k, hidden, shared_hidden;
     enum router_score score;
@@ -103,6 +116,12 @@ struct moe_p {
     float scale;                                 // times the weights (1: none)
     float gate_cap, up_cap;                      // softcapped SwiGLU, 0: plain SwiGLU
     bool shared_gate_required;                   // requires the shared output sigmoid projection
+    enum activation activation;                  // the experts' and the shared expert's
+    float clamp;
+    // Routed experts in this width (SLOT_LATENT_*: reduced, then RMSNorm'ed with eps and expanded after their sum),
+    // 0: the model's. With an input in[1], the router and the routed experts read it, the shared expert in[0].
+    unsigned latent;
+    float eps;
 };
 struct read_p { unsigned queries; };             // block attention residual reads: queries outputs
 struct write_p { bool partial; };                // block attention residual: the attention's write (partial sum)
@@ -113,7 +132,12 @@ struct delta_p {
     unsigned qk_heads, v_heads, key_width, value_width, taps;
     float eps;
     bool sigmoid_gate;
+    unsigned updates;                            // delta-rule updates per token (keys, values, betas each), 1: one
+    bool gate_first;                             // the output gated, then normed (else normed, then gated)
 };
+// Fixed-weight multi-stream residual: a read is RMSNorm(sum_j sigmoid(r_j) s_j) w; a write s_j <- (1 - max_forget
+// sigmoid(-q_j)) s_j + 2 sigmoid(w_j) y (r, w, q: the bound logits).
+struct stream_p { unsigned streams; float eps, max_forget; };
 
 struct ngram_injection_p { unsigned embed, taps, dilation; float eps; };
 
@@ -121,7 +145,7 @@ struct op {
     enum tech tech;
     union { struct norm_p norm; struct attention_p attention; struct conv_p conv; struct ffn_p ffn; struct moe_p moe;
             struct read_p read; struct write_p write; struct message_p message; struct hyper_connection_p hyper;
-            struct delta_p delta; struct ngram_injection_p ngram; } p;
+            struct delta_p delta; struct ngram_injection_p ngram; struct stream_p stream; } p;
     uint8_t in[3], out[3];   // buffer ids within the block, BUFFER_CARRY the residual scheme's carry
     uint16_t first;          // its bindings in the layer's binding row
     const char *label;       // the recipe's name for the instance (its bindings' namespace)

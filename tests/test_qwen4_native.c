@@ -67,7 +67,7 @@ static void dump_logits(const struct reference *r, const struct quantized_model 
         unpack_rows(q->packed[i], 0, V, W, q->bits[i], &rotation, weights);
         rotation_free(&rotation);
     } else reference_widen(head->tensor, 0, (size_t)V * W, weights);
-    const struct matrix matrix = {weights, V, W};
+    const struct matrix matrix = {weights, V, W, false};
     enum { MAX_INPUT = 512 };
     unsigned n, rows = 0;
     uint32_t ids[MAX_INPUT];

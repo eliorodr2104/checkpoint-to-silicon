@@ -574,7 +574,7 @@ static void bench_stages(unsigned T, unsigned W, unsigned E)
         const struct tensor dn = {.name = "down", .dtype = DTYPE_BF16, .rank = 3, .shape = {experts, W, F},
                                   .data = (const uint8_t *)down, .bytes = (uint64_t)experts * W * F * 2};
         const struct stacked_expert_source source = {.gate_up = &gu, .down = &dn};
-        struct matrix slot[10] = {{randoms((size_t)experts * W, 0.05f), experts, W, false}};
+        struct matrix slot[SLOT_READ_QUERIES - SLOT_ROUTER] = {{randoms((size_t)experts * W, 0.05f), experts, W, false}};
         slot[SLOT_SHARED_GATE - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W, false};
         slot[SLOT_SHARED_UP - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W, false};
         slot[SLOT_SHARED_DOWN - SLOT_ROUTER] = (struct matrix){randoms((size_t)W * F, 0.02f), W, F, false};

@@ -181,6 +181,138 @@ const struct recipe *mixer_recipe(const struct json *config)
     return &qwen4_text_mixers;
 }
 
+// Megatron hybrid text decoders (params.json, layers.N. names): one hybrid_layer_pattern character per layer index,
+// M a multi-update delta rule, * sparse-indexed attention without RoPE, - a squared clamped ReLU FFN, E a latent MoE
+// whose router reads a shortcut of its mixer's input, stored with that mixer; a fixed-weight streams residual.
+#define MG "layers.%d."
+#define MG_READ(label, out) OP(TECH_STREAM_READ, label, 0, 0, 0, out, 0, 0, 0, 0)
+#define MG_WRITE(label) OP(TECH_STREAM_WRITE, label, 2, 0, 0, 0, 0, 0, 0, 0)
+#define MG_DELTA OP(TECH_DELTANET, "delta", 1, 0, 0, 2, 0, 0, OP_GATE_FIRST, 0)
+#define MG_ATTENTION OP(TECH_ATTENTION, "attn", 1, 0, 0, 2, 0, 0, OP_NO_ROPE | OP_QSA | OP_INDEX_LAYER_NORM, 0)
+#define MG_EXPERTS MG_READ("ffn_read", 1), OP(TECH_MOE, "moe", 1, 4, 0, 2, 0, 0, OP_SIGMOID | OP_RELU2, 0), MG_WRITE("ffn_write")
+#define MG_STREAMS(kind, read, write)                                                                                  \
+    {MG kind "_connection.reader.read_logit", read, SLOT_STREAM_READ_LOGIT}, {MG kind "_norm.weight", read, SLOT_STREAM_NORM}, \
+    {MG kind "_connection.writer.write_logit", write, SLOT_STREAM_WRITE_LOGIT},                                       \
+    {MG kind "_connection.writer.discount.retention_logit", write, SLOT_STREAM_RETENTION}
+
+static const struct recipe megatron_hybrid = {
+    "megatron_hybrid", NULL,
+    {{F_LAYERS, "n_layers", 0}, {F_WIDTH, "dim", 0}, {F_VOCAB, "vocab_size", 0}, {F_CONTEXT, "max_position_embeddings", 0},
+     {F_HIDDEN, "hidden_dim", 0}, {F_HEADS, "n_heads", 0}, {F_KV_HEADS, "n_kv_heads", 0}, {F_HEAD_DIM, "head_dim", 0},
+     {F_EPS, "norm_eps", 1e-5}, {F_THETA, "rope_theta", 10000}, {F_TIED, "tied_embeddings", 0},
+     {F_EXPERTS, "moe.num_experts", 0}, {F_TOP_K, "moe.num_experts_per_tok", 0},
+     {F_EXPERT_HIDDEN, "moe.expert_hidden_dim", 0}, {F_SHARED_HIDDEN, "moe.expert_hidden_dim", 0},
+     {F_LATENT, "moe.expert_latent_dim", 0}, {F_ROUTE_SCALE, "moe.routed_scale", 1}, {F_RENORMALIZE, NULL, 1},
+     {F_ACT_CLAMP, "squared_relu_tanh_clamp_scale", 0},
+     {F_DELTA_HEADS, "gdp.n_qk_heads", 0}, {F_DELTA_VALUE_HEADS, "gdp.n_v_heads", 0},
+     {F_DELTA_KEY_WIDTH, "gdp.qk_head_dim", 0}, {F_DELTA_VALUE_WIDTH, "gdp.v_head_dim", 0},
+     {F_DELTA_TAPS, "gdp.conv_kernel_size", 0}, {F_DELTA_UPDATES, "gdp.num_householder", 1},
+     {F_HYPER_STREAMS, "residual.wide_residual.num_residuals", 0},
+     {F_MAX_FORGET, "residual.wide_residual.retention.max_forget", 0},
+     {F_DENSE_INDEX_LIMIT, "dsa.topk", 0}, {F_QSA_HEADS, "dsa.n_heads", 0}, {F_QSA_DIM, "dsa.head_dim", 0},
+     {F_QSA_KV_HEADS, NULL, 1}, {F_QSA_GROUP, NULL, 1}, {F_QSA_CONTEXT, "max_position_embeddings", 0},
+     {F_INDEX_EPS, "dsa.norm_eps", 1e-6}},
+    .pattern_key = "hybrid_layer_pattern", .pattern_blocks = {"M", "-", "ME", "*E"}, .pattern_join = 'E',
+    .blocks = {{"recurrent", {MG_READ("attn_read", 1), MG_DELTA, MG_WRITE("attn_write")}},
+               {"ffn", {MG_READ("ffn_read", 1), OP(TECH_FFN, "ffn", 1, 0, 0, 2, 0, 0, OP_RELU2, 0), MG_WRITE("ffn_write")}},
+               {"recurrent_moe", {MG_READ("attn_read", 1), MG_READ("shortcut", 4), MG_DELTA, MG_WRITE("attn_write"), MG_EXPERTS}},
+               {"attention_moe", {MG_READ("attn_read", 1), MG_READ("shortcut", 4), MG_ATTENTION, MG_WRITE("attn_write"),
+                                  MG_EXPERTS}}},
+    .prologue = {OP(TECH_EMBED, "embed", 0, 0, 0, 0, 0, 0, 0, 0)},
+    .epilogue = {MG_READ("readout", 1), OP(TECH_UNEMBED, "head", 1, 0, 0, 0, 0, 0, 0, 0)},
+    .tensors = {
+        {"tok_embeddings.weight", "embed", SLOT_EMBED_WEIGHT}, {"output.weight", "head", SLOT_UNEMBED_WEIGHT},
+        {"wide_residual_readout.read_logit", "readout", SLOT_STREAM_READ_LOGIT}, {"norm.weight", "readout", SLOT_STREAM_NORM},
+        MG_STREAMS("attention", "attn_read", "attn_write"), MG_STREAMS("ffn", "ffn_read", "ffn_write"),
+        {MG "shortcut_moe_reader.read_logit", "shortcut", SLOT_STREAM_READ_LOGIT},
+        {MG "shortcut_moe_pre_norm.weight", "shortcut", SLOT_STREAM_NORM},
+        {MG "attention.wq.weight", "delta", SLOT_DELTA_Q}, {MG "attention.wk.weight", "delta", SLOT_DELTA_K},
+        {MG "attention.wv.weight", "delta", SLOT_DELTA_V}, {MG "attention.q_conv1d.weight", "delta", SLOT_DELTA_Q_CONV},
+        {MG "attention.k_conv1d.weight", "delta", SLOT_DELTA_K_CONV},
+        {MG "attention.v_conv1d.weight", "delta", SLOT_DELTA_V_CONV},
+        {MG "attention.wo_gate.weight", "delta", SLOT_DELTA_Z}, {MG "attention.w_beta.weight", "delta", SLOT_DELTA_B},
+        {MG "attention.w_decay.weight", "delta", SLOT_DELTA_A}, {MG "attention.decay.A_log", "delta", SLOT_DELTA_A_LOG},
+        {MG "attention.decay.dt_bias", "delta", SLOT_DELTA_DT_BIAS}, {MG "attention.o_norm.weight", "delta", SLOT_DELTA_NORM},
+        {MG "attention.wo.weight", "delta", SLOT_DELTA_OUT},
+        {MG "attention.wq.weight", "attn", SLOT_Q}, {MG "attention.wk.weight", "attn", SLOT_K},
+        {MG "attention.wv.weight", "attn", SLOT_V}, {MG "attention.wo.weight", "attn", SLOT_O},
+        {MG "attention.indexer.wq_b.weight", "attn", SLOT_QSA_Q}, {MG "attention.indexer.wk.weight", "attn", SLOT_QSA_K},
+        {MG "attention.indexer.weights_proj.weight", "attn", SLOT_QSA_WEIGHTS},
+        {MG "attention.indexer.q_input_norm.weight", "attn", SLOT_QSA_Q_NORM},
+        {MG "attention.indexer.q_input_norm.bias", "attn", SLOT_QSA_Q_NORM_BIAS},
+        {MG "attention.indexer.k_norm.weight", "attn", SLOT_QSA_K_NORM},
+        {MG "attention.indexer.k_norm.bias", "attn", SLOT_QSA_K_NORM_BIAS},
+        {MG "ffn.ffn.w1.weight", "ffn", SLOT_FFN_UP}, {MG "ffn.ffn.w2.weight", "ffn", SLOT_FFN_DOWN},
+        {MG "gate.weight", "moe", SLOT_ROUTER}, {MG "router_biases", "moe", SLOT_ROUTER_BIAS},
+        {MG "experts.%d.w1.weight", "moe", SLOT_EXPERT_UP}, {MG "experts.%d.w2.weight", "moe", SLOT_EXPERT_DOWN},
+        {MG "shared_experts.w1.weight", "moe", SLOT_SHARED_UP}, {MG "shared_experts.w2.weight", "moe", SLOT_SHARED_DOWN},
+        {MG "routed_expert_down_proj.weight", "moe", SLOT_LATENT_DOWN},
+        {MG "routed_expert_norm.weight", "moe", SLOT_LATENT_NORM},
+        {MG "routed_expert_up_proj.weight", "moe", SLOT_LATENT_UP},
+    },
+    // The vision tower and its adapter; the multi-token-prediction head (not bound yet).
+    .ignored = {"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.", "mtp_"},
+    .companions = {{".qscale_weight", ".weight", true}, {"_scale", NULL, true}},
+    .matrices = {
+        {"q", "delta", SLOT_DELTA_Q}, {"k", "delta", SLOT_DELTA_K}, {"v", "delta", SLOT_DELTA_V},
+        {"z", "delta", SLOT_DELTA_Z}, {"o", "delta", SLOT_DELTA_OUT},
+        {"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"o", "attn", SLOT_O},
+        {"up", "ffn", SLOT_FFN_UP}, {"down", "ffn", SLOT_FFN_DOWN}, {"experts", "moe", SLOT_EXPERT_UP},
+    },
+    .matrix_blocks = {5, 5, 5, 5, 5, 8, 8, 8, 8, 2, 2, 12},
+    .residual = RESIDUAL_STREAMS, .checkpoint_layout = CHECKPOINT_BOUND_TEXT_V1,
+};
+
+static bool null_or(const struct json *object, const char *key, const char *value)
+{
+    const struct json *j = json_get(object, key);
+    return !j || j->type == JSON_NULL || (value && j->type == JSON_STRING && !strcmp(j->string, value));
+}
+
+const struct recipe *params_recipe(const struct json *params)
+{
+    check(!strcmp(json_string(params, "layer_naming_convention", ""), "megatron") && json_get(params, "hybrid_layer_pattern"),
+          "params.json: only Megatron-named hybrid_layer_pattern checkpoints are supported");
+    const struct json *gdp = json_get(params, "gdp"), *dsa = json_get(params, "dsa"), *moe = json_get(params, "moe");
+    const struct json *wide = json_get(json_get(params, "residual"), "wide_residual");
+    check(!strcmp(json_string(params, "ffn_type", ""), "squared_relu") && json_number(params, "squared_relu_tanh_clamp_scale", 0) > 0
+          && !strcmp(json_string(params, "nope", ""), "nope") && !json_bool(params, "ssmax_scaling", false)
+          && !json_bool(params, "lerope", false) && !json_bool(params, "tied_embeddings", false)
+          && null_or(params, "yarn", NULL) && null_or(params, "llama_4_scaling", NULL) && null_or(params, "kv_sharing", NULL)
+          && null_or(params, "softmax_tanh_gating", NULL) && null_or(params, "q_lora_rank", NULL)
+          && null_or(params, "ragged_attention", NULL),
+          "params.json: unsupported FFN, positional or attention variant");
+    check(gdp && !strcmp(json_string(gdp, "output_gate", ""), "mamba2")
+          && !strcmp(json_string(json_get(gdp, "decay"), "activation", ""), "softplus")
+          && null_or(json_get(gdp, "decay"), "lower_bound", NULL) && json_number(gdp, "num_householder", 1) >= 1,
+          "params.json: unsupported delta-rule mixer (gdp)");
+    check(moe && !strcmp(json_string(moe, "renorm_strategy", ""), "NORMALIZED_SIGMOID")
+          && !strcmp(json_string(moe, "router_bias_space", ""), "score") && json_bool(moe, "use_load_balancing_bias", false)
+          && json_bool(moe, "expert_latent_rms_norm", false) && json_bool(moe, "shortcut_moe_pos1", false)
+          && json_number(moe, "num_shared_experts", 0) == 1 && json_number(moe, "num_expert_groups", 1) == 1
+          && json_number(moe, "route_every_n", 1) == 1 && json_number(moe, "first_k_dense_replace", 0) == 0,
+          "params.json: unsupported MoE routing (moe)");
+    check(wide && !json_bool(wide, "wide_embedding", true) && null_or(json_get(params, "residual"), "residual_discount", NULL),
+          "params.json: unsupported residual");
+    check(dsa && json_number(dsa, "rope_head_dim", -1) == 0 && !json_bool(dsa, "ssmax_scaling", false),
+          "params.json: unsupported sparse attention (dsa)");
+    // The index's selection is shared between attention layers by dsa.sharing: every attention layer computing its own
+    // ("full") is supported; a layer reusing another's selection ("shared") is not.
+    const struct json *sharing = json_get(dsa, "sharing");
+    if (sharing && sharing->type != JSON_NULL) {
+        const char *pattern = json_string(params, "hybrid_layer_pattern", ""), *at = json_string(dsa, "sharing", "");
+        for (size_t i = 0; *at || pattern[i]; ++i) {
+            const size_t n = strcspn(at, ",");
+            check(pattern[i] && n, "params.json: dsa.sharing does not list one entry per layer");
+            check(strncmp(at, "shared", n) || n != 6, "params.json: dsa.sharing \"shared\" (a reused index selection) is not supported");
+            check(pattern[i] == '*' ? n == 4 && !strncmp(at, "full", 4) : n == 3 && !strncmp(at, "off", 3),
+                  "params.json: dsa.sharing entry %zu does not match the layer pattern", i);
+            at += n + (at[n] == ',');
+        }
+    }
+    return &megatron_hybrid;
+}
+
 const struct recipe recipes[] = {
     DENSE("llama"), DENSE("mistral"), DENSE("qwen2"), DENSE("qwen3"),
     {"qwen2_moe", NULL, {DECODER_KEYS, {F_RENORMALIZE, "norm_topk_prob", 0}}, .blocks = {DECODER_BLOCK(TECH_MOE)},

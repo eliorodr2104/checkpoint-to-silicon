@@ -16,13 +16,15 @@ const enum slot slot_first[TECH_COUNT + 1] = {
     [TECH_READ] = SLOT_READ_QUERIES, [TECH_WRITE] = SLOT_WRITE_NONE, [TECH_MESSAGE] = SLOT_MESSAGE_DOWN,
     [TECH_UNEMBED] = SLOT_UNEMBED_WEIGHT, [TECH_HYPER_READ] = SLOT_HYPER_NORM,
     [TECH_HYPER_WRITE] = SLOT_HYPER_WRITE_NONE, [TECH_DELTANET] = SLOT_DELTA_QKV,
-    [TECH_NGRAM] = SLOT_NGRAM_KEY, [TECH_COUNT] = SLOT_COUNT,
+    [TECH_NGRAM] = SLOT_NGRAM_KEY, [TECH_STREAM_READ] = SLOT_STREAM_READ_LOGIT,
+    [TECH_STREAM_WRITE] = SLOT_STREAM_WRITE_LOGIT, [TECH_COUNT] = SLOT_COUNT,
 };
 
 const char *tech_name(enum tech t)
 {
     static const char *const names[TECH_COUNT] = {"embed", "norm", "attention", "conv", "ffn", "moe", "read", "write",
-                                                  "message", "unembed", "hyper_read", "hyper_write", "deltanet", "ngram"};
+                                                  "message", "unembed", "hyper_read", "hyper_write", "deltanet", "ngram",
+                                                  "stream_read", "stream_write"};
     return names[t];
 }
 
@@ -31,12 +33,12 @@ const char *slot_label(enum slot s)
     static const char *const names[SLOT_COUNT] = {
         "weight", "weight", "q", "k", "v", "o", "q_bias", "k_bias", "v_bias", "o_bias", "q_norm", "k_norm", "gate",
         "sink", "relative", "q_scale", "relative_scale", "relative_proj", "k_conv", "v_conv", "k_dynamic", "v_dynamic",
-        "index_qk", "index_q_norm", "index_k_norm",
+        "index_qk", "index_q_norm", "index_k_norm", "index_q", "index_k", "index_weights", "index_q_bias", "index_k_bias",
         "weight", "gate", "up", "down", "router", "router_bias", "expert_gate", "expert_up", "expert_down",
-        "expert_gate_up", "shared_gate", "shared_up", "shared_down", "shared_expert_gate", "queries", "-", "down",
-        "forget", "gain", "query", "weight", "norm", "down", "up", "inject", "-",
-        "qkv", "z", "beta", "decay", "conv", "a_log", "dt_bias", "norm", "out",
-        "key", "value", "key_norm", "query_norm", "conv_norm", "conv"};
+        "expert_gate_up", "shared_gate", "shared_up", "shared_down", "shared_expert_gate", "latent_down", "latent_norm",
+        "latent_up", "queries", "-", "down", "forget", "gain", "query", "weight", "norm", "down", "up", "inject", "-",
+        "qkv", "z", "beta", "decay", "conv", "a_log", "dt_bias", "norm", "out", "q", "k", "v", "q_conv", "k_conv", "v_conv",
+        "key", "value", "key_norm", "query_norm", "conv_norm", "conv", "read", "norm", "write", "retention"};
     return names[s];
 }
 
@@ -175,6 +177,9 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
     struct op o = {.tech = r->tech, .label = r->label};
     memcpy(o.in, r->in, 3), memcpy(o.out, r->out, 3);
     const bool local = r->flags & OP_LOCAL;
+    const enum activation activation = r->flags & OP_RELU2 ? ACT_RELU2_TANH : ACT_SWIGLU;
+    const float clamp = activation == ACT_RELU2_TANH ? (float)v[F_ACT_CLAMP] : 0;
+    check(activation == ACT_SWIGLU || clamp > 0, "config.json: the squared ReLU needs a positive clamp scale");
     switch (r->tech) {
     case TECH_NORM: o.p.norm.eps = (float)v[F_EPS]; break;
     case TECH_ATTENTION: {
@@ -200,7 +205,15 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
         }
         a->qk_norm_offset = r->flags & OP_QK_NORM_OFFSET;
         a->q_gate_packed = r->flags & OP_PACKED_Q_GATE;
-        if ((r->flags & OP_QSA) && v[F_QSA_CONTEXT]) {
+        if ((r->flags & OP_QSA) && v[F_QSA_CONTEXT] && (r->flags & OP_INDEX_LAYER_NORM)) {
+            a->index_heads = count_of(v, F_QSA_HEADS), a->index_dim = count_of(v, F_QSA_DIM);
+            a->index_group = count_of(v, F_QSA_GROUP), a->index_budget = count_of(v, F_DENSE_INDEX_LIMIT);
+            a->index_layer_norm = true, a->index_eps = (float)v[F_INDEX_EPS];
+            check(count_of(v, F_QSA_KV_HEADS) == 1 && a->index_heads && a->index_dim && a->index_group == 1
+                  && a->index_budget && a->index_budget <= QSA_MAX_CONTEXT && a->index_eps > 0 && a->rope == ROPE_NONE
+                  && !a->window && a->inputs == 1,
+                  "config.json: unsupported sparse attention geometry");
+        } else if ((r->flags & OP_QSA) && v[F_QSA_CONTEXT]) {
             a->index_heads = count_of(v, F_QSA_HEADS), a->index_dim = count_of(v, F_QSA_DIM);
             a->index_group = count_of(v, F_QSA_GROUP), a->index_budget = count_of(v, F_DENSE_INDEX_LIMIT);
             check(count_of(v, F_QSA_KV_HEADS) == 1 && a->index_heads && a->index_dim >= rotary_dimensions(a) && !(a->index_dim % 4)
@@ -214,12 +227,14 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
         break;
     }
     case TECH_CONV: o.p.conv = (struct conv_p){count_of(v, F_WIDTH), count_of(v, F_TAPS)}; break;
-    case TECH_FFN: o.p.ffn.hidden = count_of(v, F_HIDDEN); break;
+    case TECH_FFN:
+        o.p.ffn = (struct ffn_p){count_of(v, F_HIDDEN), activation, clamp};
+        break;
     case TECH_MOE:
         o.p.moe = (struct moe_p){count_of(v, F_EXPERTS), count_of(v, F_TOP_K), count_of(v, F_EXPERT_HIDDEN),
                                  count_of(v, F_SHARED_HIDDEN), r->flags & OP_SIGMOID ? SCORE_SIGMOID : SCORE_SOFTMAX,
                                  v[F_RENORMALIZE] != 0, (float)v[F_ROUTE_SCALE], (float)v[F_GATE_CAP], (float)v[F_UP_CAP],
-                                 r->flags & OP_SHARED_GATE};
+                                 r->flags & OP_SHARED_GATE, activation, clamp, count_of(v, F_LATENT), (float)v[F_EPS]};
         check(o.p.moe.experts && o.p.moe.top_k && o.p.moe.top_k <= o.p.moe.experts, "config.json: bad experts");
         break;
     case TECH_NGRAM:
@@ -240,12 +255,19 @@ static struct op make_op(const struct recipe_op *r, const double *v, const struc
         struct delta_p *d = &o.p.delta;
         *d = (struct delta_p){count_of(v, F_DELTA_HEADS), count_of(v, F_DELTA_VALUE_HEADS), count_of(v, F_DELTA_KEY_WIDTH),
                               count_of(v, F_DELTA_VALUE_WIDTH), count_of(v, F_DELTA_TAPS), (float)v[F_EPS],
-                              r->flags & OP_SIGMOID};
+                              r->flags & OP_SIGMOID, v[F_DELTA_UPDATES] ? count_of(v, F_DELTA_UPDATES) : 1,
+                              r->flags & OP_GATE_FIRST};
         check(d->qk_heads && d->v_heads && d->key_width && d->value_width && d->taps && d->v_heads % d->qk_heads == 0
-              && 2ull * d->qk_heads * d->key_width + (uint64_t)d->v_heads * d->value_width <= UINT32_MAX,
+              && d->updates && d->updates <= 16
+              && (1ull + d->updates) * d->qk_heads * d->key_width + (uint64_t)d->updates * d->v_heads * d->value_width <= UINT32_MAX,
               "config.json: bad DeltaNet shape");
         break;
     }
+    case TECH_STREAM_READ: case TECH_STREAM_WRITE:
+        o.p.stream = (struct stream_p){count_of(v, F_HYPER_STREAMS), (float)v[F_EPS], (float)v[F_MAX_FORGET]};
+        check(o.p.stream.streams && o.p.stream.max_forget >= 0 && o.p.stream.max_forget <= 1
+              && (uint64_t)o.p.stream.streams * count_of(v, F_WIDTH) <= UINT32_MAX, "config.json: bad residual streams");
+        break;
     default: break;
     }
     return o;
@@ -337,7 +359,28 @@ static void check_scale(const struct binding *b, const struct tensor *t, const s
           "tensor %s: unsupported block scales %s", t->name, scale->name);
 }
 
-static bool index_slot(enum slot s) { return s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM; }
+static bool index_slot(enum slot s) { return s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM_BIAS; }
+
+// The slots of the sparse index an attention op reads: its own projections or the packed one.
+static bool index_used(const struct attention_p *a, enum slot s)
+{
+    if (!a->index_heads) return false;
+    return a->index_layer_norm ? s != SLOT_QSA_QK : s == SLOT_QSA_QK || s == SLOT_QSA_Q_NORM || s == SLOT_QSA_K_NORM;
+}
+
+// A DeltaNet's separate q, k and v projections and convolutions, in place of the packed ones.
+static bool delta_slot_used(const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const bool separate = op_binding(c, o, layer, SLOT_DELTA_Q)->tensor;
+    if (s >= SLOT_DELTA_Q) return separate;
+    return !separate || (s != SLOT_DELTA_QKV && s != SLOT_DELTA_CONV);
+}
+
+// A convolution's weight: [channels][taps] or [channels][1][taps].
+static bool conv_shaped(const struct tensor *t, uint64_t channels, unsigned taps)
+{
+    return t->shape[0] == channels && (t->rank == 2 ? t->shape[1] == taps : t->rank == 3 && t->shape[1] == 1 && t->shape[2] == taps);
+}
 
 // Required bindings and the shapes of the common slots; the other slots are checked where they are widened.
 static void check_op(const struct composition *c, const struct op *o, int layer, const struct model *m)
@@ -358,11 +401,23 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
             continue;
         }
         const bool indexing = index_slot(s);
-        const bool index_required = indexing && o->p.attention.index_heads;
-        const bool required = index_required || s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
+        const bool index_required = indexing && index_used(&o->p.attention, s);
+        const bool swiglu = o->tech == TECH_FFN ? o->p.ffn.activation == ACT_SWIGLU : o->p.moe.activation == ACT_SWIGLU;
+        if (o->tech == TECH_DELTANET && !delta_slot_used(c, o, layer, s)) {
+            check(!b->tensor, "layer %d: %s binds both packed and separate projections (%s)", layer, o->label, slot_label(s));
+            continue;
+        }
+        if (!swiglu && (s == SLOT_FFN_GATE || s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_GATE_UP || s == SLOT_SHARED_GATE))
+            check(!b->tensor, "tensor %s: a gate for an activation without one", b->tensor->name);
+        if (o->tech == TECH_MOE && s >= SLOT_LATENT_DOWN && s <= SLOT_LATENT_UP)
+            check(!b->tensor == !o->p.moe.latent, "layer %d: %s's latent experts need all their %s", layer, o->label,
+                  o->p.moe.latent ? "projections" : "width");
+        const bool required = index_required || s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O
+                              || (s == SLOT_FFN_GATE && swiglu)
                               || s == SLOT_FFN_UP || s == SLOT_FFN_DOWN || s == SLOT_ROUTER || s == SLOT_EXPERT_DOWN
                               || s == SLOT_CONV_WEIGHT || s == SLOT_EMBED_WEIGHT || s == SLOT_UNEMBED_WEIGHT
                               || o->tech == TECH_MESSAGE || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM
+                              || o->tech == TECH_STREAM_READ || o->tech == TECH_STREAM_WRITE
                               || (o->tech == TECH_MOE && o->p.moe.shared_gate_required
                                   && (s == SLOT_SHARED_GATE || s == SLOT_SHARED_UP || s == SLOT_SHARED_DOWN || s == SLOT_SHARED_EXPERT_GATE))
                               || (o->tech == TECH_HYPER_READ && (s != SLOT_HYPER_INJECT || layer >= 0))
@@ -371,9 +426,12 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         check(b->tensor || !required, "layer %d: %s has no %s (%s)", layer, o->label, slot_label(s), m->model_type);
         if (!b->tensor) continue;
         if (indexing)
-            check(index_required && !b->stride && !b->row0 && b->source == SRC_PLAIN && b->tensor->dtype == DTYPE_BF16,
+            check(index_required && !b->stride && !b->row0
+                  && (o->p.attention.index_layer_norm ? b->source == SRC_PLAIN || b->scale
+                                                      : b->source == SRC_PLAIN && b->tensor->dtype == DTYPE_BF16),
                   "tensor %s: expected a plain BF16 sparse index weight", b->tensor->name);
-        if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM)
+        if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM || o->tech == TECH_STREAM_READ
+            || o->tech == TECH_STREAM_WRITE)
             check(!b->stride && !b->row0 && !b->scale && (b->tensor->dtype == DTYPE_BF16 || b->tensor->dtype == DTYPE_F32),
                   "tensor %s: expected a plain BF16 or F32 mixer tensor", b->tensor->name);
         const bool scaled = b->scale || b->expert_scales;
@@ -389,7 +447,9 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         const struct hyper_connection_p *h = &o->p.hyper;
         const uint64_t carry = o->tech == TECH_HYPER_READ ? W * h->streams : W * c->residual.streams;
         const uint64_t value = o->tech == TECH_DELTANET ? (uint64_t)d->v_heads * d->value_width : 0;
-        const uint64_t qkv = o->tech == TECH_DELTANET ? 2ull * d->qk_heads * d->key_width + value : 0;
+        const uint64_t key = o->tech == TECH_DELTANET ? (uint64_t)d->qk_heads * d->key_width : 0;
+        const uint64_t qkv = 2 * key + value;
+        const uint64_t expert_width = o->tech == TECH_MOE && o->p.moe.latent ? o->p.moe.latent : W;
         uint64_t rows = 0, columns = 0;  // 0 x 0: not checked here
         switch (s) {
         case SLOT_EMBED_WEIGHT: case SLOT_UNEMBED_WEIGHT: rows = c->vocab, columns = W; break;
@@ -402,10 +462,21 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         case SLOT_O_BIAS: rows = W; break;
         case SLOT_Q_NORM: case SLOT_K_NORM: rows = a->head_dim; break;
         case SLOT_QSA_QK: rows = (a->index_heads + 1ull) * a->index_dim, columns = W; break;
-        case SLOT_QSA_Q_NORM: case SLOT_QSA_K_NORM: rows = a->index_dim; break;
+        case SLOT_QSA_Q_NORM: rows = a->index_layer_norm ? W : a->index_dim; break;
+        case SLOT_QSA_K_NORM: case SLOT_QSA_K_NORM_BIAS: rows = a->index_dim; break;
+        case SLOT_QSA_Q: rows = (uint64_t)a->index_heads * a->index_dim, columns = W; break;
+        case SLOT_QSA_K: rows = a->index_dim, columns = W; break;
+        case SLOT_QSA_WEIGHTS: rows = a->index_heads, columns = W; break;
+        case SLOT_QSA_Q_NORM_BIAS: rows = W; break;
         case SLOT_FFN_GATE: case SLOT_FFN_UP: rows = o->p.ffn.hidden, columns = W; break;
         case SLOT_FFN_DOWN: rows = W, columns = o->p.ffn.hidden; break;
         case SLOT_ROUTER: rows = o->p.moe.experts, columns = W; break;
+        case SLOT_ROUTER_BIAS: rows = o->p.moe.experts; break;
+        case SLOT_LATENT_DOWN: rows = o->p.moe.latent, columns = W; break;
+        case SLOT_LATENT_NORM: rows = o->p.moe.latent; break;
+        case SLOT_LATENT_UP: rows = W, columns = o->p.moe.latent; break;
+        case SLOT_STREAM_READ_LOGIT: case SLOT_STREAM_WRITE_LOGIT: case SLOT_STREAM_RETENTION: rows = o->p.stream.streams; break;
+        case SLOT_STREAM_NORM: rows = W; break;
         case SLOT_SHARED_GATE: case SLOT_SHARED_UP: rows = o->p.moe.shared_hidden, columns = W; break;
         case SLOT_SHARED_DOWN: rows = W, columns = o->p.moe.shared_hidden; break;
         case SLOT_SHARED_EXPERT_GATE: rows = 1, columns = W; break;
@@ -416,12 +487,28 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
             check(layer >= 0, "tensor %s: the final hyper read has no injection", b->tensor->name);
             rows = h->streams, columns = carry;
             break;
-        case SLOT_DELTA_QKV: rows = qkv, columns = W; break;
+        case SLOT_DELTA_QKV:
+            check(d->updates == 1, "tensor %s: a packed projection with several delta updates", b->tensor->name);
+            rows = qkv, columns = W;
+            break;
+        case SLOT_DELTA_Q: rows = key, columns = W; break;
+        case SLOT_DELTA_K: rows = key * d->updates, columns = W; break;
+        case SLOT_DELTA_V: rows = value * d->updates, columns = W; break;
         case SLOT_DELTA_Z: rows = value, columns = W; break;
-        case SLOT_DELTA_A: case SLOT_DELTA_B: rows = d->v_heads, columns = W; break;
+        case SLOT_DELTA_A: rows = d->v_heads, columns = W; break;
+        case SLOT_DELTA_B: rows = (uint64_t)d->v_heads * d->updates, columns = W; break;
         case SLOT_DELTA_A_LOG: case SLOT_DELTA_DT_BIAS: rows = d->v_heads; break;
-        case SLOT_DELTA_NORM: rows = d->value_width; break;
+        case SLOT_DELTA_NORM:  // one per value width, or per value head
+            check(shaped(b->tensor, d->value_width, 0) || shaped(b->tensor, value, 0), "tensor %s: invalid gated norm shape",
+                  b->tensor->name);
+            break;
         case SLOT_DELTA_OUT: rows = W, columns = value; break;
+        case SLOT_DELTA_Q_CONV: case SLOT_DELTA_K_CONV: case SLOT_DELTA_V_CONV: {
+            const uint64_t channels = s == SLOT_DELTA_Q_CONV ? key : (s == SLOT_DELTA_K_CONV ? key : value) * d->updates;
+            check(conv_shaped(b->tensor, channels, d->taps), "tensor %s: expected a [%llu,%u] convolution", b->tensor->name,
+                  (unsigned long long)channels, d->taps);
+            break;
+        }
         case SLOT_NGRAM_KEY: rows = carry, columns = o->p.ngram.embed; break;
         case SLOT_NGRAM_VALUE: rows = W, columns = o->p.ngram.embed; break;
         case SLOT_NGRAM_KEY_NORM: case SLOT_NGRAM_QUERY_NORM: case SLOT_NGRAM_CONV_NORM: rows = carry; break;
@@ -440,13 +527,14 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         }
         if (s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN) {
             const bool down = s == SLOT_EXPERT_DOWN;
+            const uint64_t E = expert_width;
             for (unsigned e = 0; b->experts && e < o->p.moe.experts; ++e)
-                check(b->experts[e] && shaped_as(b, b->experts[e], down ? W : o->p.moe.hidden, down ? o->p.moe.hidden : W),
+                check(b->experts[e] && shaped_as(b, b->experts[e], down ? E : o->p.moe.hidden, down ? o->p.moe.hidden : E),
                       "layer %d: expert %u's %s is missing or does not match config.json", layer, e, slot_label(s));
             if (!b->experts)
                 check(b->tensor->rank == 3 && b->tensor->shape[0] == o->p.moe.experts
-                      && b->tensor->shape[1] == (down ? W : o->p.moe.hidden)
-                      && b->tensor->shape[2] == (down ? o->p.moe.hidden : W),
+                      && b->tensor->shape[1] == (down ? E : o->p.moe.hidden)
+                      && b->tensor->shape[2] == (down ? o->p.moe.hidden : E),
                       "tensor %s: invalid stacked expert geometry", b->tensor->name);
         } else if (s == SLOT_EXPERT_GATE_UP) {
             check(b->tensor->rank == 3 && b->tensor->shape[0] == o->p.moe.experts
@@ -461,7 +549,8 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         check(o->p.moe.shared_hidden, "layer %d: missing shared expert width", layer);
     if (o->tech == TECH_MOE) {
         const struct binding *gate = op_binding(c, o, layer, SLOT_EXPERT_GATE), *up = op_binding(c, o, layer, SLOT_EXPERT_UP);
-        check(op_binding(c, o, layer, SLOT_EXPERT_GATE_UP)->tensor || (gate->tensor && up->tensor),
+        check(o->p.moe.activation == ACT_SWIGLU ? op_binding(c, o, layer, SLOT_EXPERT_GATE_UP)->tensor || (gate->tensor && up->tensor)
+                                                : up->tensor != NULL,
               "layer %d: no expert gate and up", layer);
     }
 }
@@ -563,11 +652,26 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
               && requested && requested <= limit,
               "MODELC_QSA_CONTEXT: expected 1 to %u positions", limit);
         v[F_QSA_CONTEXT] = c->context = (unsigned)requested;
-    } else if (dense_limit && c->context > dense_limit) {
+    } else if (dense_limit && c->context > dense_limit && !v[F_QSA_CONTEXT]) {  // dense within the index's budget
         c->context = dense_limit;
     }
     c->logit_cap = (float)v[F_LOGIT_CAP];
     check(c->layers && c->width && c->vocab && c->readout <= c->vocab, "%s: missing or inconsistent dimensions", path);
+    // A layer pattern: stored[i], the stored layer of tensor index i (a joining character's is the one before it).
+    const char *pattern = NULL;
+    unsigned *stored = NULL;
+    const unsigned indices = c->layers;
+    if (r->pattern_key) {
+        const struct json *p = member(root, r->pattern_key);
+        check(p && p->type == JSON_STRING && strlen(p->string) == indices, "%s: %s does not have one character per layer",
+              path, r->pattern_key);
+        pattern = p->string, stored = checked_malloc(indices * sizeof(*stored)), c->layers = 0;
+        for (unsigned i = 0; i < indices; ++i) {
+            const bool joins = pattern[i] == r->pattern_join;
+            check(!joins || i, "%s: %s starts with a joining layer", path, r->pattern_key);
+            stored[i] = joins ? c->layers - 1 : c->layers++;
+        }
+    }
     const struct attention_p rope = rope_of(root, c->context);
 
     // Blocks, model-level ops and the binding offsets of their labels.
@@ -602,7 +706,8 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
     c->loop.passes = count_of(v, F_PASSES), c->loop.start = count_of(v, F_LOOP_START), c->loop.end = count_of(v, F_LOOP_END);
     check(!c->loop.passes || (c->loop.start < c->loop.end && c->loop.end <= c->layers), "%s: bad loop", path);
     check(c->residual.kind != RESIDUAL_BLOCK_ATTENTION || c->residual.block, "%s: no attention-residual block size", path);
-    if (c->residual.kind == RESIDUAL_HYPER) c->residual.streams = count_of(v, F_HYPER_STREAMS);
+    if (c->residual.kind == RESIDUAL_HYPER || c->residual.kind == RESIDUAL_STREAMS)
+        c->residual.streams = count_of(v, F_HYPER_STREAMS);
     const struct json *types = r->kind_key ? member(root, r->kind_key) : NULL;
     const struct json *ids = r->ids_key ? member(root, r->ids_key) : NULL;
     check(!types || (types->type == JSON_ARRAY && types->count == c->layers), "%s: bad %s", path, r->kind_key);
@@ -621,6 +726,18 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
             for (int k = 0; k < 2 && t->type == JSON_STRING; ++k)
                 if (r->kind_values[k] && !strcmp(t->string, r->kind_values[k])) kind = k;
             check(kind >= 0, "%s: layer type %u", path, l);
+        }
+        if (pattern) {  // the block whose characters are the stored layer's
+            char group[8];
+            unsigned n = 0;
+            for (unsigned i = 0; i < indices; ++i)
+                if (stored[i] == l && n + 1 < sizeof(group)) group[n++] = pattern[i];
+            group[n] = '\0';
+            unsigned b = 0;
+            while (b < RECIPE_BLOCKS && (!r->pattern_blocks[b] || strcmp(r->pattern_blocks[b], group))) ++b;
+            check(b < RECIPE_BLOCKS, "%s: no block runs layer pattern \"%s\" (stored layer %u)", path, group, l);
+            c->block_of[l] = looped[l] = b;
+            continue;
         }
         c->block_of[l] = (unsigned)r->block_of[kind][0], looped[l] = (unsigned)r->block_of[kind][1];
         check(c->block_of[l] < c->block_count && looped[l] < c->block_count, "compose: layer %u has no block", l);
@@ -665,7 +782,8 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
             ++c->tensors_bound;
             continue;
         }
-        for (int k = 0; k < 4 && r->ignored[k]; ++k) ignored |= !strncmp(t->name, r->ignored[k], strlen(r->ignored[k]));
+        for (size_t k = 0; k < sizeof(r->ignored) / sizeof(*r->ignored) && r->ignored[k]; ++k)
+            ignored |= !strncmp(t->name, r->ignored[k], strlen(r->ignored[k]));
         for (size_t j = 0; j < sizeof(r->external) / sizeof(*r->external) && r->external[j]; ++j) {
             int numbers[2], found;
             ignored |= match(r->external[j], t->name, numbers, &found);
@@ -697,8 +815,9 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
                     bound = true;
                     break;
                 }
-                const int layer = found ? n[0] - p->layer_offset : -1;
-                check(layer < (int)c->layers, "tensor %s: layer out of range", t->name);
+                int layer = found ? n[0] - p->layer_offset : -1;
+                check(layer < (int)indices, "tensor %s: layer out of range", t->name);
+                if (stored && layer >= 0) layer = (int)stored[layer];
                 if (layer < 0 && !p->loop_stride) {
                     const struct op *o = labelled(c->prologue, c->prologue_count, p->label);
                     if (!o) o = labelled(c->epilogue, c->epilogue_count, p->label);
@@ -737,7 +856,7 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         if (ignored) ++c->tensors_ignored;
         else ++c->tensors_bound;
     }
-    free(looped);
+    free(looped), free(stored);
     for (unsigned l = 0; l <= c->layers; ++l)  // a scale can come before or after its tensor
         for (unsigned i = 0; i < layer_labels.bindings; ++i) tag_source(c->bindings[l] + i);
     for (unsigned i = 0; i < model_labels.bindings; ++i) tag_source(c->model_bindings + i);
@@ -925,12 +1044,22 @@ static void print_op(FILE *out, const struct composition *c, const struct op *o,
         if (a->yarn_original) fprintf(out, ", dynamic yarn past %g up to x%g", a->yarn_original, a->yarn_factor);
         if (a->window) fprintf(out, ", window %u", a->window);
         if (a->log_floor) fprintf(out, ", log scale %g/%g", a->log_floor, a->log_alpha);
+        if (a->index_heads)
+            fprintf(out, ", sparse index %u heads x %u%s, top %u of groups of %u", a->index_heads, a->index_dim,
+                    a->index_layer_norm ? " (layernorm, head weights)" : "", a->index_budget, a->index_group);
         break;
     case TECH_CONV: fprintf(out, " %u channels, %u taps", o->p.conv.channels, o->p.conv.taps); break;
-    case TECH_FFN: fprintf(out, " swiglu %u", o->p.ffn.hidden); break;
+    case TECH_FFN:
+        if (o->p.ffn.activation == ACT_SWIGLU) fprintf(out, " swiglu %u", o->p.ffn.hidden);
+        else fprintf(out, " relu2 clamp %g, %u", o->p.ffn.clamp, o->p.ffn.hidden);
+        break;
     case TECH_MOE:
-        fprintf(out, " %u experts, top %u, %s%s, swiglu %u", e->experts, e->top_k, e->score == SCORE_SOFTMAX ? "softmax" : "sigmoid",
-                e->renormalize ? " renormalized" : "", e->hidden);
+        fprintf(out, " %u experts, top %u, %s%s, ", e->experts, e->top_k, e->score == SCORE_SOFTMAX ? "softmax" : "sigmoid",
+                e->renormalize ? " renormalized" : "");
+        if (e->activation == ACT_SWIGLU) fprintf(out, "swiglu %u", e->hidden);
+        else fprintf(out, "relu2 clamp %g, %u", e->clamp, e->hidden);
+        if (e->latent) fprintf(out, ", latent %u", e->latent);
+        if (o->in[1]) fprintf(out, ", routed from a second input");
         if (e->scale != 1) fprintf(out, ", scale %g", e->scale);
         if (e->gate_cap) fprintf(out, ", caps %g/%g", e->gate_cap, e->up_cap);
         if (e->shared_hidden) fprintf(out, ", shared %u", e->shared_hidden);
@@ -944,7 +1073,11 @@ static void print_op(FILE *out, const struct composition *c, const struct op *o,
     case TECH_DELTANET:
         fprintf(out, " %u query/key heads, %u value heads, %u/%u dims, %u taps", o->p.delta.qk_heads, o->p.delta.v_heads,
                 o->p.delta.key_width, o->p.delta.value_width, o->p.delta.taps);
+        if (o->p.delta.updates > 1) fprintf(out, ", %u updates", o->p.delta.updates);
+        if (o->p.delta.gate_first) fprintf(out, ", gated then normed");
         break;
+    case TECH_STREAM_READ: fprintf(out, " %u streams", o->p.stream.streams); break;
+    case TECH_STREAM_WRITE: fprintf(out, " %u streams, max forget %g", o->p.stream.streams, o->p.stream.max_forget); break;
     default: break;
     }
     fputs("  [", out);
@@ -963,9 +1096,10 @@ void composition_print(FILE *out, const struct composition *c)
 {
     fprintf(out, "composition  %s: width %u, vocab %u (readout %u), %u stored layers, %u applications, residual %s",
             c->model_type, c->width, c->vocab, c->readout, c->layers, c->run_count,
-            c->residual.kind == RESIDUAL_SUM ? "sum" : c->residual.kind == RESIDUAL_HYPER ? "hyper streams" : "block attention");
+            c->residual.kind == RESIDUAL_SUM ? "sum" : c->residual.kind == RESIDUAL_HYPER ? "hyper streams"
+            : c->residual.kind == RESIDUAL_STREAMS ? "streams" : "block attention");
     if (c->residual.kind == RESIDUAL_BLOCK_ATTENTION) fprintf(out, " (block %u)", c->residual.block);
-    if (c->residual.kind == RESIDUAL_HYPER) fprintf(out, " (%u)", c->residual.streams);
+    if (c->residual.streams) fprintf(out, " (%u)", c->residual.streams);
     if (c->loop.passes) fprintf(out, ", loop %u-%u x %u", c->loop.start, c->loop.end - 1, c->loop.passes);
     if (c->logit_cap) fprintf(out, ", logit cap %g", c->logit_cap);
     fprintf(out, "\nprologue\n");

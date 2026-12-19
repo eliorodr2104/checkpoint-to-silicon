@@ -918,7 +918,7 @@ int main(int argc, char **argv)
         return mapped_gate(argv[2], argv[3], argv[4], corpora, rows, QUALITY_Z);
     }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {
-        if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--metadata-only"))) && hybrid_source(argv[2])) {
+        if (argc == 4 && !strcmp(argv[3], "--metadata-only") && hybrid_source(argv[2])) {
             hybrid_schedule(argv[2], NULL, HYBRID_SOURCE, false, 0, &(struct hybrid_plan){0});
             return 0;
         }

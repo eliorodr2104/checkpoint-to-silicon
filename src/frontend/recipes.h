@@ -16,16 +16,18 @@ enum field {
     F_LOOP_START, F_LOOP_END, F_PASSES, F_RANK, F_QK_CLIP, F_REL_CLIP, F_LOG_FLOOR, F_LOG_ALPHA, F_LOGIT_CAP, F_ROTARY_FRACTION, F_HYPER_STREAMS, F_HYPER_RANK,
     F_DELTA_HEADS, F_DELTA_VALUE_HEADS, F_DELTA_KEY_WIDTH, F_DELTA_VALUE_WIDTH, F_DELTA_TAPS, F_DENSE_INDEX_LIMIT,
     F_NGRAM_EMBED, F_NGRAM_TAPS, F_NGRAM_DILATION,
-    F_QSA_HEADS, F_QSA_KV_HEADS, F_QSA_DIM, F_QSA_GROUP, F_QSA_CONTEXT, F_FIELDS
+    F_QSA_HEADS, F_QSA_KV_HEADS, F_QSA_DIM, F_QSA_GROUP, F_QSA_CONTEXT, F_INDEX_EPS, F_DELTA_UPDATES, F_MAX_FORGET,
+    F_ACT_CLAMP, F_LATENT, F_FIELDS
 };
 // keys: config names separated by '|' (the first present wins), a '.' descends into an object.
 struct recipe_key { enum field field; const char *keys; double fallback; };
 
 // Op flags: attention of a local (sliding) layer, three separate inputs, no RoPE, log scaling, value heads normed;
-// sigmoid router scores; the partial write of a block attention residual.
+// sigmoid router scores; the partial write of a block attention residual; the sparse index's own LayerNorm'ed
+// projections (attention_p); a delta rule's output gated before its norm; the squared clamped ReLU activation.
 enum { OP_LOCAL = 1, OP_THREE = 2, OP_NO_ROPE = 4, OP_LOG_SCALE = 8, OP_VALUE_NORM = 16, OP_SIGMOID = 32,
        OP_PARTIAL = 64, OP_QK_NORM_OFFSET = 128, OP_PACKED_Q_GATE = 256, OP_FIXED_ROPE = 512, OP_SHARED_GATE = 1024,
-       OP_QSA = 2048 };
+       OP_QSA = 2048, OP_INDEX_LAYER_NORM = 4096, OP_GATE_FIRST = 8192, OP_RELU2 = 16384 };
 // n: read queries, message index. Ops with one label share their bindings.
 struct recipe_op { enum tech tech; const char *label; uint8_t in[3], out[3]; unsigned flags, n; };
 enum { RECIPE_OPS = 24, RECIPE_BLOCKS = 4, RECIPE_TENSORS = 64 };
@@ -53,6 +55,11 @@ struct recipe {
     // else every period-th layer (counting from 1) is kind 1; period 0: all kind 0.
     const char *kind_key, *kind_values[2], *ids_key, *ngram_layers_key;
     unsigned period;
+    // Or a pattern: pattern_key's string, one character per layer index; pattern_join runs in the stored layer of the
+    // character before it (its tensors under either index), and a stored layer's characters name its block
+    // (pattern_blocks[b] for block b).
+    const char *pattern_key, *pattern_blocks[RECIPE_BLOCKS];
+    char pattern_join;
     int block_of[2][2];                     // [kind][in a loop pass after the first] -> blocks
     struct recipe_block blocks[RECIPE_BLOCKS];
     struct recipe_op prologue[2], epilogue[3];
@@ -61,7 +68,7 @@ struct recipe {
     // lists its layer kind (as kind_key does). NULL draft_prefix: none.
     const char *layer_prefix, *draft_prefix, *draft_kinds_key;
     struct recipe_draft_tensor draft_tensors[8];
-    const char *ignored[4];                 // name prefixes no op binds (a vision tower)
+    const char *ignored[8];                 // name prefixes no op binds (a vision tower)
     const char *external[8];                // named metadata, table parts or weights outside the bounded forward
     // Tensors stored with a bound one: its name with suffix in place of `of` (NULL: appended). scale: the bound tensor's
     // block scales (composition.h, enum source), else only accounted for.
@@ -81,6 +88,8 @@ struct json;
 const struct recipe *recipe_for_type(const char *type);
 // Header verification for mixer-only projections. These recipes are separate from runnable model import.
 const struct recipe *mixer_recipe(const struct json *config);
+// The recipe of a params.json checkpoint (no config.json), after its configuration is checked against it.
+const struct recipe *params_recipe(const struct json *params);
 bool recipe_binds_tensor(const struct recipe *recipe, const char *name);
 // The recipe of model->model_type applied to its config.json and tensors; fails naming the first tensor no op binds.
 struct composition *compose(struct model *model, const struct recipe *recipe, const struct json *config, const char *path);
