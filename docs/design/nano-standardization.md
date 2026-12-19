@@ -166,3 +166,57 @@ Phase R (frontend and shared FP32 reference, steps 1–7 above in the reference 
   relative in the sequences tried; from the first MoE (stored layer 5) some sequences differ by up to 1% relative at
   stored layer 6: inputs that sit on an E4M3 rounding midpoint round differently from FP32 and float64 upstream values
   (a few such inputs per token were counted). Not compared: logits of the real checkpoint, positions past the index top-k (2048), stored layers 7–43.
+
+Phase N (shared pipeline: dispatch, quantization inputs, lowering, runtime, native test, inspect):
+
+- Dispatch: `c2si compile` of a `params.json` checkpoint takes `compile_model`; the side route's own search stays
+  reachable as `--weights search` (`make test-mapped` passes with it).
+- Lowered and run natively: the recurrent (M) and dense FFN (-) layers under the streams residual. Technologies added
+  for any composition: `runtime/tech/streams.c` (stream read: sigmoid mix and RMSNorm; write with retention; the
+  embedding copied to every stream; the final read before the head), the general driver's `TECH_FFN` op
+  (`ffn_op` in `runtime/tech/ffn.c`, squared ReLU with clamp or SwiGLU), and the multi-update delta rule with
+  separate q/k/v projections and convolutions and gate-then-norm per head (`runtime/tech/deltanet_driver.c`). The
+  updates run as consecutive scan rows (token t's update u is row tU + u, decay only before u = 0, the token's
+  output after its last update), so one path serves the token step, the direct scan and the chunked prefill; the
+  draft journal refuses more than one update. Input widths of quantized matrices other than the width, hidden and
+  query get their own rotation tables (`MODEL_ROTATIONS`). Layers without experts take `null` widths rows and no
+  expert file is written when no layer has experts.
+- `make test-hybrid-native` (`tests/check_hybrid_native.py`, C peer `tests/test_hybrid_native.c`): pattern `M-`,
+  32-wide heads, 3 updates, E4M3-block and MXFP8 FFN sources, quantized at uniform 8-bit and at mixed 2–6 bits.
+  `c2si lower` and the peer write the same payload; the linked binary's logits against the shared reference on the
+  same codes differ by at most 0.0048 (8-bit) and 0.017 (mixed) nats per token (limit 0.025, the search's); the
+  FP32 C reference equals NumPy to 3e-5; on the 300-token row the packed codes stay within 0.1 nats per token of
+  NumPy and the native top token matches the packed one at 92% (8-bit) and 97% (mixed) of positions or more;
+  chunked prefill, token steps and the direct scan agree to 2.9e-6 (8-bit) and 7.7e-5 (mixed) nats per token.
+- FP8 activation rounding of block-scaled sources is not emulated by the runtime: quantized codes have no source
+  scale, and the packed reference does not round either. Measured on the fixtures: the NumPy forward with against
+  without the rounding differs by up to 0.22 in the logits (scale 3.4) for `-` and 0.12 for `M-`, inside the loose
+  limit above.
+- `c2si inspect` lists the selected technologies; on the real checkpoint: streams residual (3), delta rule with 3
+  updates, gate then norm, separate projections, squared-ReLU FFN, sparse index top 2048 of groups of 1 with 4
+  heads x 128, and refuses native lowering, expert tiers, KV formats and Metal with the reasons below. `c2si compile`
+  and `c2si lower` now run the general driver's checks before quantizing, so the real checkpoint is refused at once
+  instead of after its quantization.
+
+Open after phase N (the real checkpoint does not lower yet):
+
+- Latent two-matrix MoE. Calibration and fitting assume SwiGLU gate|up|down over the width with a softmax router:
+  `src/quant/experts.c:490` and `:505` (`quantize_bound_experts`), `fit_experts`/`measure_outputs` in the same file;
+  the expert file sizes three matrices over the width (`src/lower/lower.c:239`, `:319`); `runtime/tech/moe.c`
+  (`router_logits` :109, `group_gate_up` :320, `group_down_task` :341, `shared_compute` :1259) computes SwiGLU on
+  `MODEL_WIDTH` inputs; the general driver refuses a shared expert outside softmax routing
+  (`src/lower/general.c:479`). Needed: an expert input width (the latent), two-matrix squared-ReLU experts, the
+  routed input from the shortcut read and the latent reduce, norm and expand around the routed sum. The shortcut
+  read gives a token's exact route one mixer early, which an expert prefetch could use (not implemented).
+- Indexed attention under the streams residual: refused at `src/lower/general.c:472` (hyper only); the runtime's QSA
+  needs rotary pairs (`runtime/native.c:186`, NoPE refused); the index's LayerNorm with bias, per-token head weights
+  and separate index q/k projections are not in `runtime/tech`.
+- Block-scaled bindings outside the matrix list (index `wq_b` and some shared experts, E4M3 blocks): planned as BF16
+  products widened by `put()` with the packed reference reading them unrounded; not implemented (no lowered layer
+  has one yet).
+- Prompt reuse and serve rewind: `FORWARD_LOOKUP_AVAILABLE` requires the hyper carry (`runtime/native.c:5506`); not
+  available for the streams residual, not tested.
+- The original MXFP4 expert format as a selectable width (owner decision: keep it) and automatic allocation, search
+  and gate on the shared pipeline: next phase. `src/analysis/moe.c:407`, `src/lower/staged.c:155` and
+  `src/reference/layer_source.c:191` still accept only the hyper carry (allocation, staged lowering, per-layer
+  quantization).
