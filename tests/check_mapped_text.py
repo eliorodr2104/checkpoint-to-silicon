@@ -321,7 +321,7 @@ def automatic_test(directory, compiler):
                  "it-test.conllu", "it-train.conllu"):
         (corpora / name).write_text(("# text = " if name.endswith("conllu") else "") + " "*65536)
     target = directory / "automatic"
-    command = [compiler, "compile", directory, "-o", target, "--corpora", corpora, "--cache", directory / "cache"]
+    command = [compiler, "compile", directory, "-o", target, "--weights", "search", "--corpora", corpora, "--cache", directory / "cache"]
     env = dict(os.environ, MODELC_TMPDIR=str(directory))
     for options in (["--budget", "1"], ["--budget", "1GB"], ["--verification", "search"], ["--expert-rms", ".2"]):
         result = subprocess.run(command+options, capture_output=True, env=env)
@@ -350,7 +350,8 @@ def automatic_test(directory, compiler):
     # The search still sees the same rows. Only the held-out Italian IDs exceed the vocabulary.
     (corpora / "it-train.conllu").write_text("# text = " + "x"*65536)
     failed = directory / "rejected"
-    rejected = subprocess.run([compiler, "compile", directory, "-o", failed, "--corpora", corpora, "--cache", directory / "cache"],
+    rejected = subprocess.run([compiler, "compile", directory, "-o", failed, "--weights", "search", "--corpora", corpora,
+                               "--cache", directory / "cache"],
                               capture_output=True, text=True, env=env)
     assert "reused reference search panels and routes" in rejected.stderr and "reused gate reference" not in rejected.stderr, rejected.stderr[-500:]
     assert rejected.returncode and "verifying selected package" in rejected.stderr and not failed.exists()
@@ -384,7 +385,7 @@ def fit_test(directory, compiler):
             path = corpora / (prefix+"-"+split+(".conllu" if prefix=="it" else ".txt"))
             path.write_text(("# text = " if prefix=="it" else "")+" "*(262144 if prefix=="it" else 65536))
     target = directory / "automatic"
-    command = [compiler, "compile", directory, "-o", target, "--corpora", corpora, "--cache", directory / "cache"]
+    command = [compiler, "compile", directory, "-o", target, "--weights", "search", "--corpora", corpora, "--cache", directory / "cache"]
     env = dict(os.environ, MODELC_TMPDIR=str(directory), MODELC_MOE_ROWS="1")
     subprocess.run(command, env=env, check=True)
     report = json.loads((target / "report.json").read_text())

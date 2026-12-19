@@ -1041,11 +1041,16 @@ int main(int argc, char **argv)
             }
             else if (!strcmp(argv[i], "--weights") && !strcmp(argv[1], "compile")) {
                 const char *mode = argv[i+1];
-                check(!o.source_weights, "duplicate --weights");
+                check(!o.source_weights && !o.side_search, "duplicate --weights");
+                if (!strcmp(mode, "search")) {
+                    check(hybrid_source(o.model), "--weights search: requires a params.json checkpoint");
+                    o.side_search = true;
+                    continue;
+                }
                 if (!strcmp(mode, "q8")) o.hybrid_mode = HYBRID_Q8;
                 else if (!strcmp(mode, "q4")) o.hybrid_mode = HYBRID_Q4;
                 else if (!strcmp(mode, "mixed")) o.hybrid_mode = HYBRID_MIXED;
-                else check(!strcmp(mode, "source"), "--weights expects source, q8, q4 or mixed");
+                else check(!strcmp(mode, "source"), "--weights expects source, q8, q4, mixed or search");
                 o.source_weights = true;
             }
             else if (!strcmp(argv[i], "-o")) o.output = argv[i + 1];
@@ -1127,9 +1132,9 @@ int main(int argc, char **argv)
                   "--standalone requires --weights q4, q8 or mixed");
             check(!o.expert_rms || o.hybrid_mode == HYBRID_MIXED, "--expert-rms requires --weights mixed");
             check(!o.source_weights || argc == 7 + o.standalone + 2*(o.expert_rms > 0), "unexpected mapped option");
-            if (!o.source_weights && hybrid_source(o.model)) {
+            if (o.side_search) {
                 for (int j = 3; j < argc; j += 2) {
-                    check(!strcmp(argv[j], "-o") || !strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget") ||
+                    check(!strcmp(argv[j], "-o") || !strcmp(argv[j], "--weights") || !strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget") ||
                           !strcmp(argv[j], "--corpora") || !strcmp(argv[j], "--cache") || !strcmp(argv[j], "--stop"), "compile: unsupported hybrid option %s", argv[j]);
                     if (!strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget")) {
                         char *end;

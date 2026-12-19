@@ -17,6 +17,7 @@ struct compile_options {
     double expert_rms;
     bool standalone;
     bool source_weights;  // explicit mapped text backend, no allocation or quality claim
+    bool side_search;     // --weights search: the mapped side route's own search and gate (until its retirement)
     const char *model, *output, *corpora;
     const char *bits;    // a `modelc bits` JSON to take the widths from, or NULL to measure them
     double reduction;    // percent of the FP16 bytes to remove, unless budget (bytes) is set; both 0: the smallest size

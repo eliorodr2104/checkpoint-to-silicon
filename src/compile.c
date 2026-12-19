@@ -1052,7 +1052,7 @@ int compile_model(const struct compile_options *o)
         else hybrid_schedule(o->model, o->output, o->hybrid_mode, false, o->expert_rms, NULL);
         return 0;
     }
-    if (hybrid_source(o->model)) {
+    if (o->side_search) {
         hybrid_package(o);
         return 0;
     }

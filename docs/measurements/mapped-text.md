@@ -23,11 +23,11 @@ MODEL_HEAD_GREEDY=1 MODEL_PREFETCH=2 "$binary" complete "$model" 2 'La capitale 
 make -j4 build/c2si
 build/c2si inspect "$model"
 package=build/automatic
-MODELC_TMPDIR="$PWD/build" build/c2si compile "$model" -o "$package"
+MODELC_TMPDIR="$PWD/build" build/c2si compile "$model" -o "$package" --weights search
 "$package/model" info
 ```
 
-The default compiler builds a source reference and profiles routing on the 90 search rows from the three standard panels. It offers ternary, Q3 and the original MXFP4 representation for each expert projection. Eligible BF16 projections can use Q4, Q8 or their original representation. Stored FP8, embeddings, router, vectors and other fixed parameters retain their original bytes.
+`--weights search` keeps this side route's own search until the shared pipeline replaces it; a plain `compile` of a `params.json` checkpoint now takes the shared pipeline ([nano-standardization](../design/nano-standardization.md)). The search builds a source reference and profiles routing on the 90 search rows from the three standard panels. It offers ternary, Q3 and the original MXFP4 representation for each expert projection. Eligible BF16 projections can use Q4, Q8 or their original representation. Stored FP8, embeddings, router, vectors and other fixed parameters retain their original bytes.
 
 For routed experts whose input and output dimensions are multiples of 64 within the native quantizer limit, the compiler uses the [MoE training row selector](../../src/analysis/moe.c), 32 rows per domain by default. It excludes the held-out gate neighborhoods. The source decoder accumulates a 64 by 64 second moment per projection over the routed inputs after MX rounding. Each projection pools its column groups. The compiler adds a prior from the same layer and projection direction to cover rare or unseen experts.
 
