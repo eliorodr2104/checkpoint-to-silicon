@@ -142,6 +142,27 @@ checkpoint.
 ## Verification state of this note
 
 Read: the files linked above, `params.json`, the shard headers (shapes and dtypes listed in the table) and the
-checkpoint index. Not run: any compile or forward on the real checkpoint. `make test` stops before its runtime
-tests on a failure that predates this note, in `tests/test_qwen4_tools.py` (the `test-chat` target inside
-`test-planning`). `make test-mapped` needs NumPy, which this machine's Python lacks.
+checkpoint index. Not run: any compile on the real checkpoint. `make test` stops before its runtime tests on a
+failure that predates this note, in `tests/test_qwen4_tools.py` (the `test-chat` target inside `test-planning`).
+The NumPy checks (`test-mapped`, `test-hybrid-reference`) need `PYTHON=build/certify-venv/bin/python`; the system
+Python has no NumPy.
+
+Phase R (frontend and shared FP32 reference, steps 1–7 above in the reference only; no lowering or runtime yet):
+
+- `c2si inspect data/models/NemoChonk-Nano-95B-A7B-Preview` (metadata only, 0.1 s, 54 MB RSS) composes the
+  checkpoint through the `megatron_hybrid` recipe: 44 stored layers from the 72-character pattern, 12 `recurrent`
+  (M), 4 `ffn` (-), 20 `recurrent_moe` (ME) and 8 `attention_moe` (*E); 58,504 tensors bound, 2,357 ignored (vision
+  tower, adapter, `mtp_*`). Sources: experts MXFP4, attention, index query, dense FFN and shared experts E4M3 blocks.
+  The checkpoint stores each E layer's tensors under its mixer's index (`layers.6.` is empty); the recipe's grouping
+  accepts either index.
+- `make test-hybrid-reference` (`tests/check_hybrid_reference.py`): pattern `M-*EME` with all four kinds, one MoE
+  under its own index and one under its mixer's, 2 query/key heads × 3 updates, E4M3-block, MXFP8 and MXFP4
+  sources; `c2si hidden` logits match an independent NumPy forward to 3.2e-6 for 1, 2, 5 and 11 tokens (top-k 2), and
+  `dsa.sharing` "shared" is refused.
+- Real weights, bounded (`MODELC_LAYERS=7 c2si hidden`, 3 tokens, 3.4 s, 6.1 GB RSS; NumPy forward from the shards,
+  8.2 GB RSS): the streams after each of the first 7 stored layers (all four kinds) against a float64 NumPy forward
+  of the same weights. With the block-scaled sources' FP8 rounding of product inputs disabled on both sides (a local
+  diagnostic, not committed) every layer matches to 1.6e-6 relative. With it on, stored layers 0–4 match to 1.2e-6
+  relative in the sequences tried; from the first MoE (stored layer 5) some sequences differ by up to 1% relative at
+  stored layer 6: inputs that sit on an E4M3 rounding midpoint round differently from FP32 and float64 upstream values
+  (a few such inputs per token were counted). Not compared: logits of the real checkpoint, positions past the index top-k (2048), stored layers 7–43.
