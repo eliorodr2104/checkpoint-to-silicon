@@ -220,3 +220,66 @@ Open after phase N (the real checkpoint does not lower yet):
   and gate on the shared pipeline: next phase. `src/analysis/moe.c:407`, `src/lower/staged.c:155` and
   `src/reference/layer_source.c:191` still accept only the hyper carry (allocation, staged lowering, per-layer
   quantization).
+
+Phase N2 (every stored-layer kind lowered and run natively; the real checkpoint passes the early checks):
+
+- Latent MoE as a `TECH_MOE` capability: experts on their own input width (`model_expert_width`, the latent) with up
+  and down only (`model_expert_matrices` 2, squared ReLU with clamp), the sigmoid router with selection bias on the
+  second input (the shortcut read), the latent reduction, RMSNorm and expansion and the shared expert as ordinary
+  matrices of the list (`latent_down`, `latent_up`, `shared_up`, `shared_down`). Calibration taps the routed input
+  (`TAP_ROUTED`), the latent (`TAP_EXPERT`), the normed routed sum (`TAP_LATENT`) and the shared expert's hidden
+  (`TAP_DOWN`). The expert file, the T1 unpacker and every expert kernel in `runtime/tech/moe.c` read the expert width
+  and matrix count; `moe_latent` (`runtime/tech/ffn.c`) wraps `moe_experts` with the reduction, norm, expansion and
+  the shared `ffn_op`.
+- Sparse index without rotation as a QSA variant (`struct qsa_c`, `runtime/tech/qsa_driver.c`): queries a quantized
+  projection of the LayerNorm'ed (weight and bias) input, keys a BF16 projection LayerNorm'ed with weight and bias,
+  per-token BF16 head weights (`qsa_select_groups` already scored weighted ReLU dots), groups of 1, one KV head, the
+  top-k shared by the heads and every key while fewer than top-k exist. The index keys keep their own pages from
+  `kv_reserve` as the rotated variant's do; `MODEL_QSA_WEIGHTED` sizes the scratch. Under the streams residual the
+  attention itself is NoPE; the rotary requirement (`runtime/native.c`, the `#error`, and `attention.c`'s check) now
+  applies to the rotated variant only.
+- `wq_b` (index queries, E4M3 blocks with an F32 block scale): in the matrix list (`index_q`, fitted on `TAP_INDEX`,
+  the LayerNorm'ed input) rather than a BF16 product. An E4M3 value times an arbitrary F32 scale is not exactly a
+  BF16 (8 significant bits), so a BF16 product would be a second, unpriced rounding; in the list the allocator prices
+  it like any matrix. `wk` and `weights_proj` are BF16 in the checkpoint and stay exact BF16 products. On the
+  fixture the index query is sensitive: at 2 bits its selections leave the source's (0.12 nats per token from NumPy
+  on the 300-token row, limit 0.1), at 4 bits the run passes.
+- `make test-hybrid-native` now runs `M-` (64 wide) and `M-*EME` (128 wide, latent 64, index top-k 2, so every row
+  past its second token selects; `MODEL_QSA=1`). `c2si lower` and the C peer write the same payload. M-*EME, on the
+  link that keeps the residual plane of product inputs (`RESIDUAL_INPUTS`): native against the packed reference on
+  the same codes 0.00058 (8-bit) and 0.0013 (mixed) nats per token at worst over 6, 13 and 300 tokens (limit 0.025),
+  top-1 100% and 99%; prefill against token steps and the direct scan 1e-6 and 4.5e-6. The default link (int8
+  activations): 0.03 and 0.047 nats per token on the 300-token row, top-1 85% and 90% (reported, not limited).
+  Packed codes against NumPy: 0.52 and 0.57 nats per token at worst (short rows), within 0.1 on the long row.
+  Without `MODEL_QSA=1` the same binary attends densely and its logits differ from the packed reference by up to 3.9.
+- Expert budget: with `MODEL_BUDGET=16K` (no expert mapped, two 32 KiB slots, every expert read from
+  `model.bin.experts`) the scores equal the resident run's exactly (asserted in the test).
+- KV formats under the streams residual with the weighted index (fixture, 321 tokens, 8-bit, not in the test):
+  `MODEL_KV=0` and `4` score 4.8940 nats per token, `1` 4.8976, `2` 4.8999, `3` 4.8943, `5` 4.8964 (token steps
+  4.8964 too).
+- Fixed on the way: `write_experts` released matrix `SIZE_MAX` for layers without experts at each round
+  (`src/lower/lower.c`), an intermittent "cannot map the codes file again" in lower.
+- The FP32 C reference equals NumPy to 3e-5 on M-*EME up to token 142 of the 300-token row; there an attention input
+  sits within 8e-7 of an E4M3 rounding midpoint (measured) and later positions differ by up to 2e-3, the effect noted
+  in phase R. The strict check stops there.
+- `c2si inspect` on the real checkpoint: expert tiers apply (mapped and streamed within `MODEL_BUDGET`), KV formats
+  apply, native lowering applies (CPU with sparse indexed attention, `MODEL_QSA=1`), Metal refused. `c2si compile
+  --bits` and `c2si lower` pass the general driver's checks and reach the widths file; `c2si compile` without
+  `--bits` refuses at once (gate-free and latent experts are not measured).
+
+Open after phase N2:
+
+- Nothing was compiled or run on the real checkpoint's weights in this phase. Whether `compile --bits` completes on
+  this machine is not verified: its gate reference and panels run the 59 GB bound text model, and the allocation and
+  staged paths still accept only the hyper carry (`src/analysis/moe.c:407`, `src/lower/staged.c:155`,
+  `src/reference/layer_source.c:191`).
+- Expert measurement and router refit: `src/quant/experts.c:896` refuses measuring gate-free or latent experts and
+  `:509` keeps the checkpoint router (no refit); widths come from `--bits`.
+- Metal: no expert kernels for gate-free or latent experts (`runtime/tech/moe.c:1150`), and none for the streams
+  residual.
+- Prompt reuse and serve rewind: `FORWARD_LOOKUP_AVAILABLE` (`runtime/native.c:5532`) still needs the hyper carry.
+  Enabling it for the streams residual needs `forward_lookup_growth` (`runtime/tech/forward_lookup.h:105`) to bound
+  the streams, latent MoE and weighted index scratch instead of the hyper driver's, and a test; not done.
+- The exact route one mixer early (the shortcut read) is not used for expert prefetch; the original MXFP4 expert
+  format as a selectable width (owner decision) is not implemented; the index runs in BF16 and quantized codes,
+  not the vendor's FP8 (`fp8_indexer`).
