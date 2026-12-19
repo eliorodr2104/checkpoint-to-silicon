@@ -448,6 +448,7 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
     struct model m;
     model_open(&m, o->model);
     compile_options_check(&m, o);
+    cut_layers(&m);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
@@ -477,7 +478,7 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
     model_close(&m);
 }
 
-// MODELC_LAYERS: use a layer-limited MoE slice in quantize, lower and hidden.
+// MODELC_LAYERS: use a layer-limited MoE slice in quantize, lower, hidden and bits.
 static void cut_layers(struct model *m)
 {
     const char *layers = getenv("MODELC_LAYERS");

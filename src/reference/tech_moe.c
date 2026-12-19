@@ -268,47 +268,84 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
     free(rows), free(quantized);
 }
 
+// One two-matrix expert per worker (ordered_for): its tokens gathered, up, the activation and down on them; the outputs
+// added in id order, so the sums are the serial loop's whatever the workers.
+struct two_work { float *in, *hidden, *down, *expert, *row_weight; size_t *rows, n; };
+struct two_job {
+    const struct moe_p *p;
+    const struct layer_weights *weights;
+    const float *latent, *weight;
+    const uint32_t *chosen;
+    size_t T, K, D;
+    float *sum;
+    struct two_work *work;
+};
+
+static void two_expert(void *context, unsigned worker, size_t item)
+{
+    const struct two_job *j = context;
+    struct two_work *w = j->work + worker;
+    const size_t D = j->D, F = j->p->hidden;
+    const uint32_t e = (uint32_t)item;
+    w->n = 0;
+    for (size_t i = 0; i < j->T * j->K; ++i)
+        if (j->chosen[i] == e)
+            w->rows[w->n] = i / j->K, w->row_weight[w->n] = j->weight[i], memcpy(w->in + w->n * D, j->latent + i / j->K * D, D * sizeof(float)), ++w->n;
+    if (!w->n) return;
+    const struct matrix up = j->weights->expert(j->weights->context, e, 1, w->expert);
+    const struct matrix dw = j->weights->expert(j->weights->context, e, 2, w->expert + F * D);
+    check(up.rows == F && up.columns == D && dw.rows == D && dw.columns == F, "reference: invalid expert shapes");
+    tech_linear(w->in, w->n, &up, NULL, w->hidden);
+    tech_relu2_tanh(w->hidden, w->n * F, j->p->clamp);
+    tech_linear(w->hidden, w->n, &dw, NULL, w->down);
+}
+
+static void two_add(void *context, unsigned worker, size_t item)
+{
+    (void)item;
+    const struct two_job *j = context;
+    const struct two_work *w = j->work + worker;
+    for (size_t i = 0; i < w->n; ++i)
+        for (size_t c = 0; c < j->D; ++c) j->sum[w->rows[i] * j->D + c] += w->down[i * j->D + c] * w->row_weight[i];
+}
+
 // Sigmoid scores of the routed input z, top-k of scores + bias, the chosen scores renormalized and times scale; each
 // expert two products (up, down) around the op's activation, on z, or on its latent reduction (SLOT_LATENT_DOWN) whose
-// weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP).
+// weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP). Within the memory budget (--memory)
+// several experts run at once.
 static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights,
                            const float *z, size_t T, float *out, uint32_t *chosen, const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden, D = p->latent ? p->latent : W;
-    float *buffer[8];
-    const size_t floats[8] = {T * E, T * K, T * D, T * D, T * F, T * D, 2 * F * D, T * D};
-    for (int i = 0; i < 8; ++i) buffer[i] = checked_malloc(floats[i] * sizeof(float));
-    float *score = buffer[0], *weight = buffer[1], *latent = buffer[2], *in = buffer[3], *hidden = buffer[4];
-    float *down = buffer[5], *expert = buffer[6], *sum = buffer[7];
-    size_t *rows = checked_malloc(T * sizeof(size_t));
-    float *row_weight = checked_malloc(T * sizeof(float));
+    float *score = checked_malloc(T * E * sizeof(float)), *weight = checked_malloc(T * K * sizeof(float));
+    float *latent = checked_malloc(T * D * sizeof(float)), *sum = checked_malloc(T * D * sizeof(float));
     tech_linear(z, T, M(ROUTER), NULL, score);
     moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
     if (p->latent) tech_linear(z, T, M(LATENT_DOWN), NULL, latent);
     else memcpy(latent, z, T * W * sizeof(float));
     if (taps && taps->tap) taps->tap(taps->context, TAP_EXPERT, latent, T, D);
     memset(sum, 0, T * D * sizeof(float));
-    for (uint32_t e = 0; e < E; ++e) {
-        size_t n = 0;
-        for (size_t i = 0; i < T * K; ++i)
-            if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * D, latent + i / K * D, D * sizeof(float)), ++n;
-        if (!n) continue;
-        const struct matrix up = weights->expert(weights->context, e, 1, expert);
-        const struct matrix dw = weights->expert(weights->context, e, 2, expert + F * D);
-        check(up.rows == F && up.columns == D && dw.rows == D && dw.columns == F, "reference: invalid expert shapes");
-        tech_linear(in, n, &up, NULL, hidden);
-        tech_relu2_tanh(hidden, n * F, p->clamp);
-        tech_linear(hidden, n, &dw, NULL, down);
-        for (size_t i = 0; i < n; ++i)
-            for (size_t c = 0; c < D; ++c) sum[rows[i] * D + c] += down[i * D + c] * row_weight[i];
-    }
+    size_t *count = calloc(E, sizeof(size_t)), most = 0;
+    check(count, "out of memory");
+    for (size_t i = 0; i < T * K; ++i) if (++count[chosen[i]] > most) most = count[chosen[i]];
+    free(count);
+    const size_t each = (most * (2 * D + F + 1) + 2 * F * D) * sizeof(float) + most * sizeof(size_t);
+    const unsigned workers = memory_budget ? memory_workers(0, each, (unsigned)E) : 1;
+    struct two_work *work = checked_malloc(workers * sizeof(*work));
+    for (unsigned i = 0; i < workers; ++i)
+        work[i] = (struct two_work){checked_malloc(most * D * sizeof(float)), checked_malloc(most * F * sizeof(float)),
+                                    checked_malloc(most * D * sizeof(float)), checked_malloc(2 * F * D * sizeof(float)),
+                                    checked_malloc(most * sizeof(float)), checked_malloc(most * sizeof(size_t)), 0};
+    struct two_job job = {p, weights, latent, weight, chosen, T, K, D, sum, work};
+    ordered_for(E, workers, &job, two_expert, two_add);
+    for (unsigned i = 0; i < workers; ++i)
+        free(work[i].in), free(work[i].hidden), free(work[i].down), free(work[i].expert), free(work[i].row_weight), free(work[i].rows);
     if (p->latent) {
         for (size_t t = 0; t < T; ++t) tech_rms_row(sum + t * D, M(LATENT_NORM)->data, D, p->eps, sum + t * D);
         if (taps && taps->tap) taps->tap(taps->context, TAP_LATENT, sum, T, D);
         tech_linear(sum, T, M(LATENT_UP), NULL, out);
     } else memcpy(out, sum, T * W * sizeof(float));
-    for (int i = 0; i < 8; ++i) free(buffer[i]);
-    free(rows), free(row_weight);
+    free(work), free(score), free(weight), free(latent), free(sum);
 }
 
 // A gate-free shared expert's matrices are quantized ones (the matrix list): its down input is tapped (TAP_DOWN).

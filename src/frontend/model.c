@@ -113,6 +113,26 @@ void model_stop_ids(struct model *m, const struct json *config, const struct jso
     if (!m->stop_count && m->roles_absent) stop_ids_from(m, json_get(config, "text_config"));
 }
 
+// A byte-rank tokenizer (tekken.json) ends a sequence at its control token "</s>" when the configuration names no
+// end-of-sequence token (a params.json checkpoint).
+static void byte_rank_stop_id(struct model *m)
+{
+    char *path = path_join(m->directory, "tekken.json");
+    if (file_exists(path)) {
+        char *text = read_text(path, NULL);
+        const char *error = NULL;
+        struct json *root = json_parse(text, &error);
+        check(root, "%s: %s", path, error);
+        free(text);
+        const struct json *special = json_get(root, "special_tokens");
+        for (size_t i = 0; special && special->type == JSON_ARRAY && i < special->count && !m->stop_count; ++i)
+            if (!strcmp(json_string(special->items + i, "token_str", ""), "</s>"))
+                m->stop_ids[m->stop_count++] = (unsigned)json_number(special->items + i, "rank", -1);
+        json_free(root);
+    }
+    free(path);
+}
+
 static void read_stop_ids(struct model *m, const struct json *config)
 {
     char *path = path_join(m->directory, "generation_config.json");
@@ -126,6 +146,7 @@ static void read_stop_ids(struct model *m, const struct json *config)
     }
     free(path);
     model_stop_ids(m, config, generation);
+    if (!m->stop_count) byte_rank_stop_id(m);
     json_free(generation);
 }
 
