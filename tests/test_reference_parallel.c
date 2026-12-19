@@ -80,7 +80,7 @@ static void scan_serial(const struct deltanet_shape *s, const float *qkv, const 
 
 static void test_deltanet(void)
 {
-    const struct deltanet_shape s = {64, 2, 8, 32, 32, 4, 1e-6f, true};
+    const struct deltanet_shape s = {64, 2, 8, 32, 32, 4, 1e-6f, true, 1, false, false};
     const unsigned T = 150, C = deltanet_channels(&s), V = s.v_heads * s.dv, back = s.taps - 1;
     float *qkv_w = randoms((size_t)C * s.width, 0.3f), *z_w = randoms((size_t)V * s.width, 0.3f);
     float *b_w = randoms((size_t)s.v_heads * s.width, 0.3f), *a_w = randoms((size_t)s.v_heads * s.width, 0.3f);
@@ -132,7 +132,7 @@ static void test_scan_random(void)
     unsigned total = 0;
     size_t nonfinite = 0;
     for (size_t n = 0; n < sizeof cases / sizeof *cases; ++n) {
-        const struct deltanet_shape s = {16, cases[n].qk, cases[n].vh, cases[n].dk, cases[n].dv, 4, 1e-6f, true};
+        const struct deltanet_shape s = {16, cases[n].qk, cases[n].vh, cases[n].dk, cases[n].dv, 4, 1e-6f, true, 1, false, false};
         const unsigned T = cases[n].T, C = deltanet_channels(&s), V = s.v_heads * s.dv, K = s.qk_heads * s.dk;
         float *qkv = randoms((size_t)T * C, 1), *g = randoms((size_t)T * s.v_heads, 2), *beta = randoms((size_t)T * s.v_heads, 2);
         for (size_t t = 0; t < T; ++t) {
@@ -200,7 +200,7 @@ static void test_gather(void)
 
 static void bench(unsigned T)
 {
-    const struct deltanet_shape s = {128, 16, 32, 128, 128, 4, 1e-6f, true};
+    const struct deltanet_shape s = {128, 16, 32, 128, 128, 4, 1e-6f, true, 1, false, false};
     const unsigned C = deltanet_channels(&s), V = s.v_heads * s.dv;
     float *qkv = randoms((size_t)T * C, 1), *g = randoms((size_t)T * s.v_heads, 1), *beta = randoms((size_t)T * s.v_heads, 1);
     for (size_t i = 0; i < (size_t)T * s.v_heads; ++i) g[i] = -fabsf(g[i]), beta[i] = fabsf(beta[i]);
@@ -542,7 +542,7 @@ static void bench_stages(unsigned T, unsigned W, unsigned E)
         free(key), free(value), free(norms), free(conv), free(H), free(e);
     }
     {
-        const struct deltanet_shape s = {W, 16, 32, 128, 128, 4, 1e-6f, true};
+        const struct deltanet_shape s = {W, 16, 32, 128, 128, 4, 1e-6f, true, 1, false, false};
         const unsigned C = deltanet_channels(&s), V = s.v_heads * s.dv;
         float *qkv = randoms((size_t)C * W, 0.02f), *z = randoms((size_t)V * W, 0.02f), *b = randoms(32 * (size_t)W, 0.02f);
         float *a = randoms(32 * (size_t)W, 0.02f), *conv = randoms((size_t)C * 4, 1), *alog = randoms(32, 1), *dt = randoms(32, 1);

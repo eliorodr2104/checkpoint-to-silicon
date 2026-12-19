@@ -73,7 +73,7 @@ static void qsa_select_row(const struct phase *p, unsigned t)
     if ((position + 1) / index->group > index->budget / index->group)
         for (unsigned h = 0; h < index->heads; ++h)
             qsa_normalize_rotate(query + (size_t)h * index->dim, index->dim, qsa_batch.q_norm, qsa_batch.eps, position);
-    check(qsa_select_groups(query, qsa_batch.keys, index->heads, index->dim, index->group, index->budget,
+    check(qsa_select_groups(query, NULL, qsa_batch.keys, index->heads, index->dim, index->group, index->budget,
                             position + 1, qsa_batch.work + (size_t)t * (index->budget / index->group),
                             qsa_batch.mask + (size_t)t * qsa_batch.stride, dot_f32), "QSA: nonfinite index score");
 }

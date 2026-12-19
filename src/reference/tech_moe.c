@@ -268,12 +268,54 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
     free(rows), free(quantized);
 }
 
+// Sigmoid scores of the routed input z, top-k of scores + bias, the chosen scores renormalized and times scale; each
+// expert two products (up, down) around the op's activation, on z, or on its latent reduction (SLOT_LATENT_DOWN) whose
+// weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP).
+static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights,
+                           const float *z, size_t T, float *out, uint32_t *chosen)
+{
+    const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden, D = p->latent ? p->latent : W;
+    float *buffer[8];
+    const size_t floats[8] = {T * E, T * K, T * D, T * D, T * F, T * D, 2 * F * D, T * D};
+    for (int i = 0; i < 8; ++i) buffer[i] = checked_malloc(floats[i] * sizeof(float));
+    float *score = buffer[0], *weight = buffer[1], *latent = buffer[2], *in = buffer[3], *hidden = buffer[4];
+    float *down = buffer[5], *expert = buffer[6], *sum = buffer[7];
+    size_t *rows = checked_malloc(T * sizeof(size_t));
+    float *row_weight = checked_malloc(T * sizeof(float));
+    tech_linear(z, T, M(ROUTER), NULL, score);
+    moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
+    if (p->latent) tech_linear(z, T, M(LATENT_DOWN), NULL, latent);
+    else memcpy(latent, z, T * W * sizeof(float));
+    memset(sum, 0, T * D * sizeof(float));
+    for (uint32_t e = 0; e < E; ++e) {
+        size_t n = 0;
+        for (size_t i = 0; i < T * K; ++i)
+            if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * D, latent + i / K * D, D * sizeof(float)), ++n;
+        if (!n) continue;
+        const struct matrix up = weights->expert(weights->context, e, 1, expert);
+        const struct matrix dw = weights->expert(weights->context, e, 2, expert + F * D);
+        check(up.rows == F && up.columns == D && dw.rows == D && dw.columns == F, "reference: invalid expert shapes");
+        tech_linear(in, n, &up, NULL, hidden);
+        tech_relu2_tanh(hidden, n * F, p->clamp);
+        tech_linear(hidden, n, &dw, NULL, down);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t c = 0; c < D; ++c) sum[rows[i] * D + c] += down[i * D + c] * row_weight[i];
+    }
+    if (p->latent) {
+        for (size_t t = 0; t < T; ++t) tech_rms_row(sum + t * D, M(LATENT_NORM)->data, D, p->eps, sum + t * D);
+        tech_linear(sum, T, M(LATENT_UP), NULL, out);
+    } else memcpy(out, sum, T * W * sizeof(float));
+    for (int i = 0; i < 8; ++i) free(buffer[i]);
+    free(rows), free(row_weight);
+}
+
 static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, size_t L, float *out)
 {
     const size_t W = M(ROUTER)->columns;
     const struct matrix shared[] = {*M(SHARED_GATE), *M(SHARED_UP), *M(SHARED_DOWN)};
+    const struct ffn_p ffn = {p->shared_hidden, p->activation, p->clamp};
     float *result = tech_scratch(SCRATCH_EXPERT, T * W);
-    for (size_t r = 0; r < T; r += L) tech_ffn(&(struct ffn_p){.hidden = p->shared_hidden}, shared, x + r * W, L, result + r * W, NULL);
+    for (size_t r = 0; r < T; r += L) tech_ffn(&ffn, shared, x + r * W, L, result + r * W, NULL);
     float *scale = NULL;
     if (M(SHARED_EXPERT_GATE)->data) {
         scale = tech_scratch(SCRATCH_ROUTER, T);
@@ -298,8 +340,9 @@ void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct l
     const size_t W = M(ROUTER)->columns, F = p->shared_hidden;
     const struct matrix *sg = M(SHARED_GATE), *su = M(SHARED_UP), *sd = M(SHARED_DOWN), *mix = M(SHARED_EXPERT_GATE);
     if (F) {
-        check(p->score == SCORE_SOFTMAX && sg->data && su->data && sd->data
-              && sg->rows == F && sg->columns == W && su->rows == F && su->columns == W
+        const bool gated = p->activation == ACT_SWIGLU;
+        check((p->score == SCORE_SOFTMAX || !gated) && !sg->data == !gated && su->data && sd->data
+              && (!gated || (sg->rows == F && sg->columns == W)) && su->rows == F && su->columns == W
               && sd->rows == W && sd->columns == F && (!p->shared_gate_required || mix->data)
               && (!mix->data || (mix->rows == 1 && mix->columns == W)),
               "reference: invalid shared expert shapes");
@@ -307,7 +350,12 @@ void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct l
         check(!sg->data && !su->data && !sd->data && !mix->data, "reference: shared weights need a declared shared expert");
     }
     uint32_t *chosen = checked_malloc(T * p->top_k * sizeof(uint32_t));
-    if (p->score == SCORE_SIGMOID) {
+    if (p->activation != ACT_SWIGLU) {
+        check(p->score == SCORE_SIGMOID && p->renormalize && M(ROUTER_BIAS)->data && (L == T || !weights->routed_input),
+              "reference: experts without a gate are implemented with sigmoid routing and a selection bias");
+        const float *z = weights->routed_input ? weights->routed_input : x;
+        for (size_t r = 0; r < T; r += L) moe_two_matrix(p, w, weights, z + r * W, L, out + r * W, chosen + r * p->top_k);
+    } else if (p->score == SCORE_SIGMOID) {
         check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
               "reference: sigmoid routing is implemented with renormalized weights, a selection bias and softcaps");
         for (size_t r = 0; r < T; r += L)

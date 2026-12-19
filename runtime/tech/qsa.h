@@ -39,9 +39,10 @@ static inline void qsa_mark_range(uint16_t *mask, unsigned start, unsigned end)
 }
 
 // Lowest-ranked retained group at the root. The selection mask represents physical positions, not rank order.
-// Scratch: floor(budget/group) ranks and ceil(end/16) mask words. Both are borrowed from the caller.
-static inline bool qsa_select_groups(const float *query, const float *keys, unsigned heads, unsigned dim,
-                                     unsigned group, unsigned budget, unsigned end, struct qsa_rank *work,
+// Scratch: floor(budget/group) ranks and ceil(end/16) mask words. Both are borrowed from the caller. weights: the
+// query's per-head weights of the ReLU'd dots (any sign), NULL for 1.
+static inline bool qsa_select_groups(const float *query, const float *weights, const float *keys, unsigned heads,
+                                     unsigned dim, unsigned group, unsigned budget, unsigned end, struct qsa_rank *work,
                                      uint16_t *mask, float (*dot)(const float *, const float *, unsigned))
 {
     memset(mask, 0, ((size_t)end + QSA_MASK_BITS - 1) / QSA_MASK_BITS * sizeof(*mask));
@@ -57,7 +58,7 @@ static inline bool qsa_select_groups(const float *query, const float *keys, unsi
         for (unsigned h = 0; h < heads; ++h) {
             const float s = dot(query + (size_t)h * dim, key, dim);
             if (!isfinite(s)) return false;
-            score += fmaxf(s, 0);
+            score += weights ? weights[h] * fmaxf(s, 0) : fmaxf(s, 0);
         }
         const struct qsa_rank candidate = {g, score / root};
         if (!isfinite(candidate.score)) return false;

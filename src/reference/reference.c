@@ -697,7 +697,7 @@ void reference_score_bound_carry(const struct reference *r, struct rows ids,
 {
     const struct composition *c = r->model->composition;
     check(read_carry && ids.length >= 2 && ids.length <= c->context &&
-          c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER,
+          c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.streams,
           "reference: invalid bound carry scoring geometry");
     score_bound(r, ids, read_carry, context, scores, top, logp, NULL, NULL, keep);
 }

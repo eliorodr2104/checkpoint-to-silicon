@@ -102,16 +102,60 @@ void interpret_hyper_read(const struct hyper_connection_p *p, const struct matri
     reference_hyper_read(&shape, &w, carry, tokens, out, inject);
 }
 
+static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
+
+void interpret_stream_read(const struct stream_p *p, const struct matrix *slot, const float *carry, unsigned width,
+                           size_t tokens, float *out)
+{
+    const float *logit = slot[0].data, *norm = slot[SLOT_STREAM_NORM - SLOT_STREAM_READ_LOGIT].data;
+    for (size_t t = 0; t < tokens; ++t) {
+        float *y = out + t * width;
+        const float *s = carry + t * p->streams * width;
+        memset(y, 0, width * sizeof(float));
+        for (unsigned j = 0; j < p->streams; ++j) {
+            const float weight = sigmoid(logit[j]);
+            for (unsigned i = 0; i < width; ++i) y[i] += weight * s[(size_t)j * width + i];
+        }
+        tech_rms_row(y, norm, width, p->eps, y);
+    }
+}
+
+static void interpret_stream_write(const struct stream_p *p, const struct matrix *slot, const float *y, unsigned width,
+                                   size_t tokens, float *carry)
+{
+    const float *write = slot[0].data, *retention = slot[SLOT_STREAM_RETENTION - SLOT_STREAM_WRITE_LOGIT].data;
+    for (size_t t = 0; t < tokens; ++t)
+        for (unsigned j = 0; j < p->streams; ++j) {
+            float *s = carry + (t * p->streams + j) * width;
+            const float keep = 1 - p->max_forget * sigmoid(-retention[j]), gain = 2 * sigmoid(write[j]);
+            for (unsigned i = 0; i < width; ++i) s[i] = s[i] * keep + gain * y[t * width + i];
+        }
+}
+
 static void interpret_delta(const struct delta_p *p, const struct matrix *slot, const float *input, unsigned width,
                             size_t tokens, unsigned length, float *out, const struct interpret_taps *taps)
 {
+#define D(slot_name) slot[SLOT_DELTA_##slot_name - SLOT_DELTA_QKV]
     const struct deltanet_shape shape = {width, p->qk_heads, p->v_heads, p->key_width, p->value_width, p->taps,
-                                        p->eps, p->sigmoid_gate};
-#define D(slot_name) slot[SLOT_DELTA_##slot_name - SLOT_DELTA_QKV].data
-    const struct deltanet_weights w = {D(QKV), D(Z), D(B), D(A), D(CONV), D(A_LOG), D(DT_BIAS), D(NORM), D(OUT)};
+                                        p->eps, p->sigmoid_gate, p->updates, p->gate_first,
+                                        D(NORM).rows == (size_t)p->v_heads * p->value_width};
+    struct deltanet_weights w = {D(QKV).data, D(Z).data, D(B).data, D(A).data, D(CONV).data, D(A_LOG).data,
+                                 D(DT_BIAS).data, D(NORM).data, D(OUT).data};
+    float *packed = NULL, *conv = NULL;
+    if (D(Q).data) {  // separate projections and convolutions: the packed q | k | v channels, in that order
+        const struct matrix *part[3] = {&D(Q), &D(K), &D(V)}, *taps_of[3] = {&D(Q_CONV), &D(K_CONV), &D(V_CONV)};
+        const size_t C = deltanet_channels(&shape);
+        packed = checked_malloc(C * width * sizeof(float)), conv = checked_malloc(C * p->taps * sizeof(float));
+        for (size_t i = 0, row = 0; i < 3; row += part[i]->rows, ++i) {
+            memcpy(packed + row * width, part[i]->data, part[i]->rows * width * sizeof(float));
+            memcpy(conv + row * p->taps, taps_of[i]->data, part[i]->rows * p->taps * sizeof(float));
+        }
+        w.qkv = packed, w.conv = conv;
+    }
 #undef D
     for (size_t first = 0; first < tokens; first += length)
         reference_deltanet_tapped(&shape, &w, input + first * width, length, NULL, NULL, out + first * width, taps);
+    free(packed), free(conv);
 }
 
 static void interpret_ngram(const struct op *o, const struct matrix *slot, const struct composition *c,
@@ -137,7 +181,7 @@ static void interpret_block(const struct composition *c, const struct applicatio
     const struct block *b = c->blocks + a->block;
     const size_t W = c->width, T = s->T, L = s->L;
     const unsigned streams = c->residual.streams;
-    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
+    const bool hyper = c->residual.streams != 0;  // a carry of streams x width
     const size_t scratch_width = hyper && streams > W ? streams : W;
     check(!hyper || (streams && T <= UINT_MAX && !s->mapped_bytes), "reference: unsupported hyper carry storage");
     check(!hyper || L <= c->context, "reference: hyper mixer row exceeds the validated context");
@@ -211,9 +255,21 @@ static void interpret_block(const struct composition *c, const struct applicatio
             if (stop_at_moe) { i = b->count; break; }
             if (w->moe_out) { memcpy(out, w->moe_out, T * W * sizeof(float)); break; }
             const bool nvfp4 = op_binding(c, o, a->layer, SLOT_EXPERT_GATE_UP)->source == SRC_NVFP4;
-            tech_moe(&o->p.moe, x, w, vendor, nvfp4, in, T, out, taps);
+            struct layer_weights routed = *w;
+            if (o->in[1]) routed.routed_input = buffer[o->in[1]];
+            tech_moe(&o->p.moe, x, &routed, vendor, nvfp4, in, T, out, taps);
             break;
         }
+        case TECH_STREAM_READ:
+            check(hyper && in == s->h && out != s->h && streams == o->p.stream.streams, "reference: invalid stream read buffers");
+            interpret_stream_read(&o->p.stream, x, in, c->width, T, out);
+            break;
+        case TECH_STREAM_WRITE:
+            check(hyper && o->out[0] == BUFFER_CARRY && in != s->h && streams == o->p.stream.streams,
+                  "reference: invalid stream write buffers");
+            interpret_stream_write(&o->p.stream, x, in, c->width, T, s->h);
+            if (taps && taps->attention_only) i = b->count;
+            break;
         case TECH_READ: {  // over the completed block states and the input (the current partial sum)
             if (!x->data) {
                 memcpy(out, in, T * W * sizeof(float));

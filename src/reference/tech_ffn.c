@@ -1,4 +1,4 @@
-// SwiGLU feed-forward in FP32: down(SiLU(gate x) up x).
+// Feed-forward in FP32: down(SiLU(gate x) up x), or down(relu2(up x)) with a clamped squared ReLU.
 #include <math.h>
 
 #include "interpret.h"
@@ -23,16 +23,29 @@ void tech_silu(float *gate, const float *up, size_t count)
     parallel_for(count, 16384, &(struct silu_job){gate, up}, silu_elements);
 }
 
+void tech_relu2_tanh(float *x, size_t count, float clamp)
+{
+    for (size_t i = 0; i < count; ++i) {
+        const float r = clamp * fmaxf(tanhf(x[i] / clamp), 0);
+        x[i] = r * r;
+    }
+}
+
 void tech_ffn(const struct ffn_p *p, const struct matrix *w, const float *x, size_t T, float *out,
               const struct interpret_taps *taps)
 {
     const size_t F = p->hidden;
     float *gate = tech_scratch(SCRATCH_GATE, T * F), *up = tech_scratch(SCRATCH_UP, T * F);
     double blas = 0, t0 = seconds();
-    tech_linear(x, T, w + (SLOT_FFN_GATE - SLOT_FFN_GATE), NULL, gate);
-    tech_linear(x, T, w + (SLOT_FFN_UP - SLOT_FFN_GATE), NULL, up);
+    if (p->activation == ACT_RELU2_TANH) {
+        tech_linear(x, T, w + (SLOT_FFN_UP - SLOT_FFN_GATE), NULL, gate);
+        tech_relu2_tanh(gate, T * F, p->clamp);
+    } else {
+        tech_linear(x, T, w + (SLOT_FFN_GATE - SLOT_FFN_GATE), NULL, gate);
+        tech_linear(x, T, w + (SLOT_FFN_UP - SLOT_FFN_GATE), NULL, up);
+    }
     blas += seconds() - t0;
-    tech_silu(gate, up, T * F);
+    if (p->activation == ACT_SWIGLU) tech_silu(gate, up, T * F);
     if (taps && taps->tap) taps->tap(taps->context, TAP_DOWN, gate, T, F);
     t0 = seconds();
     tech_linear(gate, T, w + (SLOT_FFN_DOWN - SLOT_FFN_GATE), NULL, out);

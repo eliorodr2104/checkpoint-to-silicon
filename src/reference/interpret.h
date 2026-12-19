@@ -38,11 +38,15 @@ struct layer_weights {
     const unsigned *widths;  // MoE: per expert its width; a WIDTH_PRUNED expert is never chosen (NULL: none pruned)
     const float *ngram_embeddings;  // PLE: prepared rows of shape T x E, required on configured layers only
     const float *moe_out;           // MoE: its T x width output already computed (tech_moe_rows), or NULL
+    const float *routed_input;      // MoE: the router's and the routed experts' input (op in[1]), NULL: the op's input
 };
 
 // Read flattened hyper streams using one plus the stored norm, including the final merge without injection.
 void interpret_hyper_read(const struct hyper_connection_p *p, const struct matrix *slot, const float *carry, unsigned width,
                           unsigned tokens, float *out, float *inject);
+// A fixed-weight read of the streams carry (stream_p): out [tokens][width].
+void interpret_stream_read(const struct stream_p *p, const struct matrix *slot, const float *carry, unsigned width,
+                           size_t tokens, float *out);
 
 // What an application feeds its matrices, for calibration: tap(slot, x, T, columns) with TAP_Q, TAP_K, TAP_V (the
 // attention's inputs; the output gate reads q's), TAP_O (the mixed heads), TAP_MLP (the FFN's or the experts' input),
@@ -86,6 +90,7 @@ void tech_attention(const struct attention_p *p, const struct matrix *w, const f
 void tech_ffn(const struct ffn_p *p, const struct matrix *w, const float *x, size_t T, float *out,
               const struct interpret_taps *taps);
 void tech_silu(float *gate, const float *up, size_t count);  // gate = SiLU(gate) up
+void tech_relu2_tanh(float *x, size_t count, float clamp);    // x = (clamp max(tanh(x / clamp), 0))^2
 // Softmax routing over score (T x E, overwritten): the top K per token (ties: the lower id) and their probabilities,
 // renormalized to sum 1 if renormalize (reference_route, quantize_routed_experts). widths (or NULL): experts at
 // WIDTH_PRUNED are never chosen, the router falls through to the next; the probabilities stay those of all E.

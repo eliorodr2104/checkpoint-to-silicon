@@ -282,7 +282,7 @@ void bound_text_layer_close(struct bound_text_layer *layer)
 void bound_text_embed(const struct reference *r, const uint32_t *ids, unsigned tokens, float *carry, float *row)
 {
     const struct composition *c = r->model->composition;
-    const struct op *embed = c->prologue, *merge = c->epilogue;
+    const struct op *embed = c->prologue;
     const size_t index = c->tied ? 0 : c->matrix_count - 1;
     const struct tensor *embedding = op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)->tensor;
     const bool packed = r->packed && r->packed[index];
@@ -296,7 +296,7 @@ void bound_text_embed(const struct reference *r, const uint32_t *ids, unsigned t
         else reference_widen(embedding, (size_t)ids[t] * c->width, c->width, out);
     }
     if (packed) rotation_free(&rotation);
-    const struct hyper_shape shape = {c->residual.streams, c->width, merge->p.hyper.rank, merge->p.hyper.eps};
+    const struct hyper_shape shape = {c->residual.streams, c->width, 0, 0};  // every stream starts as the embedding
     reference_hyper_expand(&shape, row, tokens, carry);
 }
 
@@ -304,14 +304,15 @@ void bound_text_merge(const struct model *m, unsigned tokens, const float *carry
 {
     const struct composition *c = m->composition;
     const struct op *merge = c->epilogue;
-    check(merge->tech == TECH_HYPER_READ, "reference: missing final hyper read");
+    check(merge->tech == TECH_HYPER_READ || merge->tech == TECH_STREAM_READ, "reference: missing final streams read");
+    const bool hyper = merge->tech == TECH_HYPER_READ;
+    const enum slot first = hyper ? SLOT_HYPER_NORM : SLOT_STREAM_READ_LOGIT, end = hyper ? SLOT_HYPER_INJECT : SLOT_STREAM_WRITE_LOGIT;
     struct matrix weights[4] = {0};
     float *owned[4] = {0};
-    for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
-        const unsigned at = slot - SLOT_HYPER_NORM;
-        weights[at] = bound_text_read_weight(op_binding(c, merge, -1, slot), owned + at);
-    }
-    interpret_hyper_read(&merge->p.hyper, weights, carry, c->width, tokens, merged, NULL);
+    for (enum slot slot = first; slot < end; ++slot)
+        weights[slot - first] = bound_text_read_weight(op_binding(c, merge, -1, slot), owned + (slot - first));
+    if (hyper) interpret_hyper_read(&merge->p.hyper, weights, carry, c->width, tokens, merged, NULL);
+    else interpret_stream_read(&merge->p.stream, weights, carry, c->width, tokens, merged);
     for (unsigned i = 0; i < 4; ++i) free(owned[i]);
 }
 
@@ -327,7 +328,7 @@ void bound_text_reference_carry(const struct reference *r, const uint32_t *ids, 
                                 FILE *trace)
 {
     const struct composition *c = r->model->composition;
-    check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.kind == RESIDUAL_HYPER && !c->loop.passes,
+    check(c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->residual.streams && !c->loop.passes,
           "reference: unsupported bound decoder");
     check(tokens && tokens <= c->context, "reference: %u positions exceed the %u-position scope", tokens, c->context);
     const size_t floats = (size_t)tokens * c->width * c->residual.streams;
@@ -387,7 +388,8 @@ struct stream bound_text_sweep(const struct reference *r, struct rows rows, size
         if (!j) {
             layer = bound_text_layer_open(r, c->run + a);
             route.layer = c->run[a].layer;
-            rows_moe = batch > 1 && bound_text_moe_op(layer);
+            const struct op *moe = bound_text_moe_op(layer);
+            rows_moe = batch > 1 && moe && !moe->in[1];  // a MoE reading a second input runs within its layer
             if (rows_moe && !x) x = checked_malloc(batch * T * W * sizeof(float)), y = checked_malloc(batch * T * W * sizeof(float));
         }
         if (rows_moe) {

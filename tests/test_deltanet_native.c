@@ -65,7 +65,7 @@ int main(void)
         }
     for (unsigned h = 0; h < H; ++h) operands.a_log[h] = -.7f + .3f * h, operands.dt_bias[h] = -.3f - .4f * h;
     for (unsigned j = 0; j < D; ++j) operands.norm[j] = 1 + fixture(j, 9);
-    const struct deltanet_shape shape = {MODEL_WIDTH, 1, H, D, D, TAPS, 1e-6f, true};
+    const struct deltanet_shape shape = {MODEL_WIDTH, 1, H, D, D, TAPS, 1e-6f, true, 1, false, false};
     const struct deltanet_weights reference = {qkv, z, b, a, conv, operands.a_log, operands.dt_bias, operands.norm, out};
     const struct deltanet_p config = {1, H, D, D, TAPS, TAPS - 1, shape.eps, shape.sigmoid_gate};
 #define OFF(name) ((uintptr_t)operands.name - (uintptr_t)weight_start)

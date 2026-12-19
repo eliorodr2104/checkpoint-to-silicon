@@ -1,5 +1,5 @@
 // FP32 attention supports two reference paths: causal GQA
-// with RoPE, biases and q/k norms (one row: T = L), and the clipped form (scaled L2 clips, k/v short convolutions,
+// with RoPE (or none), biases and q/k norms (one row: T = L), and the clipped form (scaled L2 clips, k/v short convolutions,
 // sinks from the hidden state, relative bias, output gate, sliding window, log scaling; rows of L).
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
@@ -85,12 +85,12 @@ static void rope_rows(const void *context, size_t begin, size_t end)
         for (size_t a = 0; a < p->heads; ++a) {
             float *head = j->q + t * Q + a * D;
             if (j->q_norm) tech_rms_row(head, j->q_norm, D, p->eps, head);
-            rope(j->rotary, head, rotary, t);
+            if (j->rotary) rope(j->rotary, head, rotary, t);
         }
         for (size_t a = 0; a < p->kv_heads; ++a) {
             float *head = j->k + t * KV + a * D;
             if (j->k_norm) tech_rms_row(head, j->k_norm, D, p->eps, head);
-            rope(j->rotary, head, rotary, t);
+            if (j->rotary) rope(j->rotary, head, rotary, t);
         }
     }
 }
@@ -117,12 +117,14 @@ static void softmax_rows(const void *context, size_t begin, size_t end)
 // and their query rotated at the row's scale (the runtime re-rotates the stored keys at the crossing); earlier rows
 // keep plain RoPE, and so do the hidden states they produce.
 static float sigmoid(float x);
+static float *buffer(size_t floats);
 
 struct sparse_rows {
     const struct attention_p *p;
     const float *queries, *pooled, *q, *k, *v;
     float *out;
     size_t tokens, index_stride;
+    const float *weights;  // [tokens][index_heads], or NULL
 };
 
 static float sparse_dot(const float *a, const float *b, unsigned dim)
@@ -148,7 +150,8 @@ static void sparse_attention_rows(const void *context, size_t begin, size_t end)
     unsigned *positions = checked_malloc(capacity * sizeof(*positions));
     float *scores = checked_malloc(capacity * sizeof(*scores));
     for (size_t t = begin; t < end; ++t) {
-        check(qsa_select_groups(j->queries + t * j->index_stride, j->pooled, p->index_heads, p->index_dim,
+        check(qsa_select_groups(j->queries + t * j->index_stride, j->weights ? j->weights + t * p->index_heads : NULL,
+                               j->pooled, p->index_heads, p->index_dim,
                                group, budget, (unsigned)t + 1, work, mask, sparse_dot),
               "reference: sparse attention encountered nonfinite index scores");
         unsigned count = 0;
@@ -213,8 +216,39 @@ static void sparse_attention(const struct attention_p *p, const struct matrix *w
             rope(rotary, key, prefix, g * group);
         }
     }
-    parallel_for(T, 8, &(struct sparse_rows){p, qk, pooled, q, k, v, out, T, stride}, sparse_attention_rows);
+    parallel_for(T, 8, &(struct sparse_rows){p, qk, pooled, q, k, v, out, T, stride, NULL}, sparse_attention_rows);
     free(qk), free(pooled), free(norm);
+}
+
+static void layer_norm(float *x, size_t T, size_t width, const float *weight, const float *bias, float eps)
+{
+    for (size_t t = 0; t < T; ++t) {
+        float *row = x + t * width;
+        double mean = 0, variance = 0;
+        for (size_t i = 0; i < width; ++i) mean += row[i];
+        mean /= width;
+        for (size_t i = 0; i < width; ++i) variance += (row[i] - mean) * (row[i] - mean);
+        const float inverse = (float)(1 / sqrt(variance / width + eps));
+        for (size_t i = 0; i < width; ++i) row[i] = (float)(row[i] - mean) * inverse * weight[i] + bias[i];
+    }
+}
+
+// The index with its own projections (index_layer_norm): queries from the LayerNorm'ed input, keys LayerNorm'ed, both
+// without RoPE, and per-head weights of the query; a key per position (group 1).
+static void sparse_attention_weighted(const struct attention_p *p, const struct matrix *w, const float *x, size_t T,
+                                      const float *q, const float *k, const float *v, float *out)
+{
+    const size_t W = A(QSA_Q)->columns, D = p->index_dim, H = p->index_heads;
+    check(p->index_group == 1 && T <= QSA_MAX_CONTEXT, "reference: invalid weighted sparse attention");
+    float *normed = buffer(T * W), *queries = buffer(T * H * D), *keys = buffer(T * D), *weights = buffer(T * H);
+    memcpy(normed, x, T * W * sizeof(float));
+    layer_norm(normed, T, W, A(QSA_Q_NORM)->data, A(QSA_Q_NORM_BIAS)->data, p->index_eps);
+    tech_linear(normed, T, A(QSA_Q), NULL, queries);
+    tech_linear(x, T, A(QSA_K), NULL, keys);
+    layer_norm(keys, T, D, A(QSA_K_NORM)->data, A(QSA_K_NORM_BIAS)->data, p->index_eps);
+    tech_linear(x, T, A(QSA_WEIGHTS), NULL, weights);
+    parallel_for(T, 8, &(struct sparse_rows){p, queries, keys, q, k, v, out, T, H * D, weights}, sparse_attention_rows);
+    free(normed), free(queries), free(keys), free(weights);
 }
 
 static void attention_rope(const struct attention_p *p, const struct matrix *w, const float *x, size_t T, float *out,
@@ -231,7 +265,7 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
     const bool sparse = p->index_heads && (T > 2048 || T / p->index_group > p->index_budget / p->index_group);
     float *scores = sparse ? NULL : tech_scratch(SCRATCH_SCORES, T * T);
     float *qy = NULL, *ky = NULL;
-    const struct rotary *rotary = rotary_table(p, T, 1);
+    const struct rotary *rotary = p->rope == ROPE_NONE ? NULL : rotary_table(p, T, 1);
     const float scale = (float)(1 / sqrt((double)D));
     double blas = 0, t0 = seconds();
     float *gate = NULL;
@@ -270,7 +304,8 @@ static void attention_rope(const struct attention_p *p, const struct matrix *w, 
         parallel_for(T, 16, &(struct rope_job){p, rotary_table(p, T, yarn), qn, kn, qy, ky}, rope_rows);
     }
     parallel_for(T, 16, &(struct rope_job){p, rotary, qn, kn, q, k}, rope_rows);
-    if (sparse) sparse_attention(p, w, rotary, x, T, q, k, v, mixed);
+    if (sparse && p->index_layer_norm) sparse_attention_weighted(p, w, x, T, q, k, v, mixed);
+    else if (sparse) sparse_attention(p, w, rotary, x, T, q, k, v, mixed);
     for (size_t a = 0; !sparse && a < p->heads; ++a) {  // causal attention, query head a reads KV head a / group
         const float *qa = q + a * D, *ka = k + (a / group) * D, *va = v + (a / group) * D;
         t0 = seconds();
@@ -401,7 +436,6 @@ void tech_attention(const struct attention_p *p, const struct matrix *w, const f
         attention_clipped(p, w, in[0], in[1], in[2], T, L, out, taps, reuse_workspace);
         return;
     }
-    check(T == L && p->rope != ROPE_NONE && !p->window && p->inputs == 1,
-          "reference: plain attention runs one row with RoPE, no window, one input");
+    check(T == L && !p->window && p->inputs == 1, "reference: plain attention runs one row, no window, one input");
     attention_rope(p, w, in[0], T, out, taps);
 }

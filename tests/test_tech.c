@@ -309,7 +309,7 @@ static void reference_against_python(void)
     gated_attention_against_python();
     decoder_composition_against_python(false);
     // Gated DeltaNet: 20 tokens, then 17 more with the state and the convolution ring carried
-    const struct deltanet_shape s = {24, 2, 4, 8, 8, 4, 1e-6f, true};
+    const struct deltanet_shape s = {24, 2, 4, 8, 8, 4, 1e-6f, true, 1, false, false};
     const struct deltanet_weights w = {F("dn.qkv"), F("dn.z"), F("dn.b"), F("dn.a"), F("dn.conv"), F("dn.a_log"),
                                        F("dn.dt_bias"), F("dn.norm"), F("dn.out")};
     const unsigned T = 37, C = deltanet_channels(&s);
@@ -390,7 +390,7 @@ static struct scan_inputs scan_inputs(const struct deltanet_shape *s, const stru
 
 static void kernels_against_reference(void)
 {
-    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true};
+    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true, 1, false, false};
     const struct deltanet_p p = {16, 32, 128, 128, 4, 7, 1e-6f, true};
     const unsigned C = deltanet_channels(&s), V = 32 * 128, T = 150;
     const size_t SN = (size_t)32 * 128 * 128;
@@ -465,7 +465,7 @@ static void kernels_against_reference(void)
 
     // FP16 state over a long sequence: 2,048 tokens, 4 value heads
     {
-        const struct deltanet_shape s4 = {256, 2, 4, 128, 128, 4, 1e-6f, true};
+        const struct deltanet_shape s4 = {256, 2, 4, 128, 128, 4, 1e-6f, true, 1, false, false};
         const struct deltanet_p p4 = {2, 4, 128, 128, 4, 3, 1e-6f, true};
         const unsigned L = 2048, C4 = deltanet_channels(&s4), V4 = 4 * 128;
         struct scan_inputs l = scan_inputs(&s4, &w, L);
@@ -815,7 +815,7 @@ static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; 
 
 static void bench(void)
 {
-    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true};
+    const struct deltanet_shape s = {256, 16, 32, 128, 128, 4, 1e-6f, true, 1, false, false};
     const struct deltanet_p p = {16, 32, 128, 128, 4, 3, 1e-6f, true};
     const unsigned C = deltanet_channels(&s), V = 32 * 128, layers = 30;
     const size_t SN = (size_t)32 * 128 * 128;

@@ -298,10 +298,13 @@ static void score(const char *directory)
     model_close(&m);
 }
 
+static void cut_layers(struct model *m);
+
 static void hidden(const char *directory, const char *file)
 {
     struct model m;
     model_open(&m, directory);
+    cut_layers(&m);
     struct reference r;
     reference_open(&r, &m);
     unsigned T;
@@ -474,7 +477,7 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
     model_close(&m);
 }
 
-// MODELC_LAYERS: use a layer-limited MoE slice in quantize and lower.
+// MODELC_LAYERS: use a layer-limited MoE slice in quantize, lower and hidden.
 static void cut_layers(struct model *m)
 {
     const char *layers = getenv("MODELC_LAYERS");
