@@ -758,7 +758,7 @@ void sensitivity_free(struct sensitivity *s)
 {
     if (s->moe) {
         struct moe_sensitivity *t = s->moe;
-        free(t->domains);
+        free(t->domains), free(t->without_experts);
         free(t->errors), free(t->pairs), free(t->uses), free(t->residual), free(t->kappa), free(t);
     }
     free(s->labels), free(s->elements), free(s->kl), free(s->structure), free(s->shared), free(s->delta), free(s->low_rank),

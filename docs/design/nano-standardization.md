@@ -283,3 +283,71 @@ Open after phase N2:
 - The exact route one mixer early (the shortcut read) is not used for expert prefetch; the original MXFP4 expert
   format as a selectable width (owner decision) is not implemented; the index runs in BF16 and quantized codes,
   not the vendor's FP8 (`fp8_indexer`).
+
+Phase Q (MX4 expert width, automatic allocation, bounded runs on the real checkpoint):
+
+- MX4 width (`WIDTH_MX4`, `"mx4"` in a widths file): experts whose source is MXFP4 are kept as stored, with the
+  E2M1 pairs first and then the E8M0 scales. The width is refused for other sources. The packed reference unpacks
+  it exactly. `runtime/tech/mx4.h` holds the decode and a NEON row kernel on float inputs that are not rotated. The
+  SME expert path is not used for it, because SME multiplies int8 panels of rotated inputs against affine codes.
+  On M-*EME with MX4 experts, native output is within 0.00067 nats per token of the packed reference, and each
+  expert's extent equals its source tensors' bytes.
+- Automatic allocation: `measure_routed_experts` measures gate-free and latent experts on their own input width.
+  One run of the whole bound layer per row collects the latent and the router input. Routing uses the layer's own
+  method (sigmoid with selection bias, or softmax), and the activation is relu2 with its clamp. Layers without
+  experts run, price nothing, and are skipped by the anchors and the check layer. For an MXFP4 source the
+  allocator offers MX4 at cost 0 and its own bytes, and does not measure 4 bits. The checkpoint router is kept,
+  because the refit fits softmax logits. GATE_RETRIES apply only to `--quality`, which `compile` refuses for every
+  MoE model (`src/compile.c:1092`, Qwen3-MoE included), so `--budget` makes one attempt and one gate verdict.
+  Caches key on `params.json` when there is no `config.json`, and the gate teacher finds
+  `consolidated.safetensors.index.json`. In the test, M-*EME compiles with `--budget` twice under
+  `MODEL_MEMORY=128M`. The gate passes at `--quality 10`; on this random fixture the 4-bit embedding alone costs
+  0.4 nats, and 4 bits is the widest the MoE allocator gives it. MX4 is chosen for the experts. The second run reuses
+  the sensitivity table, the gate teacher, the search panels and every calibrated layer, and gives the same payload
+  hash.
+- Per-expert down moments are no longer kept: pass 2 recomputes each one. Keeping E × F × F floats was 34 GB for
+  512 experts of hidden 4096. The two-matrix experts of the reference run several at once within `--memory`, still
+  summed in expert order. Payloads (tiny-qwen3moe with five widths files, and the hybrid fixture with mixed expert
+  widths) and both `bits` tables are byte-identical to before these changes.
+- Found on the real checkpoint and fixed: `params.json` has no `eos_token_id`, so `lower` refused the model; it now
+  stops at the tekken control token `</s>`, as the vendor's runner does. The runtime's widest matrix input did not
+  count the dense FFN's 12288 hidden, which stopped SME prefill with "invalid SME input".
+
+Measured on the real checkpoint (cut models only; no full compile was run; `--memory 8`):
+
+| Run | Result |
+| --- | --- |
+| `bits`, first 7 stored layers (2 MoE), `MODELC_MOE_ROWS=2` (5,120 tokens), serial expert reference | 2,445 s in total, max RSS 5.4 GB. Reference pass on 10 held-out rows: 60 s. 5 layers without experts: about 5 s. MoE layers: 725 s and 709 s each, mostly GPTQ of 512 experts at widths 1, 2 and 3. 11 probes: 826 s. |
+| `lower`, first 6 stored layers, MX4 experts, 81,920 tokens, serial expert reference | 2,149 s, max RSS 5.9 GB. Head and embedding about 5 min. DeltaNet layers 42 s. Dense FFN layers 155 s. MoE layer 1,383 s. |
+| Same, after the parallel expert loop | 1,267 s, max RSS 5.3 GB. MoE layer 551 s (other processes' load reached 13 during part of it). Payload 1.07 GB, expert file 1.71 GB. |
+| Cut binary (those 6 layers plus the 4-bit head), `bench 64`, all experts resident, `MODEL_QSA=1` | 64 decode steps in 623 to 686 ms (9.7 to 10.7 ms per token), peak RSS 2.4 GB. This is the speed of the cut model, not of the model. |
+
+Compile-time estimate for the 44 stored layers (12 DeltaNet only, 4 dense FFN, 28 with MoE), one `--budget`
+attempt. This is extrapolated from the runs above, not measured:
+
+- Calibration at 81,920 tokens: 12 × 42 s + 4 × 155 s + 28 × about 550 s + 5 min, about 4.7 h, with the experts
+  mostly MX4. Each expert fitted at an affine width adds GPTQ (about a third of the measurement's per-layer GPTQ).
+- Sensitivity (`bits`): at least 28 × 720 s = 5.6 h for the part that does not grow with the calibration tokens
+  (GPTQ at three widths). At the default 32 rows per language the token-proportional part grows 16 times; assumed
+  +5 to 10 min per MoE layer, so 8 to 10 h in total.
+- Probes, gate teacher and reference panels: the reference costs about 25 s per MoE layer per 5,120 tokens
+  (serial). With the parallel experts, assumed 2 to 2.5 times faster, this gives 4 to 6 h for the teacher and
+  panels and 1.5 to 2 h for the 15 probes. Native gate and link: about 1 h (assumed).
+- Total: about 20 h. That is twice Qwen4's 9 h. The dominant costs are GPTQ of 512 experts at each measured width
+  on a 4096-column down projection (`src/quant/experts.c:722`), and the full applications of each MoE layer, row by
+  row, that calibration needs (`src/quant/calibrate.c:1807`, `:1812`, and the output pass).
+
+Open after phase Q:
+
+- The staged per-layer flow is not generalized. `src/lower/staged.c:155` and `src/reference/layer_source.c:191`
+  are unchanged. `load_layout` reads `config.json`, `model.safetensors.index.json` and the `shards.json` manifest
+  made by `tools/stage_qwen4_index.py`, through `mixer_recipe` and the PLE metadata. `src/emit/staged_link.c:278`
+  and `:351` are hyper-only. For this composition the bounded path is the plain `compile`: one bound layer is open
+  at a time and `--memory` spills. RSS stayed under 6 GB above.
+- `src/analysis/moe.c:413` (`bound_projection_source`) still checks the hyper residual. That check does not block
+  this composition: per-projection pairs would need stacked BF16 gate/up with softmax scores, plus pair
+  measurement at 2, 3 and 4 bits, which MXFP4 sources skip. Relaxing only the residual check would change
+  allocation for other bound models.
+- `--cache` writes about 3 GB of carry per stored layer (measured), about 130 GB for 44 layers.
+- Not measured: the full compile, and whether its candidate payload and expert file fit the free disk. The expert
+  file is 48 GB with all experts at MX4.

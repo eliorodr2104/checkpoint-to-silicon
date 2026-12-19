@@ -74,6 +74,7 @@ struct moe_sensitivity {
     // which take no ternary (MODELC_MOE_PREFIX bytes, default 3 GiB: half of a 6 GiB expert budget).
     unsigned offered, streamed;
     bool mx4;  // the experts are MXFP4 sources: WIDTH_MX4 is offered at no error (moe_mx4_source)
+    bool *without_experts;  // per layer: no expert collection, its units pruned at no cost (NULL: every layer has one)
     struct moe_domains *domains;   // training-domain costs used only for expert width allocation
 };
 // Measure routes on the existing calibration rows, using their corpus labels. The optional sidecar is independent of

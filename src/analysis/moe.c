@@ -611,13 +611,11 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
     const struct model *m = t->model;
     const size_t C = matrix_count(m);
     const unsigned stride = option_count(t);
-    bool *dense = checked_malloc(t->layers * sizeof(bool));  // a layer without experts: its units take no bytes, pruned
-    for (unsigned l = 0; l < t->layers; ++l) dense[l] = !moe_layer(m, l);
     for (size_t u = 0; u < s->count; ++u)
         for (unsigned o = 0; o < stride; ++o) {
             const unsigned b = o < EXPERT_WIDTHS ? EXPERT_MIN_BITS + o : 0;
             double c = INFINITY, n = INFINITY;
-            if (u >= C && dense[(u - C) / t->experts]) {
+            if (u >= C && t->without_experts && t->without_experts[(u - C) / t->experts]) {  // no bytes, pruned
                 if (o == WIDTH_PRUNED - EXPERT_MIN_BITS) c = n = 0;
             } else if (o == mx4_option(t)) {  // the source's own values: no error
                 if (u >= C) c = 0, n = moe_unit_bytes(m, u, WIDTH_MX4);
@@ -644,7 +642,7 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
             }
             cost[u * stride + o] = c, bytes[u * stride + o] = n;
         }
-    free(rank), free(dense);
+    free(rank);
 }
 
 void moe_range(const struct sensitivity *s, double *lo, double *hi)
@@ -930,8 +928,9 @@ static void moe_allocate_table(const struct model *m, struct sensitivity *s)
     }
     // The anchors and the check layer among the layers with experts (all of them in most MoE models).
     unsigned *moe = checked_malloc(L * sizeof(unsigned)), n = 0;
+    t->without_experts = checked_malloc(L * sizeof(bool));
     for (unsigned l = 0; l < L; ++l)
-        if (moe_layer(m, l)) moe[n++] = l;
+        if (!(t->without_experts[l] = !moe_layer(m, l))) moe[n++] = l;
     check(n, "experts: no layer has experts");
     const unsigned wanted[MOE_ANCHORS] = {moe[0], moe[n > 1], moe[n / 12], moe[n / 3], moe[2 * n / 3], moe[n - 1]};
     t->check_layer = moe[n / 3];
