@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""A params.json hybrid checkpoint through the shared pipeline: quantize with explicit widths, lower, link, run.
+
+The tiny Megatron-named fixture of check_hybrid_reference.py (its dimensions raised to the packed tiles and quantization
+groups) is quantized at uniform 8-bit and at mixed low widths by build/test_hybrid_native, the C peer, which also writes
+the shared FP32 reference's logits on the source and on the same quantized codes, and lowers. `c2si lower` must produce
+the same payload; the linked native binary's logits must match the packed reference within the compiler search's
+per-token agreement (tight), the C FP32 reference must match NumPy, and the packed logits stay near NumPy (loose).
+Prefill, token steps and the direct DeltaNet scan must agree. Needs NumPy (PYTHON=build/certify-venv/bin/python).
+"""
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+
+try:
+    import numpy as np
+except ImportError:  # plain `make test` on a Python without NumPy, as check_hybrid_reference
+    print("check_hybrid_native: SKIPPED (no NumPy in this Python)")
+    sys.exit(0)
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(ROOT / "tools"))
+import check_hybrid_reference as h
+from make_tiny_inkling import write_safetensors, write_tokenizer
+
+PATTERN = "M-"  # the stored-layer kinds the native runtime runs (attention and latent MoE layers: not yet)
+PACKED_NLL_LIMIT = 0.025  # per token, the compiler search's agreement limit (check_qwen4_native)
+ORACLE_NLL_LIMIT = 0.1    # per token, packed codes against the NumPy forward of the source (loose)
+MODE_NLL_LIMIT = 5e-4     # per token, chunked prefill against token steps and the direct scan
+SETTINGS = dict(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1", MODELC_MOE_REFIT="0",
+                MODEL_THREADS="1", MODEL_PREFILL="neon", MODEL_DECODE="cpu", MODEL_KV="0", MODEL_DRAFT="0",
+                MODEL_LOCK="0", MODEL_MEMORY="128M")
+CHARACTERS = " !\"#$%&'()*+,-"  # the fixture tokenizer's byte tokens below the vocabulary of 48
+
+
+def fixture(d):
+    h.PATTERN, h.PREVIOUS = PATTERN, set()
+    h.DK = h.DV = h.HEAD_DIM = h.INDEX_DIM = 32
+    h.LATENT = h.EXPERT_HIDDEN = 64
+    P = dict(h.P, n_layers=len(PATTERN), hybrid_layer_pattern=PATTERN, head_dim=32, max_position_embeddings=1024,
+             eos_token_id=1, gdp=dict(h.P["gdp"], qk_head_dim=32, v_head_dim=32),
+             dsa=dict(h.P["dsa"], head_dim=32, sharing=",".join("full" if c == "*" else "off" for c in PATTERN)),
+             moe=dict(h.P["moe"], expert_hidden_dim=64, expert_latent_dim=64))
+    tensors, weights, scaled = h.fixture()
+    d.mkdir()
+    (d / "params.json").write_text(json.dumps(P))
+    names = sorted(tensors)
+    shards = {"a.safetensors": names[::2], "b.safetensors": names[1::2]}
+    for shard, keys in shards.items():
+        write_safetensors(d / shard, {k: tensors[k] for k in keys})
+    (d / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: s for s, keys in shards.items() for k in keys}}))
+    write_tokenizer(d)
+    return P, weights, scaled
+
+
+def corpora(path):
+    path.mkdir()
+    rng = random.Random(20261219)
+    line = lambda: "".join(rng.choices(CHARACTERS, k=120))
+    for domain in ("wiki", "code", "math", "reasoning"):
+        for split in ("train", "valid", "test"):
+            (path / f"{domain}-{split}.txt").write_text("\n".join(line() for _ in range(1500)))
+    for split, count in (("train", 8000), ("dev", 1500), ("test", 1500)):
+        (path / f"it-{split}.conllu").write_text("".join(f"# text = {line()}\n1\tx\t_\n\n" for _ in range(count)))
+
+
+def widths(P, bits):
+    labels = ["head", "embedding"]
+    for i, kind in enumerate(P["hybrid_layer_pattern"]):
+        labels += [f"{i}.{m}" for m in ("qkvzo" if kind == "M" else ("up", "down"))]
+    return {"bits": {label: bits(label) for label in labels}}
+
+
+def nll(logits, ids):
+    x = logits.astype(np.float64)
+    m = x.max(1, keepdims=True)
+    lse = m[:, 0] + np.log(np.exp(x - m).sum(1))
+    return float((lse[:-1] - x[np.arange(len(ids) - 1), ids[1:]]).sum() / (len(ids) - 1))
+
+
+def main():
+    c2si, peer = ROOT / "build" / "c2si", ROOT / "build" / "test_hybrid_native"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_", "MODELC_", "VECLIB_"))}
+    env.update(SETTINGS)
+
+    def run(*command, stdin=None, **extra):
+        p = subprocess.run(list(map(str, command)), env=dict(env, **extra), input=stdin, capture_output=True)
+        assert not p.returncode, f"{command[0]} {command[1]} failed:\n{p.stderr.decode()[-2000:]}"
+        return p.stdout
+
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+        d = Path(directory)
+        P, weights, scaled = fixture(d / "model")
+        corpora(d / "corpora")
+        rng = random.Random(3)
+        ids = [34 + i for i in rng.choices(range(len(CHARACTERS)), k=300)]
+        rows = [ids[:6], ids[6:19], ids[:6], ids]  # short, beyond the index's top-k, a repeat, long
+        (d / "ids").write_text("".join(f"{len(r)} {' '.join(map(str, r))}\n" for r in rows))
+        oracle = [np.asarray(h.reference(P, weights, scaled, r)) for r in rows]
+        V = P["vocab_size"]
+        summary = []
+        for name, bits in (("uniform 8-bit", lambda label: 8),
+                           ("mixed", lambda label: {"head": 6, "embedding": 4}.get(label, 2 + len(label) % 3))):
+            out = d / name.replace(" ", "-")
+            out.mkdir()
+            recipe = out / "widths.json"
+            recipe.write_text(json.dumps(widths(P, bits)))
+            run(peer, d / "model", recipe, d / "corpora", d / "ids", out)
+            cli = out / "cli"
+            cli.mkdir()
+            run(c2si, "lower", d / "model", recipe, "-o", cli, "--corpora", d / "corpora", "--memory", "1", "--reconstruct", "off")
+            for file in ("weights.bin", "schedule.h", "forward.h"):
+                assert (cli / file).read_bytes() == (out / file).read_bytes(), f"{name}: c2si lower and the C peer differ on {file}"
+            binary = out / "model.bin"
+            run(c2si, "link", out / "schedule.h", out / "weights.bin", binary,
+                DEVELOPER_DIR=os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools"))
+            teacher = np.fromfile(out / "teacher.f32", np.float32)
+            packed = np.fromfile(out / "packed.f32", np.float32)
+            at, worst = 0, dict(native=0., oracle=0., top1=1.)
+            for r, want in zip(rows, oracle):
+                n = len(r)
+                t, p = teacher[at * V:(at + n) * V].reshape(n, V), packed[at * V:(at + n) * V].reshape(n, V)
+                at += n
+                assert np.allclose(t, want, atol=3e-5, rtol=3e-5), f"{name}: C FP32 reference differs from NumPy"
+                native = np.frombuffer(run(binary, "logits", "1", stdin=f"{n} {' '.join(map(str, r))}\n".encode()),
+                                       np.float32).reshape(n, V)
+                assert np.isfinite(native).all(), f"{name}: nonfinite native logits"
+                gap, drift = abs(nll(native, r) - nll(p, r)), abs(nll(p, r) - nll(want, r))
+                top1 = float((native.argmax(1) == p.argmax(1)).mean())
+                assert gap <= PACKED_NLL_LIMIT, f"{name}, {n} tokens: native and packed differ by {gap:.3g} nats per token"
+                if n == len(ids):  # the long row: short rows' per-token averages are too noisy for a fixed limit
+                    assert drift <= ORACLE_NLL_LIMIT, f"{name}: packed codes drift {drift:.3g} nats per token from NumPy"
+                    assert top1 >= .9, f"{name}: native and packed agree on the top token at {top1:.0%} of positions"
+                worst = dict(native=max(worst["native"], gap), oracle=max(worst["oracle"], drift), top1=min(worst["top1"], top1))
+            scores = {}
+            for mode, extra in (("prefill", {}), ("steps", {"MODEL_SCORE_STEP": "1"}), ("direct", {"MODEL_DELTANET_DIRECT_TOKENS": "64"})):
+                lines = run(binary, "score", stdin=(d / "ids").read_bytes(), **extra).decode().splitlines()
+                scores[mode] = [float(x.split()[1]) / (len(r) - 1) for x, r in zip([x for x in lines if x.startswith("ROW ")], rows)]
+                assert len(scores[mode]) == len(rows) and scores[mode][0] == scores[mode][2], f"{name}: {mode} scores"
+            modes = max(abs(a - b) for mode in ("steps", "direct") for a, b in zip(scores["prefill"], scores[mode]))
+            assert modes <= MODE_NLL_LIMIT, f"{name}: prefill and token steps differ by {modes:.3g} nats per token"
+            summary.append(f"{name}: native-packed {worst['native']:.2g}, packed-NumPy {worst['oracle']:.2g} nats/token, "
+                           f"top-1 {worst['top1']:.0%}, prefill-steps {modes:.2g}")
+    print(f"check_hybrid_native: {PATTERN} quantized, lowered, linked and run; " + "; ".join(summary))
+
+
+if __name__ == "__main__":
+    main()
