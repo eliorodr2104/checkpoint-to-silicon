@@ -8,6 +8,8 @@
 #include <stdio.h>
 
 #include "../common/util.h"
+#include "../common/sweep.h"
+#include "../common/score.h"
 #include "../ir/model.h"
 
 // One weight matrix in FP32, rows x columns, row-major (the checkpoint's [out, in] layout).
@@ -110,7 +112,6 @@ void reference_apply(const struct model *model, const struct reference_layer *y,
 // experts (or NULL): rows x T x experts_per_token chosen experts.
 void reference_blocks(const struct model *model, const struct reference_layer *y, float *x, size_t rows, size_t T,
                       uint32_t *experts);
-enum { SWEEP_TOKENS = 8192 };  // tokens per batch of rows in a MoE sweep
 // x (count x width) gets the embedding rows of ids; embedding NULL is the model's own.
 void reference_embed(const struct reference *reference, const float *embedding, const uint32_t *ids, size_t count,
                      float *x);
@@ -131,7 +132,6 @@ struct score { double nll; size_t tokens, hits; double kl; };  // kl: reference_
 struct score reference_score(const struct reference *reference, const uint32_t *ids, size_t count);
 // The same, and per position the REFERENCE_TOP most likely next tokens with their log-probabilities, most likely first:
 // top and logp hold (count - 1) x REFERENCE_TOP each. Short vocabularies pad with the first id and -INFINITY.
-enum { REFERENCE_TOP = 16 };
 struct score reference_score_top(const struct reference *reference, const uint32_t *ids, size_t count, uint32_t *top,
                                  float *logp);
 // Number of complete rows per forward batch at this many predicted positions per row.

@@ -47,6 +47,10 @@ test-chat: chat-ui
 	"$(PYTHON)" -B tests/test_chat_terminal.py
 	"$(PYTHON)" -B tests/test_chat_ui.py
 
+.PHONY: test-mapped
+test-mapped: build/c2si
+	"$(PYTHON)" -B tests/check_mapped_text.py
+
 chat: chat-ui
 	"$(PYTHON)" frontend/chat/app.py --workspace "$(WORKSPACE)"
 
@@ -74,6 +78,11 @@ build/modelc: src/main.c $(OBJECTS) $(HEADERS) | build
 build/c2si: build/modelc
 	ln -sfn modelc $@
 
+build/test_group32: runtime/tech/group32.h runtime/tech/group32_kernel.h runtime/tech/mapped_matrix.h \
+                    runtime/tech/affine_tile.h runtime/tech/hadamard.h runtime/tech/tile_format.h
+build/test_dflash_cache: runtime/tech/dflash_cache.h
+build/test_draft_policy: runtime/tech/draft_policy.h runtime/tech/draft_rank.h runtime/tech/verify_batch.h
+build/test_draft_residency: runtime/tech/draft_residency.h
 build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OBJECTS) $(LDLIBS) -o $@
 
@@ -223,6 +232,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 	python3 -B tests/test_expert_trace.py
 	python3 -B tests/test_context_select.py
 	python3 -B tests/test_demand_trace.py
+	python3 -B tests/test_draft_routes.py
 	python3 -B tests/test_chat_run.py
 	$(MAKE) test-chat
 	python3 -B tests/test_moe_matrix.py
@@ -237,7 +247,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning runtime-check build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -266,6 +276,10 @@ test: test-planning runtime-check build/test_deltanet_native build/test_hyper_na
 	build/test_json
 	build/test_tokenizer --synthetic build build/modelc
 	build/test_quant
+	build/test_group32
+	build/test_dflash_cache
+	build/test_draft_residency
+	build/test_draft_policy
 	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin
 	@for t in $(MODEL_TESTS); do $(with_model) build/$$t "$(MODEL)" || exit 1; done
 	$(with_model) build/test_score_rows "$(TINY_MOE)" packed-score

@@ -79,6 +79,8 @@ struct gpu_attention {
     size_t projection;
     unsigned tokens, position, window, slots, heads, kv_heads, head_width, rank, extent;
     float scale;
+    const uint16_t *mask;
+    unsigned mask_stride;
 };
 // FP16 only. When slots is nonzero, keys/values are the CPU ring and new_keys/new_values are the rounded current pass.
 bool gpu_hybrid_attention(const struct gpu_attention *attention, float *out);

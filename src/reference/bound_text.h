@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "../common/sweep.h"
 
 struct model;
 struct tensor;
@@ -50,7 +51,7 @@ void bound_text_apply_moe(const struct bound_text_layer *layer, const uint32_t *
 // Rows of `length` tokens per bound_text_moe call: a fixed token count, so the batches never depend on the threads.
 static inline size_t bound_moe_rows(size_t length)
 {
-    return length < 16384 ? 16384 / length : 1;
+    return sweep_capacity(length, 16384);
 }
 // Forward independent rows with one weight load per layer. With groups, add route counts to [group, layer, expert].
 struct stream bound_text_sweep(const struct reference *reference, struct rows rows, size_t stride,

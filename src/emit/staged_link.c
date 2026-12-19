@@ -6,10 +6,13 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <mach-o/loader.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include "../quant/quant.h"
 #include <unistd.h>
 
 #include "../common/json.h"
@@ -22,6 +25,8 @@
 #include "../lower/expert_schedule.h"
 #include "../lower/lower.h"
 #include "link.h"
+#include "dflash.h"
+#include "draft_pack.h"
 
 enum { SCHEDULE, FORWARD, CORE, EXPERTS, PLE, LINK_INPUTS };
 static const char *const inputs[LINK_INPUTS] = {"schedule.h", "forward.h", "weights.bin", "weights.bin.experts", "weights.bin.ple"};
@@ -61,6 +66,67 @@ static const char *digest_field(const struct json *record, const char *key)
     check(digest && digest->type == JSON_STRING && digest->count == 64 &&
           strspn(digest->string, "0123456789abcdef") == 64, "link-staged: invalid %s digest", key);
     return digest->string;
+}
+
+static void emit_draft_routes(FILE *schedule, const char *pin, const char *lower, unsigned layers)
+{
+    check(strspn(pin, "0123456789abcdef") == 64 && pin[64] == ':' && pin[65] == '/',
+          "--draft-routes: expected SHA256:/absolute/path");
+    char sha[65] = {0};
+    memcpy(sha, pin, 64);
+    struct json *record = read_pinned_json(pin + 65, sha, NULL);
+    const struct json *rows = json_get(record, "new_counts");
+    const bool conditional = !strcmp(json_string(record, "format", ""), "draft-routes-v2");
+    check((conditional || !strcmp(json_string(record, "format", ""), "draft-routes-v1")) &&
+          !strcmp(digest_field(record, "lower_sha256"), lower) &&
+          rows && rows->type == JSON_ARRAY && rows->count == layers,
+          "--draft-routes: incompatible calibration or lower receipt");
+    fprintf(schedule, "#define MODEL_DRAFT_ROUTES 1\n"
+                      "_Static_assert(MODEL_EXPERT_COLLECTIONS == 1 && MODEL_LAYERS == %u, \"route shape\");\n"
+                      "static const float draft_new_fraction[][8] = {\n", layers);
+    for (unsigned l = 0; l < layers; ++l) {
+        const struct json *row = rows->items + l;
+        check(row->type == JSON_ARRAY && row->count == 8, "--draft-routes: invalid depth");
+        fputs("    {", schedule);
+        double previous = 4294967295.0;
+        for (unsigned d = 0; d < 8; ++d) {
+            const struct json *n = row->items + d;
+            check(n->type == JSON_NUMBER && n->number >= (d ? 0 : 1) && n->number <= previous &&
+                  floor(n->number) == n->number, "--draft-routes: invalid counts");
+            fprintf(schedule, "%.9ef,", n->number / row->items[0].number);
+            previous = n->number;
+        }
+        fputs("},\n", schedule);
+    }
+    fputs("};\n", schedule);
+    if (conditional) {
+        const struct json *cold = json_get(record, "cold");
+        check(cold && cold->type == JSON_ARRAY && cold->count == layers, "--draft-routes: invalid cold profile");
+        fputs("#define MODEL_DRAFT_COLD 1\nstatic const float draft_cold_profile[][4][9] = {\n", schedule);
+        for (unsigned l = 0; l < layers; ++l) {
+            const struct json *bins = cold->items + l;
+            check(bins->type == JSON_ARRAY && bins->count == 4, "--draft-routes: invalid history bins");
+            fputs("    {", schedule);
+            for (unsigned i = 0; i < 4; ++i) {
+                const struct json *row = bins->items + i;
+                check(row->type == JSON_ARRAY && row->count == 9, "--draft-routes: invalid conditional depth");
+                fputs("{", schedule);
+                for (unsigned j = 0; j < 9; ++j) {
+                    const struct json *n = row->items + j;
+                    const double prev = j > 1 ? row->items[j-1].number : 0;
+                    check(n->type == JSON_NUMBER && n->number >= prev && n->number <= prev + 1.0000001 &&
+                          (j || n->number <= 1) && (i || j || !n->number) &&
+                          (!i || (j ? n->number <= row[-1].items[j].number : n->number >= row[-1].items[0].number)),
+                          "--draft-routes: invalid coverage or demand");
+                    fprintf(schedule, "%.9ef,", n->number);
+                }
+                fputs("},", schedule);
+            }
+            fputs("},\n", schedule);
+        }
+        fputs("};\n", schedule);
+    }
+    json_free(record);
 }
 
 static uint64_t file_bytes(const struct json *record)
@@ -182,6 +248,82 @@ static struct artifact hash_artifact_range(const char *path, const char *expecte
 static struct artifact hash_artifact(const char *path, const char *expected, uint64_t length, const struct artifact *core)
 {
     return hash_artifact_range(path, expected, length, core, true);
+}
+
+#include "draft_vocab.h"
+
+// Preserve the authenticated BF16 prefix for paired trials. Only the two large intermediate
+// matrices are candidates. Estimate Q4 error on evenly spaced groups before choosing the width.
+static unsigned hyper_bits(const float *w, size_t n)
+{
+    double norm = 0, error = 0;
+    for (size_t g = 0; g < n / 32; g += 31) {
+        const float *v = w + g * 32;
+        float peak = 0;
+        for (unsigned j = 0; j < 32; ++j) peak = fmaxf(peak, fabsf(v[j]));
+        const float scale = peak ? fmaxf(peak / 7, 0x1p-24f) : 1;
+        for (unsigned j = 0; j < 32; ++j) {
+            double diff = v[j] - scale * nearbyintf(v[j] / scale);
+            norm += (double)v[j] * v[j];
+            error += diff * diff;
+        }
+    }
+    return error <= norm * 0.0121 ? 4 : 8; // 11% relative RMS, experimental
+}
+
+static void emit_mixed_hyper(const struct composition *c, const char *path, struct payload *payload, FILE *schedule)
+{
+    const size_t channels = (size_t)c->width * c->residual.streams, original = payload->position;
+    unsigned expected = 0, rank = 0, seen = 0, q4 = 0;
+    check(c->residual.kind == RESIDUAL_HYPER && channels && channels <= 131072 && !(channels % 32),
+          "mixed hyper: incompatible streams");
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        for (unsigned i = 0; i < k->count; ++i) {
+            if (k->ops[i].tech != TECH_HYPER_READ) continue;
+            const unsigned r = k->ops[i].p.hyper.rank;
+            check(r && r <= 8192 && !(r % 32) && (!rank || rank == r), "mixed hyper: expected a uniform group-aligned rank");
+            rank = r;
+            ++expected;
+        }
+    }
+    check(expected, "mixed hyper: no intermediate reads");
+    const size_t n = channels * rank;
+    float *w = checked_malloc(n * sizeof(*w));
+    uint16_t *raw = checked_malloc(n * sizeof(*raw));
+    char *text = read_text(path, NULL);
+    fprintf(schedule, "\n#define MODEL_MIXED_HYPER 1\n#define MIX_RANK %u\n#define MIX_CHANNELS %zu\n"
+                      "static const struct mixed_projection {size_t source, down, up; unsigned db, ub;} mixed_rows[]={\n", rank, channels);
+    // shortcut: staged v1 has no tensor directory. Accept only the contiguous norm/down/up/inject
+    // layout emitted by hyper_weights. Require exact coverage until the receipt carries offsets.
+    for (const char *p = text; (p = strchr(p, '{')); ++p) {
+        size_t norm, down, up, inject;
+        int end = 0;
+        if (sscanf(p, "{%zu, %zu, %zu, %zu}%n", &norm, &down, &up, &inject, &end) != 4 || !end ||
+            !(norm < down && down < up && up < inject && inject < original) ||
+            down - norm != channels * 4 || up - down != n * 2 || inject - up != n * 2) continue;
+        check(++seen <= expected, "mixed hyper: ambiguous offsets");
+        unsigned bits[2];
+        fprintf(schedule, "{%zu,", down);
+        for (unsigned i = 0; i < 2; ++i) {
+            read_at(fileno(payload->file), raw, n * 2, i ? up : down);
+            for (size_t j = 0; j < n; ++j) {
+                uint32_t word = (uint32_t)raw[j] << 16;
+                memcpy(w + j, &word, sizeof(word));
+            }
+            bits[i] = hyper_bits(w, n);
+            q4 += bits[i] == 4;
+            size_t bytes;
+            void *packed = draft_quantize(w, i ? channels : rank, i ? rank : channels, bits[i], &bytes);
+            fprintf(schedule, "%zu,", append(payload, packed, bytes));
+            free(packed);
+        }
+        fprintf(schedule, "%u,%u},\n", bits[0], bits[1]);
+    }
+    check(seen == expected, "mixed hyper: expected %u reads, found %u", expected, seen);
+    fputs("};\n", schedule);
+    fprintf(stderr, "mixed hyper: %u Q4 and %u Q8 matrices, %zu added bytes\n", q4, 2 * seen - q4, payload->position - original);
+    free(text), free(raw), free(w);
 }
 
 static size_t append_qsa_weight(struct payload *payload, const struct tensor *t, bool norm)
@@ -314,7 +456,7 @@ static void validate_exported_assets(const struct staged_link_request *r, const 
 static void candidate_report(const struct staged_link_request *r, const char *lower, const char *binary,
                              const struct artifact *artifacts, const struct artifact *executable,
                              const struct artifact *experts, const char *ple, size_t ple_bytes,
-                             const struct artifact *base, char pin[65])
+                             const struct artifact *base, const char *df_config, size_t df_bytes, unsigned groups, unsigned q3, char pin[65])
 {
     char *text = NULL, readout_mask[65];
     size_t bytes = 0;
@@ -336,6 +478,18 @@ static void candidate_report(const struct staged_link_request *r, const char *lo
         first = false;
     }
     fputc(']', out);
+    if (r->expert_order) fprintf(out, ",\"expert_order_sha256\":\"%.64s\"", r->expert_order);
+    if (r->draft_routes) fprintf(out, ",\"draft_routes_sha256\":\"%.64s\"", r->draft_routes);
+    if (groups) fprintf(out, ",\"head_layout\":{\"groups\":%u,\"q3_after\":%u}", groups, q3);
+    if (r->mixed_hyper) fputs(",\"hyper\":\"mixed-g32-v1\"", out);
+    if (r->dflash && r->compact == 1)
+        fprintf(out, ",\"dflash\":{\"checkpoint_sha256\":\"%.64s\",\"config_sha256\":\"%s\","
+                     "\"format\":\"mixed-g32-v1\",\"embedded_bytes\":%zu,\"shared_readout\":true,\"shared_embedding\":true}",
+                r->dflash, df_config, df_bytes);
+    else if (r->dflash)
+        fprintf(out, ",\"dflash\":{\"checkpoint_sha256\":\"%.64s\",\"config_sha256\":\"%s\","
+                     "\"ffn_bits\":%u,\"codebook_bits\":%u,\"embedded_bytes\":%zu,\"shared_readout\":true,\"shared_embedding\":true}",
+                r->dflash, df_config, r->compact ? r->compact : 4, r->compact ? 4 : 8, df_bytes);
     if (m->tokenizer_source) {
         fputs(",\"tokenizer\":", out);
         tokenizer_profile_json(out, &m->tokenizer_source->profile);
@@ -422,8 +576,37 @@ void link_staged_package(const struct staged_link_request *r)
         free(source);
     }
 
+    if (r->expert_order) {
+        reorder_staged_experts(m->composition, paths[EXPERTS], paths[SCHEDULE], r->expert_order, artifacts[EXPERTS].bytes);
+        file_hash_free(artifacts[EXPERTS].proof);
+        file_hash_free(artifacts[SCHEDULE].proof);
+        artifacts[EXPERTS] = hash_artifact(paths[EXPERTS], NULL, artifacts[EXPERTS].bytes, NULL);
+        artifacts[SCHEDULE] = hash_artifact(paths[SCHEDULE], NULL, 0, NULL);
+    }
+    struct draft_layout layout = {0};
+    if (r->draft_routes) layout = layout_readout(m->composition, r->draft_routes, lower, paths, &artifacts[CORE]);
     const struct artifact base = artifacts[CORE];
     if (r->qsa_weights) upgrade_qsa(m->composition, paths, artifacts);
+    char df_config[65] = {0};
+    size_t before_df = artifacts[CORE].bytes;
+    if (r->dflash || r->mixed_hyper) {
+        FILE *core = fopen(paths[CORE], "a+b"), *schedule = fopen(paths[SCHEDULE], "a");
+        check(core && schedule, "link-staged: cannot open draft addendum");
+        struct payload payload = {core, before_df};
+        if (r->mixed_hyper) emit_mixed_hyper(m->composition, paths[SCHEDULE], &payload, schedule);
+        before_df = payload.position;
+        if (r->draft_routes) emit_draft_routes(schedule, r->draft_routes, lower, m->composition->layers);
+        emit_head_layout(schedule, &payload, m->composition, layout);
+        if (r->dflash) emit_dflash(m->composition, r->dflash, &payload, schedule, df_config, r->compact);
+        fprintf(schedule, "#undef OPERAND_BYTES\n#define OPERAND_BYTES %zu\n", payload.position);
+        check(!ferror(schedule) && !fclose(schedule) && !fclose(core), "link-staged: cannot finish drafter");
+        for (unsigned i = 0; i <= CORE; ++i) {
+            if (i == FORWARD) continue;
+            struct artifact old = artifacts[i];
+            artifacts[i] = hash_artifact_range(paths[i], NULL, i == CORE ? payload.position : 0, &old, false);
+            file_hash_free(old.proof);
+        }
+    }
     struct runtime runtime;
     runtime_build(&runtime, paths[SCHEDULE], r->cpu);
     struct file_hash *published_ple = runtime_link_attested(&runtime, paths[SCHEDULE], paths[CORE], binary, artifacts[PLE].proof);
@@ -447,7 +630,7 @@ void link_staged_package(const struct staged_link_request *r)
         check(sha256_file_cached(ple_path, ple, published_ple) && !strcmp(ple, artifacts[PLE].sha),
               "link-staged: published PLE does not match the lowered bundle");
     candidate_report(r, lower, binary, artifacts, &executable, &experts,
-                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, &base, pin);
+                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, &base, df_config, artifacts[CORE].bytes - before_df, layout.groups, layout.q3, pin);
     sync_package(pending);
     check(sha256_file_cached(binary, executable.sha, executable.proof) && sha256_file_cached(expert_path, experts.sha, experts.proof) &&
           (!published_ple || sha256_file_cached(ple_path, ple, published_ple)), "link-staged: output changed before publication");

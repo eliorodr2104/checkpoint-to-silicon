@@ -30,12 +30,20 @@ struct rows moe_calibration(const struct model *m, const char *corpora, const si
                             uint8_t **language)
 {
     struct tokenizer *t = tokenizer_open_model(m);
-    uint32_t *ids = NULL;
     const struct composition *c = m->composition;
     const size_t length = c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1 && c->context < MOE_ROW ? c->context : MOE_ROW;
+    struct rows rows = moe_calibration_rows(t, length, corpora, per_language, heldout, language);
+    tokenizer_close(t);
+    return rows;
+}
+
+struct rows moe_calibration_rows(struct tokenizer *t, size_t length, const char *corpora, const size_t per_language[],
+                                 struct rows *heldout, uint8_t **language)
+{
+    uint32_t *ids = NULL;
     check(length, "calibration: missing dense context");
     size_t rows = 0;
-    uint32_t *held = checked_malloc(LANGUAGES * MOE_HELD * length * sizeof(uint32_t));
+    uint32_t *held = heldout ? checked_malloc(LANGUAGES * MOE_HELD * length * sizeof(uint32_t)) : NULL;
     *language = NULL;
     for (int lang = 0; lang < LANGUAGES; ++lang) {
         const size_t per = per_language[lang];
@@ -55,17 +63,17 @@ struct rows moe_calibration(const struct model *m, const char *corpora, const si
         }
         rows += per;
         free(starts), free(tokens);
+        if (!heldout) continue;
         tokens = corpus_tokens(t, corpora, language_names[lang], "valid", &valid);  // held-out: its last rows
         check(valid >= MOE_HELD * length, "calibration: the %s valid split is too short", language_names[lang]);
         take(tokens, valid - MOE_HELD * length, MOE_HELD, length, held + lang * MOE_HELD * length);
         free(tokens);
     }
-    tokenizer_close(t);
-    *heldout = (struct rows){held, LANGUAGES * MOE_HELD, length};
+    if (heldout) *heldout = (struct rows){held, LANGUAGES * MOE_HELD, length};
     return (struct rows){ids, rows, length};
 }
 
-enum { DOMAIN_PRIOR_ROUTES = 8, DOMAIN_BATCH_ROWS = 8 };
+enum { DOMAIN_BATCH_ROWS = 8 };
 extern const char modelc_reference_id[65] __attribute__((weak_import));
 struct moe_domains {
     size_t rows[LANGUAGES];

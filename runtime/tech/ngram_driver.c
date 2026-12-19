@@ -11,6 +11,7 @@ struct ple_state {
 };
 static struct ngram_table ple_table;
 static struct ple_state ple_state[MODEL_PLE_LAYERS];
+static float *ple_trial[MODEL_PLE_LAYERS];
 static struct scratch ple_scratch;
 
 // A single buffer is shared between all injecting layers of the accepted token.
@@ -225,6 +226,15 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
     }
     check(s->ring && position == s->end, "PLE: cannot resume from an earlier position without replaying the prefix");
 
+#if VERIFY_FORK
+    if (verify_fork.active && T == 6) {
+        ple_inject(p, w, layer, ids+3, 3, position, H + 3*N);
+        memcpy(s->context, verify_fork.ple[at], sizeof(s->context));
+        memcpy(s->ring, verify_fork.ple[at] + sizeof(s->context), s->bytes);
+        s->end = position;
+        T = 3;
+    }
+#endif
     const unsigned cap = T < NGRAM_PUBLISHED_TOKENS ? T : NGRAM_PUBLISHED_TOKENS;
     size_t per_token = heads * sizeof(uint64_t) + ((size_t)E + N + p->width) * sizeof(float);
 #if MODEL_PLE_FORMAT == NGRAM_PLE_BF16
@@ -320,8 +330,13 @@ static void ple_inject(const struct ngram_p *p, const struct ple_w *w, unsigned 
         const struct kscope outer = kscope_set(K_PLE, KBITS_BF16);
         bf16_neon(2, products, E, n);
         kscope = outer;
-        ngram_mix(p, vector_f32(w->norm_key), vector_f32(w->norm_query), vector_f32(w->norm_conv), vector_f32(w->conv),
-                  s->ring, position + first, keys, values, n, H + (size_t)first * N, mix);
+        for (unsigned j = 0; j < n; j += ple_trial[at] ? 1 : n) {
+            ngram_mix(p, vector_f32(w->norm_key), vector_f32(w->norm_query), vector_f32(w->norm_conv), vector_f32(w->conv),
+                      s->ring, position + first + j, keys + j * N, values + j * p->width,
+                      ple_trial[at] ? 1 : n, H + (size_t)(first + j) * N, mix);
+            if (ple_trial[at])
+                memcpy(ple_trial[at] + (first + j) * N, s->ring + ((position + first + j) % p->ring) * N, N * sizeof(float));
+        }
         first += n;
     }
     s->end = position + T;

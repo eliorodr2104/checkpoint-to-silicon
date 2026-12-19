@@ -61,6 +61,30 @@ static id<MTLBuffer> data(id<MTLDevice> device, const float *input, size_t bytes
     return buffer;
 }
 
+static void masked_qk(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
+{
+    enum { W = 256, K = 19, H = 2, T = 2 };
+    float query[T * H * W], scores[T * H * K] = {0};
+    _Float16 keys[K * W];
+    const uint16_t mask[] = {0x8001, 2, 0x40, 5};
+    for (unsigned i = 0; i < T * H * W; ++i) query[i] = 1 + i / W;
+    for (unsigned i = 0; i < K * W; ++i) keys[i] = 1 + i / W;
+    id<MTLBuffer> out = data(device, scores, sizeof scores);
+    id<MTLBuffer> k = [device newBufferWithBytes:keys length:sizeof keys options:MTLResourceStorageModeShared];
+    id<MTLBuffer> m = [device newBufferWithBytes:mask length:sizeof mask options:MTLResourceStorageModeShared];
+    for (unsigned stride = 0; stride <= 2; stride += 2) {
+        const struct metal_qk_args args = {T, K, H, 1, W, 0.0625f, stride};
+        dispatch(device, queue, library, @"attention_qk_ordered", @[data(device, query, sizeof query), k, out, m],
+                 &args, sizeof args, MTLSizeMake(K, T * H, 1), false);
+        for (unsigned row = 0; row < T * H; ++row)
+            for (unsigned j = 0; j < K; ++j) {
+                bool keep = !stride || (mask[row / H * stride + j / 16] & (1u << (j % 16)));
+                float expected = keep ? 16.0f * (row + 1) * (j + 1) : -INFINITY;
+                assert(((float *)out.contents)[row * K + j] == expected);
+            }
+    }
+}
+
 static float inverse_rms(const float *row, unsigned width, float eps)
 {
     float square = 0;
@@ -359,6 +383,7 @@ int main(int argc, char **argv)
         }
         assert(library && queue);
         tiled_bf16(device, queue, library);
+        masked_qk(device, queue, library);
         ordered_bf16(device, queue, library);
         enum { W = 133, T = 3, S = METAL_RESIDUAL_SOURCES, Q = 3, ROW = T * W };
         const float eps = 1e-6f;

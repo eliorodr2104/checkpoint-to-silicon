@@ -5,6 +5,8 @@
 #include <string.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <limits.h>
 #include <unistd.h>
 
 #include "../src/common/util.h"
@@ -77,6 +79,20 @@ static void fill_ternary(uint8_t *out)
     pack_matrix(codes, unit, offset, scale, WIDTH, HIDDEN, WIDTH_TERNARY, out + 2 * part);
 }
 
+static char *write_order(const char *work)
+{
+    char *profile = path_join(work, "test-order.XXXXXX");
+    int profile_fd = mkstemp(profile);
+    uint32_t record[2 + 3*N] = {LAYERS, EXPERTS};
+    for (unsigned i = 0; i < N; ++i) {
+        const unsigned e = i ^ 1;
+        record[2+3*i] = e % EXPERTS, record[3+3*i] = observed[e], record[4+3*i] = widths[e];
+    }
+    assert(profile_fd >= 0 && write(profile_fd, "C2SIORD1", 8) == 8 &&
+           write(profile_fd, record, sizeof(record)) == sizeof(record) && !close(profile_fd));
+    return profile;
+}
+
 static struct layout write_layout(const char *work, const char *policy, bool counts, unsigned hidden)
 {
     const unsigned bindings = SLOT_READ_QUERIES - SLOT_ROUTER;
@@ -125,6 +141,8 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
                                 .codes_fd = fd, .codes_offset = codes_offset};
     char *sidecar = path_join(work, "test-expert.extents"), *header = path_join(work, "test-expert.schedule");
     FILE *schedule = fopen(header, "w");
+    const bool repack = policy && !strcmp(policy, "repack");
+    if (repack) policy = "frequency";
     assert(schedule && !(policy ? setenv("MODELC_EXPERT_ORDER", policy, 1) : unsetenv("MODELC_EXPERT_ORDER")));
     const unsigned tags = write_experts(&q, schedule, sidecar);
     const bool projected = (widths[N - 1] & EXPERT_PROJECTION_FORMAT_V1) != 0;
@@ -134,6 +152,18 @@ static struct layout write_layout(const char *work, const char *policy, bool cou
         assert(tags == ((1u << 2) | (1u << 4) | (1u << (QUANT_TABLE | 3)) | (plain3 ? 1u << 3 : 0)));
     assert(!fclose(schedule) && !munmap(codes, total) && !close(fd));
 
+    if (repack) {
+        char *profile = write_order(work);
+        char sha[65], pin[4096], absolute[PATH_MAX];
+        assert(realpath(profile, absolute));
+        sha256_file(profile, sha);
+        assert(snprintf(pin, sizeof(pin), "%s:%s", sha, absolute) < (int)sizeof(pin));
+        struct stat st;
+        assert(!stat(sidecar, &st));
+        reorder_staged_experts(&c, sidecar, header, pin, st.st_size);
+        assert(!unlink(profile));
+        free(profile);
+    }
     struct layout out = {.record_at = SIZE_MAX};
     out.bytes = read_text(sidecar, &out.size);
     char *text = read_text(header, NULL);
@@ -269,6 +299,18 @@ int main(int argc, char **argv)
     assert(wide[0].entry == 1 && wide[1].entry == 3 && wide[2].entry == 0 && wide[3].entry == 2 && wide[4].entry == 4);
 
     struct layout base = write_layout(work, NULL, true, HIDDEN), density = write_layout(work, "miss-density", true, HIDDEN);
+    struct layout adjacent = write_layout(work, "locality", true, HIDDEN);
+    assert(adjacent.size == base.size && adjacent.offset[0] + adjacent.extent[0] == adjacent.offset[1]);
+    for (unsigned i = 0; i < N; ++i)
+        assert(!memcmp(base.bytes + base.offset[i], adjacent.bytes + adjacent.offset[i], base.extent[i]));
+    free(adjacent.bytes);
+    char *profile = write_order(work);
+    assert(!setenv("MODELC_EXPERT_LOCALITY", profile, 1));
+    adjacent = write_layout(work, "locality", true, HIDDEN);
+    assert(!unsetenv("MODELC_EXPERT_LOCALITY") && !unlink(profile));
+    assert(!adjacent.offset[1] && adjacent.offset[0] == adjacent.extent[1]);
+    free(profile);
+    free(adjacent.bytes);
     assert(!base.ranked && density.ranked && base.size == density.size && base.slot == density.slot);
     assert(!base.offset[2] && !density.offset[1]);  // T1 first by frequency, the 2-bit expert first by density
     assert(density.offset[0] < density.offset[5]);  // equal ratios preserve the old relative order
@@ -292,6 +334,10 @@ int main(int argc, char **argv)
     widths[N - 1] = expert_projection_v1(3, 4);
     assert(expert_gate_width(widths[N - 1]) == 3 && expert_down_width(widths[N - 1]) == 4);
     struct layout projected = write_layout(work, "frequency", true, HIDDEN);
+    struct layout repacked = write_layout(work, "repack", true, HIDDEN);
+    assert(repacked.size == projected.size && !repacked.offset[1] && repacked.offset[0] == repacked.extent[1]);
+    assert(memcmp(repacked.record, projected.record, sizeof(repacked.record)));
+    free(repacked.bytes);
     assert(base.size == projected.size && base.slot == projected.slot);
     for (unsigned i = 0; i + 1 < N; ++i) {
         assert(base.offset[i] == projected.offset[i] && base.extent[i] == projected.extent[i]);

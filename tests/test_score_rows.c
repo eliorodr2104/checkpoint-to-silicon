@@ -118,7 +118,7 @@ static void parity(void)
             previous_score_rows(&j, 0, ROWS);
             j.nll = current.nll, j.best = current.best, j.top = mode & 1 ? current.top : NULL;
             j.logp = current.logp, j.kl = current.kl;
-            score_rows(&j, 0, ROWS);
+            score_distributions(&j, 0, ROWS);
             same_results(&old, &current);
         }
     }
@@ -135,14 +135,14 @@ static void short_vocabulary(void)
     float logp[REFERENCE_TOP];
     size_t best;
     double nll, kl;
-    score_rows(&(struct score_job){teacher, V, &next, &nll, &best, top, logp, NULL, NULL, NULL, NULL}, 0, 1);
+    score_distributions(&(struct score_job){teacher, V, &next, &nll, &best, top, logp, NULL, NULL, NULL, NULL}, 0, 1);
     assert(best == 1 && top[0] == 1 && top[1] == 2 && top[2] == 0);
     for (unsigned i = V; i < REFERENCE_TOP; ++i) assert(top[i] == top[0] && logp[i] == -INFINITY);
     const double normalization = log(exp(-2.0) + 1 + exp(-1.0));
     assert(logp[0] == (float)-normalization && logp[1] == (float)(-1 - normalization)
            && logp[2] == (float)(-2 - normalization));
     for (unsigned masked = 0; masked < 2; ++masked) {
-        score_rows(&(struct score_job){student, V, &next, &nll, &best, NULL, NULL, top, logp, &kl, masked ? keep : NULL}, 0, 1);
+        score_distributions(&(struct score_job){student, V, &next, &nll, &best, NULL, NULL, top, logp, &kl, masked ? keep : NULL}, 0, 1);
         assert(best == 2 && isfinite(kl));
         if (masked) assert(nll == log((double)V));
         double mass = 0, expected = 0, p_in = 0, q_in = 0;
@@ -171,7 +171,7 @@ static void bench(void)
     for (unsigned n = 0; n < 4; ++n) {
         const double start = seconds();
         if (n == 0 || n == 3) previous_score_rows(&baseline, 0, ROWS);
-        else score_rows(&candidate, 0, ROWS);
+        else score_distributions(&candidate, 0, ROWS);
         printf("%s %.3f ms for %u × %u logits\n", n == 0 || n == 3 ? "old" : "new", (seconds() - start) * 1000, ROWS, V);
     }
     same_results(&old, &current);
@@ -264,8 +264,24 @@ static void check_packed_score(const char *directory)
     puts("test_score_rows: Qwen3 MoE packed scoring remaps only owned ranges with exact scores and repeated reads");
 }
 
+static void check_sweep(void)
+{
+    const size_t sizes[] = {1, sweep_batch_rows(511), sweep_capacity(511, 16384)};
+    assert(sizes[1] == 16 && sizes[2] == 32 && sweep_batch_rows(SWEEP_TOKENS+1) == 1);
+    for (size_t i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
+        struct layer_sweep s = {.layers=3, .rows=35, .batch=sizes[i]};
+        for (size_t layer = 0; layer < s.layers; ++layer)
+            for (size_t j = 0; j < s.rows; j += sizes[i]) {
+                assert(sweep_next(&s) && s.layer == layer && s.first == j);
+                assert(s.count == (s.rows-j < sizes[i] ? s.rows-j : sizes[i]));
+            }
+        assert(!sweep_next(&s));
+    }
+}
+
 int main(int argc, char **argv)
 {
+    check_sweep();
     if (argc == 3 && !strcmp(argv[2], "packed-score")) {
         check_packed_score(argv[1]);
         return 0;

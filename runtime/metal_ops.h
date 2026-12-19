@@ -13,4 +13,4 @@ struct metal_attention_args {
     unsigned tokens, position, first_key, window, heads, kv_heads, head_width, rank, extent, sinks;
     float scale;
 };
-struct metal_qk_args { unsigned tokens, keys, heads, kv_heads, head_width; float scale; };
+struct metal_qk_args { unsigned tokens, keys, heads, kv_heads, head_width; float scale; unsigned mask_stride; };

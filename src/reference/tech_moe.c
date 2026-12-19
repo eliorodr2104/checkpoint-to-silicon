@@ -1,3 +1,4 @@
+#include "../common/minifloat.h"
 // Mixture of experts in FP32: the router (softmax over all logits, or sigmoid scores with a selection bias), the top-k
 // (ties: the lower id), then expert by expert in id order, as transformers adds them, each expert a SwiGLU (softcapped
 // when the op has caps) of its tokens times their weight. Gate and up can use two products or one over the combined gate | up rows,
@@ -151,16 +152,6 @@ static void moe_softmax(const struct moe_p *p, const struct matrix *w, const str
 }
 
 static float sigmoid(float x) { return 1 / (1 + expf(-x)); }
-
-// The nearest float8_e4m3fn value (ties to even), saturating at 448.
-static float e4m3_round(float x)
-{
-    const float a = fabsf(x);
-    if (a == 0) return 0;
-    const int e = (int)floorf(log2f(a));
-    const float step = ldexpf(1, (e < -6 ? -6 : e) - 3), r = fminf(rintf(a / step) * step, 448);
-    return copysignf(r, x);
-}
 
 // The nearest E2M1 value of v (|v| <= 6 expected), rounded as the vendor's equation: half steps below 2, whole below 4,
 // steps of 2 above, each to nearest even.

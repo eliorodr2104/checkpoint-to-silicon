@@ -41,6 +41,9 @@ void panels_open_search(struct panels *panels, const char *model_directory, cons
 void panels_open_model(struct panels *panels, const struct model *model, const char *corpora, unsigned mask, bool with_gate);
 void panels_open_gate_ids(struct panels *panels, const char *directory, unsigned mask, uint32_t vocabulary);
 void panels_close(struct panels *panels);
+// Paired NLL on a mapped source decoder and candidate. No certificate or vendor reference.
+int mapped_gate(const char *directory, const char *source, const char *candidate, const char *corpora,
+                const char *rows, double z);
 
 enum { SEARCH_COHORT_VERSION = 1 };
 struct search_cohort { char ids[65], readout_mask[65]; };
@@ -64,6 +67,16 @@ bool gate_near(int language, const char *split, size_t count, size_t first, size
 // Total NLL per panel and language, of the reference ([0]) and of the model ([1]); kl: the model's total KL from the
 // reference (top tokens plus a rest bin, as the gate's), when the reference side was scored with the same panels.
 struct quality { unsigned mask; double nll[PANELS][LANGUAGES][2], tokens[PANELS][LANGUAGES], kl[PANELS][LANGUAGES]; };
+struct score_cache {
+    int fd;
+    char search[96], gate[96];
+    const struct hybrid_plan *source;
+};
+struct mapped_routes { size_t experts; unsigned *counts; };  // domain x expert
+void mapped_search(const char *binary, const char *directory, const struct panels *p, struct quality *q,
+                   struct mapped_routes *routes, const struct score_cache *cache);
+int mapped_gate_panels(const char *directory, const char *source, const char *candidate, const struct panels *p,
+                       double limit, double z, FILE *report, const char *work, const struct score_cache *cache);
 // Fills the reference side, the model side, or both (NULL skips one): the reference can be scored before
 // quantize_model takes it over.
 void quality_score(struct quality *quality, struct panels *panels, const struct reference *reference,

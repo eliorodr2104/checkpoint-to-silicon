@@ -9,7 +9,7 @@
 #include "../ir/model.h"
 
 // float8_e4m3fn: sign, 4 exponent bits (bias 7), 3 mantissa bits, no infinities, NaN at 0x7f and 0xff.
-float fp8_e4m3(uint8_t byte);
+#include "../common/minifloat.h"
 // NVFP4 rows: two E2M1 codes per byte (even column in the low nibble), one float8_e4m3fn scale per 16 columns, and the
 // tensor's factor (amax / outer_scale_denominator): value = (E2M1 x scale) x factor, rounded as FP32 does each step.
 void nvfp4_widen(const uint8_t *codes, const uint8_t *scales, float factor, size_t rows, size_t columns, float *out);

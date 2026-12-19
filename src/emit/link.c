@@ -94,6 +94,49 @@ static void copy_forward(const char *schedule_copy, const char *schedule, const 
 #define RUNTIME_FLAGS(mcpu) "xcrun", "clang", "-arch", "arm64", mcpu, "-O3", "-fblocks", "-ffp-contract=off", "-Wall", \
     "-Wextra", "-Werror", "-Wno-unused-function", "-DGPU_PREFILL=1", "-fobjc-arc"
 
+static char *mapped_dir, *mapped_header, *mapped_binary;
+
+static void mapped_cleanup(void)
+{
+    if (!mapped_dir) return;
+    unlink(mapped_header);
+    unlink(mapped_binary);
+    rmdir(mapped_dir);
+    free(mapped_header);
+    free(mapped_binary);
+    free(mapped_dir);
+    mapped_dir = NULL;
+}
+
+void link_mapped_text(const char *output, const char *schedule, size_t length, const char *payload)
+{
+    check(!file_exists(output), "link: output exists: %s", output);
+    mapped_dir = path_sibling(output, ".mapped-XXXXXX");
+    check(mkdtemp(mapped_dir), "link: cannot stage mapped binary: %s", strerror(errno));
+    mapped_header = path_join(mapped_dir, "mapped_schedule.h");
+    mapped_binary = path_join(mapped_dir, "decoder");
+    check(!atexit(mapped_cleanup), "link: cannot register cleanup");
+    write_file(mapped_header, schedule, length);
+    struct runtime runtime;
+    runtime_build(&runtime, mapped_header, "native");
+    runtime.storage = MAPPED_WEIGHTS;
+    runtime_link_attested(&runtime, mapped_header, payload, mapped_binary, NULL);
+    runtime_free(&runtime);
+    char *hot = NULL;
+    if (payload) {
+        hot = checked_malloc(strlen(output)+5);
+        sprintf(hot, "%s.hot", output);
+        check(!link(payload, hot), "link: cannot publish %s: %s", hot, strerror(errno));
+    }
+    if (link(mapped_binary, output)) {
+        int error = errno;
+        if (hot) unlink(hot);
+        fail("link: cannot publish %s: %s", output, strerror(error));
+    }
+    free(hot);
+    mapped_cleanup();
+}
+
 static char *metal_compiler(void)
 {
     const char *configured = getenv("MODELC_METAL");
@@ -112,6 +155,7 @@ static char *metal_compiler(void)
 
 void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
 {
+    r->storage = EMBEDDED_WEIGHTS;
     const char *base = compiler_tmpdir();
     r->scratch = path_join(base, "modelc.XXXXXX");
     check(mkdtemp(r->scratch), "mkdtemp: %s", strerror(errno));
@@ -239,7 +283,9 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
     // copies in a directory of their own.
     char *include = path_join(r->scratch, "include"), *schedule_copy, *forward = path_sibling(schedule, "forward.h");
     check(mkdir(include, 0700) == 0, "mkdir %s: %s", include, strerror(errno));
-    schedule_copy = path_join(include, "schedule.h");
+    const bool mapped = r->storage == MAPPED_WEIGHTS;
+    check(!mapped || (!r->metal_object && !ple_source), "link: invalid sidecars for a mapped schedule");
+    schedule_copy = path_join(include, mapped ? "mapped_schedule.h" : "schedule.h");
     char *forward_copy = path_join(include, "forward.h");
     size_t size, forward_size = 0;
     char *text = read_text(schedule, &size);
@@ -265,9 +311,13 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
         RUNTIME_DIR "/native.c", "-o", output, NULL};
     const char *dspark_sources[] = {
         RUNTIME_DIR "/../src/common/json.c", RUNTIME_DIR "/../src/common/util.c", RUNTIME_DIR "/../src/frontend/dspark.c",
-        RUNTIME_DIR "/../src/frontend/safetensors.c", RUNTIME_DIR "/../src/reference/dspark_block.c",
+        RUNTIME_DIR "/../src/frontend/safetensors.c", RUNTIME_DIR "/../src/common/table.c", RUNTIME_DIR "/../src/reference/dspark_block.c",
         RUNTIME_DIR "/../src/reference/dspark_head.c", RUNTIME_DIR "/../src/reference/tech_dspark.c", "-framework", "Accelerate", NULL};
-    const char *const *base = r->metal_object ? clang : cpu_only;
+    const char *external[] = {RUNTIME_FLAGS(r->mcpu), "-I", include, RUNTIME_DIR "/mapped.c",
+                          RUNTIME_DIR "/../src/common/util.c", RUNTIME_DIR "/../src/common/json.c",
+                          RUNTIME_DIR "/../src/common/table.c", RUNTIME_DIR "/../src/frontend/tokenizer.c",
+                          "-framework", "CoreFoundation", "-framework", "Accelerate", "-o", output, NULL};
+    const char *const *base = mapped ? external : r->metal_object ? clang : cpu_only;
     char *manifest = path_join(r->scratch, "prefill.metallib.manifest");
     const char *variants[] = {"-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__mtlvariants", "-Xlinker", manifest};
     const char *command[sizeof(clang) / sizeof(*clang) + sizeof(dspark_sources) / sizeof(*dspark_sources)
@@ -288,28 +338,32 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
     rmdir(include);
     free(schedule_copy), free(include), free(forward), free(forward_copy);
 
-    // A MoE payload's expert file (lower: WEIGHTS.experts) goes next to the binary as OUTPUT.experts, an APFS clone.
-    char *experts = checked_malloc(strlen(weights) + sizeof(".experts")), *copy = checked_malloc(strlen(output) + sizeof(".experts"));
-    strcat(strcpy(experts, weights), ".experts"), strcat(strcpy(copy, output), ".experts");
-    remove(copy);
-    check(access(experts, F_OK) || clonefile(experts, copy, 0) == 0, "cannot clone %s to %s: %s", experts, copy, strerror(errno));
-    free(experts), free(copy);
-    struct file_hash *ple_hash = ple ? link_ple(weights, output, ple_payload, ple_digest, ple_source) : NULL;
+    struct file_hash *ple_hash = NULL;
+    if (!mapped) {
+        // A MoE payload's expert file (lower: WEIGHTS.experts) goes next to the binary as OUTPUT.experts, an APFS clone.
+        char *experts = checked_malloc(strlen(weights) + sizeof(".experts")), *copy = checked_malloc(strlen(output) + sizeof(".experts"));
+        strcat(strcpy(experts, weights), ".experts"), strcat(strcpy(copy, output), ".experts");
+        remove(copy);
+        check(access(experts, F_OK) || clonefile(experts, copy, 0) == 0, "cannot clone %s to %s: %s", experts, copy, strerror(errno));
+        free(experts), free(copy);
+        ple_hash = ple ? link_ple(weights, output, ple_payload, ple_digest, ple_source) : NULL;
+    }
 
-    // The binary must report exactly the payload it embeds.
-    struct mapped payload = map_file(weights);
+    // A source decoder references shards directly and has no compact payload yet.
+    struct mapped payload = weights ? map_file(weights) : (struct mapped){0};
     char *info_text;
     const char *info[] = {output, "info", NULL};
     run_program(info, NULL, &info_text);
     const char *error = NULL;
     struct json *info_json = json_parse(info_text, &error);
     check(info_json, "%s info: %s", output, error);
-    check((size_t)json_number(info_json, "weights_bytes", -1) == payload.size,
-          "%s embeds %.0f weight bytes, the payload has %zu", output, json_number(info_json, "weights_bytes", -1),
-          payload.size);
+    const char *field = mapped ? "hot_bytes" : "weights_bytes";
+    check(json_number(info_json, field, -1) == (double)payload.size,
+          "%s reports %.0f weight bytes, the payload has %zu", output, json_number(info_json, field, -1), payload.size);
+    if (mapped) fputs(info_text, stdout);
     json_free(info_json);
     free(info_text);
-    unmap_file(payload);
+    if (weights) unmap_file(payload);
     return ple_hash;
 }
 

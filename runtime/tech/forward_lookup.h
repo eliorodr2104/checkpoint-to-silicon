@@ -1,6 +1,55 @@
 // Included after the generated forward and prefill. Save the mutable DeltaNet carries/rings, PLE
 // history and incomplete QSA group sums. Positional K/V is recovered by the causal prefix.
-struct forward_lookup_stats { unsigned trials, rejected, replays, declined, compact_crossings; };
+struct forward_lookup_stats { unsigned trials, rejected, replays, declined, compact_crossings, repairs; double repair_ms; };
+static bool draft_repair;
+#ifdef MODEL_EXPERTS
+#include "draft_residency.h"
+#endif
+
+static size_t trial_rows(float *base, unsigned T)
+{
+    size_t n = 0;
+    for (unsigned i = 0; i < MODEL_DELTANET_STATES; ++i) {
+        const struct deltanet_p *p = &delta_trial[i].shape;
+        delta_trial[i].rows = base ? base + n : NULL;
+        n += (size_t)2 * T * (deltanet_width(p) + p->v_heads);
+    }
+#if MODEL_PLE_FORMAT
+    _Static_assert(DRAFT_MAX + 1 <= NGRAM_PUBLISHED_TOKENS, "speculative PLE must fit one chunk");
+    for (unsigned i = 0; i < MODEL_PLE_LAYERS; ++i) {
+        ple_trial[i] = base ? base + n : NULL;
+        n += (size_t)T * MODEL_HYPER_STREAMS * MODEL_WIDTH;
+    }
+#endif
+#if MODEL_QSA
+    for (unsigned i = 0; i < MODEL_KV_LAYERS; ++i) {
+        if (!qsa_states[i].index) continue;
+        qsa_trial[i] = base ? base + n : NULL;
+        n += (size_t)T * qsa_states[i].index->dim;
+    }
+#endif
+    return n * sizeof(float);
+}
+
+static void repair_trial(const unsigned *ids, unsigned position, unsigned T, unsigned kept)
+{
+    (void)ids;
+    for (unsigned i = 0; i < MODEL_DELTANET_STATES; ++i) delta_commit_rows(i, position, T, kept);
+#if MODEL_PLE_FORMAT
+    for (unsigned i = 0; i < MODEL_PLE_LAYERS; ++i) {
+        struct ple_state *s = ple_state + i;
+        const size_t width = MODEL_HYPER_STREAMS * MODEL_WIDTH, ring = s->bytes / (width * sizeof(float));
+        uint64_t rows[NGRAM_MAX_HEADS];
+        for (unsigned j = 0; j < kept; ++j) {
+            ngram_hash_rows(&model_ple_layers[i].hash, s->context, ids + j, 1, rows);
+            memcpy(s->ring + ((position + j) % ring) * width, ple_trial[i] + j * width, width * sizeof(float));
+        }
+        s->end = position + kept;
+    }
+#endif
+    if (dr.open) dr.ring_end = position + kept;
+    state_written = position + kept;
+}
 
 // A KV5 trial may span two groups. It cannot replace the half of the FP16 ring holding the
 // current group's committed prefix. An older half it replaces already has complete INT8 keys.
@@ -24,9 +73,16 @@ static unsigned forward_lookup_formats(void)
 static unsigned forward_lookup_depth(const struct compiled_model *model, const struct sampler *sampler, unsigned wanted)
 {
     const char *cpu = SETTING("PREFILL"), *decode = SETTING("DECODE");
-    if (!memory.bounded || sampler->temperature > 0 || !cpu || strcmp(cpu, "neon") ||
+    if (!memory.bounded || sampler->temperature > 0 || !cpu || (strcmp(cpu, "neon") && strcmp(cpu, "cpu")) ||
         (decode && strcmp(decode, "cpu")) || generated_q4 || delta_direct_tokens < 2)
         return 0;
+#if SME_PREFILL
+    // Let long prompts use SME, keeping the anchor and verification rows on the same NEON path.
+    if (use_sme) {
+        if (sme_decode || sme_tokens <= 2) return 0;
+        if (wanted + 1 >= sme_tokens) wanted = sme_tokens - 2;
+    }
+#endif
 #ifdef MODEL_YARN_ORIGINAL
     if (yarn_on) return 0;
 #endif
@@ -125,16 +181,15 @@ static void forward_lookup_copy(unsigned char **data, void *state, size_t bytes,
     *data += bytes;
 }
 
-static void forward_lookup_state(unsigned char *copy, unsigned position, bool restore)
+static void forward_lookup_tail(unsigned char *copy, unsigned position, bool restore, unsigned kept)
 {
-    for (unsigned i = 0; i < MODEL_DELTANET_STATES; ++i) {
-        struct delta_state *s = delta_state + i;
-        forward_lookup_copy(&copy, s->storage, s->bytes, restore);
-        if (restore) s->end = position;
-    }
+    (void)copy, (void)position, (void)restore, (void)kept;
 #if MODEL_PLE_FORMAT
     for (unsigned i = 0; i < MODEL_PLE_LAYERS; ++i) {
         struct ple_state *s = ple_state + i;
+#if VERIFY_FORK
+        if (!restore && verify_fork.active) verify_fork.ple[i] = copy;
+#endif
         forward_lookup_copy(&copy, s->context, sizeof(s->context), restore);
         forward_lookup_copy(&copy, s->ring, s->bytes, restore);
         if (restore) s->end = position;
@@ -144,10 +199,14 @@ static void forward_lookup_state(unsigned char *copy, unsigned position, bool re
     for (unsigned i = 0; i < MODEL_KV_LAYERS; ++i) {
         struct qsa_state *s = qsa_states + i;
         if (!s->index) continue;
+#if VERIFY_FORK
+        if (!restore && verify_fork.active) verify_fork.qsa[i] = copy;
+#endif
         forward_lookup_copy(&copy, s->sum, (size_t)s->index->dim * sizeof(float), restore);
         if (!restore) continue;
         const size_t after = page_bytes(qsa_key_bytes(s));
-        s->end = position;
+        s->end = position + kept;
+        if (kept) memcpy(s->sum, qsa_trial[i] + (kept - 1) * s->index->dim, s->index->dim * sizeof(float));
         const size_t keep = page_bytes(qsa_key_bytes(s));
         if (after > keep) {
             release_pages((unsigned char *)s->keys + keep, after - keep);
@@ -155,6 +214,19 @@ static void forward_lookup_state(unsigned char *copy, unsigned position, bool re
         }
     }
 #endif
+}
+
+static void forward_lookup_state(unsigned char *copy, unsigned position, bool restore, unsigned kept)
+{
+    for (unsigned i = 0; i < MODEL_DELTANET_STATES; ++i) {
+        struct delta_state *s = delta_state + i;
+#if VERIFY_FORK
+        if (!restore && verify_fork.active) verify_fork.delta[i] = copy;
+#endif
+        forward_lookup_copy(&copy, s->storage, s->bytes, restore);
+        if (restore) s->end = position;
+    }
+    forward_lookup_tail(copy, position, restore, kept);
 }
 
 static bool forward_lookup_fits(const struct compiled_model *model, unsigned position, unsigned T, size_t bytes)
@@ -175,6 +247,14 @@ static bool forward_lookup_fits(const struct compiled_model *model, unsigned pos
         const size_t kv = kv_resident_bytes(model, kv_round_end(model, end));
         if (kv > memory.kv) growth = kv - memory.kv;
     }
+#if MODEL_DFLASH
+    if (df.active && df.pipeline == 2) {
+        const size_t stride = DF_L * 2 * DF_KV * (df.half ? sizeof(__fp16) : sizeof(float));
+        const size_t kv = (position < DF_WINDOW ? position + 1 : DF_WINDOW) * stride;
+        if (kv > df.cache.used) growth += page_bytes(kv) - page_bytes(df.cache.used);
+        if (!df.workspace.used) growth += page_bytes(sizeof(struct df_workspace));
+    }
+#endif
     if (growth > room) return false;
     size_t minimum = forward_lookup_growth(end, T) + bytes;
     if (!history) minimum += page_bytes((size_t)MODEL_CONTEXT * sizeof(*history));
@@ -189,9 +269,36 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
                                  unsigned remaining, unsigned *accepted, unsigned *next, struct forward_lookup_stats *stats)
 {
     const unsigned T = k + 1;
-    const size_t state_bytes = forward_lookup_state_bytes(position), logit_bytes = (size_t)T * MODEL_READOUT * sizeof(float);
+    const size_t state_bytes = forward_lookup_state_bytes(position);
+    unsigned rows = T;
+    const unsigned *input = ids;
+    bool alternate = false;
+#if VERIFY_FORK
+    unsigned pair[6];
+    // shortcut: the packed verifier supports two equal depth-two paths and dense KV.
+    // Longer paths, spill, insufficient room and other formats keep lazy branching.
+    if (policy.tree == 2 && policy.source == DF_NEURAL && policy.forked && k == 2 &&
+        model->format == KV_FP16 && !kv_spill_enabled && !df.pipeline && DF_B >= 6 && BLOCK >= 6 &&
+        position <= MODEL_CONTEXT - 6 && delta_direct_tokens >= 6
+#if SME_PREFILL
+        && (!use_sme || sme_tokens > 6)
+#endif
+#if MODEL_GPU_HYBRID
+        && !hybrid_verifying
+#endif
+        && forward_lookup_fits(model, position, 6, page_bytes(state_bytes + 6u*MODEL_READOUT*sizeof(float)
+                                                         + (draft_repair ? trial_rows(NULL, T) : 0)))) {
+        memcpy(pair, ids, 3*sizeof(unsigned));
+        pair[3] = ids[0], pair[4] = policy.alternative, pair[5] = policy.child;
+        input = pair;
+        rows = 6;
+    }
+#endif
+    const size_t logit_bytes = (size_t)rows * MODEL_READOUT * sizeof(float);
     const size_t logit_offset = (state_bytes + sizeof(float) - 1) & ~(sizeof(float) - 1);
-    const size_t bytes = page_bytes(logit_offset + logit_bytes);
+    const size_t extra = draft_repair ? trial_rows(NULL, T) : 0;
+    const bool repair = extra && forward_lookup_fits(model, position, T, page_bytes(logit_offset + logit_bytes + extra));
+    const size_t bytes = page_bytes(logit_offset + logit_bytes + (repair ? extra : 0));
     if (!state_bytes || !forward_lookup_fits(model, position, T, bytes)) {
         ++stats->declined;
         return false;
@@ -206,11 +313,47 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
     }
     ++stats->trials;
     if (model->format == KV_COMPACT && position % KIVI_GROUP + T > KIVI_GROUP) ++stats->compact_crossings;
-    forward_lookup_state(copy, position, false);
+#if VERIFY_FORK
+    verify_fork.active = rows != T;
+#endif
+    forward_lookup_state(copy, position, false, 0);
+    if (repair) trial_rows((float *)(copy + logit_offset + logit_bytes), T);
     const unsigned prior_kv = kv_valid;
     const size_t prior_charge = memory.kv;
     float *logits = (float *)(copy + logit_offset);
-    block_step(model, ids, T, position, logits, true);
+#if MODEL_GPU_HYBRID
+    hybrid_prefill = hybrid_verifying && !metal_pressure();
+#endif
+#if MODEL_DFLASH
+    verify_batch.active = df.active;
+    if (verify_batch.active && verify_batch.specialize && k >= 2 && k <= 4 && rows == T)
+        ++verify_batch.fixed[k];
+#endif
+    block_step(model, input, rows, position, logits, true);
+#if MODEL_DFLASH
+    verify_batch.active = false;
+    // Packed siblings do not form a linear prefix. Exclude them from the read controller.
+    if (verify_batch.meter_reads && rows != T) memset(verify_batch.cold, 0, sizeof(verify_batch.cold));
+#endif
+#if VERIFY_FORK
+    if (verify_fork.active) {
+        verify_fork.active = false;
+        state_written = position + T;
+        policy.forked = false;
+        ++policy.parallel;
+        policy.verified += 2;
+        alternate = best_token(logits) == pair[4];
+        if (alternate) {
+            ++policy.hits;
+            ++policy.alternate;
+            memcpy(ids+1, pair+4, 2*sizeof(unsigned));
+            logits += (size_t)3 * MODEL_READOUT;
+        }
+    }
+#endif
+#if MODEL_GPU_HYBRID
+    hybrid_prefill = false;
+#endif
 
     unsigned n = 0;
     bool terminal = false;
@@ -228,24 +371,37 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
 
     // As in ordinary generation, never feed the final emitted ID when it hits EOS or the output limit.
     const unsigned committed = n + !terminal;
-    if (committed != T) {
-        forward_lookup_state(copy, position, true);
+    // A selected sibling needs its own KV, taps and state. Rebuild only its committed prefix.
+    const bool replay = alternate || (!repair && committed != T);
+    if (committed != T || alternate) {
+        const double start = milliseconds();
+        forward_lookup_state(copy, position, true, replay ? 0 : committed);
         // KV5 keeps written capacity charged, including tentative disk records. On replay each row
         // uses only its causal values and the partial group's FP16 keys. Its INT8 keys are repacked
         // from the real rows on closure. Any tentative future group is overwritten before it is read.
-        if (model->format == KV_FP16 && kv_valid > prior_kv) {
+        if (replay && model->format == KV_FP16 && kv_valid > prior_kv) {
             kv_advise(model, prior_kv, kv_valid, MADV_FREE_REUSABLE);
             if (kv_valid > kv_released) kv_released = kv_valid;
             kv_valid = prior_kv;
             memory.kv = prior_charge;
         }
         state_written = position;
+        if (!replay) {
+            repair_trial(ids, position, T, committed);
+            ++stats->repairs;
+            stats->repair_ms += milliseconds() - start;
+        }
     }
+    if (repair) trial_rows(NULL, T);
     argmax.logits = NULL;  // the readout's cached maxima refer to the temporary logits
     check(!munmap(copy, bytes), "draft: could not release verification workspace");
     memory_uncharge(bytes);
-    if (committed != T) {
+    if (replay) {
         ++stats->replays;
+        if (alternate) {
+            block_step(model, ids, committed, position, NULL, false);
+            return true;
+        }
         for (unsigned i = 0; i < committed; ++i)
             block_step(model, ids + i, 1, position + i, NULL, false);
     }

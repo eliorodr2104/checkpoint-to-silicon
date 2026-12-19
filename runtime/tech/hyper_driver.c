@@ -113,15 +113,31 @@ static bool hyper_fuse_applies(const struct hyper_p *p, unsigned T, bool sme)
            (size_t)p->streams * p->width * p->rank > hyper_fuse_elements;
 }
 
-static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, const float *H, unsigned first,
+static void hyper_read_product(const struct hyper_p *p, const struct hyper_w *w, const float *H, unsigned first,
                             unsigned T, row_t *output, float *inject)
 {
     static struct scratch workspace;
     const unsigned channels = p->streams * p->width;
     const size_t row = (2 * (size_t)channels + p->rank) * sizeof(float);
     const size_t limit = (2 * (size_t)channels + MODEL_HYPER_RANK_MAX) * sizeof(float);
+#if MODEL_MIXED_HYPER
+    const struct mixed_projection *packed = NULL;
+    if (mixed_hyper && inject) {
+        for (size_t i = 0; i < sizeof(mixed_rows) / sizeof(*mixed_rows); ++i)
+            if (mixed_rows[i].source == w->down) {
+                packed = mixed_rows + i;
+                break;
+            }
+        check(packed && p->rank == MIX_RANK && channels == MIX_CHANNELS && w->up == w->down + 2ull * MIX_CHANNELS * MIX_RANK,
+              "mixed hyper: unbound projection");
+    }
+#endif
 #if MODEL_GPU_HYBRID
-    if (hybrid_prefill && (hybrid_ops & HYBRID_HYPER)) {
+    if (hybrid_prefill && (hybrid_ops & HYBRID_HYPER)
+#if MODEL_MIXED_HYPER
+        && !packed
+#endif
+    ) {
         const struct gpu_hyper_read read = {p->width, p->streams, p->rank, T, p->eps, w->norm, w->down, w->up, w->inject};
         if (gpu_hyper_read(&read, H + (size_t)first * channels, output[0], inject)) return;
     }
@@ -138,6 +154,15 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
 #else
     const bool sme = false;
 #endif
+#if MODEL_MIXED_HYPER
+    if (packed) {
+        kscope_set(K_HYPER, packed->db);
+        g32_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T);
+        const struct bf16_job job = {bf16_rows(w->inject), Hn, inject, p->streams};
+        kscope_set(K_HYPER, KBITS_BF16);
+        bf16_neon(1, &job, channels, T);
+    } else
+#endif
     if (sme) {
         const size_t offsets[2] = {w->down, w->inject};
         const unsigned rows[2] = {p->rank, p->streams};
@@ -152,6 +177,12 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
     pass.y = down;
     span_run(hyper_mid_span, &pass, T, HYPER_SPAN_TOKENS);
     kscope_set(K_HYPER, KBITS_BF16);
+#if MODEL_MIXED_HYPER
+    if (packed) {
+        kscope_set(K_HYPER, packed->ub);
+        g32_product(packed->up, packed->ub, MIX_CHANNELS, MIX_RANK, down, mix, T);
+    } else
+#endif
     if (hyper_fuse_applies(p, T, sme)) {
         hyper_fused = (typeof(hyper_fused)){p, bf16_rows(w->up), down, Hn, output[0]};
         const unsigned units = (p->width + HYPER_FUSE_COLUMNS - 1) / HYPER_FUSE_COLUMNS;
@@ -164,8 +195,7 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
         if (inject) hyper_inject_row(p, inject);
         kscope = outer;
         return;
-    }
-    if (sme) {
+    } else if (sme) {
         const unsigned rows = channels;
         float *const output = mix;
         bf16_multiply(1, &w->up, &rows, &output, down, p->rank, T);
@@ -177,4 +207,13 @@ static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, co
     pass = (struct hyper_pass){.p = p, .a = Hn, .b = mix, .x = output[0], .inject = inject};
     span_run(hyper_read_span, &pass, T, HYPER_SPAN_TOKENS);
     kscope = outer;
+}
+
+static void hyper_read_rows(const struct hyper_p *p, const struct hyper_w *w, const float *H, unsigned first,
+                            unsigned T, row_t *output, float *inject)
+{
+    hyper_read_product(p, w, H, first, T, output, inject);
+#if MODEL_DFLASH
+    if (inject) df_capture(output, T);
+#endif
 }

@@ -48,6 +48,7 @@ static const char *mode_text(enum setting field, const char *value)
     if (field == DRAFT) {
         if (!strcmp(value, "default")) return "Runtime default";
         if (!strcmp(value, "lookup2")) return "Prompt lookup · up to 2 drafts";
+        if (!strcmp(value, "dflash2")) return "DFlash · up to 2 drafts";
         if (!strcmp(value, "dspark2")) return "DSpark · up to 2 drafts";
     }
     if (!strcmp(value, "off")) return "Off";
@@ -92,6 +93,7 @@ static const wchar_t *choice_detail(enum setting field, const char *value)
         if (!strcmp(value, "default")) return L"Whatever the runtime picks when nothing is set.";
         if (!strcmp(value, "off")) return L"One token per step. Works with every KV format.";
         if (!strcmp(value, "lookup2")) return L"Copies likely continuations from the prompt, then verifies them. Needs no extra model. Best when the reply repeats the context. Not with PLE read-ahead.";
+        if (!strcmp(value, "dflash2")) return L"Experimental embedded drafter with prefix reuse on disk5. Turn off PLE read-ahead first.";
         if (!strcmp(value, "dspark2")) return L"A small draft model proposes tokens. Needs KV0 in RAM.";
     }
     if (field == QSA_INDEX && !strcmp(value, "fixed-on")) return L"This build always uses the index.";

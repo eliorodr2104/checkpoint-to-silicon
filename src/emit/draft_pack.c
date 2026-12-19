@@ -8,6 +8,7 @@
 
 #include "../common/util.h"
 #include "../ir/model.h"
+#include "../quant/quant.h"
 #include "../reference/reference.h"
 
 enum { GROUP = 32, PAGE = 16384, MAX_TENSORS = 64 };
@@ -47,32 +48,119 @@ static void add_tensor(struct pack *p, const char *name, const struct tensor *t,
     add(p, name, "f32", t->shape[0], columns, n * sizeof(float), f);
 }
 
+// Experimental second quantization of cold rows. Keep original offsets of all subsequent tensors.
+void draft_head_pack3(uint8_t *dst, const float *block, unsigned n, unsigned W)
+{
+    check(n && n % 4 == 0 && W && W <= 8192 && W % QUANT_GROUP == 0, "draft vocabulary: invalid Q3 shape");
+    float *units = header_units(block, n, W, 3);
+    const size_t groups = (size_t)n * W / QUANT_GROUP;
+    float *offset = checked_malloc(2 * groups * sizeof(float)), *scale = offset + groups;
+    uint8_t *codes = checked_malloc((size_t)n * W);
+    for (size_t g = 0; g < groups; ++g) {
+        const float *x = block + g*QUANT_GROUP;
+        float lo = x[0], hi = x[0];
+        for (unsigned j = 1; j < QUANT_GROUP; ++j) lo = fminf(lo, x[j]), hi = fmaxf(hi, x[j]);
+        offset[g] = lo;
+        scale[g] = (hi-lo)/7;
+        header_round(units[g*QUANT_GROUP/W], offset+g, scale+g, true);
+        for (unsigned j = 0; j < QUANT_GROUP; ++j)
+            codes[g*QUANT_GROUP+j] = (uint8_t)fminf(7, fmaxf(0, nearbyintf((x[j]-offset[g])/scale[g])));
+    }
+    pack_matrix(codes, units, offset, scale, n, W, 3, dst);
+    free(codes);
+    free(offset);
+    free(units);
+}
+
+double draft_error(const float *sample, size_t count, unsigned bits)
+{
+    check(count && !(count % GROUP), "draft: incomplete groups");
+    size_t bytes;
+    void *packed = draft_quantize(sample, count/GROUP, GROUP, bits, &bytes);
+    const float top = (1 << (bits-1))-1;
+    double norm = 0, error = 0;
+    for (size_t j = 0; j < count; ++j) {
+        _Float16 h;
+        memcpy(&h, (const char *)packed + 2*(j/GROUP), 2);
+        const float scale = h, x = sample[j];
+        const double d = fabsf(x) - scale * fminf(top, nearbyintf(fabsf(x)/scale));
+        norm += (double)x*x;
+        error += d*d;
+    }
+    free(packed);
+    return norm ? error/norm : 0;
+}
+
+// Use the very same fitted scales as the encoder, including half rounding.
+unsigned draft_width(const float *weights, size_t count, double tolerance)
+{
+    check(count && !(count % GROUP) && tolerance >= 0 && tolerance <= 1, "draft: invalid calibration");
+    const unsigned widths[] = {2, 3, 4};
+    const size_t groups = count/GROUP, take = groups < 4096 ? groups : 4096;
+    float *sample = checked_malloc(take*GROUP*sizeof(float));
+    for (size_t g = 0; g < take; ++g)
+        memcpy(sample+g*GROUP, weights+(g*groups/take)*GROUP, GROUP*sizeof(float));
+    unsigned chosen = 8;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (draft_error(sample, take*GROUP, widths[i]) <= tolerance*tolerance) {
+            chosen = widths[i];
+            break;
+        }
+    }
+    free(sample);
+    return chosen;
+}
+
 // Rows x columns floats to group-wise symmetric integers: per row and group of 32 an FP16 scale, then the codes (4 bits:
 // 16 bytes per group, byte j holding element j in its low nibble and element j + 16 in its high one).
-static void *quantize(const float *w, size_t rows, size_t columns, unsigned bits, size_t *bytes)
+void *draft_quantize(const float *w, size_t rows, size_t columns, unsigned bits, size_t *bytes)
 {
-    check(columns % GROUP == 0, "draft-pack: columns must be a multiple of %d", GROUP);
+    check((bits == 2 || bits == 3 || bits == 4 || bits == 8) && rows && columns && !(columns % GROUP) && rows <= SIZE_MAX / 8 / columns,
+          "draft-pack: invalid group32 shape or bit width");
     const size_t groups = columns / GROUP, scales = rows * groups * sizeof(uint16_t), codes = rows * columns * bits / 8;
     uint8_t *out = checked_malloc(scales + codes);
     uint16_t *scale = (uint16_t *)out;
     uint8_t *q = out + scales;
-    const int top = bits == 4 ? 7 : 127;
+    const int top = (1 << (bits - 1)) - 1;
     for (size_t r = 0; r < rows; ++r)
         for (size_t g = 0; g < groups; ++g) {
             const float *x = w + r * columns + g * GROUP;
             float peak = 0;
             for (int i = 0; i < GROUP; ++i) peak = fmaxf(peak, fabsf(x[i]));
-            const uint16_t sb = half_bits(peak ? peak / top : 1);
+            float step = peak ? peak / top : 1;
+            // Refit the small signed alphabet to the group, including clipped outliers.
+            if (bits < 4 && peak) {
+                for (unsigned pass = 0; pass < 4; ++pass) {
+                    double dot = 0, norm = 0;
+                    for (int i = 0; i < GROUP; ++i) {
+                        float v = nearbyintf(fminf(fabsf(x[i]) / step, top));
+                        dot += (double)v * fabsf(x[i]);
+                        norm += v * v;
+                    }
+                    if (!norm) break;
+                    step = (float)(dot / norm);
+                }
+            }
+            // Some selector groups are smaller than the minimum positive half.
+            const uint16_t sb = half_bits(fmaxf(step, 0x1p-24f));
             _Float16 h;
             memcpy(&h, &sb, sizeof(h));
             const float s = (float)h;
+            check(isfinite(s) && s > 0, "draft-pack: unrepresentable scale");
             scale[r * groups + g] = sb;
             for (int i = 0; i < GROUP; ++i) {
+                check(isfinite(x[i]), "draft-pack: non-finite value");
                 int v = (int)lrintf(x[i] / s);
                 v = v > top ? top : v < -top ? -top : v;
                 const size_t at = r * columns + g * GROUP + i;
                 if (bits == 8) q[at] = (uint8_t)(int8_t)v;
-                else if (i < GROUP / 2) q[(at - i) / 2 + i] = (uint8_t)(v & 15);  // a group's byte j: element j low, j + 16 high
+                else if (bits < 4) {
+                    // Four 8-lane slices of low pairs, plus one bit per lane for Q3.
+                    uint8_t *block = q + (at - i) / GROUP * (bits * 4);
+                    if (!i) memset(block, 0, bits * 4);
+                    block[i % 8] |= (v & 3) << (2 * (i / 8));
+                    if (bits == 3 && v < 0) block[8 + i / 8] |= 1u << (i % 8);
+                } else if (i < GROUP / 2) q[(at - i) / 2 + i] = (uint8_t)(v & 15);  // a group's byte j: element j low, j + 16 high
                 else q[(at - i) / 2 + i - GROUP / 2] |= (uint8_t)((v & 15) << 4);
             }
         }
@@ -95,7 +183,7 @@ static void add_experts(struct pack *p, const char *prefix, const struct tensor 
             const size_t first = (which == 2 ? e : 2 * e + (size_t)which) * rows * columns;
             reference_widen(which == 2 ? down : gate_up, first, rows * columns, w);
             size_t bytes;
-            void *q = quantize(w, rows, columns, bits, &bytes);
+            void *q = draft_quantize(w, rows, columns, bits, &bytes);
             if (!all) each = bytes, all = checked_malloc(each * E);
             check(bytes == each, "draft-pack: uneven expert bytes");
             memcpy(all + total, q, bytes), total += bytes;

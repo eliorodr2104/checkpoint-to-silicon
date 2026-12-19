@@ -460,7 +460,7 @@ void reference_blocks(const struct model *m, const struct reference_layer *y, fl
 size_t reference_score_batch(const struct reference *r, size_t T)
 {
     if (r->inkling) return 8;
-    return r->model->experts && T && T < SWEEP_TOKENS ? SWEEP_TOKENS / T : 1;
+    return r->model->experts ? sweep_batch_rows(T) : 1;
 }
 
 void reference_sweep(const struct reference *r, const struct stream *s, size_t rows, size_t T, uint64_t *counts,
@@ -470,98 +470,27 @@ void reference_sweep(const struct reference *r, const struct stream *s, size_t r
     const size_t K = m->experts_per_token, E = m->experts, batch = reference_score_batch(r, T);
     float *x = checked_malloc(batch * T * m->width * sizeof(float));
     uint32_t *chosen = counts || trace ? checked_malloc(batch * T * K * sizeof(uint32_t)) : NULL;
-    for (unsigned l = 0; l < m->layers; ++l) {
-        const struct reference_layer *y = reference_layer(r, l);
-        for (size_t row0 = 0; row0 < rows; row0 += batch) {
-            const size_t n = rows - row0 < batch ? rows - row0 : batch;
-            stream_read(s, row0, n, x);
-            reference_blocks(m, y, x, n, T, chosen && y->router.data ? chosen : NULL);
-            stream_write(s, row0, n, x);
-            for (size_t row = row0; row < row0 + n; ++row) {
-                const uint32_t *own = chosen ? chosen + (row - row0) * T * K : NULL;
-                uint64_t *c = counts ? counts + ((group ? group[row] : 0) * m->layers + l) * E : NULL;
-                for (size_t i = 0; c && y->router.data && i < T * K; ++i) ++c[own[i]];
-                for (size_t i = 0; trace && y->router.data && i < T * K; ++i) trace[(row * m->layers + l) * T * K + i] = (uint8_t)own[i];
-            }
+    struct layer_sweep sweep = {.layers=m->layers, .rows=rows, .batch=batch};
+    const struct reference_layer *y = NULL;
+    while (sweep_next(&sweep)) {
+        const unsigned l = (unsigned)sweep.layer;
+        const size_t row0 = sweep.first, n = sweep.count;
+        if (!row0) y = reference_layer(r, l);
+        stream_read(s, row0, n, x);
+        reference_blocks(m, y, x, n, T, chosen && y->router.data ? chosen : NULL);
+        stream_write(s, row0, n, x);
+        for (size_t row = row0; row < row0 + n; ++row) {
+            const uint32_t *own = chosen ? chosen + (row - row0) * T * K : NULL;
+            uint64_t *c = counts ? counts + ((group ? group[row] : 0) * m->layers + l) * E : NULL;
+            for (size_t i = 0; c && y->router.data && i < T * K; ++i) ++c[own[i]];
+            for (size_t i = 0; trace && y->router.data && i < T * K; ++i) trace[(row * m->layers + l) * T * K + i] = (uint8_t)own[i];
         }
-        reference_release(r, l);
-        release_codes(r, 1 + (size_t)l * LAYER_MATRICES, LAYER_MATRICES);
+        if (row0+n == rows) {
+            reference_release(r, l);
+            release_codes(r, 1 + (size_t)l * LAYER_MATRICES, LAYER_MATRICES);
+        }
     }
     free(x), free(chosen);
-}
-
-// Per position of a chunk of logits: the argmax and the NLL of the next token (its own sums only).
-struct score_job {
-    const float *logits;
-    size_t V;
-    const uint32_t *next;
-    double *nll;
-    size_t *best;
-    uint32_t *top;
-    float *logp;
-    const uint32_t *ref_top;  // the reference's top tokens: kl gets each position's KL from it
-    const float *ref_logp;
-    double *kl;
-    const bool *keep;
-};
-
-static void score_rows(const void *context, size_t begin, size_t end)
-{
-    const struct score_job *j = context;
-    const unsigned ranked = j->V < REFERENCE_TOP ? (unsigned)j->V : REFERENCE_TOP;
-    for (size_t i = begin; i < end; ++i) {
-        const float *row = j->logits + i * j->V;
-        uint32_t *top = j->top ? j->top + i * REFERENCE_TOP : NULL;
-        float value[REFERENCE_TOP];
-        size_t best = 0;
-        if (j->keep) {
-            while (best < j->V && !j->keep[best]) ++best;
-            check(best < j->V, "reference: empty kept vocabulary");
-        }
-        float maximum = row[best];
-        if (top) {
-            unsigned n = 0;
-            for (size_t k = 0; k < j->V; ++k) {
-                const float v = row[k];
-                if ((!j->keep || j->keep[k]) && v > maximum) best = k, maximum = v;
-                // Teacher ranks the full vocabulary. The strict insertion order keeps the lower id first on ties.
-                if (n == REFERENCE_TOP && v <= value[n - 1]) continue;
-                unsigned at = n < REFERENCE_TOP ? n++ : n - 1;
-                for (; at && value[at - 1] < v; --at) value[at] = value[at - 1], top[at] = top[at - 1];
-                value[at] = v, top[at] = (uint32_t)k;
-            }
-        } else {
-            for (size_t k = best + 1; k < j->V; ++k)
-                if ((!j->keep || j->keep[k]) && row[k] > maximum) best = k, maximum = row[k];
-        }
-        double total = 0;
-        for (size_t k = 0; k < j->V; ++k)
-            if (!j->keep || j->keep[k]) total += exp((double)row[k] - maximum);
-        const double log_total = log(total);
-        j->nll[i] = j->keep && !j->keep[j->next[i]] ? log((double)j->V) : maximum + log_total - row[j->next[i]];
-        j->best[i] = best;
-        if (j->ref_top) {  // as the runtime's score with MODEL_SCORE_TOP
-            const uint32_t *ref_top = j->ref_top + i * REFERENCE_TOP;
-            const float *ref_logp = j->ref_logp + i * REFERENCE_TOP;
-            double kl = 0, p_in = 0, q_in = 0;
-            for (unsigned k = 0; k < REFERENCE_TOP; ++k) {
-                const uint32_t token = ref_top[k];
-                if (j->keep && !j->keep[token]) continue;
-                const double lp = ref_logp[k];
-                if (k && token == ref_top[0] && lp == -INFINITY) continue;  // short-vocabulary padding
-                const double p = exp(lp);
-                const double log_q = row[token] - maximum - log_total;
-                kl += p * (lp - log_q), p_in += p, q_in += exp(log_q);
-            }
-            if (p_in < 1) kl += (1 - p_in) * log((1 - p_in) / fmax(1 - q_in, 1e-12));
-            j->kl[i] = kl;
-        }
-        if (top) {
-            float *logp = j->logp + i * REFERENCE_TOP;
-            for (unsigned m = 0; m < ranked; ++m) logp[m] = (float)(value[m] - maximum - log_total);
-            for (unsigned m = ranked; m < REFERENCE_TOP; ++m) top[m] = top[0], logp[m] = -INFINITY;
-        }
-    }
 }
 
 static struct score score_hidden(const struct matrix *head, int head_file, const float *hidden, const uint32_t *ids, size_t count,
@@ -894,7 +823,7 @@ static struct score score_hidden(const struct matrix *head, int head_file, const
         timers[TIME_LOGITS] += seconds() - start, start = seconds();
         parallel_for(n, 1, &(struct score_job){logits, V, ids + t0 + 1, nll, best, top ? top + t0 * REFERENCE_TOP : NULL,
                                                 logp ? logp + t0 * REFERENCE_TOP : NULL, ref_top ? ref_top + t0 * REFERENCE_TOP : NULL,
-                                                ref_logp ? ref_logp + t0 * REFERENCE_TOP : NULL, kl, keep}, score_rows);
+                                                ref_logp ? ref_logp + t0 * REFERENCE_TOP : NULL, kl, keep}, score_distributions);
         for (size_t i = 0; i < n; ++i) {  // added in order
             score.nll += nll[i];
             if (ref_top) score.kl += kl[i];

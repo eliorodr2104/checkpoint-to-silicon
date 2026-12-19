@@ -802,28 +802,33 @@ struct gpu_qk_view gpu_hybrid_qk(const struct gpu_attention *a)
     ++hybrid_metrics.rejected[M_QK];
     const struct gpu_qk_view unsupported = {0};
     if (hybrid_failed || !hybrid_qk || a->tokens < 2 || a->tokens > hybrid_capacity || !a->heads || !a->kv_heads
-        || a->heads % a->kv_heads || !a->head_width || a->head_width % 8 || a->head_width > 128 || !(a->scale > 0))
+        || a->heads % a->kv_heads || !a->head_width || a->head_width % 8 || a->head_width > 256 || !(a->scale > 0))
         return unsupported;
     const unsigned first = a->window && a->position + 1 > a->window ? a->position + 1 - a->window : 0;
     const unsigned keys = a->position + a->tokens - first;
     if (keys > 4096 || (a->window && (!a->slots || keys > a->slots))) return unsupported;
     const size_t rows = (size_t)a->tokens * a->heads, queries = rows * a->head_width * sizeof(float);
     const size_t stride = (size_t)a->kv_heads * a->head_width * sizeof(uint16_t);
-    if (queries + keys * stride > hybrid_sources.length || rows * keys * sizeof(float) > hybrid_rows.length) return unsupported;
+    const unsigned mask_stride = a->mask ? a->mask_stride : 0;
+    if (a->mask && (a->window || a->slots || mask_stride != (keys + 15) / 16)) return unsupported;
+    const size_t mask_at = queries + keys * stride, mask_bytes = (size_t)a->tokens * mask_stride * sizeof(uint16_t);
+    if (mask_at + mask_bytes > hybrid_sources.length || rows * keys * sizeof(float) > hybrid_rows.length) return unsupported;
     @autoreleasepool {
         unsigned char *stage = hybrid_sources.contents;
-        hybrid_metrics.activation_stage += queries + keys * stride;
+        hybrid_metrics.activation_stage += mask_at + mask_bytes;
+        if (mask_bytes) memcpy(stage + mask_at, a->mask, mask_bytes);
         memcpy(stage, a->query, queries);
         stage_attention_rows(stage + queries, a->keys, stride, first, keys, a->slots);
         struct metal_pass pass = {0};
         id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
         if (!encoder) return unsupported;
-        const struct metal_qk_args args = {a->tokens, keys, a->heads, a->kv_heads, a->head_width, a->scale};
+        const struct metal_qk_args args = {a->tokens, keys, a->heads, a->kv_heads, a->head_width, a->scale, mask_stride};
         [encoder setComputePipelineState:hybrid_qk];
+        [encoder setBuffer:hybrid_sources offset:mask_bytes ? mask_at : 0 atIndex:3];
         [encoder setBuffer:hybrid_sources offset:0 atIndex:0];
         [encoder setBuffer:hybrid_sources offset:queries atIndex:1];
         [encoder setBuffer:hybrid_rows offset:0 atIndex:2];
-        [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreads:MTLSizeMake(keys, rows, 1)
             threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, METAL_OP_SIMDGROUPS, 1)];
         if (!hybrid_finish(&pass, M_QK, 1)) return unsupported;

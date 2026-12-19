@@ -26,6 +26,8 @@ size_t lower_staged_payload(const struct quantized_model *quantized, const char 
 void emit_indexed_gpu_rule(FILE *schedule, const struct composition *composition);
 void emit_gpu_rule(FILE *schedule, const struct composition *composition, const unsigned *bits, size_t count);
 // The expert file at path and its tables in schedule (lower's and lower_general's). Returns the NEON format tags.
+void reorder_staged_experts(const struct composition *, const char *path, const char *header,
+                            const char *pin, size_t file_bytes);
 unsigned write_experts(const struct quantized_model *quantized, FILE *schedule, const char *path);
 // A MoE op's parameters as the runtime's static const struct moe_c name (of the collection model_collections[0]).
 void emit_moe(FILE *out, const char *name, const struct moe_p *moe, bool bf16_router);
@@ -45,6 +47,7 @@ size_t lower_general(const struct quantized_model *quantized, const char *schedu
 // Shared by lower.c and general.c.
 struct payload { FILE *file; size_t position; };
 size_t append(struct payload *p, const void *data, size_t bytes);  // at a 4-byte boundary; returns the offset
+void copy_packed_row(const uint8_t *in, size_t from, uint8_t *out, size_t to, size_t groups, unsigned bits);
 size_t append_readout(struct payload *p, const struct quantized_model *q, const struct readout_order *words);
 void emit_readout(FILE *out, const struct readout_order *words, bool tied);
 void signs(FILE *out, const char *upper, const char *lower, size_t n);

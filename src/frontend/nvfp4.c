@@ -7,16 +7,6 @@
 #include <string.h>
 #include <unistd.h>
 
-float fp8_e4m3(uint8_t b)
-{
-    const int exponent = b >> 3 & 15, mantissa = b & 7;
-    if (exponent == 15 && mantissa == 7) return NAN;
-    const float magnitude = exponent ? ldexpf(1 + mantissa / 8.0f, exponent - 7) : ldexpf(mantissa / 8.0f, -6);
-    return b & 0x80 ? -magnitude : magnitude;
-}
-
-static const float E2M1[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, -0.0f, -0.5f, -1, -1.5f, -2, -3, -4, -6};
-
 struct row_output { float *values; size_t first, split; };
 
 // For an interleaved tensor, place even source rows first and odd rows after them in gate | up order.

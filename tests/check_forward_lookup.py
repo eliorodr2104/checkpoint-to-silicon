@@ -21,8 +21,8 @@ def encoded(ids):
     return " ".join(map(str, (len(ids), *ids))).encode("ascii") + b"\n"
 
 
-def runtime(binary, args, env, data=b""):
-    child = subprocess.run([binary, *args], input=data, env=env, capture_output=True, timeout=60)
+def runtime(binary, args, env, data=b"", *, timeout=60):
+    child = subprocess.run([binary, *args], input=data, env=env, capture_output=True, timeout=timeout)
     if child.returncode:
         raise AssertionError((args, child.returncode, child.stderr.decode(errors="replace")))
     return child.stdout
@@ -47,9 +47,9 @@ def logit_checksum(binary, env, prefix, data, step):
     return metrics["bench_checksum"]
 
 
-def serve(binary, env, cases):
+def serve(binary, env, cases, *, timeout=60):
     data = b"".join(f"generate {limit} ".encode("ascii") + encoded(ids) for ids, limit in cases)
-    rows = responses(runtime(binary, ["serve"], env, data))
+    rows = responses(runtime(binary, ["serve"], env, data, timeout=timeout))
     assert len(rows) == len(cases)
     return rows
 
@@ -152,6 +152,10 @@ def check_compact(binary, env, context, stops, scratch):
             spilled = compare(binary, spill, cases, depth)
             for policy, rows in ((ram, reference), (spill, spilled)):
                 assert [tokens for tokens, _ in rows] == [tokens for tokens, _ in reference]
+                repaired = compare(binary, policy | {"MODEL_DRAFT_REPAIR": "1"}, cases, depth)
+                for (a, old), (b, new) in zip(rows, repaired):
+                    assert a == b and not new["forward_lookup_replays"]
+                    assert new["forward_lookup_repairs"] == old["forward_lookup_replays"]
                 m = [metrics for _, metrics in rows]
                 assert all(row["forward_lookup_depth"] == depth and row["reused_tokens"] == 0 for row in m)
                 assert m[0]["accepted_drafts"] == depth and m[0]["forward_lookup_replays"] == 0
@@ -233,6 +237,15 @@ def check(binary, scratch):
     eos = eos_case(binary, env, stops)
     cases = [(good, 9), (bad, 9), (partial, 9), (good, 2), (eos, 9), (good, 9)]
     rows = compare(binary, env, cases)
+    cpu_env = env | {"MODEL_PREFILL": "cpu", "MODEL_SME_DECODE": "0", "MODEL_SME_TOKENS": "16",
+                     "MODEL_DRAFT_REPAIR": "1"}
+    cpu_rows = compare(binary, cpu_env, cases)
+    assert all(m["forward_lookup_depth"] == 3 for _, m in cpu_rows)
+    assert any(m["forward_lookup_trials"] for _, m in cpu_rows)
+    repaired = compare(binary, env | {"MODEL_DRAFT_REPAIR": "1"}, cases)
+    for (a, old), (b, new) in zip(rows, repaired):
+        assert a == b and not new["forward_lookup_replays"]
+        assert new["forward_lookup_repairs"] == old["forward_lookup_replays"]
     good_m, bad_m, partial_m, limit_m, eos_m, last_m = (m for _, m in rows)
     assert rows[0][0] == rows[-1][0] and good_m["accepted_drafts"] == last_m["accepted_drafts"]
     assert good_m["accepted_drafts"] >= 3 and good_m["forward_lookup_replays"] == 0

@@ -3,7 +3,9 @@
 #include <Block.h>
 #include <dispatch/dispatch.h>
 #include <os/os_sync_wait_on_address.h>
+#include <pthread.h>
 
+static int fixture_completion(pthread_cond_t *, pthread_mutex_t *);
 static int fixture_wait_on_address(void *, uint64_t, size_t, os_sync_wait_on_address_flags_t);
 static void fixture_dispatch_async(dispatch_queue_t, dispatch_block_t);
 
@@ -14,12 +16,14 @@ static void fixture_dispatch_async(dispatch_queue_t, dispatch_block_t);
 #define TUNE_EXPERT_SLOTS 2
 #define TUNE_EXPERT_PREFETCH 1
 #define os_sync_wait_on_address fixture_wait_on_address
+#define pthread_cond_wait fixture_completion
 #define dispatch_async fixture_dispatch_async
 #define main runtime_main
 #include "../runtime/native.c"
 #undef main
 #undef dispatch_async
 #undef os_sync_wait_on_address
+#undef pthread_cond_wait
 
 enum { EXTENT = MODEL_EXPERT_SLOT_BYTES, TOKENS = 35 };
 static const struct weight extents[] = {{0, 2}, {EXTENT, 2}, {0, 2}, {EXTENT, 2}};
@@ -41,6 +45,71 @@ static uint64_t used[2], ghost[MODEL_EXPERT_ENTRIES];
 static _Atomic uint32_t ready[2];
 static bool fetched[2], fake_read;
 static unsigned selected_waits;
+static unsigned completion_wakes;
+static int fixture_completion(pthread_cond_t *cond, pthread_mutex_t *lock)
+{
+    if (cond != &tier.completed || !fake_read) return pthread_cond_wait(cond, lock);
+    assert(lock == &tier.lock && tier.waiting_any && completion_wakes < 2);
+    // An unrelated wake comes first. Only the second slot ever completes.
+    if (++completion_wakes == 2) atomic_store_explicit(ready + 1, 1, memory_order_release);
+    return 0;
+}
+
+static void check_wait_any(void)
+{
+    const unsigned later[] = {0, 1};
+    group.pending[0] = ready;
+    group.pending[1] = ready + 1;
+    atomic_store(ready, 0);
+    atomic_store(ready + 1, 0);
+    fake_read = true;
+    const unsigned before = expert_stats.bypasses;
+    expert_wait_any(later, 2);
+    assert(completion_wakes == 2 && !tier.waiting_any && !atomic_load(ready));
+    assert(expert_stats.bypasses == before + 1);
+    // A completion between the initial scan and locking must not sleep.
+    atomic_store(ready, 1);
+    expert_wait_any(later, 2);
+    assert(completion_wakes == 2 && expert_stats.bypasses == before + 1);
+    fake_read = false;
+}
+
+static void check_coalesce(void)
+{
+    unsigned later[] = {0, 1}, waiting = 2;
+    group.pending[0] = ready;
+    group.pending[1] = ready + 1;
+    group.first[0] = 0, group.first[1] = 1, group.first[2] = 2;
+    atomic_store(ready, 0);
+    atomic_store(ready + 1, 1);
+    const unsigned before = expert_stats.windows;
+    // Mode 2 alone never delays a singleton. A rescan appends without duplicating it.
+    unsigned n = group_ready_batch(later, &waiting);
+    assert(n == 1 && group.run[0] == 1 && waiting == 1 && later[0] == 0);
+    atomic_store(ready, 1);
+    assert(group_collect(later, &waiting, n) == 2 && !waiting);
+    assert(group.run[0] == 1 && group.run[1] == 0);
+
+    expert_coalesce_ns = 1000;
+    waiting = 2;
+    assert(group_ready_batch(later, &waiting) == 2 && !waiting);
+    atomic_store(ready + 1, 0);
+    group.first[1] = 2;
+    waiting = 2;
+    assert(group_ready_batch(later, &waiting) == 1 && waiting == 1);
+    assert(expert_stats.windows == before);
+    // Timeout must preserve the outstanding slot and account for the delay.
+    later[0] = 0, waiting = 2;
+    group.first[1] = 1;
+    const uint64_t ns = expert_stats.coalesce_ns;
+    assert(group_ready_batch(later, &waiting) == 1 && waiting == 1 && later[0] == 1);
+    assert(expert_stats.windows == before + 1 && expert_stats.coalesce_ns >= ns + expert_coalesce_ns);
+    atomic_store(ready + 1, 1);
+    assert(group_ready_batch(later, &waiting) == 1 && !waiting && group.run[0] == 1);
+    assert(expert_stats.windows == before + 1);
+    expert_coalesce_ns = 0;
+}
+
 static bool hold_speculation;
 static dispatch_block_t delayed_speculation;
 
@@ -360,6 +429,30 @@ static void check_wait(void)
     expert_wait(pending[0]);
     assert(!memcmp(weight_base(where[0]), packed, EXTENT));
     atomic_store(&ready[0], 1);
+    reset_slots(2, 0);
+    const struct route routes[] = {{.expert = {0}}, {.expert = {1}}};
+    const double decay = tier.decay;
+    tier.decay = 0.95;
+    tier.score[0] = tier.score[1] = 0;
+    recent_uses(&collection, 0, routes, 2, 1);
+    const double old = tier.score[0];
+    assert(old > 0 && old < tier.score[1]);
+    tier.score[0] = tier.score[1] = 0;
+    recent_uses(&collection, 0, routes, 1, 1);
+    recent_uses(&collection, 0, routes + 1, 1, 1);
+    assert(tier.score[0] == old && tier.score[1] == 1);
+    tier.score[0] = tier.score[1] = 0;
+    tier.decay = decay;
+    expert_pairs = true;
+    expert_joined = 0;
+    const unsigned reversed[] = {1, 0};
+    assert(load_experts(&collection, 0, reversed, 2, where) == 2 && expert_joined == 1);
+    assert(!memcmp(weight_base(where[0]), packed + EXTENT, EXTENT));
+    assert(!memcmp(weight_base(where[1]), packed, EXTENT));
+    expert_pairs = false;
+    unsigned char head[16], tail[16];
+    read_pair(tier.fd, EXTENT-16, head, 16, 10240, tail, 16);
+    assert(!memcmp(head, packed+EXTENT-16, 16) && !memcmp(tail, packed+EXTENT+10240, 16));
 }
 
 static void check_dormant_forecast(void)
@@ -856,6 +949,17 @@ static void check_compact_slots(void)
     expert_fit();
     assert(tier.active == 1 && tier.slot_of[3] < 0 && tier.slot_of[1] == 0);
 
+    // A cached later hit has reserved the sole wide slot. Issue two wide demands in order.
+    reset_slots(2, 0);
+    tier.entry_class[0] = 1;
+    assign_slot(0, &collection, 0, 1);
+    const unsigned both[] = {0, 1};
+    struct weight where[2];
+    assert(load_experts(&collection, 0, both, 2, where) == 1);
+    assert(!memcmp(weight_base(where[0]), packed, EXTENT));
+    assert(load_experts(&collection, 0, both+1, 1, where) == 1);
+    assert(!memcmp(weight_base(where[0]), packed+EXTENT, EXTENT));
+
     tier.slot_off = NULL, tier.slot_class = NULL, tier.slot_n = 0, tier.slots = map;
     memset(tier.entry_class, 0, sizeof(tier.entry_class));
     assert(!munmap(small, 3 * EXTENT));
@@ -882,6 +986,27 @@ int main(int argc, char **argv)
     compare(1);
     compare(7);
     compare(TOKENS);
+    expert_ready_first = 1;
+    compare(1);
+    compare(7);
+    compare(TOKENS);
+    check_wait_any();
+    expert_ready_first = 2;
+    check_coalesce();
+    compare(1);
+    compare(7);
+    compare(TOKENS);
+    expert_coalesce_ns = 4000;
+    compare(1);
+    compare(7);
+    compare(TOKENS);
+    expert_coalesce_ns = 0;
+    expert_ready_first = 0;
+    const size_t small = MODEL_EXPERT_FILE_BYTES / 4;
+    assert(expert_slot_target(small, EXTENT, 0, "auto") == small);
+    assert(expert_slot_target(small*2, EXTENT, 0, "auto") == expert_slot_target(small*2, EXTENT, 0, NULL));
+    assert(expert_slot_target(small, EXTENT, 2, "auto") == 2*EXTENT);
+    assert(expert_slot_target(small, EXTENT, 2, "1") == EXTENT);
     check_wait();
     check_dormant_forecast();
     check_pressure_and_rewind();

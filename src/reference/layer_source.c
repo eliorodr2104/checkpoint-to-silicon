@@ -1090,7 +1090,8 @@ static void bind_qsa_upgrade(struct layer_layout *layout, const char *manifest, 
 }
 
 void run_link_stages(const char *directory, const char *pin, const char *lower, const char *output,
-                     const char *cpu, unsigned domains, const char *qsa_weights)
+                     const char *cpu, unsigned domains, const char *qsa_weights, const char *dflash, bool mixed_hyper, unsigned compact,
+                     const char *draft_routes, const char *expert_order)
 {
     struct layer_layout layout = {.keep_offsets = qsa_weights != NULL};
     load_layout(&layout, directory, pin, NULL);
@@ -1102,7 +1103,7 @@ void run_link_stages(const char *directory, const char *pin, const char *lower, 
     char weights_sha[65];
     if (qsa_weights) bind_qsa_upgrade(&layout, pin, qsa_weights, weights_sha);
     link_staged_package(&(struct staged_link_request){m, &origin, pin, generation, lower, output, cpu,
-                                                      domains, qsa_weights ? weights_sha : NULL});
+                                                      domains, qsa_weights ? weights_sha : NULL, dflash, mixed_hyper, compact, draft_routes, expert_order});
     if (qsa_weights)
         for (size_t i = 0; i < m->tensor_count; ++i) free((void *)m->tensors[i].data);
     free(layout.offsets);

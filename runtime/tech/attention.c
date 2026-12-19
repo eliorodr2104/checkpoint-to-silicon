@@ -1354,6 +1354,20 @@ static void attention_run_block(const struct attention_c *c, const struct attent
                                 struct compiled_model *model, unsigned state, float *k_ring, float *v_ring, row_t *qh,
                                 row_t *kh, row_t *vh, unsigned T, unsigned position, row_t *out, unsigned plan)
 {
+#if VERIFY_FORK
+    if (verify_fork.active && T == 6) {
+        // KV0 writes the same three logical slots twice. No sibling is visible to the other.
+        attention_run_block(c, w, index, model, state, k_ring, v_ring, qh+3, kh+3, vh+3, 3, position, out+3, plan);
+        if (qsa_enabled && index) {
+            struct qsa_state *s = qsa_states + state;
+            const size_t after = page_bytes(qsa_key_bytes(s));
+            s->end = position;
+            memory_uncharge(after - page_bytes(qsa_key_bytes(s)));
+            memcpy(s->sum, verify_fork.qsa[state], index->dim * sizeof(float));
+        }
+        T = 3;
+    }
+#endif
     static float query[BLOCK][MODEL_Q], gate[BLOCK][MODEL_Q], mixed[BLOCK][MODEL_Q], key[BLOCK * MODEL_KV],
         value[BLOCK * MODEL_KV], conv_key[BLOCK * MODEL_KV], conv_value[BLOCK * MODEL_KV], wide_key[BLOCK][MODEL_KV],
         wide_value[BLOCK][MODEL_KV], relative[BLOCK * MODEL_RELATIVE_MAX], sink[BLOCK][MODEL_HEADS],
@@ -1378,6 +1392,10 @@ static void attention_run_block(const struct attention_c *c, const struct attent
     float *projected_q = packed_gate ? scratch_workspace(&packed_scratch, T * packed_row_bytes, BLOCK * packed_row_bytes) : query[0];
     const bool dynamic_conv = (c->options & ATTENTION_DYNAMIC) != 0;
     bool shared_decode = T == 1 && qh == kh && qh == vh;
+#if MODEL_DFLASH
+    if (verify_batch.active && verify_batch.specialize && T >= 3 && T <= 5 && !c->taps && qh == kh && qh == vh)
+        shared_decode = true;
+#endif
 #if SME_PREFILL
     shared_decode &= !use_sme || T < sme_tokens;  // each original phase can independently use SME
 #endif
@@ -1562,10 +1580,14 @@ static void attention_run_block(const struct attention_c *c, const struct attent
             if (p->sinks) p->sinks = sink[t0];
             if (p->relative) p->relative = relative + (size_t)t0 * MODEL_HEADS * c->d_rel;
 #if MODEL_GPU_HYBRID_ATTENTION
-            if (!index && hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && m > 1) {
-                if (format == KV_FP16) {
+            if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && m > 1) {
+                // Only the first two disk5 groups have contiguous FP16 keys from row zero.
+                if (format == KV_FP16 || (format == KV_COMPACT && options.kv_spill_state && !kv.quantized)) {
                     const struct gpu_attention input = {
                         .query = query[t0], .keys = kv.keys, .tokens = m, .position = position + t0,
+#if MODEL_QSA
+                        .mask = options.qsa_mask, .mask_stride = options.qsa_stride,
+#endif
                         .window = c->window, .slots = options.slots, .heads = MODEL_HEADS, .kv_heads = MODEL_KV_HEADS,
                         .head_width = MODEL_HEAD_WIDTH, .scale = MODEL_ATTENTION_SCALE,
                     };

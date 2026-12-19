@@ -75,6 +75,14 @@ static void finish_readout(const float *src, unsigned stride, float *dst, unsign
 // padded buffer in chunks (then best_token scans the logits).
 static void readout_capped(float (*x)[MODEL_WIDTH], unsigned T, float *logits, float cap)
 {
+#if COMPACT_HEAD_AVAILABLE
+    const bool greedy = compact_head.greedy && !compact_head.k && !cap && T <= TILE_TOKENS;
+    if (greedy) {
+        compact_head.k = 1;
+        compact_head.rows = MODEL_READOUT;
+        compact_head.tiles = NULL;
+    }
+#endif
     const unsigned tile = head.bits & WEIGHT_TABLE ? TABLE_PANEL : 4, ROWS = (MODEL_READOUT + tile - 1) / tile * tile;
     static struct scratch padded;
     float *rows = NULL;
@@ -89,4 +97,7 @@ static void readout_capped(float (*x)[MODEL_WIDTH], unsigned T, float *logits, f
         finish_readout(y, ROWS, logits + (size_t)t0 * MODEL_READOUT, MODEL_READOUT, n, cap);
     }
     if (ROWS != MODEL_READOUT) argmax.logits = NULL;
+#if COMPACT_HEAD_AVAILABLE
+    if (greedy) compact_head.k = 0;
+#endif
 }

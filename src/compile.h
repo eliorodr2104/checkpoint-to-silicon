@@ -6,12 +6,17 @@
 
 #include "analysis/sensitivity.h"
 #include "ir/model.h"
+#include "frontend/hybrid.h"
 #include "quant/sequential.h"
 #include "reference/reference.h"
 
 enum compile_verification { COMPILE_VERIFY_FULL, COMPILE_VERIFY_SAMPLE, COMPILE_VERIFY_SEARCH };
 
 struct compile_options {
+    enum hybrid_mode hybrid_mode;
+    double expert_rms;
+    bool standalone;
+    bool source_weights;  // explicit mapped text backend, no allocation or quality claim
     const char *model, *output, *corpora;
     const char *bits;    // a `modelc bits` JSON to take the widths from, or NULL to measure them
     double reduction;    // percent of the FP16 bytes to remove, unless budget (bytes) is set; both 0: the smallest size

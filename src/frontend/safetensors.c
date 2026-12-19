@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../common/json.h"
+#include "../common/table.h"
 
 size_t dtype_bytes(enum dtype type)
 {
@@ -137,14 +138,18 @@ static const struct json *weight_map(const struct json *root, const char *index,
     if (validate)
         for (size_t i = 0; i < root->count; ++i)
             check(json_get(root, root->items[i].key) == root->items + i, "%s: duplicate index member", index);
+    struct table keys;
+    if (validate) table_init(&keys);
     for (size_t i = 0; i < map->count; ++i) {
         const struct json *entry = map->items + i;
         check(entry->type == JSON_STRING, "%s: weight_map entry is not a file name", index);
         if (validate) {
             check(relative_shard(entry), "%s: invalid weight_map file name", index);
-            check(json_get(map, entry->key) == entry, "%s: duplicate weight_map tensor %s", index, entry->key);
+            table_put(&keys, entry->key, strlen(entry->key), 0);
+            check(keys.count == i + 1, "%s: duplicate weight_map tensor %s", index, entry->key);
         }
     }
+    if (validate) table_free(&keys);
     return map;
 }
 
@@ -163,16 +168,18 @@ static const struct json *load_weight_map(const char *index, struct json **root,
 static size_t read_indexed_shards(const char *directory, const struct json *map, shard_fn shard, void *context)
 {
     size_t files = 0;
+    struct table visited;
+    table_init(&visited);
     for (size_t i = 0; i < map->count; ++i) {  // each shard once, in first-use order
         const char *name = map->items[i].string;
-        bool seen = false;
-        for (size_t j = 0; j < i && !seen; ++j) seen = !strcmp(map->items[j].string, name);
-        if (seen) continue;
+        table_put(&visited, name, strlen(name), 0);
+        if (visited.count == files) continue;
         char *path = path_join(directory, name);
         shard(context, path, map, name);
         ++files;
         free(path);
     }
+    table_free(&visited);
     return files;
 }
 
@@ -181,11 +188,17 @@ static size_t read_shards(const char *directory, shard_fn shard, void *context, 
     size_t files = 0;
     char *single = path_join(directory, "model.safetensors");
     char *index = path_join(directory, "model.safetensors.index.json");
+    if (!file_exists(single) && !file_exists(index)) {
+        free(single);
+        free(index);
+        single = path_join(directory, "consolidated.safetensors");
+        index = path_join(directory, "consolidated.safetensors.index.json");
+    }
     if (file_exists(single)) {
         shard(context, single, NULL, NULL);
         files = 1;
     } else {
-        check(file_exists(index), "%s: no model.safetensors or model.safetensors.index.json", directory);
+        check(file_exists(index), "%s: no model.safetensors or model.safetensors.index.json (also tried consolidated)", directory);
         struct json *root;
         const struct json *map = load_weight_map(index, &root, metadata);
         files = read_indexed_shards(directory, map, shard, context);
@@ -263,20 +276,31 @@ static void scan_layout(const struct metadata_scan *scan, const struct json *roo
     const uint64_t available = size - 8 - header;
     struct tensor_extent *extents = checked_malloc(root->count * sizeof(*extents));
     size_t count = 0, expected = 0;
+    struct table keys, assigned;
+    table_init(&keys);
+    table_init(&assigned);
     if (map)
-        for (size_t i = 0; i < map->count; ++i) expected += !strcmp(map->items[i].string, name);
+        for (size_t i = 0; i < map->count; ++i)
+            if (!strcmp(map->items[i].string, name)) {
+                const char *key = map->items[i].key;
+                table_put(&assigned, key, strlen(key), 0);
+                ++expected;
+            }
     for (size_t i = 0; i < root->count; ++i) {
         const struct json *entry = root->items + i;
-        check(json_get(root, entry->key) == entry, "%s: duplicate header key %s", path, entry->key);
+        table_put(&keys, entry->key, strlen(entry->key), 0);
+        check(keys.count == i + 1, "%s: duplicate header key %s", path, entry->key);
         if (!strcmp(entry->key, "__metadata__")) continue;
         if (map) {
-            const struct json *assigned = json_get(map, entry->key);
-            check(assigned && !strcmp(assigned->string, name), "%s: tensor %s is absent from the shard index", path,
+            int64_t unused;
+            check(table_get(&assigned, entry->key, strlen(entry->key), &unused), "%s: tensor %s is absent from the shard index", path,
                   entry->key);
         }
         struct tensor_extent *e = &extents[count++];
         e->tensor = tensor_descriptor(entry, available, &e->offset);
     }
+    table_free(&assigned);
+    table_free(&keys);
     check(count && (!map || count == expected), "%s: missing tensors from the shard index", path);
     qsort(extents, count, sizeof(*extents), by_extent);
     uint64_t end = 0;

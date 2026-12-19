@@ -2,6 +2,8 @@
 
 **Design document · Read-only review · 12 December 2026**
 
+For the subsequent opt-in indexed QK and draft verification experiment, see the [M4 measurements](../measurements/qwen4-dflash2-m4.md). The inventory below describes the earlier revision.
+
 ## 1. Inventory and capability gaps
 
 ### 1.1 Recommendation

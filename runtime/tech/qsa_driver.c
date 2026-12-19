@@ -11,6 +11,7 @@ static struct qsa_state {
     float *keys, *sum;
     unsigned end;
 } qsa_states[MODEL_KV_LAYERS];
+static float *qsa_trial[MODEL_KV_LAYERS];
 
 static size_t qsa_key_bytes(const struct qsa_state *state)
 {
@@ -122,6 +123,8 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
         const float *projected_key = qk + (size_t)t * projected_rows + (projected_rows - index->dim);
         if (qsa_pool_key(key, saved->sum, projected_key, index->dim, index->group, p))
             qsa_normalize_rotate(key, index->dim, k_norm, eps, g * index->group);
+        if (qsa_trial[state])
+            memcpy(qsa_trial[state] + (size_t)t * index->dim, saved->sum, norm_bytes);
     }
     saved->end = end;
 

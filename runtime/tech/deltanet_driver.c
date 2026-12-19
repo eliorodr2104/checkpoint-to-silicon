@@ -8,6 +8,10 @@ struct delta_state {
 };
 static struct delta_state delta_state[MODEL_DELTANET_STATES];
 static unsigned delta_direct_tokens = 1;
+static struct {
+    struct deltanet_p shape;
+    float *rows;
+} delta_trial[MODEL_DELTANET_STATES];
 
 static void delta_project(unsigned count, const struct weight *weight, const unsigned *rows, float *const *y,
                           const float *input, unsigned columns, unsigned T, unsigned plan)
@@ -92,6 +96,23 @@ static void delta_heads(const struct phase *phase, unsigned unit)
     }
 }
 
+// Reapply only the causal recurrence and ring writes, without another pass over model weights.
+static void delta_commit_rows(unsigned visit, unsigned position, unsigned T, unsigned kept)
+{
+    const struct deltanet_p *p = &delta_trial[visit].shape;
+    struct delta_state *state = delta_state + visit;
+    const size_t C = deltanet_width(p), H = p->v_heads, V = H * p->dv;
+    float *raw = delta_trial[visit].rows, *qkv = raw + T * C, *g = qkv + T * C;
+    float *ring = state->storage + V * p->dk;
+    for (unsigned t = 0; t < kept; ++t)
+        memcpy(ring + ((position + t) % p->ring) * C, raw + t * C, C * sizeof(float));
+    const unsigned shards = workers + 1 < H ? workers + 1 : (unsigned)H;
+    delta_scan = (typeof(delta_scan)){p, qkv, g, g + T * H, state->storage, raw, NULL, 0, kept, shards, true};
+    if (shards == 1) delta_heads(NULL, 0);
+    else tasks(delta_heads, shards);
+    state->end = position + kept;
+}
+
 static void delta_block(const struct deltanet_p *p, const struct delta_w *w, unsigned visit, row_t *input,
                         unsigned T, unsigned position, row_t *out, unsigned plan)
 {
@@ -114,6 +135,15 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     }
     check(position == state->end, "DeltaNet: cannot resume from an earlier position without replaying the prefix");
 
+#if VERIFY_FORK
+    if (verify_fork.active && T == 6) {
+        // Evaluate the sibling first, then leave the primary path in the journal and live state.
+        delta_block(p, w, visit, input+3, 3, position, out+3, plan);
+        memcpy(state->storage, verify_fork.delta[visit], state->bytes);
+        state->end = position;
+        T = 3;
+    }
+#endif
     static struct scratch workspace;
     const struct deltanet_p limit = {.dk = MODEL_DELTANET_MAX_DK, .dv = MODEL_DELTANET_MAX_DV};
     const bool direct = T <= delta_direct_tokens;
@@ -139,6 +169,14 @@ static void delta_block(const struct deltanet_p *p, const struct delta_w *w, uns
     span_run(delta_conv_span, &pass, C / 4, T >= DELTA_SPAN_TOKENS ? 1 : ~0u);  // channel groups: a token's ring write is a later token's tap
     pass.a_log = vector_f32(w->a_log), pass.dt_bias = vector_f32(w->dt_bias), pass.qkv = qkv, pass.a = a, pass.b = b;
     span_run(delta_inputs_span, &pass, T, DELTA_SPAN_TOKENS);
+    delta_trial[visit].shape = *p;
+    float *journal = delta_trial[visit].rows;
+    if (journal) {
+        check(direct, "draft: expected direct recurrence");
+        memcpy(journal, mixed_qkv, (size_t)T * C * sizeof(float));
+        memcpy(journal + T * C, qkv, (size_t)T * C * sizeof(float));
+        memcpy(journal + 2 * T * C, a, (size_t)2 * T * H * sizeof(float));
+    }
     kscope = prep;
     delta_scan = (typeof(delta_scan)){p, qkv, a, b, state->storage, mixed, b + (size_t)T * H, stride, T, shards, direct};
     const struct kscope core = kscope_set(K_LINEAR_CORE, 0);

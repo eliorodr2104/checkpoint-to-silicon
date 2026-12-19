@@ -496,6 +496,45 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_YARN', env)
         self.assertNotIn('MODEL_DELTANET_DIRECT_TOKENS', env)
 
+    def test_disk5_embedded_dflash_replay(self):
+        info = dict(kv=5, kv_formats=33, kv_spill_available=True, kv_spill_format=5,
+                    forward_lookup_available=True, forward_lookup_disk5_available=True,
+                    disk5_turn_reuse=True, disk5_aligned_replay=True, dflash=True,
+                    ple_prefetch_available=True, yarn_original=256, qsa_available=True)
+        binary = self.folder / 'bin'
+        old = session.DecoderSettings(binary, self.folder, info, {})
+        self.assertNotIn('dflash2', old.modes['draft'][1])
+        self.assertNotIn('MODEL_HEAD_GREEDY', old.environment())
+        info.update(disk5_dflash_replay=True, expert_projection_version=2,
+                    compact_greedy_q4=True, draft_shortlist=True)
+        decoder = session.DecoderSettings(binary, self.folder, info, {})
+        self.assertEqual(decoder.modes['draft'][0], 'off')
+        self.assertEqual(decoder.environment()['MODEL_HEAD_GREEDY'], '1')
+        self.assertNotIn('MODEL_DFLASH_ROWS', decoder.environment())
+        decoder.modes = decoder.select('draft', 'dflash2')
+        env = decoder.environment()
+        self.assertEqual((env['MODEL_KV'], env['MODEL_REUSE'], env['MODEL_ALIGNED_PREFIX']), ('5', 'aligned', 'auto'))
+        self.assertEqual((env['MODEL_DRAFT'], env['MODEL_DFLASH'], env['MODEL_YARN']), ('2', '1', '0'))
+        self.assertEqual(env['MODEL_VERIFY_FIXED'], 'auto')
+        self.assertEqual((env['MODEL_DFLASH_FUSED'], env['MODEL_DFLASH_ROWS']), ('1', '16384'))
+        for flag in ('DFLASH_FAST', 'DFLASH_KV16', 'DRAFT_REPAIR', 'VERIFY_SHARE', 'EXPERT_READY'):
+            self.assertEqual(env['MODEL_' + flag], '1')
+        self.assertRaisesRegex(ValueError, 'disk5', decoder.environment, decoder.select('kv', 'kv0'))
+        self.assertRaisesRegex(ValueError, 'PLE', decoder.environment, decoder.select('ple', 'on'))
+        self.assertRaisesRegex(ValueError, 'YaRN', decoder.check_context, 512)
+        shell = dict(MODEL_DFLASH='1', MODEL_DRAFT='2', MODEL_ALIGNED_PREFIX='128')
+        optout = session.DecoderSettings(binary, self.folder, info, shell | dict(
+            MODEL_DFLASH_FUSED='0', MODEL_HEAD_GREEDY='0')).environment()
+        self.assertEqual(optout['MODEL_HEAD_GREEDY'], '0')
+        self.assertNotIn('MODEL_DFLASH_ROWS', optout)
+        decoder = session.DecoderSettings(binary, self.folder, info, shell)
+        self.assertEqual(decoder.modes['draft'][0], 'dflash2')
+        self.assertEqual(decoder.environment()['MODEL_ALIGNED_PREFIX'], '128')
+        for choice in ('lookup2', 'off'):
+            self.assertNotIn('MODEL_DFLASH', decoder.environment(decoder.select('draft', choice)))
+        decoder = session.DecoderSettings(binary, self.folder, info, shell | dict(MODEL_REUSE='0'))
+        self.assertEqual(decoder.environment()['MODEL_REUSE'], '0')
+
     def test_disk5_is_the_default_where_the_decoder_supports_it(self):
         info = {'kv': 5, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
                 'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
@@ -509,6 +548,33 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_THREADS', env)
         # The default draft mode stays valid and a draft that needs RAM KV still reports the hint.
         self.assertEqual(decoder.modes['draft'][0], 'off')
+        capable = dict(info, disk5_turn_reuse=True, disk5_aligned_replay=True)
+        self.assertNotIn('MODEL_ALIGNED_PREFIX', session.DecoderSettings(binary, self.folder, capable, {}).environment())
+        automatic = dict(capable, disk5_auto_prefix=True, expert_projection_version=2)
+        for override, expected in (({}, 'auto'), ({'MODEL_ALIGNED_PREFIX': '0'}, '0'),
+                                   ({'MODEL_ALIGNED_PREFIX': '128'}, '128'), ({'MODEL_REUSE': '0'}, None),
+                                   ({'MODEL_REUSE': 'turn'}, None)):
+            current = session.DecoderSettings(binary, self.folder, automatic, override)
+            self.assertEqual(current.environment().get('MODEL_ALIGNED_PREFIX'), expected)
+        current = session.DecoderSettings(binary, self.folder, automatic, {})
+        self.assertEqual(current.environment()['MODEL_EXPERT_READY'], '1')
+        self.assertEqual(current.environment()['MODEL_DRAFT'], '0')
+        self.assertNotIn('MODEL_EXPERT_READY', current.environment(current.select('kv', 'kv0')))
+        optout = session.DecoderSettings(binary, self.folder, automatic, {'MODEL_EXPERT_READY': '0'})
+        self.assertEqual(optout.environment()['MODEL_EXPERT_READY'], '0')
+        self.assertNotIn('MODEL_ALIGNED_PREFIX', current.environment(current.select('draft', 'lookup2')))
+        self.assertNotIn('MODEL_ALIGNED_PREFIX', current.environment(current.select('kv', 'kv0')))
+        for override, expected in (({}, 'aligned'), ({'MODEL_REUSE': '0'}, '0'), ({'QWEN_REUSE': '0'}, '0')):
+            current = session.DecoderSettings(binary, self.folder, capable, override)
+            self.assertEqual(current.environment()['MODEL_REUSE'], expected)
+            self.assertEqual(current.environment()['MODEL_KV'], '5')
+        for mode in ('turn', 'aligned'):
+            request = {'MODEL_REUSE': mode}
+            old = session.DecoderSettings(binary, self.folder, info, request)
+            self.assertEqual(old.environment()['MODEL_REUSE'], '0')
+            current = session.DecoderSettings(binary, self.folder, dict(info, disk5_turn_reuse=True), request)
+            self.assertEqual(current.environment()['MODEL_REUSE'], mode)
+            self.assertEqual(current.environment(current.select('draft', 'lookup2'))['MODEL_REUSE'], '0')
         decoder.modes = decoder.select('draft', 'lookup2')
         self.assertEqual(decoder.environment()['MODEL_DRAFT'], '2')
         decoder.modes = decoder.select('draft', 'off')
@@ -516,11 +582,17 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_KV_SPILL', decoder.environment())
         self.assertRaisesRegex(ValueError, 'cannot use kv4. Choose kv0, kv5, disk5',
                                decoder.environment, decoder.select('draft', 'lookup2'))
+        legacy = session.DecoderSettings(binary, self.folder, info | {'kv_formats': 0}, {})
+        self.assertEqual(legacy.modes['kv'], ('disk5', ()))
+        explicit = session.DecoderSettings(binary, self.folder, info, {'MODEL_DRAFT': '2'}).environment()
+        self.assertEqual((explicit['MODEL_KV'], explicit['MODEL_DRAFT'], explicit['MODEL_KV_SPILL']),
+                         ('5', '2', tempfile.gettempdir()))
+        external = session.DecoderSettings(binary, self.folder, info, {'MODEL_DRAFT': '2', 'MODEL_MTP_DIR': '/d'})
+        self.assertRaisesRegex(ValueError, 'require RAM KV', external.environment)
         # Opt-out, explicit shell choices and decoders without kv5 or spill keep the RAM format.
         for name, env_in, changed in (
                 ('opt-out', {'C2SI_CHAT_NO_KV_SPILL': '1', 'C2SI_CHAT_KV_SPILL': '/x'}, {}),
                 ('explicit KV', {'MODEL_KV': '4'}, {}),
-                ('explicit draft', {'MODEL_DRAFT': '2'}, {}),
                 ('no spill', {}, {'kv_spill_available': False}),
                 ('no kv5', {}, {'kv_formats': 17})):
             with self.subTest(name):
@@ -547,6 +619,22 @@ class SessionTest(unittest.TestCase):
         sidecar.write_text('5\n')
         self.assertEqual(make({}), '5')
         self.assertEqual(make({'C2SI_CHAT_THREADS': '7'}), '7')
+
+    def test_disk5_prefetch_profile_only_matches_the_measured_budget(self):
+        info = {'kv': 5, 'kv_formats': 33, 'kv_spill_available': True, 'kv_spill_format': 5,
+                'expert_schedule_available': True, 'forward_lookup_available': True,
+                'forward_lookup_kv_formats': 33, 'forward_lookup_disk5_available': True}
+        binary = self.folder / 'bin'
+        (self.folder / 'bin.chat-no-prefetch').write_text('3G\n')
+        def settings(**extra):
+            return session.DecoderSettings(binary, self.folder, info, dict(MODEL_MEMORY='3G', **extra))
+        decoder = settings()
+        self.assertEqual(decoder.environment()['MODEL_PREFETCH'], '0')
+        self.assertEqual(settings(MODEL_PREFETCH='4').environment()['MODEL_PREFETCH'], '4')
+        self.assertNotIn('MODEL_PREFETCH', decoder.environment(memory='6G'))
+        self.assertNotIn('MODEL_PREFETCH', decoder.environment(decoder.select('kv', 'kv0')))
+        self.assertNotIn('MODEL_PREFETCH', decoder.environment(decoder.select('draft', 'lookup2')))
+        self.assertEqual(decoder.environment(decoder.select('scheduler', 'on'))['MODEL_PREFETCH'], '1')
 
     def test_lookup_lists_compatible_cache_formats_and_preserves_yarn_context(self):
         info = {'kv': 4, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,

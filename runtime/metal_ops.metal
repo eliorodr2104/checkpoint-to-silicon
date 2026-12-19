@@ -330,11 +330,16 @@ kernel void attention_fp16(device const float *query [[buffer(0)]], device const
 
 // The NEON FP16 tile's exact two-vector FMA chains and pairwise reduction, one output per thread.
 kernel void attention_qk_ordered(device const float *query [[buffer(0)]], device const half *keys [[buffer(1)]],
-                                 device float *scores [[buffer(2)]], constant metal_qk_args &p [[buffer(3)]],
+                                 device float *scores [[buffer(2)]], device const ushort *mask [[buffer(3)]],
+                                 constant metal_qk_args &p [[buffer(4)]],
                                  uint2 point [[thread_position_in_grid]])
 {
     const uint k = point.x, row = point.y;
     if (k >= p.keys || row >= p.tokens * p.heads) return;
+    if (p.mask_stride && !(mask[(row / p.heads) * p.mask_stride + k / 16] & (1u << (k % 16)))) {
+        scores[row * p.keys + k] = -INFINITY;
+        return;
+    }
     const uint head = row % p.heads, kv = head / (p.heads / p.kv_heads);
     query += (ulong)row * p.head_width;
     keys += ((ulong)k * p.kv_heads + kv) * p.head_width;

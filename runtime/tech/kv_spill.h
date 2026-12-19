@@ -256,6 +256,7 @@ static inline unsigned kv_spill_get(struct kv_spill *s, size_t page, bool fresh,
     for (;;) {
         slot = s->index[page];
         if (slot && !s->hot[slot].writing && (!writing || !s->hot[slot].pins)) {
+            if (fresh) memset(kv_spill_slot_bytes(s, slot), 0, s->record_bytes);
             kv_spill_remove(s, slot);
             kv_spill_touch(s, slot);
             return slot;
@@ -364,6 +365,24 @@ static inline void kv_spill_release(struct kv_spill *s, struct kv_spill_lease *l
         pthread_mutex_unlock(&s->lock);
     }
     *lease = (struct kv_spill_lease){0};
+}
+
+// Only the prefix is visible. Keep allocated slots charged until a full reset.
+static inline bool kv_spill_keep(struct kv_spill *s, unsigned groups)
+{
+    if (!s->arena || !groups) return kv_spill_error(EINVAL);
+    pthread_mutex_lock(&s->lock);
+    int error = s->leases ? EBUSY : 0;
+    for (unsigned i = 0; !error && i < s->states; ++i)
+        if (s->ends[i] < groups) error = EINVAL;
+    if (!error) {
+        for (unsigned i = 0; i < s->states; ++i) s->ends[i] = groups;
+        for (unsigned i = 1; i <= s->occupied; ++i)
+            if (s->hot[i].page % s->pages_per_state >= groups) s->hot[i].dirty = false;
+        s->stats = (struct kv_spill_stats){0};
+    }
+    pthread_mutex_unlock(&s->lock);
+    return !error || kv_spill_error(error);
 }
 
 // Reset is a request boundary, after workers are joined. Retain the small index and a fresh virtual reservation.

@@ -101,6 +101,7 @@ static void check_small(const char *dir)
     read_page(&s, 0, 3);
     assert(!memcmp(held.data, expected[0][0], PAGE_BYTES));
     errno = 0;
+    assert(!kv_spill_keep(&s, 1) && errno == EBUSY);
     assert(!kv_spill_reset(&s) && errno == EBUSY);
     kv_spill_release(&s, &held);
     read_page(&s, 1, 3);
@@ -111,6 +112,17 @@ static void check_small(const char *dir)
     const int fd = s.fd;
     assert(fd >= 0 && !fstat(fd, &status) && status.st_size > 0);
     no_backing_name(dir);
+    assert(!kv_spill_keep(&s, PAGES+1) && errno == EINVAL);
+    assert(kv_spill_keep(&s, 2));
+    assert(!s.stats.read_ops && !s.stats.write_ops);
+    for (unsigned i = 0; i < STATES; ++i) {
+        assert(!kv_spill_acquire(&s, i, 2, &held) && errno == EINVAL);
+        read_page(&s, i, 1);
+        expected[i][2][0] ^= 1;
+        write_page(&s, i, 2);
+        read_page(&s, i, 2);
+        read_page(&s, i, 0);
+    }
     assert(kv_spill_reset(&s));
     assert(s.fd == -1 && kv_spill_hot_bytes(&s) == 0);
     assert(s.stats.read_bytes == 0 && s.stats.write_bytes == 0);

@@ -1,12 +1,15 @@
 #include "compile.h"
+#include "frontend/hybrid.h"
 
 #include <copyfile.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -781,8 +784,278 @@ static void stage_time(const char *stage, double *start)
     *start = now;
 }
 
+static char *pending_package;
+static const char *package_files[] = {"model", "model.hot", "reference", "report.json", "score.ids", "score.ids.top", "moments.f32",
+                                      "tekken.json", "tokenizer.json", "LICENSE.md"};
+
+static void discard_package(void)
+{
+    if (!pending_package) return;
+    for (size_t i = 0; i < sizeof(package_files)/sizeof(*package_files); ++i) {
+        char *path = path_join(pending_package, package_files[i]);
+        unlink(path);
+        free(path);
+    }
+    rmdir(pending_package);
+    free(pending_package);
+    pending_package = NULL;
+}
+
+static size_t hybrid_allocate(struct hybrid_plan *p, size_t budget)
+{
+    allocate(p->cost, p->bytes, p->count, HYBRID_OPTIONS, budget-p->fixed, p->choice);
+    p->payload = p->fixed;
+    for (size_t i = 0; i < p->count; ++i) p->payload += (size_t)p->bytes[i*HYBRID_OPTIONS+p->choice[i]];
+    check(p->payload <= budget, "compile: invalid allocation");
+    return p->payload;
+}
+
+static void clear_candidate(const char *binary, const char *hot)
+{
+    check(!unlink(binary) && !unlink(hot), "compile: cannot remove staged candidate");
+}
+
+static struct score_cache score_cache_open(const struct hybrid_plan *plan, const struct panels *panels,
+                                          const char *binary, const struct search_cohort *cohort)
+{
+    struct score_cache cache = {.fd=-1, .source=plan};
+    char ids[6][65] = {0}, key[65];
+    memcpy(ids[0], plan->checkpoint, 65);
+    memcpy(ids[1], plan->layout, 65);
+    sha256_file(binary, ids[2]);
+    if (!local_reference_id(ids[3]) || !reference_settings_id(ids[4])) return cache;
+    memcpy(ids[5], cohort->ids, 65);
+    sha256_bytes((const uint8_t *)ids, sizeof(ids), key);
+    snprintf(cache.search, sizeof(cache.search), "routes-%s.bin", key);
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(panels, (struct rows){0}, NULL, &cohorts);
+    memcpy(ids[5], cohorts.gate, 65);
+    sha256_bytes((const uint8_t *)ids, sizeof(ids), key);
+    snprintf(cache.gate, sizeof(cache.gate), "teacher-%s.bin", key);
+    const char *dir = calibrate_cache ? calibrate_cache : RUNTIME_DIR "/../build/cache";
+    mkdir(dir, 0700);
+    cache.fd = open(dir, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    check(cache.fd >= 0 || !calibrate_cache, "compile: cannot open cache %s", dir);
+    return cache;
+}
+
+static void fit_inputs(struct hybrid_plan *plan, const struct compile_options *o, const char *source,
+                       const char *work, const char *dir, struct workload_cohorts *cohorts)
+{
+    if (!plan->fits) return;
+    check(plan->fits == plan->routed && plan->experts && !(plan->fits%(2*plan->experts)), "compile: invalid fit layout");
+    size_t per[LANGUAGES];
+    for (unsigned i = 0; i < LANGUAGES; ++i) per[i] = knob("MODELC_MOE_ROWS", MOE_ROWS);
+    struct tokenizer *codec = tokenizer_open(o->model);
+    uint8_t *language;
+    struct rows rows = moe_calibration_rows(codec, MOE_ROW, o->corpora, per, NULL, &language);
+    tokenizer_close(codec);
+    workload_cohort_hash(&(struct panels){0}, rows, language, cohorts);
+    free(language);
+    FILE *f = fopen(work, "wx");
+    check(f, "compile: cannot create calibration inputs");
+    for (size_t i = 0; i < rows.count; ++i) {
+        fprintf(f, "%zu", rows.length);
+        for (size_t j = 0; j < rows.length; ++j) fprintf(f, " %u", rows.ids[i*rows.length+j]);
+        fputc('\n', f);
+    }
+    check(!ferror(f) && !fclose(f), "compile: cannot write calibration inputs");
+    free((void *)rows.ids);
+    char *file = path_join(dir, "moments.f32");
+    char output[strlen(file)+sizeof("MODELC_FIT_MOMENTS=")], count[64];
+    snprintf(output, sizeof(output), "MODELC_FIT_MOMENTS=%s", file);
+    snprintf(count, sizeof(count), "MODEL_SCORE_ROWS=%zu", rows.count);
+    fprintf(stderr, "compile: calibrating %zu expert projections on %zu training rows\n", plan->fits, rows.count);
+    run_program((const char *const[]){"/usr/bin/env", "-u", "MODELC_NATIVE_ROWS", "-u", "MODELC_WRITE_TOP", count, output,
+                                      "MODEL_SCORE_PROGRESS=1", "MODEL_BATCH=8", source, "score", o->model, NULL}, work, NULL);
+    check(!unlink(work), "compile: cannot remove calibration inputs");
+    struct mapped data = map_file(file);
+    const size_t block = QUANT_GROUP*QUANT_GROUP;
+    check(data.size == plan->fits*block*sizeof(float), "compile: invalid moment count");
+    plan->moments = memcpy(checked_malloc(data.size), data.data, data.size);
+    unmap_file(data);
+    check(!unlink(file), "compile: cannot remove calibration moments");
+    free(file);
+    // Pool within the same layer and projection. Unseen experts must never be fitted against a zero moment.
+    for (size_t first = 0; first < plan->fits; first += 2*plan->experts)
+        for (unsigned side = 0; side < 2; ++side) {
+            double pool[QUANT_GROUP*QUANT_GROUP] = {0};
+            for (size_t e = 0; e < plan->experts; ++e) {
+                float *h = plan->moments+(first+2*e+side)*block;
+                for (size_t j = 0; j < block; ++j) pool[j] += h[j];
+            }
+            double trace = 0;
+            for (size_t j = 0; j < QUANT_GROUP; ++j) trace += pool[j*(QUANT_GROUP+1)];
+            check(isfinite(trace), "compile: invalid calibration moment");
+            for (size_t e = 0; e < plan->experts; ++e) {
+                float *h = plan->moments+(first+2*e+side)*block;
+                for (size_t j = 0; j < block; ++j)
+                    h[j] += trace ? pool[j]*MOE_PRIOR/(rows.count*(rows.length-1)) : (j%(QUANT_GROUP+1) == 0);
+            }
+        }
+}
+
+static void hybrid_search(const struct compile_options *o, const char *dir, const char *binary)
+{
+    char *source = path_join(dir, "reference"), *hot = path_join(dir, "model.hot"), *path = path_join(dir, "report.json");
+    double stage = seconds();
+    char *work = path_join(dir, "score.ids");
+    struct panels panels;
+    panels_open(&panels, o->model, o->corpora, LANGUAGES_ALL);
+    struct hybrid_plan plan = {0};
+    hybrid_schedule(o->model, source, HYBRID_SOURCE, false, 0, &plan);
+    size_t ceiling = plan.maximum;
+    if (o->budget && o->budget < ceiling) ceiling = (size_t)o->budget;
+    check(plan.count && ceiling >= plan.minimum, "compile: need at least %zu weight bytes", plan.minimum);
+    struct statfs disk;
+    check(!statfs(dir, &disk) && (double)disk.f_bavail*disk.f_bsize >= ceiling,
+          "compile: insufficient staging space for up to %zu bytes, use --budget to cap weights", ceiling);
+    struct workload_cohorts cohorts = {0};
+    fit_inputs(&plan, o, source, work, dir, &cohorts);
+    hybrid_fit_costs(&plan);
+    if (plan.fits) stage_time("reference preparation and GPTQ calibration", &stage);
+    plan.choice = checked_malloc(plan.count*sizeof(*plan.choice));
+    unsigned *winner = checked_malloc(plan.count*sizeof(*winner));
+    struct quality reference = {0}, scores;
+    fprintf(stderr, "compile: scoring source on %d search rows\n", PANELS*PANEL_ROWS*LANGUAGES);
+    struct mapped_routes routes = {.experts = plan.routed/2};
+    routes.counts = calloc(LANGUAGES*(routes.experts+1), sizeof(unsigned));
+    check(routes.counts && plan.routed%2 == 0, "compile: invalid expert profile");
+    struct search_cohort cohort;
+    search_cohort_hash(&panels, 0, &cohort);
+    struct score_cache cache = score_cache_open(&plan, &panels, source, &cohort);
+    stage_time("reference preparation", &stage);
+    mapped_search(source, o->model, &panels, &reference, &routes, &cache);
+    stage_time("reference search and routes", &stage);
+    // Use the most exposed domain so a specialist is not averaged away. Keep a prior for unseen experts.
+    const double tokens = PANELS*PANEL_ROWS*(PANEL_LENGTH-1);
+    for (size_t i = 0; i < plan.count; ++i) if (plan.expert[i]) {
+        unsigned peak = 0;
+        for (size_t lang = 0; lang < LANGUAGES; ++lang) {
+            unsigned uses = routes.counts[lang*routes.experts+plan.expert[i]-1];
+            if (uses > peak) peak = uses;
+        }
+        double exposure = (peak+DOMAIN_PRIOR_ROUTES)/(tokens+DOMAIN_PRIOR_ROUTES);
+        for (unsigned j = 0; j < HYBRID_OPTIONS; ++j) plan.cost[i*HYBRID_OPTIONS+j] *= exposure;
+    }
+    free(routes.counts);
+    free(plan.expert);
+    plan.expert = NULL;
+
+    // Search only on the disjoint search panels. Retain the winning allocation, never two payloads.
+    FILE *report = fopen(path, "wx");
+    check(report, "compile: cannot create report");
+    fprintf(report, "{\"calibration_input_ids_sha256\":\"%s\",\"gptq_options\":%zu,", cohorts.calibration, plan.fits);
+    fprintf(report, "\"checkpoint_sha256\":\"%s\",\"budget_bytes\":%zu,\"search_input_ids_sha256\":\"%s\",\"profiled_experts\":%zu,\"attempts\":[",
+            plan.checkpoint, ceiling, cohort.ids, routes.experts);
+    const double limit = log1p(o->quality/100), aim = fmax(0, limit-QUALITY_MARGIN);
+    double weight[LANGUAGES];
+    for (int lang = 0; lang < LANGUAGES; ++lang) weight[lang] = quality_weight(panels.mask, o->focus, lang);
+    size_t lo = plan.minimum, hi = ceiling, best = 0, current = 0, selected = 0;
+    for (int attempt = 1; attempt <= QUALITY_ATTEMPTS; ++attempt) {
+        size_t budget = attempt == QUALITY_ATTEMPTS && !best ? hi : lo+(hi-lo)/2;
+        size_t bytes = hybrid_allocate(&plan, budget);
+        if (best && bytes < best && 100*(1-(double)bytes/best) < o->stop) break;
+        if (bytes == current) {
+            if (best || budget >= hi) break;
+            lo = budget+1;
+            continue;
+        }
+        if (current) clear_candidate(binary, hot);
+        current = bytes;
+        fprintf(stderr, "compile: attempt %d, %zu aligned weight bytes\n", attempt, bytes);
+        hybrid_schedule(o->model, binary, HYBRID_MIXED, true, 0, &plan);
+        stage_time("pack and link", &stage);
+        native_quality(&scores, &reference, &panels, binary, work);
+        stage_time("native search", &stage);
+        double gaps[LANGUAGES];
+        fprintf(report, "%s{\"weights_bytes\":%zu,\"gap_nats\":{", attempt == 1 ? "" : ",", plan.payload);
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            gaps[lang] = quality_gap(&scores, lang);
+            check(isfinite(gaps[lang]), "compile: invalid search score");
+            fprintf(report, "%s\"%s\":%.12g", lang ? "," : "", language_names[lang], gaps[lang]);
+        }
+        check(fputs("}}", report) >= 0 && !fflush(report), "compile: cannot record search result");
+        fprintf(stderr, "compile: %s\n", gaps_text(gaps, LANGUAGES_ALL));
+        const double worst = worst_gap(gaps, weight);
+        if (worst <= aim) {
+            best = bytes;
+            selected = plan.payload;
+            memcpy(winner, plan.choice, plan.count*sizeof(*winner));
+            if (bytes <= lo || worst >= QUALITY_CLOSE*aim) break;
+            hi = bytes-1;
+        } else {
+            if (budget >= hi) break;
+            lo = budget+1;
+        }
+    }
+    check(best, "compile: no allocation passed the search panels within %zu bytes", ceiling);
+    if (current != best) {
+        clear_candidate(binary, hot);
+        memcpy(plan.choice, winner, plan.count*sizeof(*winner));
+        plan.payload = best;
+        hybrid_schedule(o->model, binary, HYBRID_MIXED, true, 0, &plan);
+    }
+    free(winner);
+    fprintf(report, "],\"weights_bytes\":%zu,\"gate\":", selected);
+    fprintf(stderr, "compile: verifying selected package on held-out prefill and decode rows\n");
+    hybrid_check_source(&plan);
+    int status = mapped_gate_panels(o->model, source, binary, &panels, o->quality, QUALITY_Z, report, work, &cache);
+    stage_time("quality gate", &stage);
+    hybrid_check_source(&plan);
+    hybrid_close_source(&plan);
+    if (cache.fd >= 0) close(cache.fd);
+    free(work);
+    fputs("}\n", report);
+    check(!ferror(report) && !fclose(report), "compile: cannot write report");
+    if (status) {
+        char *failure = read_text(path, NULL);
+        fail("compile: failed quality gate: %s", failure);
+    }
+    check(!unlink(source), "compile: cannot remove staged reference");
+    panels_close(&panels);
+    free(plan.moments);
+    free(plan.cost);
+    free(plan.bytes);
+    free(plan.choice);
+    free(source);
+    free(hot);
+    free(path);
+}
+
+static void hybrid_package(const struct compile_options *o)
+{
+    check(!file_exists(o->output), "compile: package already exists");
+    char *dir = path_sibling(o->output, ".package-XXXXXX");
+    check(mkdtemp(dir), "compile: cannot create package staging directory");
+    pending_package = dir;
+    check(!atexit(discard_package), "compile: cannot register package cleanup");
+    for (size_t i = 7; i < sizeof(package_files)/sizeof(*package_files); ++i) {
+        char *src = path_join(o->model, package_files[i]), *dst = path_join(dir, package_files[i]);
+        if (file_exists(src)) check(!copyfile(src, dst, NULL, COPYFILE_DATA|COPYFILE_EXCL), "cannot copy %s", src);
+        free(src);
+        free(dst);
+    }
+    char *binary = path_join(dir, "model");
+    if (o->source_weights) hybrid_schedule(o->model, binary, o->hybrid_mode, true, o->expert_rms, NULL);
+    else hybrid_search(o, dir, binary);
+    free(binary);
+    check(!renamex_np(dir, o->output, RENAME_EXCL), "compile: cannot publish package: %s", strerror(errno));
+    free(dir);
+    pending_package = NULL;
+}
+
 int compile_model(const struct compile_options *o)
 {
+    if (o->source_weights) {
+        if (o->standalone) hybrid_package(o);
+        else hybrid_schedule(o->model, o->output, o->hybrid_mode, false, o->expert_rms, NULL);
+        return 0;
+    }
+    if (hybrid_source(o->model)) {
+        hybrid_package(o);
+        return 0;
+    }
     const double started = seconds();
     double stage = started;
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;

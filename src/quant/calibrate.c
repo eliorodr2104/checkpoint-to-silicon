@@ -338,7 +338,7 @@ static float *dense_final(struct calibration *x)
 {
     const struct model *m = x->m;
     const size_t W = m->width, L = x->rows.length, N = x->rows.count * L;
-    const size_t batch = m->experts && L < SWEEP_TOKENS ? SWEEP_TOKENS / L : 1;  // reference_sweep's
+    const size_t batch = m->experts ? sweep_batch_rows(L) : 1;  // reference_sweep's
     float *h = checked_malloc(N * W * sizeof(float));  // one sgemm over all rows (the moment as before)
     const size_t batches = (x->rows.count + batch - 1) / batch;
     unsigned workers = 1;

@@ -101,6 +101,20 @@ int main(void)
     assert(delta_scan.direct && delta_scan.shards == (workers ? H : 1));  // a unit per value head, however many threads
     // The pooled direct scan (a unit per value head) ends in the state of the token-by-token run, bit for bit.
     assert(!memcmp(stepwise_state, delta_state[0].storage, state_bytes));
+    for (unsigned kept = 1; kept < 8; ++kept) {
+        float rows[8 * 2 * (C + H)];
+        delta_block(&config, &w, 0, input, 5, 0, suffix, 0);
+        memcpy(stepwise_state, delta_state[0].storage, state_bytes);
+        delta_trial[0].rows = rows;
+        delta_block(&config, &w, 0, input + 5, 8, 5, suffix, 0);
+        memcpy(delta_state[0].storage, stepwise_state, state_bytes);
+        delta_commit_rows(0, 5, 8, kept);
+        delta_trial[0].rows = NULL;
+        delta_block(&config, &w, 1, input, 5 + kept, 0, suffix, 0);
+        assert(!memcmp(delta_state[0].storage, delta_state[1].storage, state_bytes));
+    }
+    delta_block(&config, &w, 0, input, TOKENS, 0, suffix, 0);
+    delta_block(&config, &w, 1, input, TOKENS, 0, suffix, 0);
     free(stepwise_state);
     delta_direct_tokens = 1;
 

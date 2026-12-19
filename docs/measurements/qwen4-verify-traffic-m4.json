@@ -1,0 +1,4807 @@
+{
+  "date": "2026-12-18",
+  "hardware": "Apple M4",
+  "base": {
+    "KV": 5,
+    "REUSE": "aligned",
+    "ALIGNED_PREFIX": "auto",
+    "DRAFT": 0,
+    "PREFILL": "neon",
+    "DECODE": "cpu",
+    "PREFETCH": 0,
+    "QSA": 0,
+    "SKIP": 0,
+    "PLE_PREFETCH": 0,
+    "SME_DECODE": 0,
+    "THREADS": 4,
+    "LOCK": 0,
+    "SPIN_US": 0,
+    "EXPERT_READY": 1,
+    "HEAD_GREEDY": 1,
+    "GENERATED_Q4": 0
+  },
+  "modes": {
+    "cpu": {},
+    "predict": {
+      "DRAFT": 2,
+      "DFLASH": 1,
+      "DFLASH_KV16": 1,
+      "DRAFT_REPAIR": 1,
+      "DFLASH_FAST": 1,
+      "DFLASH_FUSED": 1,
+      "DFLASH_ROWS": 16384,
+      "VERIFY_FIXED": "auto",
+      "VERIFY_SHARE": 1,
+      "DFLASH_AUTO": 2
+    },
+    "reads": {
+      "DRAFT": 2,
+      "DFLASH": 1,
+      "DFLASH_KV16": 1,
+      "DRAFT_REPAIR": 1,
+      "DFLASH_FAST": 1,
+      "DFLASH_FUSED": 1,
+      "DFLASH_ROWS": 16384,
+      "VERIFY_FIXED": "auto",
+      "VERIFY_SHARE": 1,
+      "DFLASH_AUTO": 3
+    }
+  },
+  "limit": 48,
+  "pilot_package": {
+    "package_bytes": 26521280026,
+    "link": {
+      "sha256": {
+        "binary": "1717bc6038c1eaf89fd7d3c488f06e3360b0cb33a5346d5973480d73f6b941ee",
+        "payload": "e687627adbb88b3dedef41817c96a2ed7ee30d578379d2472bb3914b1dcd60e1",
+        "experts": "d848912a544efb7d2a1edc1de3da0d14328fcfef31c87f67bf7d444d6252b204",
+        "checkpoint_index": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        "checkpoint": [
+          "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+          "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+          "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+          "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+          "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+          "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+          "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+          "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+          "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+          "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+          "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+          "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+          "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+          "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+          "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+          "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+          "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+          "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+          "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+          "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+          "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+          "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+          "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+          "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+          "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+          "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+          "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+          "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+          "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+          "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+          "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+          "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+          "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        ],
+        "ple": "8c145eda737bcfbb09cf2a48c1c5c6401727b0d288e85332f28b61c31678de86",
+        "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+        "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+        "tokenizer.json": "84cd64e260aa1195039b22822033d122d3a6e43e663f5aabbe954d3621b69477",
+        "tokenizer_config.json": "3cd01cde43c5916b66a3022a07d5673f2a1a526612b8a582e2435ddeb42590d6"
+      },
+      "dflash": {
+        "checkpoint_sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+        "config_sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+        "ffn_bits": 2,
+        "codebook_bits": 4,
+        "embedded_bytes": 202019840,
+        "shared_readout": true,
+        "shared_embedding": true
+      },
+      "lower_receipt_sha256": "c590b6bdbf14811a4ca9525dcb575023920f4393c8f4aca2a20372919e2c0eb7",
+      "draft_routes_sha256": "aefc43806ce0788815a1f1944f0c0b5312313c3ad50a71c3ad2004a16d563333",
+      "head_layout": {
+        "groups": 970,
+        "q3_after": 0
+      }
+    }
+  },
+  "final_package": {
+    "package_bytes": 26521280029,
+    "link": {
+      "sha256": {
+        "binary": "f7db540d1774ed5683fdf6ab1edc3131f14b5f4a51cab88319aedb19104bd09d",
+        "payload": "e687627adbb88b3dedef41817c96a2ed7ee30d578379d2472bb3914b1dcd60e1",
+        "experts": "d848912a544efb7d2a1edc1de3da0d14328fcfef31c87f67bf7d444d6252b204",
+        "checkpoint_index": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        "checkpoint": [
+          "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+          "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+          "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+          "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+          "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+          "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+          "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+          "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+          "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+          "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+          "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+          "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+          "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+          "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+          "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+          "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+          "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+          "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+          "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+          "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+          "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+          "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+          "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+          "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+          "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+          "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+          "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+          "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+          "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+          "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+          "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+          "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+          "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        ],
+        "ple": "8c145eda737bcfbb09cf2a48c1c5c6401727b0d288e85332f28b61c31678de86",
+        "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+        "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+        "tokenizer.json": "84cd64e260aa1195039b22822033d122d3a6e43e663f5aabbe954d3621b69477",
+        "tokenizer_config.json": "3cd01cde43c5916b66a3022a07d5673f2a1a526612b8a582e2435ddeb42590d6"
+      },
+      "dflash": {
+        "checkpoint_sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+        "config_sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+        "ffn_bits": 2,
+        "codebook_bits": 4,
+        "embedded_bytes": 202019840,
+        "shared_readout": true,
+        "shared_embedding": true
+      },
+      "lower_receipt_sha256": "c590b6bdbf14811a4ca9525dcb575023920f4393c8f4aca2a20372919e2c0eb7",
+      "draft_routes_sha256": "aefc43806ce0788815a1f1944f0c0b5312313c3ad50a71c3ad2004a16d563333",
+      "head_layout": {
+        "groups": 970,
+        "q3_after": 0
+      }
+    }
+  },
+  "pilot": [
+    {
+      "budget": "6G",
+      "mode": "cpu",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 13886.261542,
+      "total_ms": 17877.616334,
+      "load": 8.4765625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 35,
+      "accepted_drafts": 0,
+      "prefill_ms": 12003.039833,
+      "decode_ms": 3991.405166,
+      "peak_rss_bytes": 5884379136,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 0.0,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3858,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1587,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 13944848384,
+        "wait_ms": 1669.871
+      },
+      "decode_io": {
+        "rounds": 1332,
+        "read_bytes": 6768640000,
+        "wait_ms": 1944.183
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "cpu",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1589.881916,
+      "total_ms": 6032.516375,
+      "load": 10.79833984375,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 47,
+      "accepted_drafts": 0,
+      "prefill_ms": 1589.778707,
+      "decode_ms": 4442.594375,
+      "peak_rss_bytes": 5884379136,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 26.480416,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2570,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1587,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3508420608,
+        "wait_ms": 589.715
+      },
+      "decode_io": {
+        "rounds": 1605,
+        "read_bytes": 5898371072,
+        "wait_ms": 1624.435
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "cpu",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1372.493,
+      "total_ms": 4224.964667,
+      "load": 10.79833984375,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 33,
+      "accepted_drafts": 0,
+      "prefill_ms": 1372.375376,
+      "decode_ms": 2852.48925,
+      "peak_rss_bytes": 5884379136,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 24.742667,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1983,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1587,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3046031360,
+        "wait_ms": 419.181
+      },
+      "decode_io": {
+        "rounds": 1076,
+        "read_bytes": 3983294464,
+        "wait_ms": 1112.806
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "cpu",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1518.404083,
+      "total_ms": 5758.292708,
+      "load": 10.89013671875,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 47,
+      "accepted_drafts": 0,
+      "prefill_ms": 1518.282833,
+      "decode_ms": 4239.917125,
+      "peak_rss_bytes": 5884379136,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 27.437166,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3472,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1587,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3835510784,
+        "wait_ms": 870.4
+      },
+      "decode_io": {
+        "rounds": 1634,
+        "read_bytes": 6271057920,
+        "wait_ms": 1814.284
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 12061.3955,
+      "total_ms": 15165.901583,
+      "load": 10.0087890625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 15,
+      "accepted_drafts": 21,
+      "prefill_ms": 11472.8895,
+      "decode_ms": 3104.746459,
+      "peak_rss_bytes": 6267437056,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.2e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          12,
+          0,
+          0
+        ],
+        "routes": 11520,
+        "unique": 8280,
+        "direct": 10856,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          12,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 24,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 24,
+      "dflash_ms": 218.86746,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 114.745336,
+        "ffn_ms": 46.512336,
+        "readout_ms": 6.068498,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3828,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 13948698624,
+        "wait_ms": 1745.296
+      },
+      "decode_io": {
+        "rounds": 592,
+        "read_bytes": 6224134144,
+        "wait_ms": 1662.005
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1423.178875,
+      "total_ms": 5007.868625,
+      "load": 9.6875,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 24,
+      "accepted_drafts": 23,
+      "prefill_ms": 1423.051126,
+      "decode_ms": 3584.699416,
+      "peak_rss_bytes": 6341885952,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 22.598042,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 8,
+        "pauses": 1,
+        "probes": 1
+      },
+      "forward_lookup_trials": 16,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          16,
+          0,
+          0
+        ],
+        "routes": 15360,
+        "unique": 10271,
+        "direct": 14392,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          16,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 32,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 32,
+      "dflash_ms": 147.778708,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 12.904917,
+        "ffn_ms": 59.93713,
+        "readout_ms": 6.824581,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3327,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3487744000,
+        "wait_ms": 788.692
+      },
+      "decode_io": {
+        "rounds": 863,
+        "read_bytes": 6342377472,
+        "wait_ms": 1651.89
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1275.403041,
+      "total_ms": 3973.988583,
+      "load": 9.6875,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 20,
+      "accepted_drafts": 13,
+      "prefill_ms": 1275.268042,
+      "decode_ms": 2698.611375,
+      "peak_rss_bytes": 6342098944,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 28.1895,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 12,
+        "pauses": 2,
+        "probes": 1
+      },
+      "forward_lookup_trials": 8,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          8,
+          0,
+          0
+        ],
+        "routes": 7680,
+        "unique": 5321,
+        "direct": 7226,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          8,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 16,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 16,
+      "dflash_ms": 77.179791,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 9.011793,
+        "ffn_ms": 30.521586,
+        "readout_ms": 3.204832,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1739,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3064741888,
+        "wait_ms": 793.474
+      },
+      "decode_io": {
+        "rounds": 702,
+        "read_bytes": 4174659584,
+        "wait_ms": 1092.937
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1570.799917,
+      "total_ms": 5831.558042,
+      "load": 9.76708984375,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 36,
+      "accepted_drafts": 12,
+      "prefill_ms": 1570.706417,
+      "decode_ms": 4260.708625,
+      "peak_rss_bytes": 6342098944,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 25.292583,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 26,
+        "pauses": 2,
+        "probes": 2
+      },
+      "forward_lookup_trials": 10,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 9280,
+        "unique": 6985,
+        "direct": 8736,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          10,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 19,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 19,
+      "dflash_ms": 90.931042,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 11.470959,
+        "ffn_ms": 35.560669,
+        "readout_ms": 3.983167,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2439,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1530,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3883941888,
+        "wait_ms": 957.761
+      },
+      "decode_io": {
+        "rounds": 1308,
+        "read_bytes": 7131906048,
+        "wait_ms": 1939.025
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 11406.522042,
+      "total_ms": 14513.346833,
+      "load": 9.72265625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 15,
+      "accepted_drafts": 21,
+      "prefill_ms": 11167.139167,
+      "decode_ms": 3107.095375,
+      "peak_rss_bytes": 6347472896,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.2e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 0,
+        "pauses": 0,
+        "tail_cuts": 0
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          12,
+          0,
+          0
+        ],
+        "routes": 11520,
+        "unique": 8280,
+        "direct": 10856,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          12,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 24,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 24,
+      "dflash_ms": 211.988584,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 116.585749,
+        "ffn_ms": 41.767581,
+        "readout_ms": 4.504167,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3956,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 13948698624,
+        "wait_ms": 1710.017
+      },
+      "decode_io": {
+        "rounds": 592,
+        "read_bytes": 6224134144,
+        "wait_ms": 1667.385
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1416.446708,
+      "total_ms": 5612.485208,
+      "load": 10.0849609375,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 36,
+      "accepted_drafts": 11,
+      "prefill_ms": 1416.316041,
+      "decode_ms": 4195.99475,
+      "peak_rss_bytes": 6347472896,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 23.202875,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 23,
+        "pauses": 3,
+        "probes": 2
+      },
+      "dflash_reads": {
+        "cuts": 2,
+        "pauses": 3,
+        "tail_cuts": 0
+      },
+      "forward_lookup_trials": 13,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          8,
+          0,
+          0
+        ],
+        "routes": 10880,
+        "unique": 7542,
+        "direct": 10442,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          13,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 21,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 21,
+      "dflash_ms": 109.268541,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 13.203083,
+        "ffn_ms": 41.925877,
+        "readout_ms": 4.702332,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2540,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3487744000,
+        "wait_ms": 888.415
+      },
+      "decode_io": {
+        "rounds": 1259,
+        "read_bytes": 6571245568,
+        "wait_ms": 1703.106
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1253.848,
+      "total_ms": 5041.593,
+      "load": 10.23828125,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 18,
+      "accepted_drafts": 16,
+      "prefill_ms": 1253.733624,
+      "decode_ms": 3787.721208,
+      "peak_rss_bytes": 6347472896,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 27.519041,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 2,
+        "pauses": 0,
+        "tail_cuts": 0
+      },
+      "forward_lookup_trials": 15,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          8,
+          0,
+          0
+        ],
+        "routes": 12160,
+        "unique": 8949,
+        "direct": 11716,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          15,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 23,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 23,
+      "dflash_ms": 152.318667,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 16.402127,
+        "ffn_ms": 62.121875,
+        "readout_ms": 7.396667,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1654,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1530,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3069935616,
+        "wait_ms": 804.59
+      },
+      "decode_io": {
+        "rounds": 688,
+        "read_bytes": 4656152576,
+        "wait_ms": 1076.109
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1726.443166,
+      "total_ms": 6161.589625,
+      "load": 10.05859375,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 33,
+      "accepted_drafts": 14,
+      "prefill_ms": 1726.313333,
+      "decode_ms": 4435.140292,
+      "peak_rss_bytes": 6347472896,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 24.138625,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 19,
+        "pauses": 1,
+        "probes": 2
+      },
+      "dflash_reads": {
+        "cuts": 1,
+        "pauses": 1,
+        "tail_cuts": 1
+      },
+      "forward_lookup_trials": 14,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          6,
+          0,
+          0
+        ],
+        "routes": 10880,
+        "unique": 8472,
+        "direct": 10444,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          14,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 20,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 20,
+      "dflash_ms": 130.941372,
+      "dflash_kv_bytes": 4321280,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 14.903582,
+        "ffn_ms": 46.213626,
+        "readout_ms": 15.884665,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2321,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1530,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3901128704,
+        "wait_ms": 879.231
+      },
+      "decode_io": {
+        "rounds": 1226,
+        "read_bytes": 6997901312,
+        "wait_ms": 1835.805
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 17243.503459,
+      "total_ms": 21141.806459,
+      "load": 9.51171875,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 19,
+      "accepted_drafts": 17,
+      "prefill_ms": 16050.981126,
+      "decode_ms": 3914.539542,
+      "peak_rss_bytes": 6343344128,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.2e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 10,
+        "pauses": 1,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 0,
+        "pauses": 0,
+        "tail_cuts": 0
+      },
+      "forward_lookup_trials": 9,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 8640,
+        "unique": 6234,
+        "direct": 8094,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          9
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 18,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 18,
+      "dflash_ms": 547.668,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 276.036876,
+        "ffn_ms": 142.798453,
+        "readout_ms": 16.878038,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1124,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2636,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 12741427200,
+        "wait_ms": 347.067
+      },
+      "decode_io": {
+        "rounds": 717,
+        "read_bytes": 4109582336,
+        "wait_ms": 602.452
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1852.163125,
+      "total_ms": 6388.74675,
+      "load": 9.55078125,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 21,
+      "accepted_drafts": 26,
+      "prefill_ms": 1851.915083,
+      "decode_ms": 4536.574916,
+      "peak_rss_bytes": 6343344128,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 24.802083,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 0,
+        "pauses": 0,
+        "tail_cuts": 1
+      },
+      "forward_lookup_trials": 18,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          17,
+          0,
+          0
+        ],
+        "routes": 16960,
+        "unique": 11320,
+        "direct": 15936,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          18
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 35,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 35,
+      "dflash_ms": 209.632916,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 25.458793,
+        "ffn_ms": 71.792632,
+        "readout_ms": 26.588042,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 656,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2588,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2637381632,
+        "wait_ms": 7.395
+      },
+      "decode_io": {
+        "rounds": 723,
+        "read_bytes": 3519250432,
+        "wait_ms": 412.957
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1847.118166,
+      "total_ms": 5902.673833,
+      "load": 9.0107421875,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 16,
+      "accepted_drafts": 18,
+      "prefill_ms": 1846.832166,
+      "decode_ms": 4055.575,
+      "peak_rss_bytes": 6343344128,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 26.930541,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 0,
+        "pauses": 0,
+        "tail_cuts": 0
+      },
+      "forward_lookup_trials": 13,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          13,
+          0,
+          0
+        ],
+        "routes": 12480,
+        "unique": 8695,
+        "direct": 11638,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          13
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 26,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 26,
+      "dflash_ms": 339.238124,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 49.469082,
+        "ffn_ms": 147.212042,
+        "readout_ms": 24.142083,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 383,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2586,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2211086336,
+        "wait_ms": 13.153
+      },
+      "decode_io": {
+        "rounds": 538,
+        "read_bytes": 2506620928,
+        "wait_ms": 224.121
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1951.969125,
+      "total_ms": 6160.065667,
+      "load": 9.73046875,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 21,
+      "accepted_drafts": 26,
+      "prefill_ms": 1951.667874,
+      "decode_ms": 4208.233625,
+      "peak_rss_bytes": 6834470912,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 24.562208,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "cuts": 0,
+        "pauses": 0,
+        "tail_cuts": 1
+      },
+      "forward_lookup_trials": 18,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          17,
+          0,
+          0
+        ],
+        "routes": 16960,
+        "unique": 12379,
+        "direct": 16266,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          18
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 35,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 35,
+      "dflash_ms": 195.745167,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 24.827336,
+        "ffn_ms": 67.322045,
+        "readout_ms": 21.063626,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 687,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2588,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2906521600,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 742,
+        "read_bytes": 3612917760,
+        "wait_ms": 544.634
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 17129.797375,
+      "total_ms": 20843.840375,
+      "load": 9.00634765625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 15,
+      "accepted_drafts": 21,
+      "prefill_ms": 16073.846208,
+      "decode_ms": 3715.146459,
+      "peak_rss_bytes": 7652032512,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 0.0,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          12,
+          0,
+          0
+        ],
+        "routes": 11520,
+        "unique": 8280,
+        "direct": 10856,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          12
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 24,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 24,
+      "dflash_ms": 499.080749,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 174.066414,
+        "ffn_ms": 170.926456,
+        "readout_ms": 19.369043,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1204,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2636,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 12741427200,
+        "wait_ms": 577.715
+      },
+      "decode_io": {
+        "rounds": 564,
+        "read_bytes": 3992895488,
+        "wait_ms": 507.654
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1640.046875,
+      "total_ms": 5628.604875,
+      "load": 9.56591796875,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 21,
+      "accepted_drafts": 27,
+      "prefill_ms": 1639.697666,
+      "decode_ms": 3988.747584,
+      "peak_rss_bytes": 7652032512,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 24.3865,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 18,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          18,
+          0,
+          0
+        ],
+        "routes": 17280,
+        "unique": 11484,
+        "direct": 16234,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          18
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 36,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 36,
+      "dflash_ms": 201.170292,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 19.512626,
+        "ffn_ms": 71.776035,
+        "readout_ms": 21.503793,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 785,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2586,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2644951040,
+        "wait_ms": 83.024
+      },
+      "decode_io": {
+        "rounds": 723,
+        "read_bytes": 3542827008,
+        "wait_ms": 469.389
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1782.184792,
+      "total_ms": 4322.90025,
+      "load": 9.5205078125,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 16,
+      "accepted_drafts": 18,
+      "prefill_ms": 1782.023626,
+      "decode_ms": 2540.551583,
+      "peak_rss_bytes": 7652032512,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 24.211417,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 13,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          13,
+          0,
+          0
+        ],
+        "routes": 12480,
+        "unique": 8695,
+        "direct": 11638,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          13
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 26,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 26,
+      "dflash_ms": 193.9015,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 10.771417,
+        "ffn_ms": 87.661085,
+        "readout_ms": 25.764542,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 517,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2586,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2224504832,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 540,
+        "read_bytes": 2512797696,
+        "wait_ms": 392.096
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1646.377208,
+      "total_ms": 6274.517666,
+      "load": 9.478515625,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 31,
+      "accepted_drafts": 17,
+      "prefill_ms": 1646.163625,
+      "decode_ms": 4628.195625,
+      "peak_rss_bytes": 7652032512,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 24.0015,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 19,
+        "pauses": 1,
+        "probes": 2
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          11,
+          0,
+          0
+        ],
+        "routes": 11200,
+        "unique": 8443,
+        "direct": 10570,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          12
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 23,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 23,
+      "dflash_ms": 181.876625,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 18.490999,
+        "ffn_ms": 76.748166,
+        "readout_ms": 11.867501,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 926,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2588,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2906521600,
+        "wait_ms": 122.333
+      },
+      "decode_io": {
+        "rounds": 926,
+        "read_bytes": 3543449600,
+        "wait_ms": 649.95
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "cpu",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 15818.777125,
+      "total_ms": 19907.097459,
+      "load": 9.765625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 35,
+      "accepted_drafts": 0,
+      "prefill_ms": 14806.502875,
+      "decode_ms": 4088.534,
+      "peak_rss_bytes": 7678771200,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 0.0,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1458,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2645,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 12735152128,
+        "wait_ms": 582.963
+      },
+      "decode_io": {
+        "rounds": 1162,
+        "read_bytes": 4160749568,
+        "wait_ms": 935.088
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "cpu",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1890.649125,
+      "total_ms": 5746.725416,
+      "load": 9.5439453125,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 47,
+      "accepted_drafts": 0,
+      "prefill_ms": 1890.540875,
+      "decode_ms": 3856.033083,
+      "peak_rss_bytes": 7678771200,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 26.001875,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 530,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2645,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2679930880,
+        "wait_ms": 21.266
+      },
+      "decode_io": {
+        "rounds": 1176,
+        "read_bytes": 3106144256,
+        "wait_ms": 797.229
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "cpu",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1337.11125,
+      "total_ms": 4217.030917,
+      "load": 9.259765625,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 33,
+      "accepted_drafts": 0,
+      "prefill_ms": 1336.972,
+      "decode_ms": 2879.941417,
+      "peak_rss_bytes": 7678771200,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 29.121125,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 379,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2645,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2101690368,
+        "wait_ms": 37.986
+      },
+      "decode_io": {
+        "rounds": 758,
+        "read_bytes": 2050621440,
+        "wait_ms": 567.313
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "cpu",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1520.228792,
+      "total_ms": 5831.07975,
+      "load": 9.23876953125,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 47,
+      "accepted_drafts": 0,
+      "prefill_ms": 1520.078667,
+      "decode_ms": 4310.872334,
+      "peak_rss_bytes": 7678771200,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 25.112625,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 667,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2645,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2810249216,
+        "wait_ms": 88.785
+      },
+      "decode_io": {
+        "rounds": 1175,
+        "read_bytes": 3090907136,
+        "wait_ms": 925.558
+      }
+    }
+  ],
+  "final": [
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 23262.56225,
+      "total_ms": 29109.490584,
+      "load": 8.24169921875,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 19,
+      "accepted_drafts": 17,
+      "prefill_ms": 20773.620124,
+      "decode_ms": 5846.8835,
+      "peak_rss_bytes": 6193446912,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.1e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 10,
+        "pauses": 1,
+        "probes": 1
+      },
+      "forward_lookup_trials": 9,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 8640,
+        "unique": 6234,
+        "direct": 8094,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          9
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 18,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 18,
+      "dflash_ms": 684.2375,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 180.725916,
+        "ffn_ms": 286.454042,
+        "readout_ms": 28.31604,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 888,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2636,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 12741427200,
+        "wait_ms": 260.161
+      },
+      "decode_io": {
+        "rounds": 717,
+        "read_bytes": 4109582336,
+        "wait_ms": 391.759
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1976.860791,
+      "total_ms": 7806.947791,
+      "load": 7.66259765625,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 25,
+      "accepted_drafts": 23,
+      "prefill_ms": 1966.146542,
+      "decode_ms": 5840.552791,
+      "peak_rss_bytes": 6367789056,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 26.183792,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 10,
+        "pauses": 1,
+        "probes": 1
+      },
+      "forward_lookup_trials": 15,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          15,
+          0,
+          0
+        ],
+        "routes": 14400,
+        "unique": 9736,
+        "direct": 13448,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          15
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 30,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 30,
+      "dflash_ms": 338.488625,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 22.087626,
+        "ffn_ms": 154.278123,
+        "readout_ms": 27.544123,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 603,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2586,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2637381632,
+        "wait_ms": 6.916
+      },
+      "decode_io": {
+        "rounds": 798,
+        "read_bytes": 3468541952,
+        "wait_ms": 462.181
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 2291.535583,
+      "total_ms": 8322.027458,
+      "load": 7.1728515625,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 16,
+      "accepted_drafts": 18,
+      "prefill_ms": 2289.303874,
+      "decode_ms": 6031.326292,
+      "peak_rss_bytes": 6367789056,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 30.796208,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 13,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          13,
+          0,
+          0
+        ],
+        "routes": 12480,
+        "unique": 8695,
+        "direct": 11638,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          13
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 26,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 26,
+      "dflash_ms": 405.078417,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 72.433084,
+        "ffn_ms": 166.00896,
+        "readout_ms": 26.663001,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 286,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2586,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2241396736,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 538,
+        "read_bytes": 2515140608,
+        "wait_ms": 170.112
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "predict",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1828.647459,
+      "total_ms": 9421.498834,
+      "load": 8.734375,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 36,
+      "accepted_drafts": 12,
+      "prefill_ms": 1828.229459,
+      "decode_ms": 7592.880416,
+      "peak_rss_bytes": 6852575232,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 24.53125,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 26,
+        "pauses": 3,
+        "probes": 2
+      },
+      "forward_lookup_trials": 10,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 9280,
+        "unique": 6985,
+        "direct": 8736,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          10
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 19,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 19,
+      "dflash_ms": 188.147209,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9768960,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 49.305626,
+        "ffn_ms": 50.652667,
+        "readout_ms": 21.94704,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 530,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2588,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2908471296,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 1003,
+        "read_bytes": 3571384320,
+        "wait_ms": 478.218
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 23269.35475,
+      "total_ms": 34356.222041,
+      "load": 9.666015625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 15,
+      "accepted_drafts": 21,
+      "prefill_ms": 21975.044041,
+      "decode_ms": 11098.48875,
+      "peak_rss_bytes": 7141277696,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 0.0,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "pauses": 0,
+        "tail_cuts": 0,
+        "cold_bytes": 3630202880,
+        "rejected_bytes": 158187520
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          12,
+          0,
+          0
+        ],
+        "routes": 11520,
+        "unique": 8280,
+        "direct": 10856,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          12
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 24,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 24,
+      "dflash_ms": 619.942585,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 190.115583,
+        "ffn_ms": 197.819996,
+        "readout_ms": 31.825999,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 564,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2636,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 12741427200,
+        "wait_ms": 437.523
+      },
+      "decode_io": {
+        "rounds": 564,
+        "read_bytes": 3992895488,
+        "wait_ms": 175.761
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 2076.656166,
+      "total_ms": 8115.865791,
+      "load": 10.8935546875,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 21,
+      "accepted_drafts": 26,
+      "prefill_ms": 2076.070375,
+      "decode_ms": 6039.304875,
+      "peak_rss_bytes": 7141277696,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 27.114583,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "pauses": 0,
+        "tail_cuts": 1,
+        "cold_bytes": 3264757760,
+        "rejected_bytes": 631422976
+      },
+      "forward_lookup_trials": 18,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          17,
+          0,
+          0
+        ],
+        "routes": 16960,
+        "unique": 11320,
+        "direct": 15936,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          18
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 35,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 35,
+      "dflash_ms": 392.575627,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 68.327087,
+        "ffn_ms": 160.881289,
+        "readout_ms": 25.961084,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 509,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2588,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2644951040,
+        "wait_ms": 15.671
+      },
+      "decode_io": {
+        "rounds": 718,
+        "read_bytes": 3508584448,
+        "wait_ms": 308.939
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 2301.127292,
+      "total_ms": 7624.059417,
+      "load": 10.76220703125,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 16,
+      "accepted_drafts": 17,
+      "prefill_ms": 2300.920334,
+      "decode_ms": 5322.924833,
+      "peak_rss_bytes": 7141277696,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 27.432625,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 5,
+        "pauses": 1,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "pauses": 1,
+        "tail_cuts": 0,
+        "cold_bytes": 1948319744,
+        "rejected_bytes": 305135616
+      },
+      "forward_lookup_trials": 11,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          11,
+          0,
+          0
+        ],
+        "routes": 10560,
+        "unique": 7373,
+        "direct": 9820,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          11
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 22,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 22,
+      "dflash_ms": 472.044585,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 60.039667,
+        "ffn_ms": 207.457128,
+        "readout_ms": 23.828,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 287,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2635,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2210742272,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 505,
+        "read_bytes": 2291777536,
+        "wait_ms": 223.458
+      }
+    },
+    {
+      "budget": "8G",
+      "mode": "reads",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 2311.981833,
+      "total_ms": 8487.111916,
+      "load": 10.62060546875,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 41,
+      "accepted_drafts": 6,
+      "prefill_ms": 2311.590917,
+      "decode_ms": 6175.313459,
+      "peak_rss_bytes": 7141277696,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 26.727792,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 35,
+        "pauses": 2,
+        "probes": 2
+      },
+      "dflash_reads": {
+        "pauses": 2,
+        "tail_cuts": 1,
+        "cold_bytes": 1330216960,
+        "rejected_bytes": 444809216
+      },
+      "forward_lookup_trials": 6,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          6,
+          0,
+          0
+        ],
+        "routes": 5760,
+        "unique": 4190,
+        "direct": 5324,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          0,
+          6
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 12,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 12,
+      "dflash_ms": 482.048708,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 156.59325,
+        "ffn_ms": 200.683043,
+        "readout_ms": 13.858582,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 554,
+      "expert_prefix_bytes": 1468612608,
+      "expert_slots_active": 2635,
+      "expert_slot_bytes": 4400709632,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 2871410688,
+        "wait_ms": 0.0
+      },
+      "decode_io": {
+        "rounds": 1059,
+        "read_bytes": 3467935744,
+        "wait_ms": 661.698
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 15073.700583,
+      "total_ms": 19172.782375,
+      "load": 11.2041015625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 19,
+      "accepted_drafts": 17,
+      "prefill_ms": 14226.912499,
+      "decode_ms": 4099.474958,
+      "peak_rss_bytes": 6348423168,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.1e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 10,
+        "pauses": 1,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "pauses": 0,
+        "tail_cuts": 0,
+        "cold_bytes": 4204691456,
+        "rejected_bytes": 69402624
+      },
+      "forward_lookup_trials": 9,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 8640,
+        "unique": 6234,
+        "direct": 8094,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          9,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 18,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 18,
+      "dflash_ms": 438.829873,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 184.444167,
+        "ffn_ms": 143.976621,
+        "readout_ms": 21.410208,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2705,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 13948698624,
+        "wait_ms": 1038.229
+      },
+      "decode_io": {
+        "rounds": 755,
+        "read_bytes": 6403178496,
+        "wait_ms": 1458.695
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1521.360209,
+      "total_ms": 5618.175,
+      "load": 10.787109375,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 40,
+      "accepted_drafts": 7,
+      "prefill_ms": 1521.231416,
+      "decode_ms": 4096.810375,
+      "peak_rss_bytes": 6348423168,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 28.701666,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 35,
+        "pauses": 2,
+        "probes": 2
+      },
+      "dflash_reads": {
+        "pauses": 2,
+        "tail_cuts": 1,
+        "cold_bytes": 1787674624,
+        "rejected_bytes": 427409408
+      },
+      "forward_lookup_trials": 5,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          5,
+          0,
+          0
+        ],
+        "routes": 4800,
+        "unique": 3222,
+        "direct": 4570,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          5,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 10,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 10,
+      "dflash_ms": 56.842376,
+      "dflash_kv_bytes": 4316160,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 11.446959,
+        "ffn_ms": 18.105585,
+        "readout_ms": 6.667291,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2585,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3478388736,
+        "wait_ms": 589.316
+      },
+      "decode_io": {
+        "rounds": 1378,
+        "read_bytes": 5989679104,
+        "wait_ms": 1633.289
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1400.874041,
+      "total_ms": 4414.697333,
+      "load": 10.4033203125,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 25,
+      "accepted_drafts": 9,
+      "prefill_ms": 1400.773417,
+      "decode_ms": 3013.818125,
+      "peak_rss_bytes": 6348423168,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 24.8125,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 18,
+        "pauses": 2,
+        "probes": 1
+      },
+      "dflash_reads": {
+        "pauses": 2,
+        "tail_cuts": 0,
+        "cold_bytes": 2507964416,
+        "rejected_bytes": 531595264
+      },
+      "forward_lookup_trials": 7,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          7,
+          0,
+          0
+        ],
+        "routes": 6720,
+        "unique": 4742,
+        "direct": 6302,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          7,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 14,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 14,
+      "dflash_ms": 80.315415,
+      "dflash_kv_bytes": 4316160,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 11.174707,
+        "ffn_ms": 27.121332,
+        "readout_ms": 9.696877,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2049,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1529,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3061350400,
+        "wait_ms": 364.89
+      },
+      "decode_io": {
+        "rounds": 843,
+        "read_bytes": 4481171456,
+        "wait_ms": 1170.412
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "reads",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1632.860208,
+      "total_ms": 6150.993875,
+      "load": 10.02685546875,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 41,
+      "accepted_drafts": 6,
+      "prefill_ms": 1632.750042,
+      "decode_ms": 4518.142958,
+      "peak_rss_bytes": 6348423168,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 24.678125,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 35,
+        "pauses": 2,
+        "probes": 2
+      },
+      "dflash_reads": {
+        "pauses": 2,
+        "tail_cuts": 1,
+        "cold_bytes": 2413821952,
+        "rejected_bytes": 825524224
+      },
+      "forward_lookup_trials": 6,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          6,
+          0,
+          0
+        ],
+        "routes": 5760,
+        "unique": 4190,
+        "direct": 5324,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          6,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 12,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 12,
+      "dflash_ms": 64.2655,
+      "dflash_kv_bytes": 4316160,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 10.339541,
+        "ffn_ms": 23.794374,
+        "readout_ms": 4.088293,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2848,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3863511040,
+        "wait_ms": 783.871
+      },
+      "decode_io": {
+        "rounds": 1454,
+        "read_bytes": 6997508096,
+        "wait_ms": 1810.46
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "85a6462304d6748da86d88a92436a49fdc7fae0320462fb2804610ba42372b9d",
+      "n": 36,
+      "ttft_ms": 16329.37475,
+      "total_ms": 19707.453584,
+      "load": 9.58837890625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 15,
+      "accepted_drafts": 21,
+      "prefill_ms": 15617.047332,
+      "decode_ms": 3377.735375,
+      "peak_rss_bytes": 6198394880,
+      "dflash_reused_kv": 0,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.1e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 3,
+        "pauses": 0,
+        "probes": 1
+      },
+      "forward_lookup_trials": 12,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          12,
+          0,
+          0
+        ],
+        "routes": 11520,
+        "unique": 8280,
+        "direct": 10856,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          12,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 24,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 24,
+      "dflash_ms": 259.760458,
+      "dflash_kv_bytes": 4264960,
+      "dflash_feature_bytes": 9630720,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 138.064042,
+        "ffn_ms": 49.827539,
+        "readout_ms": 13.067623,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2983,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 80,
+        "read_bytes": 13948698624,
+        "wait_ms": 897.52
+      },
+      "decode_io": {
+        "rounds": 592,
+        "read_bytes": 6224134144,
+        "wait_ms": 1531.951
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "5f470d3a2782dc63048c2d821ffd30f45cc11fb13e82c22497fb237abc693515",
+      "n": 48,
+      "ttft_ms": 1585.381792,
+      "total_ms": 5560.138459,
+      "load": 10.63134765625,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 24,
+      "accepted_drafts": 23,
+      "prefill_ms": 1585.186375,
+      "decode_ms": 3974.819833,
+      "peak_rss_bytes": 6198394880,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 23.6855,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 8,
+        "pauses": 1,
+        "probes": 1
+      },
+      "forward_lookup_trials": 16,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          16,
+          0,
+          0
+        ],
+        "routes": 15360,
+        "unique": 10271,
+        "direct": 14392,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          16,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 32,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 32,
+      "dflash_ms": 172.171374,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 15.701834,
+        "ffn_ms": 62.490124,
+        "readout_ms": 18.981586,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 2082,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3487744000,
+        "wait_ms": 686.729
+      },
+      "decode_io": {
+        "rounds": 863,
+        "read_bytes": 6342377472,
+        "wait_ms": 1533.656
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "88bef4aa338b28822822ac5faea421e13bf681b4304f32f11a20d9feb7ff227c",
+      "n": 34,
+      "ttft_ms": 1358.537542,
+      "total_ms": 4039.527,
+      "load": 10.63134765625,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 20,
+      "accepted_drafts": 13,
+      "prefill_ms": 1358.415041,
+      "decode_ms": 2680.97275,
+      "peak_rss_bytes": 6198394880,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 26.061833,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 11,
+        "pauses": 2,
+        "probes": 1
+      },
+      "forward_lookup_trials": 9,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 8640,
+        "unique": 5920,
+        "direct": 8146,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          9,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 18,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 18,
+      "dflash_ms": 97.947331,
+      "dflash_kv_bytes": 4305920,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 11.070665,
+        "ffn_ms": 34.802958,
+        "readout_ms": 11.201959,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 1727,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1578,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3064741888,
+        "wait_ms": 522.139
+      },
+      "decode_io": {
+        "rounds": 707,
+        "read_bytes": 4315365376,
+        "wait_ms": 1072.238
+      }
+    },
+    {
+      "budget": "6G",
+      "mode": "predict",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "bc7eaf23224dff73826d3c5de957b07c54607133780482eb842563d7943b8538",
+      "n": 48,
+      "ttft_ms": 1567.280208,
+      "total_ms": 6299.761958,
+      "load": 10.24560546875,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 36,
+      "accepted_drafts": 12,
+      "prefill_ms": 1567.1685,
+      "decode_ms": 4732.470791,
+      "peak_rss_bytes": 6198394880,
+      "dflash_reused_kv": 768,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 26.346375,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "dflash_auto": {
+        "plain": 26,
+        "pauses": 2,
+        "probes": 2
+      },
+      "forward_lookup_trials": 10,
+      "forward_lookup_declined": 0,
+      "verify_batch": {
+        "fixed": [
+          9,
+          0,
+          0
+        ],
+        "routes": 9280,
+        "unique": 6985,
+        "direct": 8736,
+        "checks": 0,
+        "limited": 0,
+        "probes": 0,
+        "parallel": 0,
+        "alternate": 0,
+        "cold_bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "samples": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel_steps": [
+          10,
+          0
+        ]
+      },
+      "dflash_policy": {
+        "cuts": 0,
+        "verified": 19,
+        "extensions": 0,
+        "suffix_tokens": 0,
+        "suffix_kept": 0,
+        "branches": 0,
+        "hits": 0,
+        "reused": 0,
+        "tree_kept": 0
+      },
+      "dflash_proposed": 19,
+      "dflash_ms": 111.175791,
+      "dflash_kv_bytes": 4326400,
+      "dflash_feature_bytes": 9757440,
+      "dflash_workspace_bytes": 845824,
+      "dflash_timing": {
+        "inject_ms": 15.613458,
+        "ffn_ms": 41.12096,
+        "readout_ms": 6.180123,
+        "prefill_ms": 0.0,
+        "prefill_rows": 0,
+        "io_ms": 0.0,
+        "io_rows": 0,
+        "io_calls": 0,
+        "io_pending": 0
+      },
+      "memory_pressure": 0,
+      "expert_ready_batches": 3446,
+      "expert_prefix_bytes": 931037184,
+      "expert_slots_active": 1530,
+      "expert_slot_bytes": 2790801408,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3912089600,
+        "wait_ms": 854.808
+      },
+      "decode_io": {
+        "rounds": 1310,
+        "read_bytes": 7134461952,
+        "wait_ms": 1733.779
+      }
+    }
+  ],
+  "installed_abba": [
+    {
+      "ready": "0",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 11.029296875,
+      "prefill_ms": 2370.359416,
+      "decode_ms": 3028.865333,
+      "batches": 0,
+      "read_bytes": 6155501568
+    },
+    {
+      "ready": "1",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 10.47021484375,
+      "prefill_ms": 2220.353291,
+      "decode_ms": 3002.996625,
+      "batches": 3834,
+      "read_bytes": 6155501568
+    },
+    {
+      "ready": "1",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 11.55322265625,
+      "prefill_ms": 2272.521833,
+      "decode_ms": 2942.776792,
+      "batches": 2666,
+      "read_bytes": 6155501568
+    },
+    {
+      "ready": "0",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 11.2685546875,
+      "prefill_ms": 2357.928292,
+      "decode_ms": 3092.579709,
+      "batches": 0,
+      "read_bytes": 6155501568
+    }
+  ],
+  "installed_package": {
+    "package_bytes": 26315587741,
+    "link": {
+      "sha256": {
+        "binary": "27c983e3de263302e904327bf7d46ddb880ecd6fb22b42c0b9da73fe7b458880",
+        "payload": "cca88f0310b23735b385cedcee9eab9da80ebeeaad24315a89da60673ebeb575",
+        "experts": "d848912a544efb7d2a1edc1de3da0d14328fcfef31c87f67bf7d444d6252b204",
+        "checkpoint_index": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        "checkpoint": [
+          "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+          "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+          "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+          "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+          "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+          "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+          "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+          "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+          "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+          "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+          "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+          "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+          "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+          "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+          "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+          "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+          "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+          "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+          "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+          "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+          "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+          "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+          "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+          "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+          "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+          "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+          "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+          "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+          "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+          "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+          "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+          "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+          "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        ],
+        "ple": "8c145eda737bcfbb09cf2a48c1c5c6401727b0d288e85332f28b61c31678de86",
+        "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+        "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+        "tokenizer.json": "84cd64e260aa1195039b22822033d122d3a6e43e663f5aabbe954d3621b69477",
+        "tokenizer_config.json": "3cd01cde43c5916b66a3022a07d5673f2a1a526612b8a582e2435ddeb42590d6"
+      },
+      "dflash": null,
+      "lower_receipt_sha256": "c590b6bdbf14811a4ca9525dcb575023920f4393c8f4aca2a20372919e2c0eb7",
+      "draft_routes_sha256": null,
+      "head_layout": null
+    }
+  },
+  "head_baab": [
+    {
+      "greedy": "1",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 8.3046875,
+      "prefill_ms": 2116.085666,
+      "decode_ms": 2919.664875,
+      "batches": 3909,
+      "calls": 24,
+      "head_ms": 66.827627,
+      "read_bytes": 6177390592
+    },
+    {
+      "greedy": "0",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 8.2001953125,
+      "prefill_ms": 2137.724375,
+      "decode_ms": 2892.036208,
+      "batches": 3720,
+      "calls": 0,
+      "head_ms": 0,
+      "read_bytes": 6177390592
+    },
+    {
+      "greedy": "0",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 8.10400390625,
+      "prefill_ms": 2126.358249,
+      "decode_ms": 2943.399041,
+      "batches": 3829,
+      "calls": 0,
+      "head_ms": 0,
+      "read_bytes": 6177390592
+    },
+    {
+      "greedy": "1",
+      "n": 24,
+      "input": "104b03830548eace3e6daa293ddc663ec31eb33014786279423f11cc7ec8f51e",
+      "output": "e375635656c055639727f1d31fa41866166d9a1dd617f9606c5b9c86980a38cb",
+      "load": 8.73583984375,
+      "prefill_ms": 2078.3985,
+      "decode_ms": 2901.25425,
+      "batches": 3892,
+      "calls": 24,
+      "head_ms": 69.469498,
+      "read_bytes": 6177390592
+    }
+  ],
+  "default_comparison": [
+    {
+      "budget": "3G",
+      "mode": "cold",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "c4fee71ba381f78e883362748504da9b5c2bfd088115d4e2e96ce91cffd3cd9a",
+      "n": 8,
+      "ttft_ms": 8915.971958,
+      "total_ms": 10195.906541,
+      "load": 11.13037109375,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 8397.084625,
+      "decode_ms": 1281.697583,
+      "peak_rss_bytes": 3127738368,
+      "compact_head_ms": 24.616834,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 3759,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 113,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 82,
+        "read_bytes": 11993022464,
+        "wait_ms": 1711.902
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 3039133696,
+        "wait_ms": 905.795
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "cold",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "3628cdea6889f4cf72cee4d18b18f677dc739a1895f13a85b915d1c1a9c413d7",
+      "n": 8,
+      "ttft_ms": 8673.302083,
+      "total_ms": 9974.575417,
+      "load": 12.17626953125,
+      "prompt_tokens": 800,
+      "reused_tokens": 0,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 8670.753042,
+      "decode_ms": 1301.949625,
+      "peak_rss_bytes": 3127885824,
+      "compact_head_ms": 22.406169,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 3514,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 113,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 95,
+        "read_bytes": 12051726336,
+        "wait_ms": 1823.855
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 2926313472,
+        "wait_ms": 983.711
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "cold",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "490d6c352dbccfa58fb5cc44598854666fab12c6661533f985285f40b909ba4a",
+      "n": 8,
+      "ttft_ms": 8455.319875,
+      "total_ms": 9697.273958,
+      "load": 11.642578125,
+      "prompt_tokens": 796,
+      "reused_tokens": 0,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 8451.975291,
+      "decode_ms": 1242.638792,
+      "peak_rss_bytes": 3137765376,
+      "compact_head_ms": 21.88725,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 3592,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 114,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 94,
+        "read_bytes": 11901550592,
+        "wait_ms": 1772.417
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 3025895424,
+        "wait_ms": 926.084
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "cold",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "ebc01d76da1ce65a81975fe8f01c882878febc2ec25401727fb8d349bef3eec1",
+      "n": 8,
+      "ttft_ms": 8552.123459,
+      "total_ms": 9755.458292,
+      "load": 11.8603515625,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 8549.893333,
+      "decode_ms": 1203.73175,
+      "peak_rss_bytes": 3147710464,
+      "compact_head_ms": 21.964083,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 3816,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 113,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 94,
+        "read_bytes": 12060704768,
+        "wait_ms": 1865.6
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 2921611264,
+        "wait_ms": 892.353
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "auto",
+      "case": 0,
+      "input": "313b9e98face8e5cd2725bdaa776bc98292645bb5c7cee4883b24d29abeae8e5",
+      "output": "c4fee71ba381f78e883362748504da9b5c2bfd088115d4e2e96ce91cffd3cd9a",
+      "n": 8,
+      "ttft_ms": 11951.428958,
+      "total_ms": 13239.156166,
+      "load": 12.63720703125,
+      "prompt_tokens": 799,
+      "reused_tokens": 0,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 9929.587249,
+      "decode_ms": 1287.921,
+      "peak_rss_bytes": 3129262080,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 4.1e-05,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "compact_head_ms": 24.595958,
+      "compact_head_calls": 9,
+      "memory_pressure": 0,
+      "expert_ready_batches": 3432,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 121,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 120,
+        "read_bytes": 15918399488,
+        "wait_ms": 3378.28
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 3023093760,
+        "wait_ms": 962.976
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "auto",
+      "case": 1,
+      "input": "845d0a74733a72755cabe5ae7cad2e2c721017402084573e9a4596b6f3fc913a",
+      "output": "3628cdea6889f4cf72cee4d18b18f677dc739a1895f13a85b915d1c1a9c413d7",
+      "n": 8,
+      "ttft_ms": 1653.832542,
+      "total_ms": 2886.578792,
+      "load": 12.42578125,
+      "prompt_tokens": 800,
+      "reused_tokens": 768,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 1653.138875,
+      "decode_ms": 1233.323625,
+      "peak_rss_bytes": 3129262080,
+      "turn_cache": {
+        "position": 800,
+        "bytes": 68812892,
+        "restore_ms": 31.154625,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "compact_head_ms": 21.821249,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 2132,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 121,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 42,
+        "read_bytes": 4495638528,
+        "wait_ms": 1253.141
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 2775220224,
+        "wait_ms": 909.296
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "auto",
+      "case": 2,
+      "input": "c774722871e959354f66b6251cd47cb3029d590ace828c49672c007d64a1e6a7",
+      "output": "490d6c352dbccfa58fb5cc44598854666fab12c6661533f985285f40b909ba4a",
+      "n": 8,
+      "ttft_ms": 1436.25325,
+      "total_ms": 2688.687667,
+      "load": 12.42578125,
+      "prompt_tokens": 796,
+      "reused_tokens": 768,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 1435.574458,
+      "decode_ms": 1253.023833,
+      "peak_rss_bytes": 3129262080,
+      "turn_cache": {
+        "position": 796,
+        "bytes": 68812892,
+        "restore_ms": 25.560042,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "compact_head_ms": 22.997542,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 2235,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 121,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 40,
+        "read_bytes": 3927031808,
+        "wait_ms": 1074.539
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 2887057408,
+        "wait_ms": 917.049
+      }
+    },
+    {
+      "budget": "3G",
+      "mode": "auto",
+      "case": 3,
+      "input": "6bc1db9841f1f082beb68dfc9cbe38bc005f1e47abcd5c9ac585bf116af7d903",
+      "output": "ebc01d76da1ce65a81975fe8f01c882878febc2ec25401727fb8d349bef3eec1",
+      "n": 8,
+      "ttft_ms": 1715.841459,
+      "total_ms": 2932.337667,
+      "load": 11.6708984375,
+      "prompt_tokens": 799,
+      "reused_tokens": 768,
+      "decode_steps": 7,
+      "accepted_drafts": 0,
+      "prefill_ms": 1715.203166,
+      "decode_ms": 1217.043458,
+      "peak_rss_bytes": 3129262080,
+      "turn_cache": {
+        "position": 799,
+        "bytes": 68812892,
+        "restore_ms": 26.005041,
+        "prefix": 768,
+        "prefix_bytes": 68812892,
+        "fp16": false
+      },
+      "compact_head_ms": 22.183792,
+      "compact_head_calls": 8,
+      "memory_pressure": 0,
+      "expert_ready_batches": 2243,
+      "expert_prefix_bytes": 176390144,
+      "expert_slots_active": 121,
+      "expert_slot_bytes": 528302080,
+      "prefill_io": {
+        "rounds": 42,
+        "read_bytes": 4776804352,
+        "wait_ms": 1328.605
+      },
+      "decode_io": {
+        "rounds": 280,
+        "read_bytes": 2752086016,
+        "wait_ms": 896.497
+      }
+    }
+  ],
+  "default_package": {
+    "package_bytes": 26315604829,
+    "link": {
+      "sha256": {
+        "binary": "e65f5862dc355e6ca4fe2b2430e24447bb7f894ba5f491e30c640eb76dfbd2e9",
+        "payload": "cca88f0310b23735b385cedcee9eab9da80ebeeaad24315a89da60673ebeb575",
+        "experts": "d848912a544efb7d2a1edc1de3da0d14328fcfef31c87f67bf7d444d6252b204",
+        "checkpoint_index": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        "checkpoint": [
+          "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+          "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+          "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+          "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+          "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+          "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+          "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+          "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+          "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+          "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+          "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+          "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+          "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+          "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+          "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+          "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+          "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+          "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+          "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+          "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+          "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+          "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+          "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+          "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+          "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+          "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+          "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+          "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+          "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+          "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+          "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+          "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+          "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        ],
+        "ple": "8c145eda737bcfbb09cf2a48c1c5c6401727b0d288e85332f28b61c31678de86",
+        "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+        "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+        "tokenizer.json": "84cd64e260aa1195039b22822033d122d3a6e43e663f5aabbe954d3621b69477",
+        "tokenizer_config.json": "3cd01cde43c5916b66a3022a07d5673f2a1a526612b8a582e2435ddeb42590d6"
+      },
+      "dflash": null,
+      "lower_receipt_sha256": "c590b6bdbf14811a4ca9525dcb575023920f4393c8f4aca2a20372919e2c0eb7",
+      "draft_routes_sha256": null,
+      "head_layout": null
+    }
+  }
+}

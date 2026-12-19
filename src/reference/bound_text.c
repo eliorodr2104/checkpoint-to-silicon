@@ -375,28 +375,33 @@ struct stream bound_text_sweep(const struct reference *r, struct rows rows, size
     // Rows of a layer with a MoE go in batches: their MoE inputs, then the MoE of all at once, then the rows again.
     const size_t batch = rows.count < bound_moe_rows(T) ? rows.count : bound_moe_rows(T);
     float *x = NULL, *y = NULL;
-    for (unsigned a = 0; a < c->run_count; ++a) {
-        struct bound_text_layer *layer = bound_text_layer_open(r, c->run + a);
-        route.layer = c->run[a].layer;
-        const bool rows_moe = batch > 1 && bound_text_moe_op(layer);
-        if (rows_moe && !x) x = checked_malloc(batch * T * W * sizeof(float)), y = checked_malloc(batch * T * W * sizeof(float));
-        for (size_t j = 0; j < rows.count; j += rows_moe ? batch : 1) {
-            const size_t n = rows_moe && rows.count - j < batch ? rows.count - j : rows_moe ? batch : 1;
+    struct layer_sweep sweep = {.layers=c->run_count, .rows=rows.count, .batch=batch};
+    struct bound_text_layer *layer = NULL;
+    bool rows_moe = false;
+    while (sweep_next(&sweep)) {
+        const size_t a = sweep.layer, j = sweep.first, n = sweep.count;
+        if (!j) {
+            layer = bound_text_layer_open(r, c->run + a);
+            route.layer = c->run[a].layer;
+            rows_moe = batch > 1 && bound_text_moe_op(layer);
+            if (rows_moe && !x) x = checked_malloc(batch * T * W * sizeof(float)), y = checked_malloc(batch * T * W * sizeof(float));
+        }
+        if (rows_moe) {
             route.first = j;
-            if (rows_moe) {
-                for (size_t i = 0; i < n; ++i) {
-                    stream_read(&stream, j + i, 1, carry);
-                    bound_text_moe_input(layer, rows.ids + (j + i) * stride, T, carry, x + i * T * W);
-                }
-                bound_text_moe(layer, x, n * T, T, y, counts ? &taps : NULL);
-            }
             for (size_t i = 0; i < n; ++i) {
                 stream_read(&stream, j + i, 1, carry);
-                if (rows_moe) bound_text_apply_moe(layer, rows.ids + (j + i) * stride, T, carry, y + i * T * W);
-                else bound_text_apply(layer, rows.ids + (j + i) * stride, T, carry, counts ? &taps : NULL, false);
-                stream_write(&stream, j + i, 1, carry);
+                bound_text_moe_input(layer, rows.ids + (j + i) * stride, T, carry, x + i * T * W);
             }
+            bound_text_moe(layer, x, n * T, T, y, counts ? &taps : NULL);
         }
+        for (size_t i = 0; i < n; ++i) {
+            route.first = j + i;
+            stream_read(&stream, j + i, 1, carry);
+            if (rows_moe) bound_text_apply_moe(layer, rows.ids + (j + i) * stride, T, carry, y + i * T * W);
+            else bound_text_apply(layer, rows.ids + (j + i) * stride, T, carry, counts ? &taps : NULL, false);
+            stream_write(&stream, j + i, 1, carry);
+        }
+        if (j+n < rows.count) continue;
         bound_text_layer_close(layer);
         if (memory_budget) {
             model_drop_pages(r->model);

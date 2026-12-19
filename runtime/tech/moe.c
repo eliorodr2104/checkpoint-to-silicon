@@ -306,6 +306,9 @@ static struct {
     struct weight where[MODEL_EXPERTS];
     _Atomic uint32_t *pending[MODEL_EXPERTS];
     const struct activations *in;
+#if MODEL_DFLASH
+    bool direct[MODEL_EXPERTS];
+#endif
     unsigned run[MODEL_EXPERTS], unit, units, block;  // the experts of the current phases
 } group;
 static struct activations group_x, group_in, group_down_in;  // the block's inputs, gathered inputs, down inputs
@@ -322,8 +325,12 @@ static void group_gate_up(const struct phase *p, unsigned u)
     const unsigned end = begin + group.unit < F ? begin + group.unit : F;
     const unsigned r0 = group.first[j], n = group.first[j + 1] - r0;
     float *hidden = group_hidden + (size_t)r0 * F, *up = group_up + (size_t)r0 * F;
-    quant_rows_at(expert_matrix(experts, group.where[j], 0), F, group.in, group.in_row[j], n, hidden, begin, end);
-    quant_rows_at(expert_matrix(experts, group.where[j], 1), F, group.in, group.in_row[j], n, up, begin, end);
+    const struct activations *input = group.in;
+#if MODEL_DFLASH
+    if (group.direct[j]) input = &group_x;
+#endif
+    quant_rows_at(expert_matrix(experts, group.where[j], 0), F, input, group.in_row[j], n, hidden, begin, end);
+    quant_rows_at(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], n, up, begin, end);
     for (unsigned t = 0; t < n; ++t)
         moe_activate(group.c, hidden + (size_t)t * F + begin, up + (size_t)t * F + begin, end - begin);
     const unsigned block = group.block, first = begin / block * block;
@@ -345,6 +352,7 @@ static void group_down_task(const struct phase *p, unsigned u)
 static void group_phases(unsigned plan, unsigned m, bool last)  // the experts group.run[0..m)
 {
     if (!m) return;
+    ++expert_stats.groups;
     const unsigned F = group.c->experts->hidden;
     unsigned gate_bits = 0, down_bits = 0;
     double bytes[2] = {0, 0}, flops[2] = {0, 0};
@@ -421,6 +429,76 @@ static void shared_ahead(_Atomic uint32_t *ready)
 #define shared_ahead(ready) ((void)(ready))
 #endif
 
+static unsigned expert_ready_first;
+static unsigned expert_ready_batches;
+static unsigned expert_coalesce_ns;
+
+// Append newly ready experts and leave only outstanding reads in later.
+static unsigned group_collect(unsigned *later, unsigned *waiting, unsigned ready)
+{
+    unsigned pending = 0;
+    for (unsigned i = 0; i < *waiting; ++i) {
+        const unsigned j = later[i];
+        if (atomic_load_explicit(group.pending[j], memory_order_acquire)) group.run[ready++] = j;
+        else later[pending++] = j;
+    }
+    *waiting = pending;
+    return ready;
+}
+
+static unsigned group_ready_batch(unsigned *later, unsigned *waiting)
+{
+    unsigned ready = group_collect(later, waiting, 0);
+    if (!expert_coalesce_ns || ready != 1 || !*waiting) return ready;
+    const unsigned j = group.run[0];
+    if (group.first[j + 1] - group.first[j] != 1) return ready;
+
+    // Poll outside tier.lock. Stop on the first useful rescan, never extend the window.
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t elapsed;
+    do {
+        ready = group_collect(later, waiting, ready);
+        elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    } while (ready == 1 && elapsed < expert_coalesce_ns);
+    ++expert_stats.windows;
+    expert_stats.merged += ready > 1;
+    expert_stats.coalesce_ns += elapsed;
+    expert_stats.wait_ms += elapsed / 1e6;
+    return ready;
+}
+
+// Reads publish readiness under tier.lock. Recheck under the same lock before
+// sleeping and after each wake, including completions outside this group.
+static void expert_wait_any(const unsigned *later, unsigned waiting)
+{
+    const uint64_t mark = detail_start(), outside = kernel_begin();
+    const double start = milliseconds();
+    const uint64_t tick = demand_trace.visit ? demand_tick() : 0;
+    pthread_mutex_lock(&tier.lock);
+    unsigned i;
+    for (;;) {
+        for (i = 0; i < waiting; ++i)
+            if (atomic_load_explicit(group.pending[later[i]], memory_order_acquire)) break;
+        if (i < waiting) break;
+        tier.waiting_any = true;
+        check(!pthread_cond_wait(&tier.completed, &tier.lock), "expert completion wait failed");
+    }
+    tier.waiting_any = false;
+    pthread_mutex_unlock(&tier.lock);
+    ++expert_stats.multi_waits;
+    expert_stats.bypasses += i != 0;
+    struct demand_expert *d = demand_for(group.expert[later[i]]);
+    if (d) d->wait_start = tick, d->wait_end = demand_tick();
+    expert_stats.wait_ms += milliseconds() - start;
+    detail_end(DETAIL_EXPERT_WAIT, mark);
+    outside_end(OUT_SSD, outside);
+}
+#if MODEL_DFLASH
+static void df_ahead(_Atomic uint32_t *ready);
+#else
+#define df_ahead(ready) ((void)(ready))
+#endif
+
 // Runs the group and adds its experts' outputs into out, expert by expert in id order (the C model's sums).
 static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
 {
@@ -442,12 +520,30 @@ static void group_flush(unsigned plan, float (*out)[MODEL_WIDTH], bool last)
         else later[waiting++] = j;
     group_phases(plan, m, last && !waiting);
     if (waiting) shared_ahead(group.pending[later[0]]);  // the resident experts are done; reads are still in flight
-    for (unsigned i = 0; i < waiting; ++i) {
-        const unsigned j = later[i];
-        expert_wait_record(group.pending[j], demand_for(group.expert[j]));
-        group.run[i] = j;
+    while (waiting) {
+        if (expert_ready_first) {
+            // New completions can run while the straggler reads. Keep the final addition in id order.
+            const unsigned ready = group_ready_batch(later, &waiting);
+            if (ready) {
+                expert_ready_batches += waiting != 0;
+                group_phases(plan, ready, last && !waiting);
+                continue;
+            }
+        }
+        df_ahead(group.pending[later[0]]);
+        if (expert_ready_first) {
+            if (expert_ready_first == 2 && waiting > 1) expert_wait_any(later, waiting);
+            else expert_wait_record(group.pending[later[0]], demand_for(group.expert[later[0]]));
+            continue;
+        }
+        for (unsigned i = 0; i < waiting; ++i) {
+            const unsigned j = later[i];
+            expert_wait_record(group.pending[j], demand_for(group.expert[j]));
+            group.run[i] = j;
+        }
+        group_phases(plan, waiting, last);
+        break;
     }
-    group_phases(plan, waiting, last);
     for (unsigned j = 0; j < group.count; ++j)
         for (unsigned r = group.first[j]; r < group.first[j + 1]; ++r) expert_add(out[group.token[r]], group_down[r], group.weight[r]);
     group.count = group.rows = 0;
@@ -813,6 +909,22 @@ static struct {
     float weight[BLOCK * MOE_K];
 } route_list;
 
+// Count the ordered routes, including the end of long prefill blocks. With room
+// for only one or two tokens of experts, favor recent hits over prompt totals.
+static void recent_uses(const struct expert_collection *c, unsigned layer, const struct route *routes,
+                        unsigned T, unsigned K)
+{
+    if (!tier.decay) return;
+    const double rounds = (double)tier.active / (K * c->layers);
+    const double fade = pow(tier.decay, 10.0 / fmin(10.0, fmax(1.0, rounds)));
+    const double old = pow(fade, T);
+    for (unsigned e = 0; e < c->count; ++e) tier.score[expert_entry(c, layer, e)] *= old;
+    double weight = 1;
+    for (unsigned t = T; t-- > 0; weight *= fade)
+        for (unsigned k = 0; k < K; ++k)
+            tier.score[expert_entry(c, layer, routes[t].expert[k])] += weight;
+}
+
 static void route_lists_build(const struct route *routes, unsigned T, unsigned K, const unsigned *tokens, unsigned E)
 {
     unsigned fill[MODEL_EXPERTS];
@@ -930,7 +1042,22 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
     struct weight where[MODEL_EXPERTS];
     _Atomic uint32_t *pending[MODEL_EXPERTS];
     for (unsigned t = 0; t < T; ++t)
-        for (unsigned k = 0; k < K; ++k) ++tokens[routes[t].expert[k]];
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned e = routes[t].expert[k];
+#if MODEL_DFLASH
+            if (verify_batch.active && !tokens[e]) {
+                ++verify_batch.unique;
+                if ((verify_batch.marginal || verify_batch.meter_reads) && !expert_resident(experts, layer, e)) {
+                    const struct weight w = expert_extent(experts, layer, e);
+                    if (w.bits) verify_batch.cold[t] += expert_transfer_bytes(experts, w);
+                }
+            }
+#endif
+            ++tokens[e];
+        }
+#if MODEL_DFLASH
+    if (verify_batch.active) verify_batch.routes += T * K;
+#endif
     for (unsigned e = 0; e < E; ++e)
         if (tokens[e]) used[count++] = e;
     route_lists_build(routes, T, K, tokens, E);
@@ -944,7 +1071,8 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                 break;
             }
 #endif
-    count_uses(experts, layer, tokens, T);
+    if (expert_recent) recent_uses(experts, layer, routes, T, K);
+    else count_uses(experts, layer, tokens, T);
     const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;
 #if SME_PREFILL
     // Every token routed to an SME expert, rotated and quantized once for all the experts of this visit. Their gate/up is
@@ -997,7 +1125,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
 #if MODEL_GPU_HYBRID
         // Metal takes scalar affine extents. Mixed widths use NEON, and token groups using SME keep that arithmetic.
         const unsigned capacity = hybrid_prefill && (hybrid_ops & HYBRID_EXPERT) ? gpu_hybrid_expert_capacity() : 0;
-        if (capacity && !expert_sme && !mixed && T > 1 && tokens[e] >= 2
+        if (capacity && !expert_sme && !mixed && T > 1 && (tokens[e] >= 2 || hybrid_verifying)
             && F <= MODEL_HIDDEN && F % QUANT_GROUP == 0
             && where[i].bits >= 2 && where[i].bits <= 4) {
             group_flush(plan, out, false);
@@ -1005,12 +1133,13 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
             const float *rows_weight;
             const unsigned n = route_rows(e, &rows_token, &rows_weight);
             shared_ahead(pending[i]);
+            df_ahead(pending[i]);
             expert_wait(pending[i]);
             // The route lists are contiguous in the same ascending expert order as used[].
             // Never delay an eligible dispatch to wait for a second expert.
             if (gpu_hybrid_expert_batching() && i + 1 < loaded) {
                 const unsigned next_id = used[i + 1], m = tokens[next_id];
-                if (m >= 2 && n + m <= capacity && !projected_expert(expert_extent(experts, layer, next_id).bits)
+                if ((m >= 2 || hybrid_verifying) && n + m <= capacity && !projected_expert(expert_extent(experts, layer, next_id).bits)
                     && where[i + 1].bits >= 2 && where[i + 1].bits <= 4
                     && (!pending[i + 1] || atomic_load_explicit(pending[i + 1], memory_order_acquire))
                     && expert_gpu_pair(c, where + i, rows_token, n, m, hidden[0], up[0], down[0])) {
@@ -1020,7 +1149,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                     continue;
                 }
             }
-            if (expert_gpu(c, where[i], rows_token, n, capacity, hidden[0], up[0], down[0])) {
+            if (n >= 2 && expert_gpu(c, where[i], rows_token, n, capacity, hidden[0], up[0], down[0])) {
                 ++hybrid_expert_batches;
                 for (unsigned j = 0; j < n; ++j) expert_add(out[rows_token[j]], down[j], rows_weight[j]);
                 continue;
@@ -1044,6 +1173,7 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
                 span_run(expert_gather_span, (void *)&rows, n, EXPERT_SPAN_ROWS);
             kscope = outer;
             shared_ahead(pending[i]);
+            df_ahead(pending[i]);
             expert_wait(pending[i]);
             if (act_reuse) fused_x_ready = gathered[0];  // gate/up's first SME call takes fused_input as it is
             moe_sme_expert(c, where[i], gathered[0], n, hidden[0], up[0], down[0]);
@@ -1062,9 +1192,19 @@ static void moe_block(const struct moe_c *c, const struct moe_w *w, const struct
         const unsigned *rows_token;
         const float *rows_weight;
         const unsigned n = route_rows(e, &rows_token, &rows_weight);
+#if MODEL_DFLASH
+        group.direct[j] = verify_batch.active && verify_batch.share && verify_contiguous(rows_token, n);
+        if (group.direct[j]) {
+            group.in_row[j] = rows_token[0];
+            verify_batch.direct += n;
+        }
+#endif
         for (unsigned q = 0; q < n; ++q) {
             const unsigned r = group.rows++, t = rows_token[q];
             group.token[r] = t, group.weight[r] = rows_weight[q];
+#if MODEL_DFLASH
+            if (group.direct[j]) continue;
+#endif
             if (T == 1) continue;
             const size_t groups = MODEL_WIDTH / QUANT_GROUP;
             memcpy(group_in.q[r], group_x.q[t], MODEL_WIDTH);

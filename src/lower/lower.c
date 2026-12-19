@@ -151,6 +151,144 @@ static size_t expert_in_round(const unsigned *rank, unsigned layers, unsigned ex
     return layer * experts + rank[layer * experts + ordinal / layers];
 }
 
+// Only permute within frequency bands. The profile cannot change an expert's
+// bytes, its identity, or which bands are resident at a given band boundary.
+static void apply_locality(const char *path, unsigned L, unsigned E, unsigned *rank,
+                           const uint32_t *uses, const unsigned *width, const char *pin)
+{
+    struct mapped file = map_file(path);
+    if (pin) {
+        char sha[65];
+        sha256_bytes(file.data, file.size, sha);
+        check(!strncmp(pin, sha, 64), "--expert-order: profile digest mismatch");
+    }
+    check(uses && file.size == 16 + (size_t)L * E * 12 && !memcmp(file.data, "C2SIORD1", 8),
+          "lower: invalid expert locality profile");
+    const uint32_t *data = (const uint32_t *)(file.data + 8);
+    check(data[0] == L && data[1] == E, "lower: locality profile has different layer or expert counts");
+    data += 2;
+    for (unsigned l = 0; l < L; ++l) {
+        const size_t base = (size_t)l * E;
+        for (unsigned r = 0; r < E; ++r, data += 3) {
+            const unsigned e = data[0];
+            unsigned j = r;
+            while (j < E && j/8 == r/8 && rank[base+j] != e) ++j;
+            check(j < E && j/8 == r/8 && data[1] == uses[base+e] && data[2] == width[base+e],
+                  "lower: incompatible expert locality profile at layer %u rank %u", l, r);
+            rank[base+j] = rank[base+r];
+            rank[base+r] = e;
+        }
+    }
+    unmap_file(file);
+}
+
+static void emit_expert_table(FILE *schedule, unsigned L, unsigned E, const size_t *offset, const unsigned *width)
+{
+    fputs("static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {\n", schedule);
+    for (unsigned l = 0; l < L; ++l) {
+        fputs("    {", schedule);
+        for (unsigned e = 0; e < E; ++e)
+            fprintf(schedule, "%s{%zu, %u}", e ? ", " : "", offset[l * E + e], width[l * E + e]);
+        fputs("},\n", schedule);
+    }
+    fputs("};\n", schedule);
+}
+
+// Repack only the linker's private frequency-ordered snapshot. A band has the
+// same byte span after reordering, so a single band of scratch suffices.
+void reorder_staged_experts(const struct composition *c, const char *path, const char *header,
+                            const char *pin, size_t file_bytes)
+{
+    check(strspn(pin, "0123456789abcdef") == 64 && pin[64] == ':' && pin[65] == '/',
+          "--expert-order: expected SHA256:/absolute/path");
+    const struct collection k = collection_of(c);
+    const unsigned L = k.layers, E = k.experts;
+    const size_t count = (size_t)L * E, W = c->width, F = k.hidden;
+    char *text = read_text(header, NULL);
+    const char *begin = strstr(text, "#ifndef EXPERT_LAYOUT_RECORD_BYTES\n");
+    const char *marker = strstr(text, "#define MODEL_EXPERT_LAYOUT_OFFSET ");
+    const char *table = strstr(text, "static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {\n");
+    const char *uses = strstr(text, "static const unsigned model_expert_uses[MODEL_LAYERS][MODEL_EXPERTS] = {\n");
+    size_t record;
+    check(L && E && begin && marker && table && uses && begin < marker && marker < table && table < uses &&
+          sscanf(marker, "#define MODEL_EXPERT_LAYOUT_OFFSET %zu", &record) == 1 &&
+          file_bytes >= EXPERT_LAYOUT_RECORD_BYTES && record <= file_bytes - EXPERT_LAYOUT_RECORD_BYTES,
+          "--expert-order: expected a single frequency-ordered collection with layout record");
+    const char *after = strstr(marker, "};\n");
+    check(after && after < table, "--expert-order: invalid layout record");
+    after += 3;
+    const char *row = strchr(table, '\n') + 1, *freq = strchr(uses, '\n') + 1;
+    bool in_padding = false;
+    unsigned *rank = checked_malloc(count * sizeof(*rank)), *width = checked_malloc(count * sizeof(*width));
+    uint32_t *hits = checked_malloc(count * sizeof(*hits));
+    size_t *offset = checked_malloc(count * sizeof(*offset)), *span = checked_malloc(count * sizeof(*span));
+    for (unsigned l = 0; l < L; ++l) {
+        const size_t base = (size_t)l * E;
+        for (unsigned e = 0; e < E; ++e) {
+            const size_t i = base + e;
+            int n = 0, m = 0;
+            check(sscanf(row, e ? ", {%zu, %u}%n" : " {{%zu, %u}%n", offset+i, width+i, &n) == 2 && n &&
+                  sscanf(freq, e ? ", %u%n" : " {%u%n", hits+i, &m) == 1 && m,
+                  "--expert-order: unexpected table at layer %u expert %u", l, e);
+            row += n, freq += m;
+            const unsigned b = width[i];
+            const size_t raw = expert_has_ternary(b) ?
+                2 * matrix_file_bytes(F, W, expert_gate_width(b)) + matrix_file_bytes(W, F, expert_down_width(b)) :
+                expert_packed_bytes(W, F, b);
+            span[i] = expert_aligned(raw);
+            if (record >= offset[i] && record - offset[i] == raw && expert_layout_padding(raw)) in_padding = true;
+            rank[i] = e;
+        }
+        check(!strncmp(row, "},", 2) && !strncmp(freq, "},", 2), "--expert-order: wrong table width");
+        row += 2, freq += 2;
+        ranked_uses = hits + base;
+        qsort(rank + base, E, sizeof(*rank), by_uses);
+    }
+    check(!strncmp(row, "\n};\n", 4) && row + 4 == uses, "--expert-order: wrong table length");
+    size_t total = 0, largest = 0, band = 0;
+    for (size_t r = 0; r < count; ++r) {
+        const size_t i = expert_in_round(rank, L, E, r);
+        if (!(r % (8u * L))) band = 0;
+        check(offset[i] == (span[i] ? total : 0) && span[i] <= file_bytes - total, "--expert-order: expected frequency order");
+        total += span[i], band += span[i];
+        if (largest < band) largest = band;
+    }
+    check((total == file_bytes && in_padding) || (total == record && file_bytes - total == EXPERT_ALIGN),
+          "--expert-order: inconsistent file size");
+    apply_locality(pin + 65, L, E, rank, hits, width, pin);
+    FILE *file = fopen(path, "r+b");
+    check(file, "--expert-order: cannot open sidecar snapshot");
+    unsigned char *data = checked_malloc(largest);
+    size_t pos = 0, moved = record;
+    for (unsigned first = 0; first < E; first += 8) {
+        const unsigned end = E-first < 8 ? E : first+8;
+        size_t used = 0;
+        for (unsigned l = 0; l < L; ++l)
+            for (unsigned r = first; r < end; ++r) {
+                const size_t i = (size_t)l*E + rank[(size_t)l*E+r];
+                check(span[i] <= largest-used && fseeko(file, offset[i], SEEK_SET) == 0 &&
+                      fread(data+used, 1, span[i], file) == span[i], "--expert-order: cannot read extent");
+                if (record >= offset[i] && record - offset[i] < span[i])
+                    moved = pos + used + (record - offset[i]);
+                offset[i] = span[i] ? pos + used : 0;
+                used += span[i];
+            }
+        check(fseeko(file, pos, SEEK_SET) == 0 && fwrite(data, 1, used, file) == used,
+              "--expert-order: cannot write band");
+        pos += used;
+    }
+    free(data);
+    FILE *out = fopen(header, "w");
+    check(out && pos == total, "--expert-order: cannot rewrite schedule");
+    fwrite(text, 1, begin-text, out);
+    write_expert_layout(file, out, moved, EXPERT_LAYOUT_RECORD_BYTES, W, F, L, E, offset, width);
+    fwrite(after, 1, table-after, out);
+    emit_expert_table(out, L, E, offset, width);
+    fputs(uses, out);
+    check(!ferror(out) && !fclose(out) && !fclose(file), "--expert-order: cannot finish snapshot");
+    free(text), free(rank), free(width), free(hits), free(offset), free(span), free(k.matrix);
+}
+
 unsigned write_experts(const struct quantized_model *q, FILE *schedule, const char *path)
 {
     const struct composition *c = q->values.model->composition;
@@ -159,7 +297,8 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     const size_t F = k.hidden, W = c->width, count = (size_t)L * E;
     const char *policy = getenv("MODELC_EXPERT_ORDER");
     const bool density = policy && !strcmp(policy, "miss-density");
-    check(!policy || density || !strcmp(policy, "frequency"), "MODELC_EXPERT_ORDER: frequency or miss-density");
+    const bool locality = policy && !strcmp(policy, "locality");
+    check(!policy || density || locality || !strcmp(policy, "frequency"), "MODELC_EXPERT_ORDER: frequency, locality or miss-density");
     unsigned *rank = checked_malloc(count * sizeof(*rank));  // rank[l * E + r]: layer l's r-th expert
     size_t *offset = checked_malloc(count * sizeof(*offset)), position = 0, slot = 0, record_at = SIZE_MAX;
     size_t *source = checked_malloc(count * sizeof(*source));  // each expert's place among its layer's codes
@@ -175,6 +314,11 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
             rank[layer + e] = e;
         }
         if (q->expert_uses) ranked_uses = q->expert_uses + layer, qsort(rank + layer, E, sizeof(*rank), by_uses);
+    }
+    const char *profile = getenv("MODELC_EXPERT_LOCALITY");
+    if (profile) {
+        check(locality, "MODELC_EXPERT_LOCALITY requires MODELC_EXPERT_ORDER=locality");
+        apply_locality(profile, L, E, rank, q->expert_uses, width, NULL);
     }
     struct expert_priority *order = NULL;
     if (density && q->expert_uses) {
@@ -195,7 +339,14 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     check(file, "lower: cannot write %s", path);
     static const uint8_t zeros[EXPERT_ALIGN];
     for (size_t r = 0; r < count; ++r) {
-        const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, r);
+        // Preserve the resident set at each eight-rank boundary while grouping reads from one layer.
+        size_t ordinal = r;
+        if (locality) {
+            const size_t first = r / L / 8 * 8, width_here = E-first < 8 ? E-first : 8;
+            const size_t in_band = r - first * L;
+            ordinal = (first + in_band % width_here) * L + in_band / width_here;
+        }
+        const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, ordinal);
         const unsigned l = (unsigned)(entry / E), b = width[entry];
         const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, b);
         const bool ternary = expert_has_ternary(b);
@@ -229,7 +380,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         const size_t unpacked = ternary ? expert_aligned(padded + bytes - extent) : padded;
         offset[entry] = extent ? position : 0, position += padded;
         slot = padded > slot ? padded : slot, slot = unpacked > slot ? unpacked : slot;
-        if (order) quantized_release(q, i);  // the global order has no per-layer rounds to bound clean mappings
+        if (order || locality) quantized_release(q, i);  // the global order has no per-layer rounds to bound clean mappings
         else if (l == L - 1)  // a round over the layers done: their code pages leave memory (codes in a file)
             for (unsigned j = 0; j < L; ++j) quantized_release(q, k.matrix[j]);
     }
@@ -242,15 +393,9 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     check(fclose(file) == 0, "lower: cannot write %s", path);
     emit_moe_bounds(schedule, c);
     if (order) fputs("#define MODEL_EXPERT_MISS_DENSITY 1\n", schedule);
-    fprintf(schedule, "#define MODEL_EXPERT_FILE_BYTES %zu\n#define MODEL_EXPERT_SLOT_BYTES %zu\n"
-                      "static const struct weight model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {\n", position, slot);
-    for (unsigned l = 0; l < L; ++l) {
-        fputs("    {", schedule);
-        for (unsigned e = 0; e < E; ++e)
-            fprintf(schedule, "%s{%zu, %u}", e ? ", " : "", offset[l * E + e], width[l * E + e]);
-        fputs("},\n", schedule);
-    }
-    fputs("};\nstatic const unsigned model_expert_uses[MODEL_LAYERS][MODEL_EXPERTS] = {\n", schedule);
+    fprintf(schedule, "#define MODEL_EXPERT_FILE_BYTES %zu\n#define MODEL_EXPERT_SLOT_BYTES %zu\n", position, slot);
+    emit_expert_table(schedule, L, E, offset, width);
+    fputs("static const unsigned model_expert_uses[MODEL_LAYERS][MODEL_EXPERTS] = {\n", schedule);
     for (unsigned l = 0; l < L; ++l) {
         fputs("    {", schedule);
         for (unsigned e = 0; e < E; ++e) fprintf(schedule, "%s%u", e ? ", " : "", q->expert_uses ? q->expert_uses[l * E + e] : 0);
@@ -416,14 +561,13 @@ static void emit_metal(FILE *schedule, const struct composition *c, const unsign
             shared |= general && o->tech == TECH_MOE && o->p.moe.shared_hidden;
         }
     }
-    // QSA owns attention and its cache. A block router is independent of both.
-    if (indexed) attention = false;
+    // Indexed attention keeps selection, normalization and cache on CPU. Only ordered QK consumes the mask.
     const unsigned mask = (residual ? HYBRID_RESIDUAL : 0)
                         | (message ? HYBRID_MESSAGE | HYBRID_MESSAGE_FULL : 0)
                         | (message || attention || (indexed && expert) ? HYBRID_BF16 : 0)
                         | (convolution ? HYBRID_CONV : 0) | (expert ? HYBRID_EXPERT : 0)
                         | (shared ? HYBRID_SHARED : 0) | (hyper ? HYBRID_HYPER : 0)
-                        | (attention ? HYBRID_ATTENTION | HYBRID_ATTENTION_FULL : 0);
+                        | (attention ? HYBRID_ATTENTION | (indexed ? 0 : HYBRID_ATTENTION_FULL) : 0);
     metal_plan(schedule, false, mask);
     if (mask)
         fprintf(schedule, "#define MODEL_GPU_HYBRID 1\n#define MODEL_GPU_HYBRID_RESIDUAL %d\n#define MODEL_GPU_HYBRID_MESSAGE %d\n"
@@ -713,7 +857,7 @@ static void write_forward(const struct composition *c, const char *path, bool gp
 
 // Row from of a packed matrix (pack_matrix's tiles) to row to of another of the same shape and width: the unit, then per
 // group the scale code, the zero and the row's 4-byte chunks of fields.
-static void copy_row(const uint8_t *in, size_t from, uint8_t *out, size_t to, size_t groups, unsigned bits)
+void copy_packed_row(const uint8_t *in, size_t from, uint8_t *out, size_t to, size_t groups, unsigned bits)
 {
     const size_t group_bytes = 8 + 32 * (size_t)bits, tile_bytes = 8 + groups * group_bytes, i = from % 4, j = to % 4;
     const uint8_t *s = in + from / 4 * tile_bytes;
@@ -760,7 +904,7 @@ size_t append_readout(struct payload *p, const struct quantized_model *q, const 
     for (unsigned row = 0; row < rows; ++row) {
         const unsigned id = row < words->vocab ? words->ids[row] : row;
         if (prefix) copy_table_row(q->packed[0] + prefix, id, data + prefix, row, groups, bits & ~QUANT_TABLE);
-        else copy_row(q->packed[0], id, data, row, groups, bits);
+        else copy_packed_row(q->packed[0], id, data, row, groups, bits);
     }
     const size_t offset = append(p, data, bytes) + prefix;
     free(data);

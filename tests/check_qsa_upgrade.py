@@ -97,7 +97,7 @@ def main():
         assert info["context_limit"] == args.context
         assert not info["gpu"] and not info["gpu_hybrid"]
         assert info["metal_plan_version"] == 1 and not info["metal_full_driver"]
-        assert info["metal_op_mask"] & 4 and not info["metal_op_mask"] & (32 | 128)
+        assert info["metal_op_mask"] & 36 == 36 and not info["metal_op_mask"] & 128
         assert info["expert_schedule_available"] is True
         assert info["qsa_available"] is True and info["qsa_default"] is False and info["qsa"] is False
         for flag, enabled in (("0", False), ("1", True)):
@@ -124,7 +124,7 @@ def main():
         run(link(enabled, source), settings=options | {"MODELC_METAL_HYBRID": "1"})
         hybrid = enabled / "model"
         compiled = json.loads(run([hybrid, "info"]))
-        assert not compiled["gpu"] and compiled["gpu_hybrid"] and not compiled["gpu_hybrid_attention"]
+        assert not compiled["gpu"] and compiled["gpu_hybrid"] and compiled["gpu_hybrid_attention"]
         assert compiled["metal_op_mask"] == info["metal_op_mask"]
         assert retained == pin(lower / "receipt.json")
         for name, ident in files.items():
@@ -137,10 +137,12 @@ def main():
                     json.loads(next(line[8:] for line in data.splitlines() if line.startswith(b"METRICS "))))
 
         control, _ = generate(binary, MODEL_PREFILL="cpu")
-        for path, mask in ((binary, "4"), (hybrid, "0"), (hybrid, "4")):
+        for path, mask in ((binary, "4"), (hybrid, "0"), (hybrid, "4"), (hybrid, "32")):
             tokens, metrics = generate(path, MODEL_PREFILL="hybrid", MODEL_HYBRID_OPS=mask)
             assert control and tokens == control
-            if path == hybrid and mask == "4":
+            if mask == "32":
+                assert metrics["metal_op_coverage"]["qk"] > 0 and metrics["metal_executed_mask"] == 32
+            elif path == hybrid and mask == "4":
                 assert metrics["metal_op_coverage"]["bf16"] > 0 and metrics["metal_executed_mask"] == 4
                 assert metrics["metal_executed_backend"] == "hybrid" and not metrics["metal_fallback_reason"]
             else:

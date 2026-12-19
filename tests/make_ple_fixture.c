@@ -34,7 +34,7 @@ int main(int argc, char **argv)
     assert(!fclose(payload.file));
     fputs("#include \"base_schedule.h\"\n", f);
     struct file_hash *exported;
-    emit_ple(f, &m, weight, &exported);
+    emit_ple(f, &m, weight, &exported, NULL);
     fputs("static const struct ple_w fixture_weights = {", f);
     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {
         fputs(s == SLOT_NGRAM_KEY ? "" : ", ", f);
@@ -74,7 +74,7 @@ int main(int argc, char **argv)
     struct matrix matrices[6];
     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {
         const unsigned j = (unsigned)(s - SLOT_NGRAM_KEY);
-        matrices[j] = read_weight(bound(c, op, (int)layer, s)->tensor, owned + j);
+        matrices[j] = bound_text_read_weight(bound(c, op, (int)layer, s)->tensor, owned + j);
         if (s >= SLOT_NGRAM_KEY_NORM && s <= SLOT_NGRAM_CONV_NORM)
             for (unsigned i = 0; i < N; ++i) matrices[j].data[i] += 1.f;
     }

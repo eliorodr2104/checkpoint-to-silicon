@@ -21,6 +21,7 @@
 static const char QWEN2_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char LETTER_MARK_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char LLAMA3_PATTERN[] = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+static const char TEKKEN_PATTERN[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 static const char O200K_PATTERN[] = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 struct added { char *text; size_t length; uint32_t id; };
@@ -34,7 +35,7 @@ struct tokenizer {
     struct added *added;  // longest first
     size_t added_count;
     bool added_first[256], nfc, o200k, word_marks, ignore_merges;  // ignore_merges: a piece in the vocabulary is one token
-    bool ordinary_corpus;
+    bool ordinary_corpus, byte_ranks;
     unsigned digits;      // most digits per number piece
     char byte_char[256][3];  // byte -> UTF-8 of its byte-level character
     uint8_t byte_length[256];
@@ -129,7 +130,7 @@ static size_t match(const uint32_t *cps, size_t n, size_t i, unsigned digits, bo
 
 // O200K's two word alternatives at i: [^\r\n\p{L}\p{N}]? then upper* lower+ (lower_first) or upper+ lower*, then an
 // optional contraction; upper and lower overlap (Lm, Lo, M), so upper* gives back characters until lower+ can match.
-static size_t o200k_word(const uint32_t *cps, size_t n, size_t i, bool lower_first)
+static size_t o200k_word(const uint32_t *cps, size_t n, size_t i, bool lower_first, bool suffix)
 {
     const bool prefix = !is_letter(cps[i]) && !is_number(cps[i]) && !is_newline(cps[i]);
     for (int with = prefix; with >= 0; --with) {  // the optional prefix is greedy: taken first
@@ -141,18 +142,22 @@ static size_t o200k_word(const uint32_t *cps, size_t n, size_t i, bool lower_fir
             if (lower_first && !(j < n && is_lower(cps[j]))) continue;
             size_t end = j;
             while (end < n && is_lower(cps[end])) ++end;
-            return contraction(cps, n, end);
+            return suffix ? contraction(cps, n, end) : end;
         }
     }
     return i;
 }
 
-static size_t match_o200k(const uint32_t *cps, size_t n, size_t i)
+static size_t match_o200k(const uint32_t *cps, size_t n, size_t i, bool byte_ranks)
 {
-    size_t end = o200k_word(cps, n, i, true);
-    if (end == i) end = o200k_word(cps, n, i, false);
+    size_t end = o200k_word(cps, n, i, true, !byte_ranks);
+    if (end == i) end = o200k_word(cps, n, i, false, !byte_ranks);
     if (end > i) return end;
     if (is_number(cps[i])) {  // \p{N}{1,3}
+        if (byte_ranks) {  // group digits from the right
+            while (end < n && is_number(cps[end])) ++end;
+            return i + (end-i-1)%3 + 1;
+        }
         while (end < n && end - i < 3 && is_number(cps[end])) ++end;
         return end;
     }
@@ -357,6 +362,79 @@ void model_metadata_bundle(FILE *out, const struct model *model, const char *out
     metadata_artifacts(out, model, output_prefix, true);
 }
 
+static void add_control(struct tokenizer *t, const char *content, uint32_t id)
+{
+    struct added a = {checked_strdup(content), strlen(content), id};
+    size_t at = t->added_count++;  // insertion sort, longest first
+    while (at && t->added[at - 1].length < a.length) t->added[at] = t->added[at - 1], --at;
+    t->added[at] = a;
+    t->added_first[(uint8_t)content[0]] = true;
+    free(t->strings[a.id]);
+    t->strings[a.id] = checked_strdup(content);
+    t->lengths[a.id] = a.length;
+}
+
+static void read_byte_ranks(struct tokenizer *t, const struct json *root, size_t vocabulary)
+{
+    const struct json *config = json_get(root, "config"), *v = json_get(root, "vocab"), *special = json_get(root, "special_tokens");
+    expect(config, "pattern", TEKKEN_PATTERN, "byte-rank split");
+    check(v && v->type == JSON_ARRAY && v->count >= 256 && special && special->type == JSON_ARRAY &&
+          special->count && special->count <= 8192 && v->count + special->count <= vocabulary &&
+          json_number(config, "default_num_special_tokens", -1) == special->count &&
+          json_number(config, "default_vocab_size", -1) == v->count + special->count, "invalid byte-rank vocabulary");
+    t->count = v->count + special->count;
+    t->strings = calloc(t->count, sizeof(*t->strings));
+    check(t->strings, "token allocation failed");
+    t->lengths = checked_malloc(t->count * sizeof(*t->lengths));
+    t->added = checked_malloc(special->count * sizeof(*t->added));
+    t->ordinary_corpus = t->o200k = t->ignore_merges = t->byte_ranks = true;
+    table_init(&t->vocab);
+    table_init(&t->merges);
+    table_init(&t->cache);
+    for (size_t i = 0; i < special->count; ++i) {
+        const struct json *item = special->items+i;
+        const char *s = json_string(item, "token_str", "");
+        check(*s && strlen(s) == json_get(item, "token_str")->count && json_number(item, "rank", -1) == i,
+              "bad control token %zu", i);
+        add_control(t, s, (uint32_t)i);
+    }
+    const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < v->count; ++i) {
+        const struct json *item = v->items+i;
+        const char *s = json_string(item, "token_bytes", "");
+        size_t n = strlen(s), id = special->count+i;
+        check(n && n <= 65536 && n % 4 == 0 && n == json_get(item, "token_bytes")->count &&
+              json_number(item, "rank", -1) == i, "bad byte rank %zu", i);
+        size_t pad = (s[n-1] == '=') + (s[n-2] == '=');
+        char *mapped = checked_malloc(2*n+1);
+        unsigned bits = 0, acc = 0;
+        size_t used = 0;
+        for (size_t j = 0; j < n-pad; ++j) {
+            const char *digit = strchr(alphabet, s[j]);
+            check(digit, "bad base64 in byte rank %zu", i);
+            acc = (acc << 6) | (unsigned)(digit-alphabet);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                uint8_t c = (uint8_t)(acc >> bits);
+                memcpy(mapped+used, t->byte_char[c], t->byte_length[c]);
+                used += t->byte_length[c];
+            }
+        }
+        check(!(acc & ((1u << bits)-1)) &&
+              (!pad || s[n-1] == '='), "bad base64 padding");
+        mapped[used] = 0;
+        table_put(&t->vocab, mapped, used, (int64_t)id);
+        check(t->vocab.count == i+1, "duplicate byte token");
+        t->strings[id] = mapped;
+        t->lengths[id] = used;
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+        int64_t id;
+        check(table_get(&t->vocab, t->byte_char[i], t->byte_length[i], &id), "missing byte token %u", i);
+    }
+}
+
 static struct tokenizer *read_tokenizer(const char *text, const char *path, size_t vocabulary, bool ordinary_corpus)
 {
     const char *error = NULL;
@@ -366,6 +444,11 @@ static struct tokenizer *read_tokenizer(const char *text, const char *path, size
     memset(t, 0, sizeof(*t));
     t->ordinary_corpus = ordinary_corpus;
     byte_level_tables(t);
+    if (json_get(root, "special_tokens") && json_get(root, "vocab")) {
+        read_byte_ranks(t, root, vocabulary);
+        json_free(root);
+        return t;
+    }
 
     const struct json *normalizer = json_get(root, "normalizer");
     t->nfc = normalizer && normalizer->type == JSON_OBJECT;
@@ -449,14 +532,7 @@ static struct tokenizer *read_tokenizer(const char *text, const char *path, size
         check(!json_bool(added->items + i, "normalized", false) && !json_bool(added->items + i, "lstrip", false)
               && !json_bool(added->items + i, "rstrip", false) && !json_bool(added->items + i, "single_word", false),
               "tokenizer.json: unsupported options on added token %s", content);
-        struct added a = {checked_strdup(content), strlen(content), (uint32_t)json_number(added->items + i, "id", 0)};
-        size_t at = t->added_count++;  // insertion sort, longest first
-        while (at && t->added[at - 1].length < a.length) t->added[at] = t->added[at - 1], --at;
-        t->added[at] = a;
-        t->added_first[(uint8_t)content[0]] = true;
-        free(t->strings[a.id]);
-        t->strings[a.id] = checked_strdup(content);
-        t->lengths[a.id] = a.length;
+        add_control(t, content, (uint32_t)json_number(added->items + i, "id", 0));
     }
     table_init(&t->cache);
     json_free(root);
@@ -469,6 +545,10 @@ static struct tokenizer *open_tokenizer(const struct tokenizer_source *source, c
         return read_tokenizer(source->assets[TOKENIZER_JSON].bytes, "selected tokenizer.json", vocabulary,
                               source->profile.ordinary_corpus);
     char *path = path_join(directory, tokenizer_asset_names[TOKENIZER_JSON]);
+    if (!file_exists(path)) {
+        free(path);
+        path = path_join(directory, "tekken.json");
+    }
     char *text = read_text(path, NULL);
     struct tokenizer *t = read_tokenizer(text, path, (size_t)UINT32_MAX + 1, false);
     free(text);
@@ -558,6 +638,12 @@ static void encode_piece(struct tokenizer *t, const uint8_t *bytes, size_t lengt
         size_t best = 0;
         for (size_t s = 0; s + 1 < symbols; ++s) {
             size_t a = start[s + 1] - start[s], b = start[s + 2] - start[s + 1];
+            if (t->byte_ranks) {
+                int64_t rank;
+                if (table_get(&t->vocab, mapped + start[s], a+b, &rank) && rank < best_rank)
+                    best_rank = rank, best = s;
+                continue;
+            }
             memcpy(key, mapped + start[s], a);
             key[a] = ' ';
             memcpy(key + a + 1, mapped + start[s + 1], b);
@@ -650,7 +736,7 @@ static void encode_text(struct tokenizer *t, const char *text, size_t length, st
     size_t *offsets = checked_malloc((normal_length + 1) * sizeof(*offsets));
     size_t n = decode_utf8(s, normal_length, cps, offsets);
     for (size_t i = 0; i < n;) {
-        size_t end = t->o200k ? match_o200k(cps, n, i) : match(cps, n, i, t->digits, t->word_marks);
+        size_t end = t->o200k ? match_o200k(cps, n, i, t->byte_ranks) : match(cps, n, i, t->digits, t->word_marks);
         if (end == i) end = i + 1;  // unmatched text is its own piece
         encode_piece(t, s + offsets[i], offsets[end] - offsets[i], out);
         i = end;

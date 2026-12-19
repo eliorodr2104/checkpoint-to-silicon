@@ -50,8 +50,8 @@ int main(void)
           "#define MODEL_QSA 1\n", f);
     emit_indexed_gpu_rule(f, &c);
     fclose(f);
-    assert(strstr(text, "#define MODEL_METAL_OP_MASK 20\n"));
-    assert(strstr(text, "#define MODEL_GPU_HYBRID_ATTENTION 0\n"));
+    assert(strstr(text, "#define MODEL_METAL_OP_MASK 52\n"));
+    assert(strstr(text, "#define MODEL_GPU_HYBRID_ATTENTION 1\n"));
     assert(!metal_selection(text, false).hybrid && !metal_selection(text, true).dense);
     assert(metal_selection(text, true).hybrid);
     assert(!metal_selection("#define MODEL_GPU_HYBRID 1\n#undef MODEL_GPU_HYBRID\n", true).hybrid);

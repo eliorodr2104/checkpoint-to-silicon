@@ -16,6 +16,7 @@
 #include "eval/mtp_accept.h"
 #include "lower/lower.h"
 #include "frontend/corpus.h"
+#include "frontend/hybrid.h"
 #include "frontend/ple.h"
 #include "frontend/recipes.h"
 #include "frontend/safetensors.h"
@@ -38,7 +39,10 @@ static int usage(bool help)
           "                     [--reconstruct on|off] [--memory GIB] [--cache DIR] [--keep-build DIR] [--loop-passes N]\n"
           "                     [--verification full|sample|search]\n"
           "                     [--domain-alloc on|off]\n"
-          "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only]\n"
+          "       Hybrid text input creates a new package directory with automatic allocation and a full gate.\n"
+          "       c2si compile MODEL_DIR -o OUTPUT --weights source|q8|q4|mixed [--standalone] [--expert-rms FRACTION]  (experimental mapped text, no quality gate)\n"
+          "       c2si gate-mapped MODEL_DIR SOURCE_BINARY CANDIDATE_BINARY [--corpora DIR | --gate-rows DIR]\n"
+          "       c2si inspect MODEL_DIR [--loop-passes N | --metadata-only | --expert-rms FRACTION]\n"
           "       c2si extract-shard MODEL_INDEX SHARD SHA256 OUTPUT TENSOR...\n"
           "       c2si extract-shard --batch MODEL_INDEX SHARD SHA256 GROUPS.json\n"
           "       c2si quantize-layer LAYOUT MANIFEST_SHA256 LAYER|embed|head --bits SHA256:/PLAN PREVIOUS|- OUTPUT\n"
@@ -77,7 +81,8 @@ static int usage(bool help)
           "       c2si gate --teacher SHA256:/PATH BINARY --candidate-report SHA256:/PATH [--quality PCT] [--focus DOMAIN] [--memory GIB]\n"
           "       c2si gate-teacher MODEL_DIR OUT [--corpora DIR | --gate-rows DIR] [--languages ...] [--memory GIB]\n"
           "       c2si link-staged MODEL_LAYOUT MANIFEST_SHA256 LOWER_SHA256:/RECEIPT OUTPUT [--target PROFILE] [--languages LANGS]\n"
-          "                        [--qsa-context N --qsa-weights SHA256:/RECEIPT]\n"
+          "                        [--qsa-context N --qsa-weights SHA256:/RECEIPT] [--dflash SHA256:/model.safetensors] [--hyper mixed]\n"
+          "                        [--dflash-format q4|q3|ternary|mixed] [--draft-routes SHA256:/FILE] [--expert-order SHA256:/FILE]\n"
           "       c2si link SCHEDULE.h WEIGHTS.bin OUTPUT [--target host|m2|m3|m4|PROFILE.json]\n"
           "       c2si probe [-o PROFILE.json] [--ssd DIR|off]\n"
           "       c2si --help\n\n"
@@ -683,6 +688,14 @@ static size_t parse_memory_gib(const char *text)
     return (size_t)bytes;
 }
 
+static double parse_expert_rms(const char *text)
+{
+    char *end;
+    double v = strtod(text, &end);
+    check(end != text && !*end && v > 0 && v <= 1, "--expert-rms expects a fraction in (0,1]");
+    return v;
+}
+
 static unsigned parse_ple_bits(const char *text)
 {
     check(!strcmp(text, "4") || !strcmp(text, "6") || !strcmp(text, "8"), "PLE bits must be 4, 6 or 8");
@@ -894,7 +907,25 @@ int main(int argc, char **argv)
                          (size_t)(argc - fragments) / 3, options);
         return 0;
     }
+    if (!strcmp(argv[1], "gate-mapped")) {
+        if (argc != 5 && argc != 7) return usage(false);
+        const char *corpora = "data/corpora", *rows = NULL;
+        if (argc == 7) {
+            if (!strcmp(argv[5], "--gate-rows")) rows = argv[6];
+            else if (!strcmp(argv[5], "--corpora")) corpora = argv[6];
+            else return usage(false);
+        }
+        return mapped_gate(argv[2], argv[3], argv[4], corpora, rows, QUALITY_Z);
+    }
     if (argc >= 3 && !strcmp(argv[1], "inspect")) {
+        if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--metadata-only"))) && hybrid_source(argv[2])) {
+            hybrid_schedule(argv[2], NULL, HYBRID_SOURCE, false, 0, &(struct hybrid_plan){0});
+            return 0;
+        }
+        if (argc == 5 && !strcmp(argv[3], "--expert-rms")) {
+            hybrid_schedule(argv[2], NULL, HYBRID_MIXED, true, parse_expert_rms(argv[4]), NULL);
+            return 0;
+        }
         if (argc == 4 && !strcmp(argv[3], "--metadata-only")) {
             inspect_metadata(argv[2]);
             return 0;
@@ -972,6 +1003,12 @@ int main(int argc, char **argv)
             o.bits = argv[i++];  // gate: binary; gate-teacher: output artifact
         }
         for (; i < argc; i += 2) {
+            if (!strcmp(argv[1], "compile") && !strcmp(argv[i], "--standalone")) {
+                check(!o.standalone, "duplicate --standalone");
+                o.standalone = true;
+                --i;
+                continue;
+            }
             check(i + 1 < argc, "%s: %s needs a value", argv[1], argv[i]);
             check(!teacher_command || !strcmp(argv[i], "--corpora") || !strcmp(argv[i], "--gate-rows") ||
                   !strcmp(argv[i], "--languages") || !strcmp(argv[i], "--memory"),
@@ -995,6 +1032,19 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--bits")) o.bits = argv[i + 1];
             else if (!strcmp(argv[i], "--qsa-context"))
                 check(!setenv("MODELC_QSA_CONTEXT", argv[i + 1], 1), "--qsa-context: cannot set the indexed context");
+            else if (!strcmp(argv[i], "--expert-rms") && !strcmp(argv[1], "compile")) {
+                check(!o.expert_rms, "duplicate --expert-rms");
+                o.expert_rms = parse_expert_rms(argv[i+1]);
+            }
+            else if (!strcmp(argv[i], "--weights") && !strcmp(argv[1], "compile")) {
+                const char *mode = argv[i+1];
+                check(!o.source_weights, "duplicate --weights");
+                if (!strcmp(mode, "q8")) o.hybrid_mode = HYBRID_Q8;
+                else if (!strcmp(mode, "q4")) o.hybrid_mode = HYBRID_Q4;
+                else if (!strcmp(mode, "mixed")) o.hybrid_mode = HYBRID_MIXED;
+                else check(!strcmp(mode, "source"), "--weights expects source, q8, q4 or mixed");
+                o.source_weights = true;
+            }
             else if (!strcmp(argv[i], "-o")) o.output = argv[i + 1];
             else if (!strcmp(argv[i], "--target")) o.target = argv[i + 1];
             else if (!strcmp(argv[i], "--report")) o.report = argv[i + 1];
@@ -1070,6 +1120,21 @@ int main(int argc, char **argv)
         } else if (quantize_command) quantize(&o);
         else {
             check(o.output, "compile: -o OUTPUT is required");
+            check(!o.standalone || (o.source_weights && o.hybrid_mode != HYBRID_SOURCE),
+                  "--standalone requires --weights q4, q8 or mixed");
+            check(!o.expert_rms || o.hybrid_mode == HYBRID_MIXED, "--expert-rms requires --weights mixed");
+            check(!o.source_weights || argc == 7 + o.standalone + 2*(o.expert_rms > 0), "unexpected mapped option");
+            if (!o.source_weights && hybrid_source(o.model)) {
+                for (int j = 3; j < argc; j += 2) {
+                    check(!strcmp(argv[j], "-o") || !strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget") ||
+                          !strcmp(argv[j], "--corpora") || !strcmp(argv[j], "--cache") || !strcmp(argv[j], "--stop"), "compile: unsupported hybrid option %s", argv[j]);
+                    if (!strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget")) {
+                        char *end;
+                        double value = strtod(argv[j+1], &end);
+                        check(!*end && value > 0 && isfinite(value), "compile: invalid %s", argv[j]);
+                    }
+                }
+            }
             return compile_model(&o);
         }
         return 0;
@@ -1095,17 +1160,29 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "link-staged")) {
         if (argc < 6 || (argc - 6) % 2) return usage(false);
         unsigned domains = 0;
-        const char *cpu = "native", *qsa_weights = NULL;
+        const char *cpu = "native", *qsa_weights = NULL, *dflash = NULL, *draft_routes = NULL, *expert_order = NULL;
+        bool mixed_hyper = false;
+        unsigned compact = 0;
         struct target target;
         for (int i = 6; i < argc; i += 2) {
             if (!strcmp(argv[i], "--languages")) domains = languages_parse(argv[i + 1]);
             else if (!strcmp(argv[i], "--target")) target_for_link(&target, argv[i + 1]), cpu = target.cpu;
             else if (!strcmp(argv[i], "--qsa-context"))
                 check(!setenv("MODELC_QSA_CONTEXT", argv[i + 1], 1), "--qsa-context: cannot set the indexed context");
+            else if (!strcmp(argv[i], "--dflash") && !dflash) dflash = argv[i + 1];
+            else if (!strcmp(argv[i], "--expert-order") && !expert_order) expert_order = argv[i + 1];
+            else if (!strcmp(argv[i], "--draft-routes") && !draft_routes) draft_routes = argv[i + 1];
+            else if (!strcmp(argv[i], "--dflash-format") && !compact) {
+                const char *format = argv[i + 1];
+                compact = !strcmp(format, "q4") ? 4 : !strcmp(format, "q3") ? 3 : !strcmp(format, "ternary") ? 2 : !strcmp(format, "mixed") ? 1 : 0;
+                check(compact, "--dflash-format: expected q4, q3, ternary or mixed");
+            } else if (!strcmp(argv[i], "--hyper") && !strcmp(argv[i + 1], "mixed")) mixed_hyper = true;
             else if (!strcmp(argv[i], "--qsa-weights")) qsa_weights = argv[i + 1];
             else return usage(false);
         }
-        run_link_stages(argv[2], argv[3], argv[4], argv[5], cpu, domains, qsa_weights);
+        check(!draft_routes || dflash, "--draft-routes requires --dflash");
+        check(!compact || dflash, "--dflash-format requires --dflash");
+        run_link_stages(argv[2], argv[3], argv[4], argv[5], cpu, domains, qsa_weights, dflash, mixed_hyper, compact, draft_routes, expert_order);
         return 0;
     }
     if (!strcmp(argv[1], "link")) {

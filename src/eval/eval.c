@@ -22,6 +22,7 @@
 #include "../common/json.h"
 #include "../common/util.h"
 #include "../frontend/corpus.h"
+#include "../frontend/hybrid.h"
 
 const char *const panel_names[PANELS] = {"heldout", "second_test", "audit"};
 const char *const language_names[LANGUAGES] = {"en", "it", "code", "math", "reasoning"};
@@ -632,10 +633,13 @@ static bool score_groups_independent(void)
 }
 
 static void run_native_score(const char *binary, const char *work, size_t group, const char *top,
-                             bool decode, char **output)
+                             bool decode, size_t rows, char **output)
 {
-    const char *args[16] = {"/usr/bin/env", "-u", "MODELC_SCORE_GROUP_ROWS"};
+    const char *args[22] = {"/usr/bin/env", "-u", "MODELC_SCORE_GROUP_ROWS"};
     size_t i = 3;
+    char row_setting[48];
+    snprintf(row_setting, sizeof(row_setting), "MODELC_NATIVE_ROWS=%zu", rows);
+    if (!top) args[i++] = "-u", args[i++] = "MODEL_SCORE_TOP";
     char top_setting[sizeof("MODEL_SCORE_TOP=") + (top ? strlen(top) : 0)], group_setting[48], memory[48];
     if (top) {
         args[i++] = "-u", args[i++] = "MODEL_SCORE_STEP";
@@ -647,6 +651,7 @@ static void run_native_score(const char *binary, const char *work, size_t group,
         snprintf(group_setting, sizeof(group_setting), "MODELC_SCORE_GROUP_ROWS=%zu", group);
         args[i++] = group_setting;
     }
+    args[i++] = row_setting;
     if (decode) args[i++] = "MODEL_SCORE_STEP=1";
     if (native_memory_setting(memory)) args[i++] = memory;
     args[i++] = binary;
@@ -665,7 +670,7 @@ void native_quality(struct quality *native, const struct quality *quality, const
     const char *line = NULL;
     if (grouped) {
         write_rows(work, ids, rows);
-        run_native_score(binary, work, PANEL_ROWS, NULL, false, &output);
+        run_native_score(binary, work, PANEL_ROWS, NULL, false, rows, &output);
         line = output;
     }
     size_t first = 0;
@@ -675,13 +680,13 @@ void native_quality(struct quality *native, const struct quality *quality, const
             if (!grouped) {
                 free(output);
                 write_rows(work, ids + first * PANEL_LENGTH, PANEL_ROWS);
-                run_native_score(binary, work, 0, NULL, false, &output);
+                run_native_score(binary, work, 0, NULL, false, PANEL_ROWS, &output);
                 line = output;
             }
             first += PANEL_ROWS;
             line = strstr(line, "SCORE ");
             double nll, tokens;
-            check(line && sscanf(line, "SCORE %lf %lf", &nll, &tokens) == 2 && tokens == quality->tokens[panel][lang],
+            check(line && sscanf(line, "SCORE %lf %lf", &nll, &tokens) == 2 && isfinite(nll) && nll >= 0 && tokens == quality->tokens[panel][lang],
                   "eval: incomplete native scores for panel %d, %s", panel, language_names[lang]);
             native->nll[panel][lang][1] = nll * tokens;
             ++line;
@@ -1079,7 +1084,7 @@ static bool gate_process(struct gate *g, const struct panels *p, const char *bin
 {
     write_gate_inputs(work, top, g, p, languages, count, first, end);
     char *output;
-    run_native_score(binary, work, grouped ? end - first : 0, top, side == GATE_DECODE, &output);
+    run_native_score(binary, work, grouped ? end - first : 0, top, side == GATE_DECODE, count*(end-first), &output);
     const char *line = output;
     bool same = true;
     for (unsigned l = 0; l < count; ++l) {
@@ -1087,7 +1092,8 @@ static bool gate_process(struct gate *g, const struct panels *p, const char *bin
         double group_tokens = 0;
         for (size_t k = first; k < end; ++k) {
             double nll, tokens, kl, agree;
-            check(sscanf(line, "ROW %lf %lf %lf %lf", &nll, &tokens, &kl, &agree) == 4 && tokens == g->tokens[lang][k],
+            check(sscanf(line, "ROW %lf %lf %lf %lf", &nll, &tokens, &kl, &agree) == 4 && tokens == g->tokens[lang][k] &&
+                  isfinite(nll) && nll >= 0 && isfinite(kl) && agree >= 0 && agree <= tokens && agree == floor(agree),
                   "eval: %s score printed \"%.60s\" for %s gate row %zu", binary, line, language_names[lang], k);
             g->nll[lang][k][side] = nll, g->kl[lang][k][side] = kl, g->agree[lang][k][side] = agree;
             group_tokens += tokens;
@@ -1126,13 +1132,12 @@ static bool gate_batch(struct gate *g, const struct panels *p, const char *binar
     return same;
 }
 
-void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped)
+static void gate_native_mode(struct gate *g, const struct panels *p, const char *binary, const char *work, int side,
+                             bool grouped, bool sample)
 {
     grouped = grouped && score_groups_independent();
     char *top = checked_malloc(strlen(work) + 5);
     sprintf(top, "%s.top", work);
-    const char *mode = getenv("MODELC_GATE_PARITY");
-    const bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
     size_t rows = side == GATE_PREFILL ? GATE_ROWS : sample ? 2 : DECODE_ROWS;
     const bool same = gate_batch(g, p, binary, work, top, side, 0, rows, grouped);
     if (sample && !same) {
@@ -1143,6 +1148,13 @@ void gate_native(struct gate *g, const struct panels *p, const char *binary, con
     if (side == GATE_DECODE) g->decode_rows = rows;
     remove(work), remove(top);
     free(top);
+}
+
+void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped)
+{
+    const char *mode = getenv("MODELC_GATE_PARITY");
+    const bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
+    gate_native_mode(g, p, binary, work, side, grouped, sample);
 }
 
 void gate_sample_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side)
@@ -1191,6 +1203,221 @@ double gate_gap(const struct gate *g, int lang, int side, double *error)
     }
     if (error) *error = sqrt(squares / (rows - 1) / rows);
     return mean;
+}
+
+static char *mapped_rows_path;
+
+static void clear_mapped_rows(void)
+{
+    if (mapped_rows_path) unlink(mapped_rows_path);
+    free(mapped_rows_path);
+    mapped_rows_path = NULL;
+}
+
+static unsigned mapped_info(const char *binary, char layout[65], bool reference)
+{
+    char *text;
+    run_program((const char *const[]){binary,"info",NULL}, NULL, &text);
+    const char *why = NULL;
+    struct json *info = json_parse(text, &why);
+    const char *id = json_string(info, "layout_sha256", "");
+    double vocab = json_number(info, "vocab", 0);
+    check(info && !strcmp(json_string(info, "backend", ""), "mapped-text") &&
+          strlen(id) == 64 && strspn(id, "0123456789abcdef") == 64 &&
+          json_number(info, "context", 0) >= PANEL_LENGTH && vocab >= 1 && vocab <= UINT32_MAX && floor(vocab) == vocab,
+          "gate-mapped: expected a compatible decoder with score support and context >= %u", PANEL_LENGTH);
+    if (reference) {
+        check(json_number(info,"hot_bytes",-1) == 0 && json_number(info,"shards",0) > 0,
+              "gate-mapped: expected --weights source as reference");
+        memcpy(layout, id, 65);
+    } else {
+        check(!strcmp(layout,id), "gate-mapped: different checkpoint layouts");
+        check(json_number(info,"hot_bytes",0) > 0, "gate-mapped: expected a packed candidate");
+    }
+    json_free(info);
+    free(text);
+    return (unsigned)vocab;
+}
+
+static void mapped_scores(const char *binary, const char *directory, const struct panels *p, int side,
+                          struct quality *q, struct gate *g, struct mapped_routes *routes, const char *teacher)
+{
+    check(!atexit(clear_mapped_rows), "mapped: cannot register cleanup");
+    mapped_rows_path = path_join(compiler_tmpdir(), "mapped-rows-XXXXXX");
+    int fd = mkstemp(mapped_rows_path);
+    if (fd < 0) {
+        free(mapped_rows_path);
+        mapped_rows_path = NULL;
+        fail("mapped: cannot create inputs");
+    }
+    FILE *input = fdopen(fd, "w");
+    check(input, "mapped: cannot open inputs");
+    size_t count = g ? side_rows(g,side) : PANEL_ROWS;
+    if (g) {
+        for (int lang = 0; lang < LANGUAGES; ++lang) write_rows_to(input,p->gate[lang],count);
+    } else {
+        size_t rows;
+        uint32_t *ids = panel_ids(p, &rows);
+        write_rows_to(input, ids, rows);
+        free(ids);
+    }
+    check(!ferror(input) && !fclose(input), "mapped: cannot write inputs");
+    const char *batch = side == GATE_DECODE ? "MODEL_BATCH=1" : "MODEL_BATCH=8";
+    char window[64];
+    snprintf(window, sizeof(window), "MODEL_SCORE_ROWS=%zu", side == GATE_DECODE ? 0 : count*LANGUAGES*(g ? 1 : PANELS));
+    char *output;
+    char write_top[sizeof("MODELC_WRITE_TOP=")+(teacher ? strlen(teacher) : 0)];
+    const char *args[14] = {"/usr/bin/env","-u","MODELC_NATIVE_ROWS","-u","MODELC_WRITE_TOP",
+                            batch,window,"MODEL_VERIFY=full","MODEL_SCORE_PROGRESS=1"};
+    size_t arg = 9;
+    if (teacher) {
+        snprintf(write_top, sizeof(write_top), "MODELC_WRITE_TOP=%s", teacher);
+        args[arg++] = write_top;
+    }
+    args[arg++] = binary;
+    args[arg++] = routes ? "score-routes" : "score";
+    args[arg] = directory;
+    run_program(args, mapped_rows_path, &output);
+    clear_mapped_rows();
+    const char *line = output;
+    for (int panel = 0; panel < (g ? 1 : PANELS); ++panel)
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            double total = 0;
+            for (size_t r = 0; r < count; ++r) {
+                double nll;
+                unsigned tokens;
+                int used = 0;
+                check(sscanf(line,"ROW %lf %u%n",&nll,&tokens,&used) == 2 && used && line[used] == '\n' &&
+                      isfinite(nll) && nll >= 0 && tokens == PANEL_LENGTH-1, "mapped: invalid score row");
+                if (g) {
+                    g->nll[lang][r][side] = nll;
+                    g->tokens[lang][r] = tokens;
+                }
+                total += nll;
+                line += used+1;
+                if (routes) {
+                    check(!strncmp(line, "ROUTES", 6), "mapped: missing routing counts");
+                    line += 6;
+                    for (size_t e = 0; e < routes->experts; ++e) {
+                        unsigned uses;
+                        check(*line == ' ' && sscanf(line, " %u%n", &uses, &used) == 1 &&
+                              uses <= tokens, "mapped: invalid routing counts");
+                        routes->counts[lang*routes->experts+e] += uses;
+                        line += used;
+                    }
+                    check(*line == '\n', "mapped: extra routing counts");
+                    ++line;
+                }
+            }
+            if (q) {
+                q->nll[panel][lang][side] = total;
+                q->tokens[panel][lang] = count*(PANEL_LENGTH-1);
+            }
+        }
+    check(!*line, "mapped: extra output");
+    free(output);
+}
+
+void mapped_search(const char *binary, const char *directory, const struct panels *p, struct quality *q,
+                   struct mapped_routes *routes, const struct score_cache *cache)
+{
+    char layout[65];
+    mapped_info(binary, layout, true);
+    check(p->mask == (1u<<LANGUAGES)-1, "mapped: incomplete search panels");
+    struct profile { struct quality scores; unsigned counts[]; };
+    size_t count_bytes = LANGUAGES*routes->experts*sizeof(unsigned), bytes = sizeof(struct profile)+count_bytes;
+    struct profile *record = checked_malloc(bytes);
+    if (cache->fd >= 0 && gate_record_read(cache->fd, cache->search, record, bytes) && record->scores.mask == p->mask) {
+        *q = record->scores;
+        memcpy(routes->counts, record->counts, count_bytes);
+        fprintf(stderr, "compile: reused reference search panels and routes\n");
+    } else {
+        q->mask = p->mask;
+        mapped_scores(binary, directory, p, GATE_REFERENCE, q, NULL, routes, NULL);
+        hybrid_check_source(cache->source);
+        record->scores = *q;
+        memcpy(record->counts, routes->counts, count_bytes);
+        if (cache->fd >= 0) gate_record_write(cache->fd, cache->search, record, bytes);
+    }
+    free(record);
+}
+
+int mapped_gate_panels(const char *directory, const char *source, const char *candidate, const struct panels *p,
+                       double limit, double z, FILE *report, const char *work, const struct score_cache *cache)
+{
+    char layout[65];
+    unsigned vocab = mapped_info(source, layout, true);
+    check(mapped_info(candidate, layout, false) == vocab, "gate-mapped: different vocabularies");
+    struct workload_cohorts cohorts;
+    workload_cohort_hash(p, (struct rows){0}, NULL, &cohorts);
+    struct gate *g = calloc(1,sizeof(*g));
+    check(g, "gate-mapped: cannot allocate scores");
+    g->decode_rows = DECODE_ROWS;
+    g->mask = p->mask;
+    if (work) {
+        const size_t bytes = offsetof(struct gate, decode_rows);
+        if (cache->fd >= 0 && gate_record_read(cache->fd, cache->gate, g, bytes) && g->mask == p->mask) {
+            fprintf(stderr, "compile: reused gate reference\n");
+        } else {
+            memset(g, 0, bytes);
+            g->mask = p->mask;
+            fprintf(stderr, "compile: scoring gate teacher with top-%u distributions\n", REFERENCE_TOP);
+            mapped_scores(source, directory, p, GATE_REFERENCE, NULL, g, NULL, work);
+            FILE *top = fopen(work, "rb");
+            check(top, "gate: cannot open teacher");
+            for (int lang = 0; lang < LANGUAGES; ++lang)
+                for (size_t r = 0; r < GATE_ROWS; ++r)
+                    for (size_t t = 0; t < PANEL_LENGTH-1; ++t)
+                        check(fread(g->top[lang][r][t], sizeof(uint32_t), REFERENCE_TOP, top) == REFERENCE_TOP &&
+                              fread(g->logp[lang][r][t], sizeof(float), REFERENCE_TOP, top) == REFERENCE_TOP, "gate: truncated teacher");
+            check(fgetc(top) == EOF && !ferror(top) && !fclose(top) && !unlink(work), "gate: invalid teacher");
+            hybrid_check_source(cache->source);
+            if (cache->fd >= 0) gate_record_write(cache->fd, cache->gate, g, bytes);
+        }
+        for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
+            fprintf(stderr, "compile: native gate %s\n", side == GATE_PREFILL ? "prefill" : "decode");
+            gate_native_mode(g, p, candidate, work, side, true, false);
+        }
+        check(g->decode_rows == DECODE_ROWS, "compile: full decode gate required");
+    } else {
+        for (int side = GATE_REFERENCE; side < GATE_SIDES; ++side)
+            mapped_scores(side == GATE_REFERENCE ? source : candidate, directory, p, side, NULL, g, NULL, NULL);
+    }
+    bool passed = true;
+    fprintf(report, "{\"gate_input_ids_sha256\":\"%s\",\"layout_sha256\":\"%s\",\"limit_pct\":%g,\"z\":%g", cohorts.gate, layout, limit, z);
+    for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
+        fprintf(report, ",\"%s\":{\"rows\":%zu", side == GATE_PREFILL ? "prefill" : "decode", side_rows(g,side));
+        for (int lang = 0; lang < LANGUAGES; ++lang) {
+            double error, gap = gate_gap(g,lang,side,&error);
+            double bound = gap + z*error;
+            check(isfinite(expm1(bound)) && isfinite(expm1(gap)), "gate-mapped: invalid perplexity");
+            if (bound > log1p(limit/100)) passed = false;
+            fprintf(report, ",\"%s\":{\"delta_pct\":%.9g,\"bound_pct\":%.9g",language_names[lang],100*expm1(gap),100*expm1(bound));
+            if (work) {
+                double agree, kl = gate_kl(g, lang, side, &agree);
+                fprintf(report, ",\"kl_nat\":%.9g,\"top1_agreement_pct\":%.9g", kl, 100*agree);
+            }
+            fputc('}', report);
+        }
+        fputc('}', report);
+    }
+    fprintf(report, ",\"passed\":%s}\n",passed ? "true" : "false");
+    free(g);
+    return passed ? 0 : 1;
+}
+
+int mapped_gate(const char *directory, const char *source, const char *candidate, const char *corpora,
+                const char *rows, double z)
+{
+    struct panels p;
+    const unsigned mask = (1u<<LANGUAGES)-1;
+    if (rows) {
+        char layout[65];
+        panels_open_gate_ids(&p, rows, mask, mapped_info(source, layout, true));
+    } else panels_open(&p, directory, corpora, mask);
+    int status = mapped_gate_panels(directory, source, candidate, &p, 5, z, stdout, NULL, NULL);
+    panels_close(&p);
+    return status;
 }
 
 double gate_kl(const struct gate *g, int lang, int side, double *agreement)

@@ -521,7 +521,8 @@ class Chat:
         if amount * GIB < self.weights_bytes:
             raise ValueError(f'The embedded weights alone need {self.weights_bytes} bytes.')
         if amount * GIB != self.ram:
-            environment = dict(self.engine.environment.get('env', os.environ), MODEL_MEMORY=f'{amount}G')
+            environment = (self.decoder.environment(memory=f'{amount}G') if self.decoder else
+                           dict(self.engine.environment.get('env', os.environ), MODEL_MEMORY=f'{amount}G'))
             self.engine.close(timeout=3)
             self.engine.environment['env'] = environment
             if self.decoder:

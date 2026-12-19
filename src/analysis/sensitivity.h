@@ -11,6 +11,8 @@
 #include "../quant/quant.h"
 #include "../reference/reference.h"
 
+enum { DOMAIN_PRIOR_ROUTES = 8 };
+
 struct sensitivity {
     size_t count;            // matrices: "word" (the tied embedding and head), then "LAYER.q", .k, .v, .o, .gate, .up, .down
     char (*labels)[16];
@@ -96,6 +98,9 @@ double moe_probe(const struct model *model, uint8_t *const *packed, const unsign
 // of gate rows, plus MOE_HELD held-out rows per language from valid. Rows have MOE_ROW tokens, limited by the dense
 // context of bound-text checkpoints. language gives each calibration row's domain index (malloc'd).
 enum { MOE_ROW = 512, MOE_HELD = 2 };
+struct tokenizer;
+struct rows moe_calibration_rows(struct tokenizer *tokenizer, size_t length, const char *corpora, const size_t per_language[],
+                                 struct rows *heldout, uint8_t **language);
 struct rows moe_calibration(const struct model *model, const char *corpora, const size_t rows_per_language[], struct rows *heldout,
                             uint8_t **language);
 // The table, measured on a mapped FP reference, or read from file (measured on the same checkpoint (NULL: not keyed), rows, options and
