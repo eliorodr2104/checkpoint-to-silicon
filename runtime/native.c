@@ -38,6 +38,8 @@ struct weight { size_t offset; unsigned bits; };
 #define WEIGHT_TABLE 16
 #define TABLE_PREFIX 16
 #define TABLE_PANEL 32
+// An expert kept in its checkpoint's MXFP4 (the compiler's WIDTH_MX4, runtime/tech/mx4.h); lower defines MODEL_EXPERT_MX4.
+#define WEIGHT_MX4 9
 // The technologies' weight rows: lower's schedule.h has per block kind a struct of its ops' rows, one per layer of the
 // kind, built from the composition's bindings (src/lower/lower.c). Vectors are byte offsets of FP16 values (the dense
 // driver) or F32 ones (the general driver: gate on, the attention options' vectors), SIZE_MAX when the model has none;
@@ -1048,6 +1050,9 @@ static void rotate_kv(float *x, unsigned heads, bool back)
 
 static size_t quant_row_bytes(unsigned bits, unsigned cols)
 {
+#if MODEL_EXPERT_MX4
+    if (bits == WEIGHT_MX4) return cols / 2 + cols / 32;  // the scales after all rows' values: the same total
+#endif
     if (bits & WEIGHT_TABLE) return 2 + (size_t)cols * (bits & ~WEIGHT_TABLE) / 8;  // no group headers
     return 2 + (size_t)(cols / QUANT_GROUP) * (2 + 8 * bits);
 }
@@ -3967,6 +3972,9 @@ static void bench_route_open(const char *path, const unsigned *ids, unsigned cou
     bench_route_write(input_hash, sizeof(input_hash));
 }
 
+#if MODEL_EXPERT_MX4
+#include "tech/mx4.h"
+#endif
 #include "tech/moe.c"
 #endif
 

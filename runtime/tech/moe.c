@@ -321,6 +321,7 @@ static struct {
     struct weight where[MODEL_EXPERTS];
     _Atomic uint32_t *pending[MODEL_EXPERTS];
     const struct activations *in;
+    float (*xe)[MODEL_EXPERT_WIDTH];  // the experts' float inputs, by token (an MX4 matrix reads them)
 #if MODEL_DFLASH
     bool direct[MODEL_EXPERTS];
 #endif
@@ -331,6 +332,24 @@ static struct activations group_x, group_in, group_down_in;  // the block's inpu
 static float group_hidden[BLOCK * MODEL_HIDDEN], group_up[BLOCK * MODEL_HIDDEN];
 static float group_down[BLOCK][MODEL_EXPERT_WIDTH];
 static _Atomic unsigned group_ready[MODEL_EXPERTS][MODEL_HIDDEN / 4];
+
+// One of the group's expert matrices on expert rows [r0, r0 + n), as quant_rows_at; an MX4 matrix (tech/mx4.h) reads the
+// float inputs instead: its tokens' rows of the experts' input (gate, up) or the hidden rows (down).
+static void group_rows(struct weight w, unsigned rows, const struct activations *in, unsigned in_row, unsigned r0,
+                       unsigned n, float *y, unsigned begin, unsigned end, bool down)
+{
+#if MODEL_EXPERT_MX4
+    if (w.bits == WEIGHT_MX4) {
+        const unsigned F = group.c->experts->hidden;
+        const float *x[BLOCK];
+        for (unsigned t = 0; t < n; ++t) x[t] = down ? group_hidden + (size_t)(r0 + t) * F : group.xe[group.token[r0 + t]];
+        mx4_rows(weight_base(w), rows, down ? F : MODEL_EXPERT_WIDTH, x, n, y, rows, begin, end);
+        return;
+    }
+#endif
+    (void)r0, (void)down;
+    quant_rows_at(w, rows, in, in_row, n, y, begin, end);
+}
 
 static void group_gate_up(const struct phase *p, unsigned u)
 {
@@ -345,11 +364,11 @@ static void group_gate_up(const struct phase *p, unsigned u)
     if (group.direct[j]) input = &group_x;
 #endif
     if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up, then its activation in place
-        quant_rows_at(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], n, hidden, begin, end);
+        group_rows(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], r0, n, hidden, begin, end, false);
         for (unsigned t = 0; t < n; ++t) moe_relu2(group.c, hidden + (size_t)t * F + begin, end - begin);
     } else {
-        quant_rows_at(expert_matrix(experts, group.where[j], 0), F, input, group.in_row[j], n, hidden, begin, end);
-        quant_rows_at(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], n, up, begin, end);
+        group_rows(expert_matrix(experts, group.where[j], 0), F, input, group.in_row[j], r0, n, hidden, begin, end, false);
+        group_rows(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], r0, n, up, begin, end, false);
         for (unsigned t = 0; t < n; ++t)
             moe_activate(group.c, hidden + (size_t)t * F + begin, up + (size_t)t * F + begin, end - begin);
     }
@@ -364,8 +383,8 @@ static void group_down_task(const struct phase *p, unsigned u)
     const unsigned j = group.run[u / group.units], begin = u % group.units * group.unit;
     const unsigned end = begin + group.unit < MODEL_EXPERT_WIDTH ? begin + group.unit : MODEL_EXPERT_WIDTH;
     const unsigned r0 = group.first[j];
-    quant_rows_at(expert_matrix(group.c->experts, group.where[j], 2), MODEL_EXPERT_WIDTH, &group_down_in, r0, group.first[j + 1] - r0,
-                  group_down[r0], begin, end);
+    group_rows(expert_matrix(group.c->experts, group.where[j], 2), MODEL_EXPERT_WIDTH, &group_down_in, r0, r0, group.first[j + 1] - r0,
+               group_down[r0], begin, end, true);
 }
 
 // plan: the layer's experts entry in the prefetch plan (model_plan); the last down phase announces what follows it.
@@ -1118,7 +1137,7 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
         }
     }
 #endif
-    group.c = c;
+    group.c = c, group.xe = xe;
     group.in = T == 1 ? &group_x : &group_in;
     group_in.cols = MODEL_EXPERT_WIDTH, group_in.residual = residual;
     for (unsigned i = 0; i < count; ++i) {
@@ -1140,7 +1159,7 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
         const bool mixed = projected_expert(expert_extent(experts, layer, e).bits);
         (void)mixed;
 #if SME_PREFILL
-        const bool expert_sme = use_sme && tokens[e] >= sme_tokens;
+        const bool expert_sme = use_sme && tokens[e] >= sme_tokens && where[i].bits != WEIGHT_MX4;  // MX4: NEON (tech/mx4.h)
 #elif MODEL_GPU_HYBRID
         const bool expert_sme = false;
 #endif

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,7 @@ def fixture(d, width=64):
     (d / "consolidated.safetensors.index.json").write_text(
         json.dumps({"weight_map": {k: s for s, keys in shards.items() for k in keys}}))
     write_tokenizer(d)
-    return P, weights, scaled
+    return P, weights, scaled, tensors
 
 
 def corpora(path):
@@ -82,15 +83,28 @@ def corpora(path):
         (path / f"it-{split}.conllu").write_text("".join(f"# text = {line()}\n1\tx\t_\n\n" for _ in range(count)))
 
 
-def widths(P, bits):
+def widths(P, bits, experts=None):
     labels = ["head", "embedding"]
     kinds = {"M": "qkvzo", "-": ("up", "down"), "*": ("q", "k", "v", "o", "index_q"),
              "E": ("experts", "shared_up", "shared_down", "latent_down", "latent_up")}
-    layer = -1
+    layer, moe = -1, []
     for kind in P["hybrid_layer_pattern"]:
         layer += kind != "E"  # a mixer's MoE is in its stored layer
         labels += [f"{layer}.{m}" for m in kinds[kind]]
-    return {"bits": {label: bits(label) for label in labels}}
+        if kind != "E": moe.append(None)
+        else: moe[-1] = [experts] * P["moe"]["num_experts"]
+    recipe = {"bits": {label: bits(label) for label in labels}}
+    if experts: recipe["experts"] = moe  # every expert at this width ("mx4": its MXFP4 source as it is)
+    return recipe
+
+
+def expert_extents(schedule, path, size):
+    """The expert file's extents as the schedule's model_experts table places them (width 0: none)."""
+    text = schedule.read_text()
+    table = text[text.index("model_experts[MODEL_LAYERS][MODEL_EXPERTS] = {"):]
+    table = table[:table.index("};")]
+    data = path.read_bytes()
+    return [data[int(offset):int(offset) + size] for offset, width in re.findall(r"\{(\d+), (\d+)\}", table) if int(width)]
 
 
 def nll(logits, ids):
@@ -114,7 +128,7 @@ def check(pattern, width, exact, agreed, env):
 
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         d = Path(directory)
-        P, weights, scaled = fixture(d / "model", width)
+        P, weights, scaled, tensors = fixture(d / "model", width)
         corpora(d / "corpora")
         rng = random.Random(3)
         ids = [34 + i for i in rng.choices(range(len(CHARACTERS)), k=300)]
@@ -123,19 +137,28 @@ def check(pattern, width, exact, agreed, env):
         oracle = [np.asarray(h.reference(P, weights, scaled, r)) for r in rows]
         V = P["vocab_size"]
         summary = []
-        for name, bits in (("uniform 8-bit", lambda label: 8),
-                           # the index query at 4 bits: at 2 its selections leave the source's (0.12 nats on the long row)
-                           ("mixed", lambda label: {"head": 6, "embedding": 4, "2.index_q": 4}.get(label, 2 + len(label) % 3))):
+        plans = [("uniform 8-bit", lambda label: 8, None),
+                 # the index query at 4 bits: at 2 its selections leave the source's (0.12 nats on the long row)
+                 ("mixed", lambda label: {"head": 6, "embedding": 4, "2.index_q": 4}.get(label, 2 + len(label) % 3), None)]
+        if "E" in pattern: plans.append(("mx4 experts", lambda label: 8, "mx4"))  # the MXFP4 experts kept as they are
+        for name, bits, experts in plans:
             out = d / name.replace(" ", "-")
             out.mkdir()
             recipe = out / "widths.json"
-            recipe.write_text(json.dumps(widths(P, bits)))
+            recipe.write_text(json.dumps(widths(P, bits, experts)))
             run(peer, d / "model", recipe, d / "corpora", d / "ids", out)
             cli = out / "cli"
             cli.mkdir()
             run(c2si, "lower", d / "model", recipe, "-o", cli, "--corpora", d / "corpora", "--memory", "1", "--reconstruct", "off")
             for file in ("weights.bin", "schedule.h", "forward.h"):
                 assert (cli / file).read_bytes() == (out / file).read_bytes(), f"{name}: c2si lower and the C peer differ on {file}"
+            if experts == "mx4":  # each expert's extent is its source tensors' bytes: up's pairs and scales, then down's
+                source = {b"".join(np.asarray(tensors[k + suffix][1], np.uint8).tobytes() for k in (p + "w1.weight", p + "w2.weight")
+                                   for suffix in ("", "_scale"))
+                          for p in {k[:k.index(".w1.weight") + 1] for k in tensors if k.endswith(".w1.weight") and ".experts." in k}}
+                kept = expert_extents(out / "schedule.h", out / "weights.bin.experts", len(next(iter(source))))
+                assert len(kept) == len(source) and set(kept) == source, f"{name}: expert bytes differ from the source's"
+                assert "#define MODEL_EXPERT_MX4 1" in (out / "schedule.h").read_text()
             binary = out / "model.bin"
             tools = os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
             run(c2si, "link", out / "schedule.h", out / "weights.bin", binary, DEVELOPER_DIR=tools)

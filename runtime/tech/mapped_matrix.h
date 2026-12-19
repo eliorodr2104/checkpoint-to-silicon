@@ -6,6 +6,7 @@
 #include "group32_kernel.h"
 #include "hadamard.h"
 #include "tile_format.h"
+#include "mx4.h"
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <stdlib.h>
@@ -91,13 +92,8 @@ static inline float mx_block(const struct mv_job *j, size_t at, float *block)
     size_t b = at/32;
     float scale = m.e8 ? ldexpf(1, (int)scales[b]-127) : f32(scales, b);
     check(isfinite(scale) && scale > 0, "invalid MX scale");
-    if (m.format == MX4) {
-        for (unsigned c = 0; c < 16; ++c) {
-            uint8_t pair = data[at/2+c];
-            block[2*c] = E2M1[pair & 15];
-            block[2*c+1] = E2M1[pair >> 4];
-        }
-    } else if (m.format == MX8) {
+    if (m.format == MX4) mx4_decode(data + at/2, block);
+    else if (m.format == MX8) {
         for (unsigned c = 0; c < 32; ++c) block[c] = fp8_table[data[at+c]];
     } else {
         for (unsigned c = 0; c < 32; c += 4)

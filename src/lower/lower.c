@@ -426,17 +426,19 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         fputs("},\n", schedule);
     }
     fputs("};\n", schedule);
-    bool low = false, ternary_projected = false;  // pruned or ternary experts need router masking or T1 unpacking
+    bool low = false, ternary_projected = false, mx4 = false;  // pruned or ternary experts need router masking or T1 unpacking
     unsigned tags = 0;
     for (size_t i = 0; i < count; ++i) {
         low |= width[i] < 2 || expert_has_ternary(width[i]);
         ternary_projected |= expert_projection_version(width[i]) == EXPERT_PROJECTION_FORMAT_V2;
-        if (width[i] != WIDTH_PRUNED) {
+        mx4 |= width[i] == WIDTH_MX4;
+        if (width[i] != WIDTH_PRUNED && width[i] != WIDTH_MX4) {  // MX4 has its own kernel (runtime/tech/mx4.h)
             const unsigned b = expert_compute_format(width[i]);
             tags |= neon_dispatch_tag(expert_gate_width(b)) | neon_dispatch_tag(expert_down_width(b));
         }
     }
     if (low) fputs("#define MODEL_EXPERT_LOW_WIDTHS 1\n", schedule);
+    if (mx4) fputs("#define MODEL_EXPERT_MX4 1\n", schedule);
     if (projected) fputs("#ifndef EXPERT_PROJECTION_FORMAT_V1\n#error This expert sidecar requires projection format v1\n"
                          "#endif\n#define MODEL_EXPERT_PROJECTION_V1 1\n", schedule);
     if (ternary_projected) fputs("#ifndef EXPERT_PROJECTION_FORMAT_V2\n#error This expert sidecar requires projection format v2\n"

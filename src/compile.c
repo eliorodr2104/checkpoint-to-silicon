@@ -338,7 +338,8 @@ static const char *width_text(unsigned width)
     static char text[4][8];
     static unsigned at;
     char *t = text[at++ % 4];
-    snprintf(t, 8, width & QUANT_TABLE ? "\"t%u\"" : "%u", width & ~QUANT_TABLE);
+    if (width == WIDTH_MX4) snprintf(t, 8, "\"mx4\"");
+    else snprintf(t, 8, width & QUANT_TABLE ? "\"t%u\"" : "%u", width & ~QUANT_TABLE);
     return t;
 }
 
@@ -353,7 +354,8 @@ unsigned *parse_widths(const struct model *m, const struct json *root, const cha
         matrix_label(m, i, label);
         check(width_value(json_get(table, label), 2, 8, widths + i), "%s: no valid width for %s (2-8, \"t3\" or \"t4\")", file, label);
     }
-    // MoE: "experts", per layer its experts' widths (2-4, 1 ternary, 0 pruned, "t3", "t4"); without it each expert at its
+    // MoE: "experts", per layer its experts' widths (2-4, 1 ternary, 0 pruned, "t3", "t4", "mx4": an MXFP4 source as it is,
+    // WIDTH_MX4); without it each expert at its
     // layer's expert collection width.
     const struct json *experts = json_get(root, "experts");
     const struct json *projection_version = json_get(root, "expert_projection_version");
@@ -381,7 +383,8 @@ unsigned *parse_widths(const struct model *m, const struct json *root, const cha
             else if (value->type == JSON_OBJECT) {
                 check(projection_version, "%s: expert %zu.%zu needs expert_projection_version 1 (2 with a ternary matrix)", file, l, e);
                 *width = expert_projection_width(value, file, l, e, (unsigned)projection_version->number);
-            } else check(width_value(value, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
+            } else if (value->type == JSON_STRING && !strcmp(value->string, "mx4")) *width = WIDTH_MX4;  // checked by the fitter
+            else check(width_value(value, 0, 4, width), "%s: no valid width for expert %zu.%zu", file, l, e);
         }
     }
     return widths;
@@ -514,15 +517,17 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     for (size_t i = 0; i < count; ++i) matrix_label(m, i, label), fprintf(out, "%s\"%s\": %s", i ? ", " : "", label, width_text(widths[i]));
     fputs("}", out);
     if (m->experts) {
-        unsigned experts[5] = {0}, tables = 0, projected = 0, ternary_projected = 0;
+        unsigned experts[5] = {0}, tables = 0, projected = 0, ternary_projected = 0, mx4 = 0;
         for (size_t i = count; i < widths_count(m); ++i) {
-            if (widths[i] & EXPERT_PROJECTION_FORMAT_V1) ++projected, ternary_projected += expert_has_ternary(widths[i]);
+            if (widths[i] == WIDTH_MX4) ++mx4;
+            else if (widths[i] & EXPERT_PROJECTION_FORMAT_V1) ++projected, ternary_projected += expert_has_ternary(widths[i]);
             else if (widths[i] & QUANT_TABLE) ++tables;
             else ++experts[widths[i]];
         }
         fputs(",\n \"expert_width_counts\": {", out);
         for (unsigned b = 0; b < 2; ++b) if (experts[b]) fprintf(out, "\"%u\": %u, ", b, experts[b]);
         if (tables) fprintf(out, "\"table\": %u, ", tables);
+        if (mx4) fprintf(out, "\"mx4\": %u, ", mx4);
         if (projected > ternary_projected) fprintf(out, "\"projection_v1\": %u, ", projected - ternary_projected);
         if (ternary_projected) fprintf(out, "\"projection_v2\": %u, ", ternary_projected);
         fprintf(out, "\"2\": %u, \"3\": %u, \"4\": %u},\n ", experts[2], experts[3], experts[4]);

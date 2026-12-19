@@ -337,6 +337,20 @@ static void fitting_weight(const struct experts_job *j, unsigned e, int which, f
     else reference_expert(j->m, j->y, e, which, into);
 }
 
+// An expert matrix at WIDTH_MX4: the source's MXFP4 bytes as they are (values, then E8M0 scales), and its values.
+static void mx4_matrix(const struct experts_job *j, unsigned e, int which, uint8_t *codes, float *values)
+{
+    const struct binding *b = !j->stacked ? NULL : which == 2 ? j->stacked->down_each : which == 1 ? j->stacked->up_each : NULL;
+    const struct tensor *t = b ? b->experts[e] : NULL, *s = b && b->expert_scales ? b->expert_scales[e] : NULL;
+    check(t && s && b->source == SRC_MXFP4 && s->dtype == DTYPE_U8 && t->rank == 2,
+          "experts: width mx4 keeps MXFP4 experts with E8M0 scales, one tensor per expert");
+    const size_t rows = t->shape[0], columns = 2 * t->shape[1];
+    check(tensor_elements(s) == rows * columns / 32, "experts: %s: unexpected MXFP4 scales", t->name);
+    memcpy(codes, t->data, rows * columns / 2), memcpy(codes + rows * columns / 2, s->data, rows * columns / 32);
+    unpack_matrix(codes, rows, columns, WIDTH_MX4, NULL, values);
+    for (size_t i = 0; i < rows * columns; ++i) check(isfinite(values[i]), "experts: %s: invalid E8M0 scale", t->name);
+}
+
 // Quantize, pass 1: gate and up against the expert's input moment shrunk toward the pool, then the moment of down's
 // inputs through them.
 static void quantize_gate_up(void *context, unsigned worker, size_t item)
@@ -353,19 +367,24 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
         return;
     }
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
-    struct prepared p;
-    prepare_moment(w->h, W, &p);
     uint8_t *codes = j->codes + j->offset[e];
     const unsigned gate = expert_gate_width(bits);
-    if (!j->clamp) {
-        fitting_weight(j, e, 0, w->wg);
-        quantize_prepared(w->wg, F, &p, gate, w->vg, codes);
-        codes += pack_bytes(F, W, gate);
+    if (bits == WIDTH_MX4) {
+        if (!j->clamp) mx4_matrix(j, e, 0, codes, w->vg), codes += pack_bytes(F, W, gate);
+        mx4_matrix(j, e, 1, codes, w->vu);
+    } else {
+        shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
+        struct prepared p;
+        prepare_moment(w->h, W, &p);
+        if (!j->clamp) {
+            fitting_weight(j, e, 0, w->wg);
+            quantize_prepared(w->wg, F, &p, gate, w->vg, codes);
+            codes += pack_bytes(F, W, gate);
+        }
+        fitting_weight(j, e, 1, w->wu);
+        quantize_prepared(w->wu, F, &p, gate, w->vu, codes);
+        quant_prepared_free(&p);
     }
-    fitting_weight(j, e, 1, w->wu);
-    quantize_prepared(w->wu, F, &p, gate, w->vu, codes);
-    quant_prepared_free(&p);
     down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
     j->samples[e] = weighted_moment(w->d, w->gate, n, F, o->weighting, w->scratch, w->hd);
     for (size_t i = 0; i < F * F; ++i) j->down_moments[e * F * F + i] = (float)w->hd[i];
@@ -382,16 +401,19 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     const unsigned e = (unsigned)item, bits = j->bits[e];
     w->n = 0;
     if (bits == WIDTH_PRUNED) return;
-    for (size_t i = 0; i < F * F; ++i) w->hd[i] = j->down_moments[e * F * F + i];
-    shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
-    struct prepared p;
-    prepare_moment(w->hd, F, &p);
     uint8_t *codes = j->codes + j->offset[e];
     const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
     const size_t gate_bytes = pack_bytes(F, W, gate);
-    fitting_weight(j, e, 2, w->wd);
-    quantize_prepared(w->wd, W, &p, down, w->vd, codes + (model_expert_matrices(m) - 1) * gate_bytes);
-    quant_prepared_free(&p);
+    if (bits == WIDTH_MX4) mx4_matrix(j, e, 2, codes + (model_expert_matrices(m) - 1) * gate_bytes, w->vd);
+    else {
+        for (size_t i = 0; i < F * F; ++i) w->hd[i] = j->down_moments[e * F * F + i];
+        shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
+        struct prepared p;
+        prepare_moment(w->hd, F, &p);
+        fitting_weight(j, e, 2, w->wd);
+        quantize_prepared(w->wd, W, &p, down, w->vd, codes + (model_expert_matrices(m) - 1) * gate_bytes);
+        quant_prepared_free(&p);
+    }
     if (!j->out) return;  // the bound decoder advances with its own complete block, including shared experts
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
     if (!n) return;
@@ -515,7 +537,7 @@ void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c
         const unsigned k = width[e];
         const unsigned gate = expert_gate_width(k), down = expert_down_width(k);
         const bool projected = gate >= 1 && gate <= 4 && down >= 1 && down <= 4 && k == expert_projection_v1(gate, down);
-        check(k <= 6 || k == 8 || projected, "calibrate: unsupported bound expert width %u", k);
+        check(k <= 6 || k == 8 || k == WIDTH_MX4 || projected, "calibrate: unsupported bound expert width %u", k);
         active += k != WIDTH_PRUNED;
     }
     check(active >= moe->p.moe.top_k, "calibrate: insufficient active experts in bound layer %u", l);

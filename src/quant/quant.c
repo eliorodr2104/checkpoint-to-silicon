@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../common/minifloat.h"
 #include "../common/util.h"
 
 // splitmix64: the signs only need to be fixed and balanced, not to match any other generator.
@@ -1155,6 +1156,7 @@ size_t pack_bytes(size_t rows, size_t columns, unsigned bits)
 {
     if (bits & QUANT_TABLE) return TABLE_PREFIX + rows * (2 + columns * (bits & ~QUANT_TABLE) / 8);
     if (bits == WIDTH_PRUNED) return 0;
+    if (bits == WIDTH_MX4) return rows * columns / 2 + rows * columns / 32;
     bits = layout(bits);
     return rows * (2 + (columns / QUANT_GROUP) * (2 + 8 * (size_t)bits));
 }
@@ -1273,6 +1275,14 @@ void unpack_matrix(const uint8_t *packed, size_t rows, size_t columns, unsigned 
 {
     if (bits & QUANT_TABLE) {
         unpack_rows(packed, 0, rows, columns, bits, rotation, values);
+        return;
+    }
+    if (bits == WIDTH_MX4) {  // the source's values exactly: no rotation, no FP16 rounding
+        const uint8_t *scales = packed + rows * columns / 2;
+        for (size_t i = 0; i < rows * columns; i += 2) {
+            const float scale = ldexpf(1, (int)scales[i / 32] - 127);
+            values[i] = E2M1[packed[i / 2] & 15] * scale, values[i + 1] = E2M1[packed[i / 2] >> 4] * scale;
+        }
         return;
     }
     parallel_for(rows / 4, 16, &(struct unpack_job){packed, columns, layout(bits), values, NULL, NULL, NULL, NULL}, unpack_tiles);

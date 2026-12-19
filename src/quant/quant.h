@@ -117,7 +117,10 @@ size_t pack_bytes(size_t rows, size_t columns, unsigned bits);
 // zero byte 2), so the 2-bit kernels run it unchanged (T2's values; T2 itself is not offered, Q2 dominates it at the
 // same bytes). In the expert file a ternary expert is stored base-3 (T1, t1_pack): 1.75 bits per weight plus the row
 // units, against 2.25 for the 2-bit layout; the runtime unpacks it on the read path into a 2-bit slot (t1_unpack).
-enum { WIDTH_PRUNED = 0, WIDTH_TERNARY = 1 };
+// WIDTH_MX4 keeps an MXFP4 source's expert as the checkpoint stores it, lossless: per matrix rows x columns / 2 bytes of
+// E2M1 pairs (the even column in the low nibble), then rows x columns / 32 E8M0 block scales, the source's bytes in
+// order; unrotated, so its products read the unrotated input (runtime/tech/mx4.h).
+enum { WIDTH_PRUNED = 0, WIDTH_TERNARY = 1, WIDTH_MX4 = 9 };
 size_t t1_bytes(size_t rows, size_t columns);
 void t1_pack(const uint8_t *packed, size_t rows, size_t columns, uint8_t *out);  // packed: the 2-bit layout
 void t1_unpack(const uint8_t *in, size_t rows, size_t columns, uint8_t *packed);
