@@ -1147,9 +1147,36 @@ struct tech_caps tech_caps(const struct op *o)
 
 void composition_features(FILE *out, const struct composition *c)
 {
-    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
-        fprintf(out, "features\n  reference       contiguous text through %u positions\n  native lowering CPU with %s attention\n",
-                c->context, c->indexed_attention ? "sparse indexed" : "dense-context");
+    if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {  // the technologies selected and what the general driver lowers
+        const struct op *delta = NULL, *ffn = NULL, *index = NULL, *moe = NULL, *attention = NULL;
+        bool split = false;
+        for (unsigned a = 0; a < c->run_count; ++a)
+            for (const struct op *o = c->blocks[c->run[a].block].ops; o < c->blocks[c->run[a].block].ops + c->blocks[c->run[a].block].count; ++o) {
+                if (o->tech == TECH_DELTANET) delta = o, split |= op_binding(c, o, (int)c->run[a].layer, SLOT_DELTA_Q)->tensor != NULL;
+                if (o->tech == TECH_ATTENTION) attention = o;
+                if (o->tech == TECH_FFN) ffn = o;
+                if (o->tech == TECH_ATTENTION && o->p.attention.index_heads) index = o;
+                if (o->tech == TECH_MOE) moe = o;
+            }
+        const bool streams = c->residual.kind == RESIDUAL_STREAMS;
+        fprintf(out, "features\n  reference       contiguous text through %u positions\n", c->context);
+        fprintf(out, "  residual        %s, %u streams\n", streams ? "streams (read mix and norm, write with retention)"
+                : c->residual.kind == RESIDUAL_HYPER ? "hyper-connections" : "sum", c->residual.streams);
+        if (delta)
+            fprintf(out, "  delta rule      %u update%s per token%s%s; prefill chunked, updates as consecutive scan rows\n",
+                    delta->p.delta.updates > 1 ? delta->p.delta.updates : 1, delta->p.delta.updates > 1 ? "s" : "",
+                    delta->p.delta.gate_first ? ", gate then norm" : "", split ? ", separate projections" : "");
+        if (ffn) fprintf(out, "  dense ffn       %s\n", ffn->p.ffn.activation == ACT_RELU2_TANH ? "squared ReLU" : "SwiGLU");
+        if (index)
+            fprintf(out, "  sparse index    top %u of groups of %u, %u heads x %u\n", index->p.attention.index_budget, index->p.attention.index_group,
+                    index->p.attention.index_heads, index->p.attention.index_dim);
+        fprintf(out, "  expert tiers    %s\n", !moe ? "refused: no MoE" : streams ? "refused: latent MoE not lowered yet" : "applies");
+        fprintf(out, "  kv formats      %s\n", !attention ? "refused: no attention" : streams ? "refused: attention under streams not lowered yet"
+                : "applies: the runtime's formats (MODEL_KV)");
+        fprintf(out, "  sme prefill     applies on SME targets: quantized products (NEON otherwise)\n");
+        if (streams) fprintf(out, "  metal           refused: no Metal kernels for the streams residual (link builds none)\n");
+        fprintf(out, "  native lowering %s\n", streams && (index || moe) ? "refused: attention and latent MoE layers under the streams residual not lowered yet"
+                : streams ? "applies: CPU" : index ? "applies: CPU with sparse indexed attention" : "applies: CPU with dense-context attention");
         return;
     }
     unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;

@@ -555,6 +555,7 @@ static void lower_command(const struct compile_options *o)
     model_open(&m, o->model);
     compile_options_check(&m, o);
     cut_layers(&m);
+    lower_general_check(m.composition);
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = read_widths(&m, o->bits);
     struct moe_setup moe, *experts = m.experts ? &moe : NULL;

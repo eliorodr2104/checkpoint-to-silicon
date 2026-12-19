@@ -468,6 +468,8 @@ static void check_general(const struct composition *c)
                   "lower: stream read %s: expected the carry in and a row out", o->label);
             check(o->tech != TECH_STREAM_WRITE || (o->in[0] && o->out[0] == BUFFER_CARRY && o->p.stream.streams == c->residual.streams),
                   "lower: stream write %s: expected a row in and the carry out", o->label);
+            check(o->tech != TECH_ATTENTION || !o->p.attention.index_heads || (hyper && !o->p.attention.taps),
+                  "lower: sparse indexing requires independent hyper text attention states");
             check(o->tech != TECH_FFN || (o->in[0] && o->out[0] && o->p.ffn.hidden % 4 == 0),
                   "lower: FFN %s: expected row buffers and whole tiles", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
@@ -503,6 +505,11 @@ static void check_general(const struct composition *c)
         }
         check(mixers <= 1, "lower: block %s: more than one stateful mixer per application", c->blocks[b].name);
     }
+}
+
+void lower_general_check(const struct composition *c)
+{
+    if (lower_general_kind(c)) check_general(c);
 }
 
 // put()'s sizes without writing: what a binding outside the matrix list and the experts adds to the payload, once.
@@ -898,10 +905,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             }
             if (o->tech != TECH_ATTENTION) continue;
             const struct attention_p *a = &o->p.attention;
-            if (a->index_heads) {
-                check(hyper && !a->taps, "lower: sparse indexing requires independent hyper text attention states");
-                indexed = true;
-            }
+            indexed |= a->index_heads != 0;
             check(!heads || (a->heads == heads && a->head_dim == head), "lower: attentions of two query shapes");
             if (a->rope != ROPE_NONE) {
                 check(!rope || (a->theta == rope->theta && rotary_dimensions(a) == rotary_dimensions(rope)),

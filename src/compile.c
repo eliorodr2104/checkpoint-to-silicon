@@ -1067,6 +1067,7 @@ int compile_model(const struct compile_options *o)
     struct model m;
     model_open(&m, o->model);
     compile_options_check(&m, o);
+    lower_general_check(m.composition);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "compile: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
