@@ -239,7 +239,11 @@ static unsigned hybrid_expert_batches, hybrid_attention_full_batches, hybrid_att
 #endif
 #define QUANT_GROUP 64
 #define MAX_2(a, b) ((a) > (b) ? (a) : (b))
+#ifdef MODEL_FFN_HIDDEN  // a dense FFN's down reads its own hidden, wider than the experts' (12288 against 4096)
+#define MAX_COLS MAX_2(MAX_2(MAX_2(MODEL_HIDDEN, MODEL_WIDTH), MODEL_Q), MODEL_FFN_HIDDEN)
+#else
 #define MAX_COLS MAX_2(MAX_2(MODEL_HIDDEN, MODEL_WIDTH), MODEL_Q)  // matrix inputs: width, hidden, attention (o)
+#endif
 _Static_assert(MODEL_HEAD_WIDTH % 64 == 0 || (MODEL_HEAD_WIDTH < 64 && MODEL_HEAD_WIDTH % 16 == 0),
                "attention kernels take heads in slices of 64 dimensions, or one slice of 16, 32 or 48");
 
