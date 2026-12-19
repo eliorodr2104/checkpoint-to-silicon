@@ -167,10 +167,13 @@ def check(pattern, width, exact, agreed, env):
                     assert top1 >= .9, f"{name}: native and packed agree on the top token at {top1:.0%} of positions"
                 worst = dict(native=max(worst["native"], gap), oracle=max(worst["oracle"], drift), top1=min(worst["top1"], top1))
             scores = {}
-            for mode, extra in (("prefill", {}), ("steps", {"MODEL_SCORE_STEP": "1"}), ("direct", {"MODEL_DELTANET_DIRECT_TOKENS": "64"})):
+            # streamed: a 16 KiB expert budget maps none of the experts' file and reads each from it into two slots
+            for mode, extra in (("prefill", {}), ("steps", {"MODEL_SCORE_STEP": "1"}), ("direct", {"MODEL_DELTANET_DIRECT_TOKENS": "64"}),
+                                ("streamed", {"MODEL_BUDGET": "16K"} if "E" in pattern else {})):
                 lines = run(agreeing, "score", stdin=(d / "ids").read_bytes(), **extra).decode().splitlines()
                 scores[mode] = [float(x.split()[1]) / (len(r) - 1) for x, r in zip([x for x in lines if x.startswith("ROW ")], rows)]
                 assert len(scores[mode]) == len(rows) and scores[mode][0] == scores[mode][2], f"{name}: {mode} scores"
+            assert scores["streamed"] == scores["prefill"], f"{name}: streamed experts change the scores"
             modes = max(abs(a - b) for mode in ("steps", "direct") for a, b in zip(scores["prefill"], scores[mode]))
             assert modes <= MODE_NLL_LIMIT, f"{name}: prefill and token steps differ by {modes:.3g} nats per token"
             summary.append(f"{name}: native-packed {worst['native']:.2g}"

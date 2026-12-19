@@ -321,11 +321,14 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
     size_t *source = checked_malloc(count * sizeof(*source));  // each expert's place among its layer's codes
     unsigned *width = checked_malloc(count * sizeof(*width));
     bool projected = false;
+    unsigned last = 0;  // the last layer with experts
     for (unsigned l = 0; l < L; ++l) {
         const size_t layer = (size_t)l * E;
+        if (k.matrix[l] != SIZE_MAX) last = l;
         size_t at = 0;
         for (unsigned e = 0; e < E; ++e) {
-            const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e] : q->bits[k.matrix[l]];
+            const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e]
+                                                  : k.matrix[l] == SIZE_MAX ? WIDTH_PRUNED : q->bits[k.matrix[l]];
             projected |= (b & EXPERT_PROJECTION_FORMAT_V1) != 0;
             source[layer + e] = at, at += expert_packed_bytes(W, F, k.matrices, b);
             rank[layer + e] = e;
@@ -366,6 +369,10 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, ordinal);
         const unsigned l = (unsigned)(entry / E), b = width[entry];
         const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, k.matrices, b);
+        if (i == SIZE_MAX) {  // a layer without experts: nothing in the file
+            offset[entry] = 0;
+            continue;
+        }
         const bool ternary = expert_has_ternary(b);
         const size_t extent = ternary ? expert_file_extent(W, F, k.matrices, b) : bytes;
         const size_t padded = expert_aligned(extent);
@@ -397,8 +404,9 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         offset[entry] = extent ? position : 0, position += padded;
         slot = padded > slot ? padded : slot, slot = unpacked > slot ? unpacked : slot;
         if (order || locality) quantized_release(q, i);  // the global order has no per-layer rounds to bound clean mappings
-        else if (l == L - 1)  // a round over the layers done: their code pages leave memory (codes in a file)
-            for (unsigned j = 0; j < L; ++j) quantized_release(q, k.matrix[j]);
+        else if (l == last)  // a round over the layers done: their code pages leave memory (codes in a file)
+            for (unsigned j = 0; j <= last; ++j)
+                if (k.matrix[j] != SIZE_MAX) quantized_release(q, k.matrix[j]);
     }
     if (projected) {
         const bool footer = record_at == SIZE_MAX;
