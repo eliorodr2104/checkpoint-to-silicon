@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -261,7 +262,7 @@ static void domain_key(const struct model *m, struct rows c, const uint8_t *lang
                        const char reference_id[65], char key[65])
 {
     char config[65], ids[65], groups[65], rope[65], shape[128];
-    char *config_path = path_join(m->directory, "config.json");
+    char *config_path = model_config_path(m->directory);
     sha256_file(config_path, config);
     free(config_path);
     sha256_bytes((const uint8_t *)c.ids, c.count * c.length * sizeof(*c.ids), ids);
@@ -365,6 +366,13 @@ void moe_domain_profile(struct moe_sensitivity *s, const struct reference *r, st
     }
     moe_domain_uses(s, rows, counts);
     free(counts), free(file);
+}
+
+// Whether stored layer l has an expert collection (a dense layer between MoE layers has none).
+static bool moe_layer(const struct model *m, unsigned l)
+{
+    const struct op *op;
+    return calibrate_collection(m->composition, l, &op) != SIZE_MAX;
 }
 
 // Whether matrix u is a slot of a MoE collection (its experts are the units past the matrix list).
@@ -535,27 +543,51 @@ double moe_fixed_bytes(const struct model *m)
 }
 
 // Allocation options per unit: the widths 0-4, then (with the pair table) the twelve mixed pairs (six affine, six with a
-// ternary matrix).
+// ternary matrix), then (MXFP4 experts) the source kept as it is, WIDTH_MX4.
 enum { MOE_OPTIONS = EXPERT_WIDTHS + EXPERT_PAIRS };
 static unsigned option_count(const struct moe_sensitivity *t)
 {
-    return t->pairs ? MOE_OPTIONS : EXPERT_WIDTHS;
+    return (t->pairs ? MOE_OPTIONS : EXPERT_WIDTHS) + t->mx4;
 }
 
-// A width of a plan (a number, or a projection descriptor) as an option index; MOE_OPTIONS for one outside the table.
+// The MX4 option's index, UINT_MAX without it.
+static unsigned mx4_option(const struct moe_sensitivity *t)
+{
+    return t->mx4 ? option_count(t) - 1 : UINT_MAX;
+}
+
+// A width of a plan (a number, or a projection descriptor) as an option index; UINT_MAX for one outside the table.
 static unsigned option_of(const struct moe_sensitivity *t, unsigned width)
 {
-    if (!(width & EXPERT_PROJECTION_FORMAT_V1)) return width < EXPERT_MIN_BITS + EXPERT_WIDTHS ? width - EXPERT_MIN_BITS : MOE_OPTIONS;
+    if (width == WIDTH_MX4) return mx4_option(t);
+    if (!(width & EXPERT_PROJECTION_FORMAT_V1)) return width < EXPERT_MIN_BITS + EXPERT_WIDTHS ? width - EXPERT_MIN_BITS : UINT_MAX;
     const unsigned gate = expert_gate_width(width), down = expert_down_width(width);
     const bool known = gate >= EXPERT_PAIR_TERNARY && gate <= EXPERT_PAIR_MAX && down >= EXPERT_PAIR_TERNARY && down <= EXPERT_PAIR_MAX
                        && gate != down && width == expert_projection_v1(gate, down);
-    return known && t->pairs ? EXPERT_WIDTHS + expert_pair_index(gate, down) : MOE_OPTIONS;
+    return known && t->pairs ? EXPERT_WIDTHS + expert_pair_index(gate, down) : UINT_MAX;
 }
 
-static unsigned width_of(unsigned option)
+static unsigned width_of(const struct moe_sensitivity *t, unsigned option)
 {
-    return option < EXPERT_WIDTHS ? option + EXPERT_MIN_BITS
-                                  : expert_projection_v1(expert_pair_gate(option - EXPERT_WIDTHS), expert_pair_down(option - EXPERT_WIDTHS));
+    return option == mx4_option(t) ? WIDTH_MX4 : option < EXPERT_WIDTHS ? option + EXPERT_MIN_BITS
+           : expert_projection_v1(expert_pair_gate(option - EXPERT_WIDTHS), expert_pair_down(option - EXPERT_WIDTHS));
+}
+
+bool moe_mx4_source(const struct model *m)
+{
+    const struct composition *c = m->composition;
+    if (!m->experts || model_expert_matrices(m) != 2 || m->expert_hidden % QUANT_GROUP) return false;  // no gate binding per expert
+    for (unsigned l = 0; l < m->layers; ++l) {
+        const struct op *moe;
+        if (calibrate_collection(c, l, &moe) == SIZE_MAX) continue;
+        for (enum slot slot = SLOT_EXPERT_UP; slot <= SLOT_EXPERT_DOWN; slot += SLOT_EXPERT_DOWN - SLOT_EXPERT_UP) {
+            const struct binding *b = op_binding(c, moe, (int)l, slot);
+            if (!b->experts || !b->expert_scales || b->source != SRC_MXFP4) return false;
+            for (unsigned e = 0; e < moe->p.moe.experts; ++e)
+                if (!b->expert_scales[e] || b->expert_scales[e]->dtype != DTYPE_U8) return false;
+        }
+    }
+    return true;
 }
 
 // The option index of each unit's width; false when a unit's width is not in the table (a plan this table cannot cost).
@@ -579,16 +611,22 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
     const struct model *m = t->model;
     const size_t C = matrix_count(m);
     const unsigned stride = option_count(t);
+    bool *dense = checked_malloc(t->layers * sizeof(bool));  // a layer without experts: its units take no bytes, pruned
+    for (unsigned l = 0; l < t->layers; ++l) dense[l] = !moe_layer(m, l);
     for (size_t u = 0; u < s->count; ++u)
         for (unsigned o = 0; o < stride; ++o) {
             const unsigned b = o < EXPERT_WIDTHS ? EXPERT_MIN_BITS + o : 0;
             double c = INFINITY, n = INFINITY;
-            if (u >= C && o >= EXPERT_WIDTHS) {  // a pair needs its error, and with domains attached its domain errors
+            if (u >= C && dense[(u - C) / t->experts]) {
+                if (o == WIDTH_PRUNED - EXPERT_MIN_BITS) c = n = 0;
+            } else if (o == mx4_option(t)) {  // the source's own values: no error
+                if (u >= C) c = 0, n = moe_unit_bytes(m, u, WIDTH_MX4);
+            } else if (u >= C && o >= EXPERT_WIDTHS) {  // a pair needs its error, and with domains attached its domain errors
                 const size_t l = (u - C) / t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
                 const struct moe_domains *d = t->domains;
                 const bool measured = !d || (d->pair_values && d->pair_evidence[pair] & PAIR_OFFERED);
                 const bool low_ok = !expert_pair_ternary(o - EXPERT_WIDTHS) || (offered >> WIDTH_TERNARY & 1 && rank[u - C] >= t->streamed);
-                c = t->kappa[l] * t->pairs[pair], n = moe_unit_bytes(m, u, width_of(o));
+                c = t->kappa[l] * t->pairs[pair], n = moe_unit_bytes(m, u, width_of(t, o));
                 if (!measured || !low_ok || isnan(c)) c = n = INFINITY;
             } else if (u >= C) {
                 const size_t l = (u - C) / t->experts;
@@ -606,7 +644,7 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
             }
             cost[u * stride + o] = c, bytes[u * stride + o] = n;
         }
-    free(rank);
+    free(rank), free(dense);
 }
 
 void moe_range(const struct sensitivity *s, double *lo, double *hi)
@@ -643,7 +681,7 @@ static double domain_cost(const struct sensitivity *s, const double *cost, size_
     const size_t C = matrix_count(t->model);
     const unsigned stride = option_count(t);
     const double value = cost[u * stride + o];
-    if (u < C || !isfinite(value)) return value;
+    if (u < C || !isfinite(value) || o == mx4_option(t)) return value;
     const size_t index = g * (s->count - C) + u - C;
     if (o >= EXPERT_WIDTHS) return t->kappa[(u - C) / t->experts] * t->domains->pair_values[index * EXPERT_PAIRS + o - EXPERT_WIDTHS];
     if (!t->domains->per_width) return value * t->domains->values[index];
@@ -710,8 +748,8 @@ unsigned *moe_allocate_candidates(const struct sensitivity *s, double room, unsi
     unsigned *widths = checked_malloc(s->count * sizeof(unsigned));
     allocate(cost, bytes, s->count, stride, room, widths);
     if (s->moe->domains) allocate_domains(s, cost, bytes, widths, plans);
-    if (plans) for (size_t u = 0; u < (1 + LANGUAGES) * s->count; ++u) plans[u] = width_of(plans[u]);
-    for (size_t u = 0; u < s->count; ++u) widths[u] = width_of(widths[u]);
+    if (plans) for (size_t u = 0; u < (1 + LANGUAGES) * s->count; ++u) plans[u] = width_of(s->moe, plans[u]);
+    for (size_t u = 0; u < s->count; ++u) widths[u] = width_of(s->moe, widths[u]);
     free(cost), free(bytes);
     return widths;
 }
@@ -887,14 +925,21 @@ static void moe_allocate_table(const struct model *m, struct sensitivity *s)
                              : expert_slot(m, u) ? 0 : tensor_elements(b->tensor);
         } else {
             snprintf(s->labels[u], 16, "%zu.e%zu", (u - C) / E, (u - C) % E);
-            s->elements[u] = 3ull * m->expert_hidden * m->width;
+            s->elements[u] = (uint64_t)model_expert_matrices(m) * m->expert_hidden * model_expert_width(m);
         }
     }
-    const unsigned wanted[MOE_ANCHORS] = {0, 1, (unsigned)(L / 12), (unsigned)(L / 3), (unsigned)(2 * L / 3), (unsigned)(L - 1)};
+    // The anchors and the check layer among the layers with experts (all of them in most MoE models).
+    unsigned *moe = checked_malloc(L * sizeof(unsigned)), n = 0;
+    for (unsigned l = 0; l < L; ++l)
+        if (moe_layer(m, l)) moe[n++] = l;
+    check(n, "experts: no layer has experts");
+    const unsigned wanted[MOE_ANCHORS] = {moe[0], moe[n > 1], moe[n / 12], moe[n / 3], moe[2 * n / 3], moe[n - 1]};
+    t->check_layer = moe[n / 3];
     t->anchor_count = 0;
     for (unsigned l = 0; l < L; ++l)
         for (unsigned a = 0; a < MOE_ANCHORS; ++a)
             if (wanted[a] == l) { t->anchors[t->anchor_count++] = l; break; }
+    free(moe);
 }
 
 enum { SOURCE_COUNT = SRC_MXFP8 + 1 };
@@ -963,7 +1008,7 @@ static bool anchor_errors(struct moe_sensitivity *t, const enum source *source, 
 static unsigned moe_probe_widths(const struct moe_sensitivity *t, unsigned *widths)
 {
     for (unsigned a = 0; a < t->anchor_count; ++a) widths[t->anchors[a]] |= 1u << 3;
-    const unsigned check_layer = t->layers / 3;
+    const unsigned check_layer = t->check_layer;
     widths[check_layer] |= 1u << 2 | 1u << WIDTH_TERNARY;
     return check_layer;
 }
@@ -1183,7 +1228,10 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     fprintf(stderr, "experts: measuring %zu layers of %zu experts\n", L, E);
     const double layers_start = seconds();
     double *head = checked_malloc(W * W * sizeof(double));
-    const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1};
+    // MXFP4 experts keep their source at fewer bytes than 4 bits and no error (WIDTH_MX4), so 4 bits is not measured.
+    const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
+    const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1,
+                                           .widths = moe_mx4_source(m) ? all & ~(1u << 4) : 0};
     if (r->inkling) {
         enum source *source = t->anchor4 ? checked_malloc(L * sizeof(*source)) : NULL;
         unsigned *wanted = t->anchor4 ? checked_malloc(L * sizeof(*wanted)) : NULL;
@@ -1304,7 +1352,7 @@ static void moe_key(const struct model *m, const char (*checkpoint)[65], struct 
     memcpy(bytes + used, c.ids, c.count * c.length * sizeof(uint32_t)), used += c.count * c.length * sizeof(uint32_t);
     memcpy(bytes + used, held.ids, held.count * held.length * sizeof(uint32_t)), used += held.count * held.length * sizeof(uint32_t);
     if (bound) {
-        char config[65], *path = path_join(m->directory, "config.json");
+        char config[65], *path = model_config_path(m->directory);
         sha256_file(path, config);
         free(path);
         memcpy(bytes + used, config, sizeof(config)), used += sizeof(config);

@@ -81,6 +81,8 @@ static inline unsigned model_expert_matrices(const struct model *m) { return m->
 // Reads config.json and the safetensors checkpoint (single file or sharded index) of a Hugging Face directory,
 // tags every tensor and checks shapes against the config. Fails with a message on anything unsupported.
 void model_open(struct model *model, const char *directory);
+// The configuration model_open reads: config.json, or params.json without it (malloc'd); caches key on its hash.
+char *model_config_path(const char *directory);
 struct recipe;
 struct json;
 // Finalize a model's graph from its tensor descriptors. Bound text can use metadata-only descriptors.

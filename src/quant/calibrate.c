@@ -662,7 +662,7 @@ static void bound_cache_context(struct calibration *x)
     static const char version[] = "bound text calibration 1";
     hash_bytes(&h, version, sizeof(version));
     hash_applications(&h, x->c->run, x->c->run_count);
-    char digest[65], *config = path_join(x->m->directory, "config.json");
+    char digest[65], *config = model_config_path(x->m->directory);
     sha256_file(config, digest);
     hash_bytes(&h, digest, sizeof(digest));
     free(config);

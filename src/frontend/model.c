@@ -280,13 +280,19 @@ void model_bind_layout(struct model *model, const struct recipe *recipe, const s
     if (recipe->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) bound_model_fields(model);
 }
 
+char *model_config_path(const char *directory)
+{
+    char *path = path_join(directory, "config.json");
+    if (!file_exists(path)) free(path), path = path_join(directory, "params.json");  // a Mistral-native checkpoint
+    return path;
+}
+
 void model_open(struct model *model, const char *directory)
 {
     memset(model, 0, sizeof(*model));
     model->directory = checked_strdup(directory);
-    char *path = path_join(directory, "config.json");
-    const bool params = !file_exists(path);  // a Mistral-native checkpoint: params.json, no config.json
-    if (params) free(path), path = path_join(directory, "params.json");
+    char *path = model_config_path(directory);
+    const bool params = !strcmp(path + strlen(path) - strlen("params.json"), "params.json");
     char *text = read_text(path, NULL);
     const char *error = NULL;
     struct json *config = json_parse(text, &error);

@@ -114,6 +114,35 @@ def nll(logits, ids):
     return float((lse[:-1] - x[np.arange(len(ids) - 1), ids[1:]]).sum() / (len(ids) - 1))
 
 
+def budget_compile(d, run, c2si):
+    """compile --budget through the automatic path (expert measurement, allocation, gate) under MODEL_MEMORY, twice: the
+    second run must reuse the sensitivity table, the gate teacher and every calibrated layer, and give the same payload.
+    --quality 10: on this random fixture 4-bit embedding rows alone cost 0.4 nats (the MoE allocator's widest)."""
+    reports, logs = [], []
+    for attempt in (1, 2):
+        out = d / f"budget-{attempt}"
+        command = [c2si, "compile", d / "model", "-o", out, "--budget", "330000", "--quality", "10", "--corpora", d / "corpora",
+                   "--sensitivity", d / "sensitivity", "--cache", d / "cache", "--memory", "1", "--target", "m4",
+                   "--report", d / f"report-{attempt}.json"]
+        (d / "cache").mkdir(exist_ok=True)
+        p = subprocess.run(list(map(str, command)), env=dict(run.env, DEVELOPER_DIR=os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")),
+                           capture_output=True)
+        logs.append(p.stderr.decode())
+        assert not p.returncode, f"compile --budget failed:\n{logs[-1][-2000:]}"
+        reports.append(json.loads((d / f"report-{attempt}.json").read_text()))
+    first, second = reports
+    assert first["passed_quality_gate"] and first["experts"] == second["experts"] and first["bits"] == second["bits"]
+    assert "mx4" in json.dumps(first["experts"]), "the MXFP4 experts' source width (no error, fewer bytes) was not chosen"
+    for line in ("sensitivity: read from", "compile: reused gate reference", "compile: reused reference search panels"):
+        assert line in logs[1], f"second compile did not reuse: {line}"
+    layers = len(re.findall(r"quantize: bound layer \d+ ", logs[1]))
+    assert layers and len(re.findall(r"quantize: bound layer \d+ from cache", logs[1])) == layers, "layers recalibrated"
+    for part in ("payload", "experts"):  # the linked binary carries its own build identity
+        assert first["sha256"][part] == second["sha256"][part], f"budget compile: the {part} differs"
+    return (f"compile --budget: {first['weights_bytes']} bytes, experts {first['expert_width_counts']}, gate passed, "
+            f"second run from caches")
+
+
 def check(pattern, width, exact, agreed, env):
     global PATTERN
     PATTERN = pattern
@@ -125,6 +154,7 @@ def check(pattern, width, exact, agreed, env):
         p = subprocess.run(list(map(str, command)), env=dict(env, **extra), input=stdin, capture_output=True)
         assert not p.returncode, f"{command[0]} {command[1]} failed:\n{p.stderr.decode()[-2000:]}"
         return p.stdout
+    run.env = env
 
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         d = Path(directory)
@@ -202,6 +232,7 @@ def check(pattern, width, exact, agreed, env):
             summary.append(f"{name}: native-packed {worst['native']:.2g}"
                            + (f" (default link, long row {default[0]:.2g}, top-1 {default[1]:.0%})" if exact else "")
                            + f", packed-NumPy {worst['oracle']:.2g} nats/token, top-1 {worst['top1']:.0%}, prefill-steps {modes:.2g}")
+        if "E" in pattern: summary.append(budget_compile(d, run, c2si))
     return f"{pattern}{' (residual-plane agreement)' if exact else ''}: " + "; ".join(summary)
 
 

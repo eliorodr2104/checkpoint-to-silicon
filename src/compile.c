@@ -157,6 +157,7 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
     free(boosted), free(hash);
     // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
     s->moe->offered = knob("MODELC_MOE_LOW", 0);
+    s->moe->mx4 = moe_mx4_source(m);
     const double prefix = getenv("MODELC_MOE_PREFIX") ? atof(getenv("MODELC_MOE_PREFIX")) : 3.0 * (1 << 30);
     s->moe->streamed = (unsigned)fmin(r->model->experts, prefix / (r->model->layers * moe_unit_bytes(r->model, matrix_count(r->model), 3)));
     if (x->refit && x->targets) {
@@ -1073,8 +1074,6 @@ int compile_model(const struct compile_options *o)
     model_open(&m, o->model);
     compile_options_check(&m, o);
     lower_general_check(m.composition);
-    check(o->bits || !m.experts || (model_expert_matrices(&m) == 3 && model_expert_width(&m) == m.width),
-          "compile: gate-free or latent experts are not measured; give their widths (--bits)");
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "compile: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");

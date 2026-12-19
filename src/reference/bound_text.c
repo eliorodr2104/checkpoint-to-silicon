@@ -272,6 +272,28 @@ void bound_text_moe_input(const struct bound_text_layer *layer, const uint32_t *
     check(tap.seen, "reference: missing bound MoE input");
 }
 
+struct routed_inputs { float *x, *z; size_t length, width, latent; unsigned seen; };
+
+static void routed_inputs_tap(void *context, int slot, const float *x, size_t tokens, size_t columns)
+{
+    struct routed_inputs *tap = context;
+    if (slot != TAP_EXPERT && slot != TAP_ROUTED) return;
+    const bool expert = slot == TAP_EXPERT;
+    check(!(tap->seen >> expert & 1) && tokens == tap->length && columns == (expert ? tap->latent : tap->width),
+          "reference: bad bound routed input shape");
+    memcpy(expert ? tap->x : tap->z, x, tokens * columns * sizeof(float));
+    tap->seen |= 1u << expert;
+}
+
+void bound_text_routed_inputs(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x,
+                              float *z)
+{
+    const struct model *m = layer->reference->model;
+    struct routed_inputs tap = {x, z, tokens, m->composition->width, model_expert_width(m), 0};
+    apply_row(layer, ids, tokens, row, &(struct interpret_taps){.tap = routed_inputs_tap, .context = &tap}, false, NULL);
+    check(tap.seen == 3, "reference: missing bound routed inputs");
+}
+
 void bound_text_layer_close(struct bound_text_layer *layer)
 {
     const struct block *b = layer->reference->model->composition->blocks + layer->application->block;

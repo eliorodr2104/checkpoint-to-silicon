@@ -43,6 +43,10 @@ struct op;
 const struct op *bound_text_moe_op(const struct bound_text_layer *layer);
 // x: the row's MoE input (tokens x width), as bound_text_apply would feed the MoE; the row's carry stops there.
 void bound_text_moe_input(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x);
+// A MoE on a second input (the router's, op in[1]): x its experts' inputs (tokens x their width, the latent), z the
+// router's (tokens x width); the whole application runs, so the row's carry is the layer's output after.
+void bound_text_routed_inputs(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x,
+                              float *z);
 // The MoE's output on tokens / length rows of MoE inputs, each row's bits as bound_text_apply computes them, the experts'
 // weights fetched once. Then bound_text_apply_moe runs a whole row with its slice of out in place of the MoE.
 void bound_text_moe(const struct bound_text_layer *layer, const float *x, size_t tokens, unsigned length, float *out,

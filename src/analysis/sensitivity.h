@@ -61,7 +61,9 @@ struct moe_sensitivity {
     double *residual;  // layers: mean square of the layer's output per token
     double *kappa;     // layers
     double head_kl[2], embedding_kl[2];  // at 3 and 4 bits
-    unsigned anchors[MOE_ANCHORS], anchor_count;  // layers 0, 1, L/12, L/3, 2L/3, L-1 (distinct, in order)
+    // Of the n layers with experts (all L in most models) the 0th, 1st, n/12th, n/3rd, 2n/3rd and last (distinct, in
+    // order); the check layer is the n/3rd.
+    unsigned anchors[MOE_ANCHORS], anchor_count, check_layer;
     struct { char what[48]; double measured, predicted; } probe[MOE_PROBES];
     int probes;
     unsigned weighting;
@@ -71,6 +73,7 @@ struct moe_sensitivity {
     // default until a full build confirms them at the gate) and the ranks per layer (by FP uses) the expected mapped prefix holds,
     // which take no ternary (MODELC_MOE_PREFIX bytes, default 3 GiB: half of a 6 GiB expert budget).
     unsigned offered, streamed;
+    bool mx4;  // the experts are MXFP4 sources: WIDTH_MX4 is offered at no error (moe_mx4_source)
     struct moe_domains *domains;   // training-domain costs used only for expert width allocation
 };
 // Measure routes on the existing calibration rows, using their corpus labels. The optional sidecar is independent of
@@ -85,6 +88,8 @@ void moe_domain_errors(struct moe_sensitivity *s, const size_t *rows, const uint
 // only with them.
 void moe_domain_errors_pairs(struct moe_sensitivity *s, const size_t *rows, const uint64_t *counts, const double *errors,
                              const double *pairs);
+// Whether every expert is an MXFP4 source the expert file can keep as it is (WIDTH_MX4: one tensor per expert, E8M0 scales).
+bool moe_mx4_source(const struct model *model);
 // Whether pairs are measured and offered for a model: it takes projection widths and MODELC_MOE_PROJECTION is not 0.
 bool moe_pairs_enabled(const struct model *model);
 // Per expert (layers x experts) its rank in its layer by FP uses, 0 the most used (ties: the lower id). malloc'd.

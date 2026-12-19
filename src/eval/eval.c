@@ -457,7 +457,7 @@ static bool reference_key(const struct reference *r, const struct panels *p, con
                                  m->composition->loop.passes, r->mapped, sizeof(struct quality)};
     if (source->config) memcpy(inputs[0], source->config, sizeof(inputs[0]));
     else {
-        char *config = path_join(m->directory, "config.json");
+        char *config = model_config_path(m->directory);
         sha256_file(config, inputs[0]);
         free(config);
     }
@@ -921,16 +921,17 @@ static bool teacher_write(FILE *file, CC_SHA256_CTX *sha, const void *data, size
 
 void checkpoint_index_hash(const struct model *m, char digest[65])
 {
-    char *source = path_join(m->directory, "model.safetensors");
-    const bool single = file_exists(source);
-    free(source);
-    if (single) {
-        digest[0] = '\0';
-        return;
+    // read_shards' order: model.safetensors[.index.json], else the consolidated pair (a params.json checkpoint).
+    digest[0] = '\0';
+    for (unsigned i = 0; i < 4 && !digest[0]; ++i) {
+        static const char *const names[] = {"model.safetensors", "model.safetensors.index.json", "consolidated.safetensors",
+                                            "consolidated.safetensors.index.json"};
+        char *source = path_join(m->directory, names[i]);
+        const bool found = file_exists(source);
+        if (found && i % 2) sha256_file(source, digest);
+        free(source);
+        if (found) break;
     }
-    source = path_join(m->directory, "model.safetensors.index.json");
-    sha256_file(source, digest);
-    free(source);
 }
 
 void gate_binding_json(FILE *out, const struct model *m, const char *binary, unsigned domains, size_t readout_rows,
@@ -1038,7 +1039,7 @@ void gate_teacher_export(const char *path, const struct gate *g, const struct pa
 {
     const struct model *m = r->model;
     char config[65], index[65], tokenizer[65];
-    char *file = path_join(m->directory, "config.json");
+    char *file = model_config_path(m->directory);
     sha256_file(file, config);
     free(file);
     checkpoint_index_hash(m, index);
