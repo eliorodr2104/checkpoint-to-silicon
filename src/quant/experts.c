@@ -78,6 +78,17 @@ static size_t routed(const uint32_t *chosen, const float *weight, size_t N, size
 
 // h = sum_t w_t x_t x_t^T / sum_t w_t over n rows of x, w_t = gate_t^weighting (scratch: n x dim floats); returns the
 // effective sample count (sum w)^2 / sum w^2, n when the weights are equal.
+// The samples a moment over n rows weighted gate^weighting is worth (weighted_moment's return, without the moment).
+static double sample_weight(const float *gate, size_t n, unsigned weighting)
+{
+    double sum = 0, squares = 0;
+    for (size_t t = 0; t < n; ++t) {
+        const double w = weighting ? pow(gate[t], weighting) : 1;
+        sum += w, squares += w * w;
+    }
+    return n ? sum * sum / squares : 0;
+}
+
 static double weighted_moment(const float *x, const float *gate, size_t n, size_t dim, unsigned weighting, float *scratch,
                               double *h)
 {
@@ -278,7 +289,7 @@ struct experts_job {
     const uint8_t *language;
     const double *pool;
     double *down_pool, *samples;
-    float *down_moments, *out;
+    float *out;
     const unsigned *bits;      // quantize: the experts' widths, their codes and offsets, the unpacking rotation
     uint8_t *codes;
     const size_t *offset;
@@ -320,6 +331,15 @@ static void down_products(struct expert_work *w, size_t F)
     for (size_t t = 0; t < w->n; t += MOMENT_ROWS, ++w->chunks)
         moment_product(w->d + t * F, w->n - t < MOMENT_ROWS ? w->n - t : MOMENT_ROWS, F, w->g + w->chunks * F * F);
     timers[TIME_MOMENTS] += seconds() - start;
+}
+
+// The expert's own down moment over its n rows of w->d into w->hd, rounded through float. Pass 2 computes it again rather
+// than keeping every expert's from pass 1: 512 experts of hidden 4096 would hold 34 GB.
+static void down_moment(const struct experts_job *j, struct expert_work *w, size_t n)
+{
+    const size_t F = j->m->expert_hidden;
+    weighted_moment(w->d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
+    for (size_t i = 0; i < F * F; ++i) w->hd[i] = (float)w->hd[i];
 }
 
 // In expert order: the expert's down moment products into the pool.
@@ -376,7 +396,6 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
     const unsigned e = (unsigned)item, bits = j->bits[e];
     if (bits == WIDTH_PRUNED) {  // no codes; the router never chooses it
         w->n = w->chunks = 0, j->samples[e] = 0;
-        memset(j->down_moments + e * F * F, 0, F * F * sizeof(float));
         return;
     }
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
@@ -399,8 +418,7 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
         quant_prepared_free(&p);
     }
     down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
-    j->samples[e] = weighted_moment(w->d, w->gate, n, F, o->weighting, w->scratch, w->hd);
-    for (size_t i = 0; i < F * F; ++i) j->down_moments[e * F * F + i] = (float)w->hd[i];
+    j->samples[e] = sample_weight(w->gate, n, o->weighting);
     down_products(w, F);
 }
 
@@ -418,8 +436,12 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
     const size_t gate_bytes = pack_bytes(F, W, gate);
     if (bits == WIDTH_MX4) mx4_matrix(j, e, 2, codes + (model_expert_matrices(m) - 1) * gate_bytes, w->vd);
-    else {
-        for (size_t i = 0; i < F * F; ++i) w->hd[i] = j->down_moments[e * F * F + i];
+    else {  // down's inputs again through gate and up from their codes (pass 1's values, bit for bit)
+        const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
+        if (!j->clamp) unpack_matrix(codes, F, W, gate, j->rotation, w->vg);
+        unpack_matrix(codes + (j->clamp ? 0 : gate_bytes), F, W, gate, j->rotation, w->vu);
+        down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
+        down_moment(j, w, n);
         shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
         struct prepared p;
         prepare_moment(w->hd, F, &p);
@@ -456,7 +478,7 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     }
     free(logits);
     const size_t most = most_routed(chosen, N, K, E);
-    const size_t fixed = (N * W + E * F * F) * sizeof(float), each = work_bytes(most, W, F, false, false);
+    const size_t fixed = N * W * sizeof(float), each = work_bytes(most, W, F, false, false);
     const unsigned workers = stream ? memory_workers(fixed, each, (unsigned)E)
                                     : resident_memory_workers(fixed, each, (unsigned)E);
     struct expert_work *work = checked_malloc(workers * sizeof(*work));
@@ -473,7 +495,7 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     struct rotation rotation = rotation_make(W);
     struct experts_job job = {.m = m, .y = y, .stacked = stacked, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
                               .pool = pool, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
-                              .down_moments = checked_malloc(E * F * F * sizeof(float)), .bits = bits,
+                              .bits = bits,
                               .codes = q->packed[slot], .offset = offset, .rotation = &rotation,
                               .clamp = moe->p.moe.activation == ACT_SWIGLU ? 0 : moe->p.moe.clamp};
     ordered_for(E, workers, &job, quantize_gate_up, commit_down);
@@ -496,7 +518,7 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
         for (size_t i = r * c.length * K; i < (r + 1) * c.length * K; ++i) ++q->expert_uses[(size_t)l * E + chosen[i]];
     }
     for (unsigned i = 0; i < workers; ++i) work_close(work + i);
-    free(work), free(row), free(job.out), free(offset), free(job.down_moments), free(job.samples), free(job.down_pool);
+    free(work), free(row), free(job.out), free(offset), free(job.samples), free(job.down_pool);
     free(chosen), free(weight);
     model_drop_pages(m);
 }
@@ -603,10 +625,7 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     const size_t W = model_expert_width(m), F = m->expert_hidden, K = m->experts_per_token;
     const unsigned e = (unsigned)item;
     const size_t n = w->n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    if (j->samples) {
-        j->samples[e] = 0;
-        if (!n) memset(j->down_moments + (size_t)e * F * F, 0, F * F * sizeof(float));
-    }
+    if (j->samples) j->samples[e] = 0;
     w->chunks = 0;
     bool falls = false;
     for (size_t i = 0; j->fall && i < j->N && !falls; ++i) falls = j->fall[i] == e;
@@ -617,8 +636,7 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
         down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp);
         product(w->d, n, w->wd, W, F, w->ye);
         if (j->samples) {
-            j->samples[e] = weighted_moment(w->d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
-            for (size_t i = 0; i < F * F; ++i) j->down_moments[e * F * F + i] = (float)w->hd[i];
+            j->samples[e] = sample_weight(w->gate, n, j->o->weighting);
             down_products(w, F);
         }
     }
@@ -715,7 +733,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp);
     product(w->d, n, w->wd, W, F, w->yf);
     shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
-    for (size_t i = 0; i < F * F; ++i) w->hd[i] = j->down_moments[e * F * F + i];
+    down_moment(j, w, n);
     shrink(w->hd, j->down_pool, F, j->samples[e], o->prior);
     struct prepared p, pd;
     prepare_moment(w->h, W, &p);
@@ -937,7 +955,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const bool bound = com->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
     const size_t carry_width = W * (bound ? com->residual.streams : 1);
     const bool spill = bound && memory_budget;
-    const size_t input_bytes = N * W * sizeof(float), down_bytes = E * F * F * sizeof(float);
+    const size_t input_bytes = N * W * sizeof(float);
     const size_t fall_bytes = N * W * sizeof(_Float16);
     check(!bound || (!r->packed && !targets && !merges && !com->loop.passes && com->run_count == m->layers
                     && L && L <= com->context && K < E && F % QUANT_GROUP == 0),
@@ -953,7 +971,6 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         stream_write(&stream, k, 1, row);
     }
     float *weight = checked_malloc(N * K * sizeof(float));
-    float *down_moments = spill ? scratch_map_reclaimable(down_bytes) : checked_malloc(down_bytes);
     uint32_t *chosen = checked_malloc(N * K * sizeof(uint32_t));
     double *samples = checked_malloc(E * sizeof(double));
     float *out = spill ? scratch_map_reclaimable(input_bytes) : checked_malloc(input_bytes);
@@ -1064,7 +1081,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         size_t most = most_routed(chosen, N, K, E);
         if (keep && keep[l] & MERGE_ANALYSIS && most < MERGE_SAMPLE) most = MERGE_SAMPLE;
         const size_t each = work_bytes(most, D, F, true, pair_errors != NULL);
-        const size_t upcoming = kept_bytes + input_bytes + down_bytes + (fall_out ? fall_bytes : 0);
+        const size_t upcoming = kept_bytes + input_bytes + (fall_out ? fall_bytes : 0);
         const unsigned workers = spill ? resident_memory_workers(upcoming, each, (unsigned)E)
                                        : memory_workers(kept_bytes, each, (unsigned)E);
         struct expert_work *work = checked_malloc(workers * sizeof(*work));
@@ -1073,7 +1090,6 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         struct experts_job job = {.m = m, .y = y, .stacked = bound ? &source : NULL, .o = o, .x = x,
                                   .weight = weight, .chosen = chosen, .N = N, .work = work,
                                   .pool = pool, .down_pool = down_pool, .samples = restored ? NULL : samples,
-                                  .down_moments = down_moments,
                                   .out = out, .errors = errors, .kept = codes, .layer = l, .measured = measured,
                                   .logits = logits, .fall = fall, .fall_out = fall_out, .by_language = domains ? domains->errors : NULL,
                                   .pair_errors = pair_errors, .pair_language = domains ? domains->pair_errors : NULL,
@@ -1086,7 +1102,6 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             if (spill) {
                 scratch_drop(out);
                 scratch_drop(fall_out);
-                scratch_drop(down_moments);
             }
             ordered_for(E, workers, &job, measure_widths, NULL);
             if (resume) resume->save(resume->context, l, codes);
@@ -1099,7 +1114,6 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             for (size_t i = 0; i < EXPERT_WIDTHS; ++i) scratch_drop(codes[i]);
             scratch_drop(x);
             scratch_drop(out);
-            scratch_drop(down_moments);
             scratch_unmap_reclaimable(fall_out);
         } else free(fall_out);
         // The layer's output into the stream; its mean square per token. Bound: the MoE of every row first from the
@@ -1140,8 +1154,8 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         }
         moment_scale(head, W, N);
     }
-    if (spill) scratch_unmap_reclaimable(x), scratch_unmap_reclaimable(down_moments), scratch_unmap_reclaimable(out);
-    else free(x), free(down_moments), free(out);
+    if (spill) scratch_unmap_reclaimable(x), scratch_unmap_reclaimable(out);
+    else free(x), free(out);
     free(row), free(weight), free(chosen), free(samples), free(routed);
     stream_close(&stream);
 }
