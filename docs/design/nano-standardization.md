@@ -36,7 +36,7 @@ general driver ([general.c](../../src/lower/general.c)) and `native.c`. All four
 | Wide residual | 3 streams. The embedding is copied to every stream. A read is RMSNorm(Σ σ(r_j) s_j). A write is s_j ← (1 − f·σ(−ρ_j)) s_j + 2σ(w_j) y. All logits are static per layer ([mapped.c:81-98](../../runtime/mapped.c)). The final read uses `wide_residual_readout`. | `RESIDUAL_HYPER` ([hyper.c](../../runtime/tech/hyper.c), [tech_hyper.c](../../src/reference/tech_hyper.c)) normalizes each stream, mixes with input-dependent low-rank gates and writes with injection weights, without retention. | A new residual technology, *static multi-stream residual with retention*, needed in reference, lower and runtime. It reuses the hyper carry layout (`streams × width`). |
 | Multi-update delta rule | 24 heads, dk 128, dv 64, **3 Householder updates per token**, decay applied once per token. Separate `wq`/`wk`/`wv`, separate q/k/v depthwise convs with SiLU, `w_beta` (72 rows), `w_decay` (24 rows). The output gate is `wo_gate` with gate-then-norm (Mamba2) ([mapped.c:117-138](../../runtime/mapped.c)). | `TECH_DELTANET` has one update per token, a packed QKV projection and conv, and one beta per head ([deltanet.c:54-74](../../runtime/tech/deltanet.c)). The norm comes before the gate ([deltanet.c:450-460](../../runtime/tech/deltanet.c)). `delta_p` has no update count ([composition.h](../../src/ir/composition.h)). `step_head` already applies one update with any decay. | Add `updates` to `delta_p`, separate or concatenated q/k/v bindings, and a gate order flag. The chunked prefill (`deltanet_chunk*`) assumes one update per token. Expanding each token into `updates` steps, with decay only on the first and output only on the last, is **unverified** against the chunk kernel. |
 | Sparse indexed MQA | 16 query heads × 256, one KV head, NoPE, scale 1/√256. Indexer: `wq_b` on LayerNorm(x) with weight and **bias**, `wk` with LayerNorm and bias, `weights_proj` gives 4 per-token head weights, score Σ_h w_h·relu(q_h·k), top 2048 per token, all keys below 2048 ([mapped.c:181-234](../../runtime/mapped.c)). | QSA ([qsa.h:42-90](../../runtime/tech/qsa.h)) scores Σ_h relu(q_h·k)/√d over **pooled groups**. Compose requires `ROPE_PLAIN` and a packed `index_qk` projection ([compose.c:203-212](../../src/frontend/compose.c)). The general driver accepts `ROPE_NONE` with no q/k norms. | Generalize QSA: group 1, optional per-token head weights, LayerNorm-with-bias on index query input and key, separate q/k index projections, NoPE. This stays one technology (*sparse indexed attention*). |
-| `dsa.sharing` | `full` at exactly the 8 attention positions, `off` elsewhere | Not read by either path | **Unverified** meaning. The side path ignores it. Check the reference implementation before porting. |
+| `dsa.sharing` | `full` at exactly the 8 attention positions, `off` elsewhere | Not read by either path | **Resolved** (see "Settled questions"): `full` means the layer runs its own indexer and writes the top-k; every attention layer here is `full`, so nothing is shared. |
 | FP8 KV and indexer | `fp8_kv_cache`, `fp8_indexer` true | The side path stores FP32 K, V and index keys. The shared runtime has FP16, e4m3 and KV5 formats ([kv_head_formats.h](../../runtime/tech/kv_head_formats.h)). Width 256 is a power of two, so all six formats qualify. | Selected by the existing KV planner once the attention runs in `native.c`. |
 | Latent MoE | Router input and routed-expert input are a **separate shortcut read** taken before the preceding mixer runs. The shortcut uses its own read logits and `shortcut_moe_pre_norm`. The shared expert reads the normal post-mixer read. Routed: `reduce` 3072→768, experts on 768, Σ w_k e_k, RMSNorm, `expand` 768→3072 ([mapped.c:344-388](../../runtime/mapped.c), [mapped.c:453-489](../../runtime/mapped.c)). | `TECH_MOE` uses one input and no latent projections. | MoE with a second input (router and routed path) and optional latent reduce, latent norm and expand. Each must be bound in compose, priced in allocation and calibrated (experts calibrate on latent inputs). |
 | Expert and FFN activation | Squared ReLU with tanh clamp, (c·tanh(relu(h)/c))² with c = 16. Up and down only, no gate. Same for the shared expert and the dense `-` layers ([mapped.c:248-259](../../runtime/mapped.c)). | Runtime experts use SwiGLU or softcapped SwiGLU only ([moe.c:145-160](../../runtime/tech/moe.c)). The reference's sigmoid path *requires* softcaps ([tech_moe.c:304](../../src/reference/tech_moe.c)). | An activation field shared by FFN and MoE, with two-matrix experts. |
@@ -95,7 +95,7 @@ checkpoint.
 10. **Wiring check** (stage 3). `OUTPUT info` and `inspect`'s `composition_features` list the selected
     technologies.
 
-## Decisions for the owner
+## Decisions for the owner (answered in "Settled questions")
 
 - **Expert representation.** Keep MXFP4 as a selectable original width, which requires moving the MX4 kernel into
   the shared runtime (step 8). The alternative is GPTQ requantization of all 59,392 projections. The side path
@@ -105,6 +105,39 @@ checkpoint.
   diff.
 - **Precision of the reference.** The side path uses FP32 recurrent state, keys and index keys. The vendor uses
   FP8 KV and index keys. Choose which one the gate teacher follows.
+
+## Settled questions (2026-12-19, owner answers and evidence)
+
+- **Expert representation.** Keep MXFP4 as a selectable original width. The MX4 kernel moves into the shared runtime
+  and the allocator offers it beside ternary, Q3, Q4 and Q8 per projection; the gate bounds quality.
+- **`dsa.sharing`.** The vendor code (Mistral5-NemoChonk-Preview at 16916ca, `vllm/models/mistral/common/layer_pattern.py`,
+  `get_ml5_layer_specs`) reads the per-layer index mode as `is_sparse = mode in ("full", "shared")` and
+  `has_indexer = mode == "full"`. A `full` layer runs its indexer and overwrites one model-wide top-k buffer
+  (`[tokens, topk]`, one selection per query token shared by every head); a `shared` layer would read the buffer the
+  last `full` layer left, with its own K/V cache. There is no `off` branch: non-attention layers never take this path.
+  The checkpoint agrees: the 8 `full` positions (5, 12, 21, 30, 39, 48, 57, 64) are exactly the `*` layers, and each
+  of them stores its own `attention.indexer.*` tensors. So no layer reuses a selection, K or V; the port is one indexer
+  per attention layer. A `shared` mode, if a later checkpoint uses it, is a reuse of the previous indexed layer's
+  top-k and belongs in the sparse-attention technology as an option, not in a recipe.
+- **Indexer details from the same code.** The index score weights are scaled by `head_dim^-1/2 · n_heads^-1/2`, a
+  positive constant that does not change the ranking. No rotary on the index (`rope_head_dim` 0, NoPE). The index
+  query input is LayerNorm (with bias) of the normed hidden state; keys go through LayerNorm with bias. The vendor
+  stores index keys as FP8 with a per-token UE8M0 scale.
+- **Precision of the gate teacher, KV and index keys.** The shared reference (`src/reference`) computes everything in
+  FP32, so an FP32 teacher costs nothing extra; emulating the vendor's FP8 KV and index keys would add work to every
+  reference row. The teacher therefore stays the shared FP32 reference, with no model-specific FP32 path. Runtime
+  storage is not fixed by the model: KV goes through the shared KV planner (FP16, E4M3 or KV5 per head, gated), and
+  the index keys use the same compact formats the QSA index keys use. The vendor's FP8 choice is the floor the gate
+  is expected to accept, not a rule.
+- **Delta rule order** (vendor `gdp.py`): projections are head-major (`[heads, updates, dim]`), the kernel runs a
+  token's updates as consecutive steps, the decay applies on the first update only, each update has its own k, v and
+  beta, and only the last update's read is the output. q and k are L2-normalized.
+- **Latent MoE** (vendor `model.py`, `moe.py`): the shortcut read is taken at the block input before its mixer; router
+  and `routed_expert_down_proj` both read it; experts, weighted sum, `routed_expert_norm`, `routed_expert_up_proj`.
+  The shared expert reads the post-mixer input. Their outputs add into one write.
+- **MTP** (vendor `mtp.py`): `mtp_linear` takes `[embedding, hidden]` (embedding columns first). This checkpoint's
+  `norm_strategy` is `megatron`, so `mtp_norm_e` and `mtp_norm_h` apply before the linear and `mtp_norm` is the final
+  norm. The MTP layer has its own indexer. How depth 3 is driven is not in the vendor repository: **unverified**.
 
 ## Verification state of this note
 
