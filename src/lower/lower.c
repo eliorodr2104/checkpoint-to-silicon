@@ -56,19 +56,25 @@ void signs(FILE *out, const char *upper, const char *lower, size_t n)
 // (calibrate_collection: the op's first entry; SIZE_MAX: a layer without experts, all of its entries pruned), and their
 // shape. One collection today: every MoE op of the trunk, one shape, so the table is layers x experts (lower checks it;
 // an MTP head's experts would be a second collection). op NULL: no MoE op at all.
-struct collection { const struct op *op; size_t *matrix; unsigned layers, experts, hidden; };
+// width: the experts' input and output width (a latent MoE's latent); matrices: 3 (gate, up, down) or 2 (up, down).
+struct collection { const struct op *op; size_t *matrix; unsigned layers, experts, hidden, width, matrices; };
 static struct collection collection_of(const struct composition *c)
 {
-    struct collection k = {NULL, checked_malloc(c->layers * sizeof(size_t)), c->layers, 0, 0};
+    struct collection k = {NULL, checked_malloc(c->layers * sizeof(size_t)), c->layers, 0, 0, 0, 0};
     for (unsigned l = 0; l < c->layers; ++l) {
         const struct op *o;
         k.matrix[l] = calibrate_collection(c, l, &o);
         if (k.matrix[l] == SIZE_MAX) continue;
-        check(!k.op || (o->p.moe.experts == k.op->p.moe.experts && o->p.moe.hidden == k.op->p.moe.hidden),
+        check(!k.op || (o->p.moe.experts == k.op->p.moe.experts && o->p.moe.hidden == k.op->p.moe.hidden
+                        && o->p.moe.latent == k.op->p.moe.latent && o->p.moe.activation == k.op->p.moe.activation),
               "lower: MoE ops of two shapes are two expert collections, not in the runtime yet");
         k.op = o;
     }
-    if (k.op) k.experts = k.op->p.moe.experts, k.hidden = (k.op->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+    if (k.op) {
+        const struct moe_p *p = &k.op->p.moe;
+        k.experts = p->experts, k.hidden = (p->hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+        k.width = p->latent ? p->latent : c->width, k.matrices = p->activation == ACT_SWIGLU ? 3 : 2;
+    }
     return k;
 }
 
@@ -89,12 +95,13 @@ static void emit_moe_bounds(FILE *out, const struct composition *c)
 
 void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_router)
 {
-    fprintf(out, "static const struct moe_c %s = {model_collections, %u, %s, %s, %.9ef, %.9ef, %.9ef, %u, %s};\n", name, e->top_k,
-            e->score == SCORE_SIGMOID ? "true" : "false", e->renormalize ? "true" : "false", e->scale, e->gate_cap, e->up_cap,
-            e->shared_hidden, bf16_router ? "true" : "false");
+    fprintf(out, "static const struct moe_c %s = {model_collections, %u, %s, %s, %.9ef, %.9ef, %.9ef, %u, %s, %.9ef, %.9ef};\n", name,
+            e->top_k, e->score == SCORE_SIGMOID ? "true" : "false", e->renormalize ? "true" : "false", e->scale, e->gate_cap,
+            e->up_cap, e->shared_hidden, bf16_router ? "true" : "false",
+            e->activation == ACT_SWIGLU ? 0 : e->clamp, e->eps);
 }
 
-// The expert file: each expert one extent gate | up | down at a 16 KB boundary, in
+// The expert file: each expert one extent gate | up | down (gate-free: up | down) at a 16 KB boundary, in
 // tiers of per-layer usage rank: every layer's most used expert (layer by layer), then every layer's second, and so on,
 // so a memory budget is a prefix of the file. Usage: the calibration routing events (expert_uses; ties: lower id).
 // The optional miss-density order treats each avoided cold read equally and prioritizes those events per resident byte.
@@ -109,9 +116,15 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_rout
 // F_NOCACHE reads need offset, length and buffer aligned.
 static size_t expert_aligned(size_t bytes) { return (bytes + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN; }
 
-static size_t expert_packed_bytes(size_t W, size_t F, unsigned format)
+// An expert's matrices: (matrices - 1) of F x W (gate, up), then down W x F; W the experts' width.
+static size_t expert_packed_bytes(size_t W, size_t F, unsigned matrices, unsigned format)
 {
-    return 2 * pack_bytes(F, W, expert_gate_width(format)) + pack_bytes(W, F, expert_down_width(format));
+    return (matrices - 1) * pack_bytes(F, W, expert_gate_width(format)) + pack_bytes(W, F, expert_down_width(format));
+}
+
+static size_t expert_file_extent(size_t W, size_t F, unsigned matrices, unsigned format)
+{
+    return (matrices - 1) * matrix_file_bytes(F, W, expert_gate_width(format)) + matrix_file_bytes(W, F, expert_down_width(format));
 }
 
 static void write_expert_layout(FILE *file, FILE *schedule, size_t at, size_t padding,
@@ -205,7 +218,7 @@ void reorder_staged_experts(const struct composition *c, const char *path, const
     const struct collection k = collection_of(c);
     check(k.op, "--expert-order: no experts");
     const unsigned L = k.layers, E = k.experts;
-    const size_t count = (size_t)L * E, W = c->width, F = k.hidden;
+    const size_t count = (size_t)L * E, W = k.width, F = k.hidden;
     char *text = read_text(header, NULL);
     const char *begin = strstr(text, "#ifndef EXPERT_LAYOUT_RECORD_BYTES\n");
     const char *marker = strstr(text, "#define MODEL_EXPERT_LAYOUT_OFFSET ");
@@ -234,9 +247,7 @@ void reorder_staged_experts(const struct composition *c, const char *path, const
                   "--expert-order: unexpected table at layer %u expert %u", l, e);
             row += n, freq += m;
             const unsigned b = width[i];
-            const size_t raw = expert_has_ternary(b) ?
-                2 * matrix_file_bytes(F, W, expert_gate_width(b)) + matrix_file_bytes(W, F, expert_down_width(b)) :
-                expert_packed_bytes(W, F, b);
+            const size_t raw = expert_has_ternary(b) ? expert_file_extent(W, F, k.matrices, b) : expert_packed_bytes(W, F, k.matrices, b);
             span[i] = expert_aligned(raw);
             if (record >= offset[i] && record - offset[i] == raw && expert_layout_padding(raw)) in_padding = true;
             rank[i] = e;
@@ -300,7 +311,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         return 0;
     }
     const unsigned L = k.layers, E = k.experts;
-    const size_t F = k.hidden, W = c->width, count = (size_t)L * E;
+    const size_t F = k.hidden, W = k.width, count = (size_t)L * E;
     const char *policy = getenv("MODELC_EXPERT_ORDER");
     const bool density = policy && !strcmp(policy, "miss-density");
     const bool locality = policy && !strcmp(policy, "locality");
@@ -316,7 +327,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         for (unsigned e = 0; e < E; ++e) {
             const unsigned b = width[layer + e] = q->expert_bits ? q->expert_bits[layer + e] : q->bits[k.matrix[l]];
             projected |= (b & EXPERT_PROJECTION_FORMAT_V1) != 0;
-            source[layer + e] = at, at += expert_packed_bytes(W, F, b);
+            source[layer + e] = at, at += expert_packed_bytes(W, F, k.matrices, b);
             rank[layer + e] = e;
         }
         if (q->expert_uses) ranked_uses = q->expert_uses + layer, qsort(rank + layer, E, sizeof(*rank), by_uses);
@@ -333,7 +344,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         for (size_t r = 0; r < count; ++r) {
             const size_t entry = expert_in_round(rank, L, E, r);
             const unsigned b = width[entry];
-            const size_t bytes = b >= 2 && !expert_has_ternary(b) ? expert_aligned(expert_packed_bytes(W, F, b)) : 0;  // no T1 in the prefix
+            const size_t bytes = b >= 2 && !expert_has_ternary(b) ? expert_aligned(expert_packed_bytes(W, F, k.matrices, b)) : 0;  // no T1 in the prefix
             const uint32_t uses = q->expert_uses[entry];
             order[r] = (struct expert_priority){entry, r, bytes, uses};
             observed |= bytes && uses;
@@ -354,10 +365,9 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         }
         const size_t entry = order ? order[r].entry : expert_in_round(rank, L, E, ordinal);
         const unsigned l = (unsigned)(entry / E), b = width[entry];
-        const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, b);
+        const size_t i = k.matrix[l], bytes = expert_packed_bytes(W, F, k.matrices, b);
         const bool ternary = expert_has_ternary(b);
-        const size_t extent = ternary ? 2 * matrix_file_bytes(F, W, expert_gate_width(b)) + matrix_file_bytes(W, F, expert_down_width(b))
-                                      : bytes;
+        const size_t extent = ternary ? expert_file_extent(W, F, k.matrices, b) : bytes;
         const size_t padded = expert_aligned(extent);
         if (projected && record_at == SIZE_MAX && expert_layout_padding(extent)) record_at = position + extent;
         const uint8_t *codes = q->packed[i] + source[entry];
@@ -365,7 +375,7 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
         if (ternary) {  // each ternary matrix base-3, the others copied
             t1 = checked_malloc(extent);
             uint8_t *out = t1;
-            for (unsigned which = 0; which < 3; ++which) {
+            for (unsigned which = 3 - k.matrices; which < 3; ++which) {
                 const unsigned width = which == 2 ? expert_down_width(b) : expert_gate_width(b);
                 const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
                 if (width == WIDTH_TERNARY) t1_pack(codes, rows, columns, out);
@@ -425,6 +435,8 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
                                  "#endif\n#define MODEL_EXPERT_PROJECTION_V2 1\n", schedule);
     // The collection the expert-tier service serves (the capability record of the MoE technology: MODEL_EXPERTS
     // present, the tiers' settings apply).
+    if (W != c->width) fprintf(schedule, "#define MODEL_EXPERT_WIDTH %zu\n", W);
+    if (k.matrices != 3) fputs("#define MODEL_EXPERT_MATRICES 2\n", schedule);
     fprintf(schedule, "#define MODEL_EXPERT_COLLECTIONS 1\n#define MODEL_EXPERT_ENTRIES %zu\n"
                       "static const struct expert_collection model_collections[MODEL_EXPERT_COLLECTIONS] = {\n"
                       "    {%u, %u, %zu, 0, model_experts[0], model_expert_uses[0]},\n};\n", (size_t)L * E, L, E, F);

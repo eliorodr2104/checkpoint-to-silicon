@@ -51,6 +51,9 @@ struct model {
     bool roles_absent;  // a config nested in text_config (nvfp4.c): no role tags, the composition binds by name
     unsigned layers, width, hidden, heads, kv_heads, head_dim, vocab, context;
     unsigned experts, experts_per_token, expert_hidden, shared_expert_hidden;  // 0 for dense models
+    // The routed experts' input and output width (a latent MoE's latent) and their matrices: 3 (gate, up, down) or 2
+    // (up, down); 0: width and 3 (model_expert_width, model_expert_matrices).
+    unsigned expert_width, expert_matrices;
     bool norm_topk_prob;                // MoE: the top-k router weights renormalized to sum 1 (always for Mixtral)
     float norm_eps, rope_theta;
     bool tied_embeddings;
@@ -71,6 +74,9 @@ struct model {
     struct tokenizer_source *tokenizer_source;  // immutable local codec selection, or NULL for legacy root assets
     struct ple_manifest *ple;                 // checked n-gram table and I64 extents, when enabled
 };
+
+static inline unsigned model_expert_width(const struct model *m) { return m->expert_width ? m->expert_width : m->width; }
+static inline unsigned model_expert_matrices(const struct model *m) { return m->expert_matrices ? m->expert_matrices : 3; }
 
 // Reads config.json and the safetensors checkpoint (single file or sharded index) of a Hugging Face directory,
 // tags every tensor and checks shapes against the config. Fails with a message on anything unsupported.

@@ -258,8 +258,10 @@ static const struct recipe megatron_hybrid = {
         {"z", "delta", SLOT_DELTA_Z}, {"o", "delta", SLOT_DELTA_OUT},
         {"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"o", "attn", SLOT_O},
         {"up", "ffn", SLOT_FFN_UP}, {"down", "ffn", SLOT_FFN_DOWN}, {"experts", "moe", SLOT_EXPERT_UP},
+        {"shared_up", "moe", SLOT_SHARED_UP}, {"shared_down", "moe", SLOT_SHARED_DOWN},
+        {"latent_down", "moe", SLOT_LATENT_DOWN}, {"latent_up", "moe", SLOT_LATENT_UP},
     },
-    .matrix_blocks = {5, 5, 5, 5, 5, 8, 8, 8, 8, 2, 2, 12},
+    .matrix_blocks = {5, 5, 5, 5, 5, 8, 8, 8, 8, 2, 2, 12, 12, 12, 12, 12},
     .residual = RESIDUAL_STREAMS, .checkpoint_layout = CHECKPOINT_BOUND_TEXT_V1,
 };
 

@@ -87,7 +87,11 @@ struct moe_c {
     float scale, gate_cap, up_cap;
     unsigned shared_hidden;
     bool bf16_router;  // the router stored as BF16 (tech/bf16.c), else FP16
+    float clamp, eps;  // clamp: gate-free experts, relu2(z) = (clamp max(tanh(z / clamp), 0))^2; eps: the latent norm's
 };
+// A gate-free MoE's quantized matrices outside the experts (tech/ffn.c moe_latent): the latent reduction and expansion
+// (bits 0: none) with the latent sum's RMSNorm, and the shared expert (up, down).
+struct latent_moe_w { struct weight down, up; size_t norm; struct ffn_w shared; };
 // A matrix phase of the prefetch plan (schedule.h's model_plan: every matrix phase of a token in run order, then the
 // readout): the matrices one pool phase reads, idle workers prefetch them. count 0: not known before the phase runs (a
 // MoE layer's experts).
@@ -2702,9 +2706,16 @@ static void quant_lookup(struct weight weight, unsigned id, float *x, unsigned c
 #ifdef MODEL_EXPERTS
 #include "tech/adaptive_expert_prefetch.h"
 #include "tech/expert_speculation.h"
+#ifndef MODEL_EXPERT_WIDTH
+#define MODEL_EXPERT_WIDTH MODEL_WIDTH  // the experts' input and output width: a latent MoE's latent
+#endif
+#ifndef MODEL_EXPERT_MATRICES
+#define MODEL_EXPERT_MATRICES 3  // gate, up, down; 2: gate-free experts, up and down
+#endif
+#define EXPERT_FIRST (3 - MODEL_EXPERT_MATRICES)  // the `which` (0 gate, 1 up, 2 down) of an expert's first stored matrix
 // The expert-tier service reads each expert into a slot on demand or maps it in place. It knows extents and widths only; the router and
 // the expert FFN are the MoE technology's (tech/moe.c). Expert e of a collection's layer is one extent at its table
-// entry: gate, up (hidden rows each), down (MODEL_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
+// entry: gate (none for gate-free experts), up (hidden rows each), down (MODEL_EXPERT_WIDTH rows), all at its width. With MODEL_EXPERT_LOW_WIDTHS a width
 // can be 0, a pruned expert (no extent: the router masks it), or 1, a ternary expert stored base-3 (T1, below). A
 // projection descriptor (expert_format.h) can have a ternary gate/up or down: only those matrices are T1.
 #define MOE_K MODEL_EXPERTS_PER_TOKEN  // the most experts a token takes in any MoE op (lower: the largest top-k)
@@ -2730,11 +2741,12 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 {
     if (projected_expert(gate.bits)) {
         const unsigned width = expert_gate_width(gate.bits);
-        const size_t offset = gate.offset + which * matrix_bytes(width, c->hidden, MODEL_WIDTH);
+        const size_t offset = gate.offset + (which - EXPERT_FIRST) * matrix_bytes(width, c->hidden, MODEL_EXPERT_WIDTH);
         return (struct weight){offset, which == 2 ? expert_down_width(gate.bits) : width};
     }
     const size_t levels = gate.bits & WEIGHT_TABLE ? TABLE_PREFIX : 0;  // each matrix's table before its rows
-    return (struct weight){gate.offset + which * matrix_bytes(gate.bits, c->hidden, MODEL_WIDTH) + levels, gate.bits};
+    return (struct weight){gate.offset + (which - EXPERT_FIRST) * matrix_bytes(gate.bits, c->hidden, MODEL_EXPERT_WIDTH) + levels,
+                           gate.bits};
 }
 
 // The expert file groups extents by per-layer routing rank. The expert budget is split between a clean mapped prefix
@@ -2756,7 +2768,8 @@ static size_t expert_size(const struct expert_collection *c, unsigned bits)
     const unsigned layout = expert_compute_format(bits);  // the slot's layout: a ternary matrix is unpacked to 2-bit
     const unsigned gate = projected_expert(layout) ? expert_gate_width(layout) : layout;
     const unsigned down = projected_expert(layout) ? expert_down_width(layout) : layout;
-    const size_t bytes = 2 * matrix_bytes(gate, c->hidden, MODEL_WIDTH) + matrix_bytes(down, MODEL_WIDTH, c->hidden);
+    const size_t bytes = (MODEL_EXPERT_MATRICES - 1) * matrix_bytes(gate, c->hidden, MODEL_EXPERT_WIDTH)
+                         + matrix_bytes(down, MODEL_EXPERT_WIDTH, c->hidden);
     return (bytes + 16383) / 16384 * 16384;  // extents are 16 KB-aligned in the file
 }
 
@@ -2778,15 +2791,16 @@ static size_t file_matrix_bytes(unsigned width, unsigned rows, unsigned cols)
 // The file extent (16 KB aligned) of an expert with a ternary matrix, and what unpacking adds to its raw bytes.
 static size_t t1_extent(const struct expert_collection *c, unsigned bits)
 {
-    const size_t bytes = 2 * file_matrix_bytes(expert_gate_width(bits), c->hidden, MODEL_WIDTH)
-                         + file_matrix_bytes(expert_down_width(bits), MODEL_WIDTH, c->hidden);
+    const size_t bytes = (MODEL_EXPERT_MATRICES - 1) * file_matrix_bytes(expert_gate_width(bits), c->hidden, MODEL_EXPERT_WIDTH)
+                         + file_matrix_bytes(expert_down_width(bits), MODEL_EXPERT_WIDTH, c->hidden);
     return (bytes + 16383) / 16384 * 16384;
 }
 static size_t t1_growth(const struct expert_collection *c, unsigned bits)
 {
     const unsigned gate = expert_gate_width(bits), down = expert_down_width(bits);
-    return 2 * (gate == 1 ? matrix_bytes(2, c->hidden, MODEL_WIDTH) - t1_size(c->hidden, MODEL_WIDTH) : 0)
-           + (down == 1 ? matrix_bytes(2, MODEL_WIDTH, c->hidden) - t1_size(MODEL_WIDTH, c->hidden) : 0);
+    const unsigned W = MODEL_EXPERT_WIDTH;
+    return (MODEL_EXPERT_MATRICES - 1) * (gate == 1 ? matrix_bytes(2, c->hidden, W) - t1_size(c->hidden, W) : 0)
+           + (down == 1 ? matrix_bytes(2, W, c->hidden) - t1_size(W, c->hidden) : 0);
 }
 
 static inline uint8x16_t trit_digits(uint8x16_t q, uint8x16_t power)
@@ -3474,9 +3488,9 @@ static void read_extent(unsigned s, const struct expert_collection *c, struct we
         if (ternary) {
             unsigned char *out = slot;
             const unsigned char *in = slot + at;
-            for (unsigned which = 0; which < 3; ++which) {
+            for (unsigned which = EXPERT_FIRST; which < 3; ++which) {
                 const unsigned width = which == 2 ? expert_down_width(w.bits) : expert_gate_width(w.bits);
-                const unsigned rows = which == 2 ? MODEL_WIDTH : F, columns = which == 2 ? F : MODEL_WIDTH;
+                const unsigned rows = which == 2 ? MODEL_EXPERT_WIDTH : F, columns = which == 2 ? F : MODEL_EXPERT_WIDTH;
                 if (width == 1) in = t1_unpack(in, rows, columns, &out);
                 else {  // affine: the bytes move forward, behind the input
                     const size_t n = matrix_bytes(width, rows, columns);

@@ -77,6 +77,9 @@ static float element(const struct tensor *t, uint64_t i)
     return f;
 }
 
+// A MoE op of gate-free experts (runtime/tech/ffn.c moe_latent): its latent projections and shared expert are matrices.
+static bool gate_free(const struct op *o) { return o->tech == TECH_MOE && o->p.moe.activation != ACT_SWIGLU; }
+
 static bool expert_slot(enum slot slot)
 {
     return slot == SLOT_EXPERT_GATE || slot == SLOT_EXPERT_UP || slot == SLOT_EXPERT_DOWN || slot == SLOT_EXPERT_GATE_UP;
@@ -474,9 +477,14 @@ static void check_general(const struct composition *c)
                   "lower: FFN %s: expected row buffers and whole tiles", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
                   "block attention residuals");
-            if (o->tech == TECH_MOE && o->p.moe.shared_hidden)
-                check(o->p.moe.score == SCORE_SOFTMAX && !o->p.moe.gate_cap && !(o->p.moe.shared_hidden % 8)
-                          && o->in[0] != o->out[0], "lower: shared expert %s needs plain softmax MoE, BF16-aligned width and separate output", o->label);
+            if (o->tech == TECH_MOE && !gate_free(o)) {
+                check(!o->p.moe.latent && !o->in[1], "lower: MoE %s: a latent or a second input needs gate-free experts", o->label);
+                check(!o->p.moe.shared_hidden || (o->p.moe.score == SCORE_SOFTMAX && !o->p.moe.gate_cap && !(o->p.moe.shared_hidden % 8)
+                                                  && o->in[0] != o->out[0]),
+                      "lower: shared expert %s needs plain softmax MoE, BF16-aligned width and separate output", o->label);
+            }
+            check(!gate_free(o) || (!(o->p.moe.latent % QUANT_GROUP) && !(o->p.moe.shared_hidden % 4) && o->p.moe.clamp > 0),
+                  "lower: MoE %s: gate-free experts need a whole-group latent, whole-tile shared width and a clamp", o->label);
             if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
                 const size_t v = (size_t)d->v_heads * d->value_width, channels = delta_channels(d), ring = d->taps > 1 ? d->taps - 1 : 1;
@@ -779,7 +787,11 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                     o->p.write.partial ? "true" : "false", c->residual.block);
             break;
         case TECH_MOE:
-            emit_moe_visit(f, constant, field, o->in[0], o->out[0], plan_in, o->p.moe.shared_hidden != 0);
+            if (gate_free(o))
+                fprintf(f, "    moe_latent(&%s, &w->%s, &w->%s_latent, r->next, r->next_layer, r->layer, b[%u], b[%u], T, b[%u], "
+                           "moe_hidden, moe_up, r->plan + %u);\n",
+                        constant, field, field, o->in[0], o->in[1] ? o->in[1] : o->in[0], o->out[0], plan_in);
+            else emit_moe_visit(f, constant, field, o->in[0], o->out[0], plan_in, o->p.moe.shared_hidden != 0);
             break;
         default: break;
         }
@@ -885,13 +897,16 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     unsigned delta_dk = 0, delta_dv = 0;
     size_t delta_workspace = 0;
     unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0, shared_hidden = 0, ffn_hidden = 0;
+    bool latent_moe = false;
     for (unsigned b = 0; b < c->block_count; ++b)
         for (unsigned i = 0; block_runs(c, b) && i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             if (o->tech == TECH_CONV) taps = o->p.conv.taps > taps ? o->p.conv.taps : taps;
             if (o->tech == TECH_MOE) {
                 hidden = (o->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
-                if (o->p.moe.shared_hidden > shared_hidden) shared_hidden = o->p.moe.shared_hidden;
+                unsigned *shared = gate_free(o) ? &ffn_hidden : &shared_hidden;  // gate-free: ffn_op runs it
+                if (o->p.moe.shared_hidden > *shared) *shared = o->p.moe.shared_hidden;
+                latent_moe |= gate_free(o);
             }
             if (o->tech == TECH_MESSAGE) rank = o->p.message.rank;
             if (o->tech == TECH_FFN && o->p.ffn.hidden > ffn_hidden) ffn_hidden = o->p.ffn.hidden;
@@ -991,8 +1006,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     check(out, "lower: cannot write %s", schedule_path);
     const char *setting = getenv("MODELC_BLOCK_PROGRAM");
     const bool program = setting && !strcmp(setting, "1");
-    check(!program || (!recurrent && !hyper && !shared_hidden),
-          "lower: MODELC_BLOCK_PROGRAM does not support DeltaNet, hyper carry or shared experts");
+    check(!program || (!recurrent && !hyper && !shared_hidden && !latent_moe),
+          "lower: MODELC_BLOCK_PROGRAM does not support DeltaNet, hyper carry, shared or gate-free experts");
     if (program) fprintf(out, "#define MODEL_HAS_BLOCK_PROGRAM 1\n#define PROGRAM_BUFFERS %u\n", BUFFERS);
     const struct driver_kernel_plan kernels = plan_driver_kernels(c->width, (size_t)heads * head, hidden, RMS_WEIGHTS_F32);
     if (kernels.q4.count) fputs("#define MODEL_EMITTED_Q4 1\n", out);
@@ -1023,6 +1038,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (ffn_hidden) fprintf(out, "#define MODEL_FFN_HIDDEN %u\n", ffn_hidden);
     if (indexed) fputs("#define MODEL_QSA 1\n", out);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
+    if (latent_moe) fputs("#define MODEL_MOE_LATENT 1\n", out);
     if (m->ple) emit_ple(out, m, weights_path, ple_hash, published);
     if (margin != UINT_MAX) fprintf(out, "#define MODEL_RESTART_MARGIN %u\n", margin);
     if (prefix_margin < margin) fprintf(out, "#define MODEL_PREFIX_RESTART_MARGIN %u\n", prefix_margin);
@@ -1080,7 +1096,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             else if (o->tech == TECH_MESSAGE) fprintf(out, " struct message_w %s;", field);
             else if (o->tech == TECH_MOE) {
                 fprintf(out, " struct moe_w %s;", field);
-                if (o->p.moe.shared_hidden) fprintf(out, " struct shared_moe_w %s_shared;", field);
+                if (gate_free(o)) fprintf(out, " struct latent_moe_w %s_latent;", field);
+                else if (o->p.moe.shared_hidden) fprintf(out, " struct shared_moe_w %s_shared;", field);
             }
         }
         fprintf(out, " };\nstatic const struct block_%s blocks_%s[%u] = {\n", name, name, rows);
@@ -1135,6 +1152,22 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 case TECH_MOE: {
                     fputs("{", out), vector_of(out, c, o, l, SLOT_ROUTER), fputs(", ", out), vector_of(out, c, o, l, SLOT_ROUTER_BIAS);
                     fputs("}", out);
+                    if (gate_free(o)) {  // latent_moe_w: down, up, norm, then the shared expert's ffn_w {gate, up, down}
+                        const bool latent = o->p.moe.latent != 0, shared = o->p.moe.shared_hidden != 0;
+                        static const enum slot matrices[] = {SLOT_LATENT_DOWN, SLOT_LATENT_UP, SLOT_SHARED_UP, SLOT_SHARED_DOWN};
+                        for (unsigned j = 0; j < 4; ++j) {
+                            const struct placed *w = placed_of(bound(c, o, l, matrices[j]));
+                            check((j < 2 ? latent : shared) ? w && w->bits : !w, "lower: MoE %s: %s must be a quantized matrix "
+                                  "exactly when the op has it", o->label, slot_label(matrices[j]));
+                        }
+                        check(!bound(c, o, l, SLOT_SHARED_GATE) && !bound(c, o, l, SLOT_SHARED_EXPERT_GATE),
+                              "lower: MoE %s: a gate-free shared expert has no gate", o->label);
+                        fputs(", {", out), weight_of(out, c, o, l, SLOT_LATENT_DOWN), fputs(", ", out);
+                        weight_of(out, c, o, l, SLOT_LATENT_UP), fputs(", ", out), vector_of(out, c, o, l, SLOT_LATENT_NORM);
+                        fputs(", {{0, 0}, ", out), weight_of(out, c, o, l, SLOT_SHARED_UP), fputs(", ", out);
+                        weight_of(out, c, o, l, SLOT_SHARED_DOWN), fputs("}}", out);
+                        break;
+                    }
                     static const enum slot shared_slots[] = {SLOT_SHARED_GATE, SLOT_SHARED_UP, SLOT_SHARED_DOWN, SLOT_SHARED_EXPERT_GATE};
                     const bool shared = o->p.moe.shared_hidden != 0;
                     for (unsigned j = 0; j < sizeof(shared_slots) / sizeof(*shared_slots); ++j) {

@@ -136,6 +136,11 @@ static const struct op *entry_op(const struct composition *c, size_t i, enum slo
     fail("calibrate: matrix %s has no op", e->label);
 }
 
+static bool expert_slot(enum slot s)
+{
+    return s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN || s == SLOT_EXPERT_GATE_UP;
+}
+
 // The tap whose moment a matrix in this slot is quantized against; -1: none (the MoE technology's own quantizer).
 static int input_of(enum slot slot, bool alias)
 {
@@ -146,8 +151,11 @@ static int input_of(enum slot slot, bool alias)
     case SLOT_DELTA_QKV: case SLOT_DELTA_Q: case SLOT_DELTA_K: case SLOT_DELTA_V:
     case SLOT_DELTA_Z: case SLOT_DELTA_A: case SLOT_DELTA_B: return TAP_Q;
     case SLOT_O: case SLOT_DELTA_OUT: return TAP_O;
-    case SLOT_FFN_GATE: case SLOT_FFN_UP: return TAP_MLP;
-    case SLOT_FFN_DOWN: return TAP_DOWN;
+    case SLOT_FFN_GATE: case SLOT_FFN_UP: case SLOT_SHARED_UP: return TAP_MLP;
+    case SLOT_FFN_DOWN: case SLOT_SHARED_DOWN: return TAP_DOWN;
+    case SLOT_LATENT_DOWN: return TAP_ROUTED;
+    case SLOT_LATENT_UP: return TAP_LATENT;
+    case SLOT_QSA_Q: return TAP_INDEX;
     default: return -1;
     }
 }
@@ -156,7 +164,7 @@ int matrix_input(const struct model *m, size_t i, enum slot *slot)
 {
     const struct composition *c = m->composition;
     const struct op *o = entry_op(c, i, slot);
-    if (o->tech == TECH_MOE) return -1;
+    if (o->tech == TECH_MOE && expert_slot(*slot)) return -1;
     const struct block *b = c->blocks + c->block_of[c->matrices[i].layer];
     bool alias = true;
     for (unsigned k = 0; k < b->count; ++k)
@@ -180,13 +188,15 @@ static const struct op *moe_of(const struct composition *c, unsigned l)
 }
 
 // Entry i holds its MoE op's whole expert collection (the op's first entry), or nothing (its later ones).
+// The entry holding its MoE op's experts: the op's first expert entry (its other entries, a shared expert or latent
+// projections, are ordinary matrices).
 static bool collection_first(const struct composition *c, size_t i)
 {
     enum slot s, t;
     const struct op *o = entry_op(c, i, &s);
     size_t first, end;
     layer_entries(c, (unsigned)c->matrices[i].layer, &first, &end);
-    return i == first || entry_op(c, i - 1, &t) != o;
+    return expert_slot(s) && (i == first || entry_op(c, i - 1, &t) != o || !expert_slot(t));
 }
 
 size_t calibrate_collection(const struct composition *c, unsigned l, const struct op **op)
@@ -216,9 +226,10 @@ static unsigned expert_width(const struct quantized_model *q, unsigned l, unsign
 
 // The expert's inner width as quantized: a whole number of groups (zero rows and columns pad it).
 static size_t padded(size_t F) { return (F + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP; }
-static size_t one_expert_bytes(size_t W, size_t F, unsigned bits)
+// W: the experts' input width; matrices 3 (gate, up, down) or 2 (up, down).
+static size_t one_expert_bytes(size_t W, size_t F, unsigned matrices, unsigned bits)
 {
-    return 2 * pack_bytes(padded(F), W, expert_gate_width(bits)) + pack_bytes(W, padded(F), expert_down_width(bits));
+    return (matrices - 1) * pack_bytes(padded(F), W, expert_gate_width(bits)) + pack_bytes(W, padded(F), expert_down_width(bits));
 }
 
 size_t calibrate_codes_bytes(const struct model *m, const struct quantized_model *q, size_t i)
@@ -229,11 +240,13 @@ size_t calibrate_codes_bytes(const struct model *m, const struct quantized_model
     if (e->layer >= 0) {
         enum slot s;
         const struct op *o = entry_op(c, i, &s);
-        if (o->tech == TECH_MOE) {
+        if (o->tech == TECH_MOE && expert_slot(s)) {
             if (!collection_first(c, i)) return 0;
+            const struct moe_p *p = &o->p.moe;
             size_t total = 0;
-            for (unsigned k = 0; k < o->p.moe.experts; ++k)
-                total += one_expert_bytes(c->width, o->p.moe.hidden, expert_width(q, (unsigned)e->layer, k, i, o->p.moe.experts));
+            for (unsigned k = 0; k < p->experts; ++k)
+                total += one_expert_bytes(p->latent ? p->latent : c->width, p->hidden, p->activation == ACT_SWIGLU ? 3 : 2,
+                                          expert_width(q, (unsigned)e->layer, k, i, p->experts));
             return total;
         }
     }
@@ -1234,7 +1247,7 @@ static void quantize_collection(struct calibration *x, unsigned l, size_t i, con
         const unsigned bits = expert_width(x->q, l, e, i, (unsigned)E);
         if (bits == WIDTH_PRUNED) continue;
         entries[count++] = (struct collection_entry){total, e, bits};
-        total += one_expert_bytes(W, F, bits);
+        total += one_expert_bytes(W, F, 3, bits);
         table |= (bits & QUANT_TABLE) != 0;
     }
     struct prepared *identity = &x->expert_identity;
@@ -1673,14 +1686,17 @@ static void bound_pass(struct calibration *x, const struct stream *stream, const
     struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
     bound_text_layer_set_ple(layer, x->ple_bundle);
     struct bound_tap tap = {inputs, moment, L, columns, slot, false};
-    // Stop at the first write unless the tap reads past it (an FFN's or experts' input, a dense FFN's down input).
+    // Stop at the first write unless the tap reads past it (an FFN's or MoE's inputs).
     const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap,
-                                        .attention_only = slot != TAP_MLP && slot != TAP_DOWN};
+                                        .attention_only = slot <= TAP_O || slot == TAP_INDEX};
+    // Inside a MoE op: its experts' and latent inputs, and a gate-free shared expert's down input (a dense FFN's, before
+    // any MoE, is tapped either way).
+    const bool past_moe = slot == TAP_EXPERT || slot == TAP_LATENT || slot == TAP_DOWN;
     for (size_t r = 0; r < x->rows.count; ++r) {
         stream_read(stream, r, 1, row);
         tap.seen = false;
         if (inputs) tap.inputs = inputs + r * L * columns;
-        bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL, slot >= 0);
+        bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL, slot >= 0 && !past_moe);
         if (slot < 0) stream_write(next, r, 1, row);
         else check(tap.seen, "calibrate: missing bound input tap %d in layer %u", slot, a->layer);
     }
@@ -1764,7 +1780,7 @@ static void check_bound_calibration(const struct calibration *x, size_t first, s
     for (size_t i = first; i < end; ++i) {
         const struct matrix_entry *e = c->matrices + i;
         const struct tensor *t = e->binding->tensor;
-        if (t && t->rank == 3) continue;  // the expert fitter validates its collection
+        if ((t && t->rank == 3) || (e->layer >= 0 && collection_first(c, i))) continue;  // the expert fitter validates its collection
         check(t && t->rank == 2 && t->shape[0] % 4 == 0 && t->shape[1] % QUANT_GROUP == 0
               && ((x->q->bits[i] >= 2 && x->q->bits[i] <= 6) || x->q->bits[i] == 8),
               "calibrate: unsupported bound matrix shape or width for %s", e->label);
@@ -1776,15 +1792,24 @@ static void bound_application_codes(struct calibration *x, const struct applicat
                                     const struct expert_options *options)
 {
     bound_projection_pass(x, input, a, row, TAP_Q);
+    bound_projection_pass(x, input, a, row, TAP_INDEX);
     bound_projection_pass(x, input, a, row, TAP_O);
-    bound_projection_pass(x, input, a, row, TAP_MLP);  // a dense FFN's up (and gate), then its down
+    bound_projection_pass(x, input, a, row, TAP_MLP);  // a dense FFN's or shared expert's up (and gate), then its down
     bound_projection_pass(x, input, a, row, TAP_DOWN);
+    bound_projection_pass(x, input, a, row, TAP_ROUTED);  // a latent MoE's reduction
     const struct op *moe;
     if (calibrate_collection(x->c, a->layer, &moe) != SIZE_MAX) {
-        bound_pass(x, input, a, row, TAP_MLP, x->m->width, NULL, inputs, NULL);
-        quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
+        // Experts on their own input (a latent MoE's: the quantized reduction of its second input, the router's).
+        const size_t N = x->rows.count * x->rows.length, D = model_expert_width(x->m);
+        check(D <= x->m->width, "calibrate: experts wider than the model");
+        float *routed = moe->in[1] ? checked_malloc(N * x->m->width * sizeof(float)) : NULL;
+        if (routed) bound_pass(x, input, a, row, TAP_ROUTED, x->m->width, NULL, routed, NULL);
+        bound_pass(x, input, a, row, moe->in[1] ? TAP_EXPERT : TAP_MLP, D, NULL, inputs, NULL);
+        quantize_bound_experts(x->q, a->layer, x->rows, options, inputs, routed);
+        free(routed);
         if (memory_budget) scratch_drop(inputs);
     }
+    bound_projection_pass(x, input, a, row, TAP_LATENT);  // the expansion, on the quantized experts' normed sum
     bound_pass(x, input, a, row, -1, 0, NULL, NULL, output);
     for (size_t i = composition_matrix_begin(x->c, a->layer); i < composition_matrix_begin(x->c, a->layer + 1); ++i) {
         check(x->q->packed[i], "calibrate: missing codes for %s", x->c->matrices[i].label);

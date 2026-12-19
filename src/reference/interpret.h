@@ -50,9 +50,12 @@ void interpret_stream_read(const struct stream_p *p, const struct matrix *slot, 
 
 // What an application feeds its matrices, for calibration: tap(slot, x, T, columns) with TAP_Q, TAP_K, TAP_V (the
 // attention's inputs; the output gate reads q's), TAP_O (the mixed heads), TAP_MLP (the FFN's or the experts' input),
-// TAP_DOWN (a dense FFN's down input) and TAP_CARRY (the carry after a write that is not the block's last); route(chosen,
-// T): the experts each token chose. attention_only: stop after the first write.
-enum { TAP_Q, TAP_K, TAP_V, TAP_GATE, TAP_O, TAP_MLP, TAP_DOWN, TAP_CARRY };
+// TAP_DOWN (a dense FFN's or a gate-free shared expert's down input), TAP_ROUTED (a MoE's second input: the router's and
+// the latent reduction's), TAP_EXPERT (the routed experts' input: the latent, or the routed input), TAP_LATENT (the
+// normed latent sum, the expansion's input), TAP_INDEX (the LayerNorm'ed input of a sparse index's query projection)
+// and TAP_CARRY (the carry after a write that is not the block's last); route(chosen, T): the experts each token chose.
+// attention_only: stop after the first write.
+enum { TAP_Q, TAP_K, TAP_V, TAP_GATE, TAP_O, TAP_MLP, TAP_DOWN, TAP_ROUTED, TAP_EXPERT, TAP_LATENT, TAP_INDEX, TAP_CARRY };
 struct interpret_taps {
     void (*tap)(void *context, int slot, const float *x, size_t T, size_t columns);
     void (*route)(void *context, const uint32_t *chosen, size_t T);

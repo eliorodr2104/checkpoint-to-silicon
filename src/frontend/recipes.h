@@ -73,8 +73,8 @@ struct recipe {
     // Tensors stored with a bound one: its name with suffix in place of `of` (NULL: appended). scale: the bound tensor's
     // block scales (composition.h, enum source), else only accounted for.
     struct recipe_companion { const char *suffix, *of; bool scale; } companions[4];
-    struct recipe_matrix matrices[12];
-    unsigned matrix_blocks[12];            // allowed block indices for a matrix entry; zero means every block
+    struct recipe_matrix matrices[18];
+    unsigned matrix_blocks[18];            // allowed block indices for a matrix entry; zero means every block
     enum residual residual;
     enum checkpoint_layout checkpoint_layout;
 };

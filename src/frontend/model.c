@@ -268,6 +268,8 @@ static void bound_model_fields(struct model *m)
                 const struct moe_p *a = &o->p.moe;
                 m->experts = a->experts, m->experts_per_token = a->top_k, m->hidden = m->expert_hidden = a->hidden;
                 m->shared_expert_hidden = a->shared_hidden;
+                m->expert_width = a->latent ? a->latent : m->width;
+                m->expert_matrices = a->activation == ACT_SWIGLU ? 3 : 2;
             }
         }
 }

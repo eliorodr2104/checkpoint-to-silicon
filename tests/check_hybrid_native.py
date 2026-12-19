@@ -28,7 +28,14 @@ sys.path.insert(0, str(ROOT / "tools"))
 import check_hybrid_reference as h
 from make_tiny_inkling import write_safetensors, write_tokenizer
 
-PATTERN = "M-"  # the stored-layer kinds the native runtime runs (attention and latent MoE layers: not yet)
+# The fixtures (pattern, width, exact): the recurrent and FFN layers alone at the reference's width, and the latent MoE
+# with its shared expert at a width twice the experts' latent, so the latent is its own width. exact: through more
+# layers the int8 activations' rounding moves this random fixture's short rows past the limit (0.083 nats on 6 tokens
+# measured for M-ME at 8 bits) and a routing flip separates prefill from token steps (1.5e-3), so the per-row and mode
+# agreements run on a second link that keeps the residual plane of every product input (RESIDUAL_INPUTS, about 16-bit
+# activations: 8e-4 and 7e-5); the default link keeps the long-row checks.
+CASES = (("M-", 64, False), ("M-ME", 128, True))
+PATTERN = CASES[0][0]
 PACKED_NLL_LIMIT = 0.025  # per token, the compiler search's agreement limit (check_qwen4_native)
 ORACLE_NLL_LIMIT = 0.1    # per token, packed codes against the NumPy forward of the source (loose)
 MODE_NLL_LIMIT = 5e-4     # per token, chunked prefill against token steps and the direct scan
@@ -38,11 +45,11 @@ SETTINGS = dict(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS=
 CHARACTERS = " !\"#$%&'()*+,-"  # the fixture tokenizer's byte tokens below the vocabulary of 48
 
 
-def fixture(d):
-    h.PATTERN, h.PREVIOUS = PATTERN, set()
+def fixture(d, width=64):
+    h.PATTERN, h.PREVIOUS, h.W = PATTERN, set(), width
     h.DK = h.DV = h.HEAD_DIM = h.INDEX_DIM = 32
     h.LATENT = h.EXPERT_HIDDEN = 64
-    P = dict(h.P, n_layers=len(PATTERN), hybrid_layer_pattern=PATTERN, head_dim=32, max_position_embeddings=1024,
+    P = dict(h.P, dim=width, n_layers=len(PATTERN), hybrid_layer_pattern=PATTERN, head_dim=32, max_position_embeddings=1024,
              eos_token_id=1, gdp=dict(h.P["gdp"], qk_head_dim=32, v_head_dim=32),
              dsa=dict(h.P["dsa"], head_dim=32, sharing=",".join("full" if c == "*" else "off" for c in PATTERN)),
              moe=dict(h.P["moe"], expert_hidden_dim=64, expert_latent_dim=64))
@@ -72,8 +79,12 @@ def corpora(path):
 
 def widths(P, bits):
     labels = ["head", "embedding"]
-    for i, kind in enumerate(P["hybrid_layer_pattern"]):
-        labels += [f"{i}.{m}" for m in ("qkvzo" if kind == "M" else ("up", "down"))]
+    kinds = {"M": "qkvzo", "-": ("up", "down"), "*": "qkvo",
+             "E": ("experts", "shared_up", "shared_down", "latent_down", "latent_up")}
+    layer = -1
+    for kind in P["hybrid_layer_pattern"]:
+        layer += kind != "E"  # a mixer's MoE is in its stored layer
+        labels += [f"{layer}.{m}" for m in kinds[kind]]
     return {"bits": {label: bits(label) for label in labels}}
 
 
@@ -84,10 +95,10 @@ def nll(logits, ids):
     return float((lse[:-1] - x[np.arange(len(ids) - 1), ids[1:]]).sum() / (len(ids) - 1))
 
 
-def main():
+def check(pattern, width, exact, env):
+    global PATTERN
+    PATTERN = pattern
     c2si, peer = ROOT / "build" / "c2si", ROOT / "build" / "test_hybrid_native"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_", "MODELC_", "VECLIB_"))}
-    env.update(SETTINGS)
 
     def run(*command, stdin=None, **extra):
         p = subprocess.run(list(map(str, command)), env=dict(env, **extra), input=stdin, capture_output=True)
@@ -96,7 +107,7 @@ def main():
 
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         d = Path(directory)
-        P, weights, scaled = fixture(d / "model")
+        P, weights, scaled = fixture(d / "model", width)
         corpora(d / "corpora")
         rng = random.Random(3)
         ids = [34 + i for i in rng.choices(range(len(CHARACTERS)), k=300)]
@@ -118,8 +129,15 @@ def main():
             for file in ("weights.bin", "schedule.h", "forward.h"):
                 assert (cli / file).read_bytes() == (out / file).read_bytes(), f"{name}: c2si lower and the C peer differ on {file}"
             binary = out / "model.bin"
-            run(c2si, "link", out / "schedule.h", out / "weights.bin", binary,
-                DEVELOPER_DIR=os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools"))
+            tools = os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
+            run(c2si, "link", out / "schedule.h", out / "weights.bin", binary, DEVELOPER_DIR=tools)
+            agreeing = binary
+            if exact:
+                (out / "exact").mkdir()
+                (out / "exact" / "schedule.h").write_text("#define RESIDUAL_INPUTS 63\n" + (out / "schedule.h").read_text())
+                (out / "exact" / "forward.h").write_bytes((out / "forward.h").read_bytes())
+                agreeing = out / "exact" / "model.bin"
+                run(c2si, "link", out / "exact" / "schedule.h", out / "weights.bin", agreeing, DEVELOPER_DIR=tools)
             teacher = np.fromfile(out / "teacher.f32", np.float32)
             packed = np.fromfile(out / "packed.f32", np.float32)
             at, worst = 0, dict(native=0., oracle=0., top1=1.)
@@ -128,26 +146,36 @@ def main():
                 t, p = teacher[at * V:(at + n) * V].reshape(n, V), packed[at * V:(at + n) * V].reshape(n, V)
                 at += n
                 assert np.allclose(t, want, atol=3e-5, rtol=3e-5), f"{name}: C FP32 reference differs from NumPy"
-                native = np.frombuffer(run(binary, "logits", "1", stdin=f"{n} {' '.join(map(str, r))}\n".encode()),
-                                       np.float32).reshape(n, V)
+                logits = lambda b: np.frombuffer(run(b, "logits", "1", stdin=f"{n} {' '.join(map(str, r))}\n".encode()),
+                                                 np.float32).reshape(n, V)
+                native = logits(binary)
                 assert np.isfinite(native).all(), f"{name}: nonfinite native logits"
-                gap, drift = abs(nll(native, r) - nll(p, r)), abs(nll(p, r) - nll(want, r))
+                gap, drift = abs(nll(logits(agreeing), r) - nll(p, r)), abs(nll(p, r) - nll(want, r))
                 top1 = float((native.argmax(1) == p.argmax(1)).mean())
                 assert gap <= PACKED_NLL_LIMIT, f"{name}, {n} tokens: native and packed differ by {gap:.3g} nats per token"
                 if n == len(ids):  # the long row: short rows' per-token averages are too noisy for a fixed limit
+                    default = abs(nll(native, r) - nll(p, r))
+                    assert default <= PACKED_NLL_LIMIT, f"{name}: the default link differs by {default:.3g} nats per token"
                     assert drift <= ORACLE_NLL_LIMIT, f"{name}: packed codes drift {drift:.3g} nats per token from NumPy"
                     assert top1 >= .9, f"{name}: native and packed agree on the top token at {top1:.0%} of positions"
                 worst = dict(native=max(worst["native"], gap), oracle=max(worst["oracle"], drift), top1=min(worst["top1"], top1))
             scores = {}
             for mode, extra in (("prefill", {}), ("steps", {"MODEL_SCORE_STEP": "1"}), ("direct", {"MODEL_DELTANET_DIRECT_TOKENS": "64"})):
-                lines = run(binary, "score", stdin=(d / "ids").read_bytes(), **extra).decode().splitlines()
+                lines = run(agreeing, "score", stdin=(d / "ids").read_bytes(), **extra).decode().splitlines()
                 scores[mode] = [float(x.split()[1]) / (len(r) - 1) for x, r in zip([x for x in lines if x.startswith("ROW ")], rows)]
                 assert len(scores[mode]) == len(rows) and scores[mode][0] == scores[mode][2], f"{name}: {mode} scores"
             modes = max(abs(a - b) for mode in ("steps", "direct") for a, b in zip(scores["prefill"], scores[mode]))
             assert modes <= MODE_NLL_LIMIT, f"{name}: prefill and token steps differ by {modes:.3g} nats per token"
             summary.append(f"{name}: native-packed {worst['native']:.2g}, packed-NumPy {worst['oracle']:.2g} nats/token, "
                            f"top-1 {worst['top1']:.0%}, prefill-steps {modes:.2g}")
-    print(f"check_hybrid_native: {PATTERN} quantized, lowered, linked and run; " + "; ".join(summary))
+    return f"{pattern}{' (residual-plane agreement)' if exact else ''}: " + "; ".join(summary)
+
+
+def main():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_", "MODELC_", "VECLIB_"))}
+    env.update(SETTINGS)
+    cases = [c for c in CASES if len(sys.argv) < 2 or c[0] in sys.argv[1:]]
+    print("check_hybrid_native: quantized, lowered, linked and run; " + "; ".join(check(*c, env) for c in cases))
 
 
 if __name__ == "__main__":

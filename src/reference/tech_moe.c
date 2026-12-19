@@ -272,7 +272,7 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
 // expert two products (up, down) around the op's activation, on z, or on its latent reduction (SLOT_LATENT_DOWN) whose
 // weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP).
 static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights,
-                           const float *z, size_t T, float *out, uint32_t *chosen)
+                           const float *z, size_t T, float *out, uint32_t *chosen, const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden, D = p->latent ? p->latent : W;
     float *buffer[8];
@@ -286,6 +286,7 @@ static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const 
     moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
     if (p->latent) tech_linear(z, T, M(LATENT_DOWN), NULL, latent);
     else memcpy(latent, z, T * W * sizeof(float));
+    if (taps && taps->tap) taps->tap(taps->context, TAP_EXPERT, latent, T, D);
     memset(sum, 0, T * D * sizeof(float));
     for (uint32_t e = 0; e < E; ++e) {
         size_t n = 0;
@@ -303,19 +304,22 @@ static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const 
     }
     if (p->latent) {
         for (size_t t = 0; t < T; ++t) tech_rms_row(sum + t * D, M(LATENT_NORM)->data, D, p->eps, sum + t * D);
+        if (taps && taps->tap) taps->tap(taps->context, TAP_LATENT, sum, T, D);
         tech_linear(sum, T, M(LATENT_UP), NULL, out);
     } else memcpy(out, sum, T * W * sizeof(float));
     for (int i = 0; i < 8; ++i) free(buffer[i]);
     free(rows), free(row_weight);
 }
 
-static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, size_t L, float *out)
+// A gate-free shared expert's matrices are quantized ones (the matrix list): its down input is tapped (TAP_DOWN).
+static void moe_add_shared(const struct moe_p *p, const struct matrix *w, const float *x, size_t T, size_t L, float *out,
+                           const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns;
     const struct matrix shared[] = {*M(SHARED_GATE), *M(SHARED_UP), *M(SHARED_DOWN)};
     const struct ffn_p ffn = {p->shared_hidden, p->activation, p->clamp};
     float *result = tech_scratch(SCRATCH_EXPERT, T * W);
-    for (size_t r = 0; r < T; r += L) tech_ffn(&ffn, shared, x + r * W, L, result + r * W, NULL);
+    for (size_t r = 0; r < T; r += L) tech_ffn(&ffn, shared, x + r * W, L, result + r * W, p->activation == ACT_SWIGLU ? NULL : taps);
     float *scale = NULL;
     if (M(SHARED_EXPERT_GATE)->data) {
         scale = tech_scratch(SCRATCH_ROUTER, T);
@@ -354,7 +358,7 @@ void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct l
         check(p->score == SCORE_SIGMOID && p->renormalize && M(ROUTER_BIAS)->data && (L == T || !weights->routed_input),
               "reference: experts without a gate are implemented with sigmoid routing and a selection bias");
         const float *z = weights->routed_input ? weights->routed_input : x;
-        for (size_t r = 0; r < T; r += L) moe_two_matrix(p, w, weights, z + r * W, L, out + r * W, chosen + r * p->top_k);
+        for (size_t r = 0; r < T; r += L) moe_two_matrix(p, w, weights, z + r * W, L, out + r * W, chosen + r * p->top_k, taps);
     } else if (p->score == SCORE_SIGMOID) {
         check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
               "reference: sigmoid routing is implemented with renormalized weights, a selection bias and softcaps");
@@ -365,7 +369,7 @@ void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct l
         moe_softmax(p, w, weights, x, T, L, out, chosen, taps);
     }
     // The vendor adds the shared output after the ordered sum of routed experts.
-    if (F) moe_add_shared(p, w, x, T, L, out);
+    if (F) moe_add_shared(p, w, x, T, L, out, taps);
     if (taps && taps->route) taps->route(taps->context, chosen, T);
     free(chosen);
 }

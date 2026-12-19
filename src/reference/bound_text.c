@@ -146,14 +146,15 @@ static struct matrix bound_expert(const void *context, unsigned expert, int whic
     const struct bound_text_layer *layer = context;
     if (!layer->codes) return reference_stacked_expert(&layer->source, expert, which, out);
     const struct model *m = layer->reference->model;
-    const size_t W = m->width, F = m->expert_hidden;
+    const size_t W = model_expert_width(m), F = m->expert_hidden;
     const unsigned format = layer->widths ? layer->widths[expert] : layer->uniform, gate = expert_gate_width(format);
-    check(format != WIDTH_PRUNED && which >= 0 && which < 3, "reference: invalid bound packed expert request");
+    const int first = 3 - (int)model_expert_matrices(m);  // a gate-free expert stores up, then down
+    check(format != WIDTH_PRUNED && which >= first && which < 3, "reference: invalid bound packed expert request");
     const uint8_t *at = layer->codes;
     if (layer->widths) {
         for (unsigned e = 0; e < expert; ++e) at += expert_bytes(m, layer->widths[e]);
     } else at += (size_t)expert * expert_bytes(m, format);
-    at += (size_t)which * pack_bytes(F, W, gate);
+    at += (size_t)(which - first) * pack_bytes(F, W, gate);
     const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
     unpack_matrix(at, rows, columns, which == 2 ? expert_down_width(format) : gate,
                   which == 2 ? &layer->down_rotation : &layer->gate_rotation, out);
@@ -191,7 +192,7 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
     if (i != SIZE_MAX && r->packed[i]) {
         layer->codes = r->packed[i], layer->uniform = r->bits[i];
         if (r->expert_bits) layer->widths = r->expert_bits + (size_t)a->layer * r->model->experts;
-        layer->gate_rotation = rotation_make(c->width);
+        layer->gate_rotation = rotation_make(model_expert_width(r->model));
         layer->down_rotation = rotation_make(r->model->expert_hidden);
     }
     return layer;
