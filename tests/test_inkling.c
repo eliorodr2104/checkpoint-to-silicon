@@ -110,12 +110,12 @@ static int check_readout_logits(bool real_geometry)
     for (size_t v = 0; v < cases; ++v)
         for (size_t t = 0; t < sizeof(tokens) / sizeof(*tokens); ++t) {
             const size_t V = vocabs[v], n = tokens[t];
-            const struct matrix head = {(float *)weights, V, W};
+            const struct matrix head = {(float *)weights, V, W, false};
             tech_linear(hidden, n, &head, NULL, whole);
             size_t unequal = 0;
             for (size_t first = 0, cols; first < V; first += cols) {
                 cols = inkling_head_tile_rows(V - first);
-                const struct matrix block = {head.data + first * W, cols, W};
+                const struct matrix block = {head.data + first * W, cols, W, false};
                 tech_linear(hidden, n, &block, NULL, tiled);
                 for (size_t i = 0; i < n; ++i)
                     for (size_t j = 0; j < cols; ++j) {
@@ -197,7 +197,7 @@ static void check_score_readout(struct inkling *original)
         float *logits = checked_malloc(T * V * sizeof(float));
         inkling_head(&k, weights);
         for (unsigned row = 0; row < ROWS; ++row) {
-            const struct matrix matrix = {weights, V, W};
+            const struct matrix matrix = {weights, V, W, false};
             const float *state = hidden + row * T * W;
             tech_linear(state, T - 1, &matrix, NULL, logits);
             tech_linear(state + (T - 1) * W, 1, &matrix, NULL, logits + (T - 1) * V);

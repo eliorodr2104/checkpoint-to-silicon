@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "../common/minifloat.h"
 #include "../common/util.h"
 #include "../quant/quant.h"
 #include "../quant/sequential.h"
@@ -52,6 +53,56 @@ void reference_widen(const struct tensor *t, size_t first, size_t count, float *
     parallel_for(count, 1 << 18, &(struct widen_job){t, out, first}, widen_range);
 }
 
+struct scaled_job { const struct tensor *t, *scale; enum source source; size_t first; float *out; };
+
+// Blocks [begin, end) of 32 elements after first.
+static void widen_blocks(const void *context, size_t begin, size_t end)
+{
+    const struct scaled_job *j = context;
+    for (size_t b = begin; b < end; ++b) {
+        const size_t at = j->first + 32 * b, block = at / 32;
+        float scale;
+        if (j->scale->dtype == DTYPE_U8) {
+            check(j->scale->data[block] != 255, "tensor %s: invalid E8M0 scale", j->scale->name);
+            scale = ldexpf(1, (int)j->scale->data[block] - 127);
+        } else {
+            memcpy(&scale, j->scale->data + 4 * block, sizeof(scale));
+            check(isfinite(scale) && scale > 0, "tensor %s: invalid block scale", j->scale->name);
+        }
+        float *out = j->out + 32 * b;
+        if (j->source == SRC_MXFP4) {
+            for (size_t i = 0; i < 32; i += 2) {
+                const uint8_t pair = j->t->data[(at + i) / 2];
+                out[i] = E2M1[pair & 15] * scale, out[i + 1] = E2M1[pair >> 4] * scale;
+            }
+        } else if (j->source == SRC_MXFP8) {
+            for (size_t i = 0; i < 32; ++i) out[i] = fp8_e4m3(j->t->data[at + i]) * scale;
+        } else {
+            widen_elements(j->t, at, at + 32, out);
+            for (size_t i = 0; i < 32; ++i) {
+                check(isfinite(out[i]), "tensor %s: nonfinite weight", j->t->name);
+                out[i] = e4m3_round(out[i] / scale) * scale;
+            }
+        }
+    }
+}
+
+void reference_widen_binding(const struct binding *b, unsigned expert, size_t first, size_t count, float *out)
+{
+    const struct tensor *t = b->experts ? b->experts[expert] : b->tensor;
+    const struct tensor *scale = b->expert_scales ? b->expert_scales[expert] : b->scale;
+    if (!scale) {
+        check(b->source == SRC_PLAIN, "tensor %s: its source format needs its scales", t->name);
+        reference_widen(t, first, count, out);
+        return;
+    }
+    check((b->source == SRC_MXFP4 || b->source == SRC_MXFP8 || b->source == SRC_E4M3_BLOCKS) && first % 32 == 0
+          && count % 32 == 0 && (scale->dtype == DTYPE_U8 || scale->dtype == DTYPE_F32),
+          "tensor %s: unsupported block-scaled widening", t->name);
+    if (b->source == SRC_E4M3_BLOCKS) widen_check(t);
+    parallel_for(count / 32, 1 << 13, &(struct scaled_job){t, scale, b->source, first, out}, widen_blocks);
+}
+
 static void widen_into(const struct tensor *t, float *out)
 {
     reference_widen(t, 0, tensor_elements(t), out);
@@ -67,7 +118,7 @@ static float *widen(const struct tensor *t)
 
 static struct matrix widen_matrix(const struct tensor *t)
 {
-    return t ? (struct matrix){widen(t), (size_t)t->shape[0], (size_t)t->shape[1]} : (struct matrix){NULL, 0, 0};
+    return t ? (struct matrix){widen(t), (size_t)t->shape[0], (size_t)t->shape[1], false} : (struct matrix){NULL, 0, 0, false};
 }
 
 static void reference_init(struct reference *r, const struct model *m, bool mapped)
@@ -79,7 +130,7 @@ static void reference_init(struct reference *r, const struct model *m, bool mapp
     if (c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
         const struct tensor *head = bound_text_head(m);
         r->mapped = mapped;
-        r->head = mapped ? (struct matrix){NULL, head->shape[0], head->shape[1]} : widen_matrix(head);
+        r->head = mapped ? (struct matrix){NULL, head->shape[0], head->shape[1], false} : widen_matrix(head);
         return;
     }
     if (c->checkpoint_layout == CHECKPOINT_LOOPED_TEXT_V1) {
@@ -96,14 +147,14 @@ static void reference_init(struct reference *r, const struct model *m, bool mapp
     r->mapped = mapped;
     r->final_norm = widen(model_find(m, ROLE_FINAL_NORM, -1, -1));
     if (mapped) {
-        r->head = (struct matrix){NULL, m->vocab, m->width};
+        r->head = (struct matrix){NULL, m->vocab, m->width, false};
         r->layers = calloc(m->layers, sizeof(*r->layers));
         check(r->layers, "out of memory");
         return;
     }
     r->embedding = widen(model_find(m, ROLE_EMBEDDING, -1, -1));
     const struct tensor *head = model_find(m, ROLE_HEAD, -1, -1);
-    r->head = head ? widen_matrix(head) : (struct matrix){r->embedding, m->vocab, m->width};
+    r->head = head ? widen_matrix(head) : (struct matrix){r->embedding, m->vocab, m->width, false};
     r->layers = checked_malloc(m->layers * sizeof(*r->layers));
     for (unsigned l = 0; l < m->layers; ++l) reference_layer_open(r->layers + l, m, l);
 }
@@ -150,7 +201,7 @@ static void layer_widen(struct reference_layer *y, const struct model *m, unsign
     static const enum role roles[3] = {ROLE_EXPERT_GATE, ROLE_EXPERT_UP, ROLE_EXPERT_DOWN};
     for (unsigned i = 0; i < 3 * m->experts; ++i) {
         const struct tensor *t = y->source[i] = model_find(m, roles[i / m->experts], l, (int)(i % m->experts));
-        y->expert_gate[i] = (struct matrix){NULL, (size_t)t->shape[0], (size_t)t->shape[1]};
+        y->expert_gate[i] = (struct matrix){NULL, (size_t)t->shape[0], (size_t)t->shape[1], false};
     }
 }
 
@@ -210,7 +261,7 @@ struct reference_layer *reference_layer(const struct reference *r, unsigned l)
         const size_t i = base + (size_t)k;
         const struct tensor *t = model_find(m, layer_roles[k], (int)l, -1);
         struct matrix *w = reference_slot(y, layer_roles[k]);
-        *w = (struct matrix){checked_malloc(tensor_elements(t) * sizeof(float)), (size_t)t->shape[0], (size_t)t->shape[1]};
+        *w = (struct matrix){checked_malloc(tensor_elements(t) * sizeof(float)), (size_t)t->shape[0], (size_t)t->shape[1], false};
         struct rotation rotation = rotation_make(w->columns);
         unpack_matrix(r->packed[i], w->rows, w->columns, r->bits[i], &rotation, w->data);  // quantize_prepared's values
         rotation_free(&rotation);
@@ -272,7 +323,7 @@ struct matrix reference_expert(const struct model *m, const struct reference_lay
     if (own->data) return *own;
     if (!y->packed) {
         widen_into(y->source[which * m->experts + e], into);
-        return (struct matrix){into, own->rows, own->columns};
+        return (struct matrix){into, own->rows, own->columns, false};
     }
     const size_t F = m->expert_hidden, W = m->width;
     const unsigned format = y->expert_bits ? y->expert_bits[e] : y->bits;
@@ -283,7 +334,7 @@ struct matrix reference_expert(const struct model *m, const struct reference_lay
     struct rotation rotation = rotation_make(own->columns);
     unpack_matrix(at, own->rows, own->columns, bits, &rotation, into);
     rotation_free(&rotation);
-    return (struct matrix){into, own->rows, own->columns};
+    return (struct matrix){into, own->rows, own->columns, false};
 }
 
 void reference_route(const struct model *m, float *p, size_t T, const unsigned *widths, uint32_t *chosen, float *weight)
@@ -293,7 +344,7 @@ void reference_route(const struct model *m, float *p, size_t T, const unsigned *
 
 // reference_layer as an application's weights: the Llama-shaped store (its first norm feeds the attention, the second
 // the FFN) seen through the block's binding offsets.
-static struct matrix vector(float *data, size_t rows) { return (struct matrix){data, rows, 1}; }
+static struct matrix vector(float *data, size_t rows) { return (struct matrix){data, rows, 1, false}; }
 
 static void dense_slots(const struct block *b, const struct reference_layer *y, size_t W, struct matrix *slot)
 {
@@ -681,7 +732,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         size_t expert_widens = 0, expert_hits = 0;
         const double started = seconds();
         double last = started;
-        struct matrix head = {NULL, k->unpadded, W};
+        struct matrix head = {NULL, k->unpadded, W, false};
         struct stream weights = {.fd = -1};
         if (progress)
             fprintf(stderr, "reference: scoring %zu rows of %zu tokens, forward batch %zu, %s readout\n",
@@ -815,7 +866,7 @@ static struct score score_hidden(const struct matrix *head, int head_file, const
             void *view = head->data ? NULL : mmap(NULL, bytes, PROT_READ, MAP_SHARED, head_file, (off_t)(offset - prefix));
             check(view != MAP_FAILED, "reference: could not map readout tile");
             float *weights = view ? (float *)((char *)view + prefix) : head->data + first * W;
-            tech_linear(hidden + t0 * W, n, &(struct matrix){weights, cols, W}, NULL, tile);
+            tech_linear(hidden + t0 * W, n, &(struct matrix){weights, cols, W, false}, NULL, tile);
             for (size_t t = 0; t < n; ++t) memcpy(logits + t * V + first, tile + t * cols, cols * sizeof(float));
             if (view) check(!munmap(view, bytes), "reference: could not unmap readout tile");
         }

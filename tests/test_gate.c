@@ -339,7 +339,7 @@ static void test_gate_teacher_export(void)
     struct model m = {.directory = directory, .width = 1, .vocab = REFERENCE_TOP, .file_count = 2,
                       .norm_eps = 1e-5f, .composition = &c};
     float embedding[REFERENCE_TOP] = {1}, head[REFERENCE_TOP] = {0, 4}, norm = 1;
-    struct reference r = {.model = &m, .embedding = embedding, .head = {head, REFERENCE_TOP, 1},
+    struct reference r = {.model = &m, .embedding = embedding, .head = {head, REFERENCE_TOP, 1, false},
                           .final_norm = &norm, .mapped = true};
     char checkpoint[2][65];
     sha256_bytes((const uint8_t *)"shard-one", 9, checkpoint[0]);
@@ -455,7 +455,7 @@ static void test_search_cache(const char *binary, char *directory, const char *p
     struct composition c = {.width = 1, .vocab = REFERENCE_TOP, .readout = REFERENCE_TOP};
     struct model m = {.directory = directory, .width = 1, .vocab = REFERENCE_TOP, .norm_eps = 1e-5f, .composition = &c};
     float embedding[REFERENCE_TOP] = {1}, head[REFERENCE_TOP] = {0}, norm = 1;
-    struct reference r = {.model = &m, .embedding = embedding, .head = {head, REFERENCE_TOP, 1}, .final_norm = &norm};
+    struct reference r = {.model = &m, .embedding = embedding, .head = {head, REFERENCE_TOP, 1, false}, .final_norm = &norm};
     char checkpoint[1][65] = {{0}};
     struct panels p = {.mask = 1, .ids = {calloc(PANEL_LENGTH, sizeof(uint32_t))}, .count = {PANEL_LENGTH}};
     assert(p.ids[0]);

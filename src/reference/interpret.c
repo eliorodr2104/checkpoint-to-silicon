@@ -13,8 +13,16 @@
 
 void tech_linear(const float *x, size_t count, const struct matrix *w, const float *bias, float *y)
 {
+    float *rounded = NULL;
+    if (w->round_input) {
+        rounded = checked_malloc(count * w->columns * sizeof(float));
+        memcpy(rounded, x, count * w->columns * sizeof(float));
+        moe_quantize_input(rounded, count, w->columns, false);
+        x = rounded;
+    }
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)count, (int)w->rows, (int)w->columns, 1, x,
                 (int)w->columns, w->data, (int)w->columns, 0, y, (int)w->rows);
+    free(rounded);
     if (bias)
         for (size_t t = 0; t < count; ++t)
             for (size_t i = 0; i < w->rows; ++i) y[t * w->rows + i] += bias[i];

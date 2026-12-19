@@ -472,10 +472,10 @@ static void test_bound_block(unsigned E, unsigned TOP)
             if (k->ops[j].tech == TECH_MOE) moe = k->ops + j;
         for (unsigned j = 0; j < k->bindings; ++j) {
             const struct tensor *t = c->bindings[a->layer][j].tensor;
-            if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+            if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1, false};
         }
-        const struct stacked_expert_source source = {op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
-                                                     op_binding(c, moe, a->layer, SLOT_EXPERT_DOWN)->tensor, NULL};
+        const struct stacked_expert_source source = {.gate_up = op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
+                                                     .down = op_binding(c, moe, a->layer, SLOT_EXPERT_DOWN)->tensor};
         memset(counts, 0, 2 * E * 4), memset(sizes, 0, (size_t)ROWS * E * 4);
         struct route_counts route[2] = {{counts, NULL, TOP, E, L}, {counts + E, sizes, TOP, E, L}};
         for (size_t r = 0; r < ROWS; ++r) {  // the oracle: whole rows, one after another
@@ -573,12 +573,12 @@ static void bench_stages(unsigned T, unsigned W, unsigned E)
                                   .data = (const uint8_t *)gate_up, .bytes = (uint64_t)experts * 2 * F * W * 2};
         const struct tensor dn = {.name = "down", .dtype = DTYPE_BF16, .rank = 3, .shape = {experts, W, F},
                                   .data = (const uint8_t *)down, .bytes = (uint64_t)experts * W * F * 2};
-        const struct stacked_expert_source source = {&gu, &dn, NULL};
-        struct matrix slot[10] = {{randoms((size_t)experts * W, 0.05f), experts, W}};
-        slot[SLOT_SHARED_GATE - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W};
-        slot[SLOT_SHARED_UP - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W};
-        slot[SLOT_SHARED_DOWN - SLOT_ROUTER] = (struct matrix){randoms((size_t)W * F, 0.02f), W, F};
-        slot[SLOT_SHARED_EXPERT_GATE - SLOT_ROUTER] = (struct matrix){randoms(W, 0.05f), 1, W};
+        const struct stacked_expert_source source = {.gate_up = &gu, .down = &dn};
+        struct matrix slot[10] = {{randoms((size_t)experts * W, 0.05f), experts, W, false}};
+        slot[SLOT_SHARED_GATE - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W, false};
+        slot[SLOT_SHARED_UP - SLOT_ROUTER] = (struct matrix){randoms((size_t)F * W, 0.02f), F, W, false};
+        slot[SLOT_SHARED_DOWN - SLOT_ROUTER] = (struct matrix){randoms((size_t)W * F, 0.02f), W, F, false};
+        slot[SLOT_SHARED_EXPERT_GATE - SLOT_ROUTER] = (struct matrix){randoms(W, 0.05f), 1, W, false};
         const struct layer_weights weights = {.expert = reference_stacked_expert, .context = &source};
         enum { ROWS = 8 };
         float *x = randoms((size_t)ROWS * T * W, 1), *out = malloc((size_t)ROWS * T * W * 4);

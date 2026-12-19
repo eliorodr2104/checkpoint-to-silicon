@@ -184,7 +184,7 @@ static void check_target_readout(void)
     assert(child >= 0);
     if (!child) {
         float weight = 1, hidden = 1;
-        const struct matrix head = {&weight, 1, 1};
+        const struct matrix head = {&weight, 1, 1, false};
         const uint32_t ids[] = {0, 1};
         score_hidden(&head, -1, &hidden, ids, 2, NULL, NULL, NULL, NULL, 0, NULL);
         _exit(0);

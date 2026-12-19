@@ -88,12 +88,12 @@ static void gated_attention_against_python(void)
         .rotary_dim = 4, .q_gate_packed = true, .qk_norm_offset = true, .theta = 10000000, .eps = 1e-6f,
     };
     const struct matrix weights[SLOT_CONV_WEIGHT - SLOT_Q] = {
-        [SLOT_Q - SLOT_Q] = {(float *)F("gqa.q"), 2 * H * D, W},
-        [SLOT_K - SLOT_Q] = {(float *)F("gqa.k"), KV * D, W},
-        [SLOT_V - SLOT_Q] = {(float *)F("gqa.v"), KV * D, W},
-        [SLOT_O - SLOT_Q] = {(float *)F("gqa.o"), W, H * D},
-        [SLOT_Q_NORM - SLOT_Q] = {(float *)F("gqa.qn"), D, 1},
-        [SLOT_K_NORM - SLOT_Q] = {(float *)F("gqa.kn"), D, 1},
+        [SLOT_Q - SLOT_Q] = {(float *)F("gqa.q"), 2 * H * D, W, false},
+        [SLOT_K - SLOT_Q] = {(float *)F("gqa.k"), KV * D, W, false},
+        [SLOT_V - SLOT_Q] = {(float *)F("gqa.v"), KV * D, W, false},
+        [SLOT_O - SLOT_Q] = {(float *)F("gqa.o"), W, H * D, false},
+        [SLOT_Q_NORM - SLOT_Q] = {(float *)F("gqa.qn"), D, 1, false},
+        [SLOT_K_NORM - SLOT_Q] = {(float *)F("gqa.kn"), D, 1, false},
     };
     const float *const input[3] = {F("gqa.x")};
     float out[T * W];
@@ -212,7 +212,7 @@ static void decoder_composition_against_python(bool omit_ple)
             assert(moe && moe->p.moe.renormalize);
             for (unsigned j = 0; j < k->bindings; ++j) {
                 const struct tensor *t = c->bindings[a->layer][j].tensor;
-                if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+                if (t) slots[j] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1, false};
             }
             const struct stacked_expert_source source = {
                 .gate_up = op_binding(c, moe, a->layer, SLOT_EXPERT_GATE_UP)->tensor,
@@ -231,11 +231,11 @@ static void decoder_composition_against_python(bool omit_ple)
         struct matrix weights[4] = {0};
         for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
             const struct tensor *t = op_binding(c, final, -1, slot)->tensor;
-            weights[slot - SLOT_HYPER_NORM] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+            weights[slot - SLOT_HYPER_NORM] = (struct matrix){(float *)t->data, t->shape[0], t->rank > 1 ? t->shape[1] : 1, false};
         }
         interpret_hyper_read(&final->p.hyper, weights, s.h, W, tokens, merged, NULL);
         const struct tensor *head = op_binding(c, final + 1, -1, SLOT_UNEMBED_WEIGHT)->tensor;
-        tech_linear(merged, tokens, &(struct matrix){(float *)head->data, V, W}, NULL, logits);
+        tech_linear(merged, tokens, &(struct matrix){(float *)head->data, V, W, false}, NULL, logits);
         if (!trial) expect("decoder prefill logits vs vendor math", gap(logits, F("mh.logits"), T * V), 5e-6);
         else prefix_gap = fmax(prefix_gap, gap(logits + (tokens - 1) * V, F("mh.logits") + (tokens - 1) * V, V));
     }
@@ -251,10 +251,10 @@ static struct matrix fixture_stacked_experts(const void *fixture, unsigned exper
 {
     (void)into;
     const struct shared_fixture *source = fixture;
-    if (which == 2) return (struct matrix){(float *)source->down + expert * SHARED_WIDTH * ROUTED_FFN, SHARED_WIDTH, ROUTED_FFN};
+    if (which == 2) return (struct matrix){(float *)source->down + expert * SHARED_WIDTH * ROUTED_FFN, SHARED_WIDTH, ROUTED_FFN, false};
     assert(which == 0 || which == 1);
     const size_t row = (2 * expert + (unsigned)which) * ROUTED_FFN;
-    return (struct matrix){(float *)source->gate_up + row * SHARED_WIDTH, ROUTED_FFN, SHARED_WIDTH};
+    return (struct matrix){(float *)source->gate_up + row * SHARED_WIDTH, ROUTED_FFN, SHARED_WIDTH, false};
 }
 
 static void fixture_shared_routes(void *fixture, const uint32_t *values, size_t T)
@@ -266,11 +266,11 @@ static void fixture_shared_routes(void *fixture, const uint32_t *values, size_t 
 static void shared_moe_against_python(void)
 {
     const struct matrix m[SLOT_READ_QUERIES - SLOT_ROUTER] = {
-        [0] = {(float *)F("sh.router"), SHARED_EXPERTS, SHARED_WIDTH},
-        [SLOT_SHARED_GATE - SLOT_ROUTER] = {(float *)F("sh.gate"), SHARED_FFN, SHARED_WIDTH},
-        [SLOT_SHARED_UP - SLOT_ROUTER] = {(float *)F("sh.up"), SHARED_FFN, SHARED_WIDTH},
-        [SLOT_SHARED_DOWN - SLOT_ROUTER] = {(float *)F("sh.down"), SHARED_WIDTH, SHARED_FFN},
-        [SLOT_SHARED_EXPERT_GATE - SLOT_ROUTER] = {(float *)F("sh.sg"), 1, SHARED_WIDTH},
+        [0] = {(float *)F("sh.router"), SHARED_EXPERTS, SHARED_WIDTH, false},
+        [SLOT_SHARED_GATE - SLOT_ROUTER] = {(float *)F("sh.gate"), SHARED_FFN, SHARED_WIDTH, false},
+        [SLOT_SHARED_UP - SLOT_ROUTER] = {(float *)F("sh.up"), SHARED_FFN, SHARED_WIDTH, false},
+        [SLOT_SHARED_DOWN - SLOT_ROUTER] = {(float *)F("sh.down"), SHARED_WIDTH, SHARED_FFN, false},
+        [SLOT_SHARED_EXPERT_GATE - SLOT_ROUTER] = {(float *)F("sh.sg"), 1, SHARED_WIDTH, false},
     };
     float out[SHARED_TOKENS * SHARED_WIDTH];
     uint32_t chosen[SHARED_TOKENS * SHARED_TOP];

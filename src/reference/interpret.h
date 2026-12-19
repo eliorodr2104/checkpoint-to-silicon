@@ -27,6 +27,7 @@ struct carry {
 struct stacked_expert_source {
     const struct tensor *gate_up, *down;
     const struct model *model;  // eligible to reclaim mapped BF16 source pages under a memory limit
+    const struct binding *up_each, *down_each;  // one tensor per expert (no gate), in place of the stacked ones
 };
 struct matrix reference_stacked_expert(const void *source, unsigned expert, int which, float *into);
 

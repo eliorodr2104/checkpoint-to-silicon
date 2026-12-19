@@ -268,7 +268,7 @@ static double fold_ratio(const struct matrix *w, const double *h, const struct p
     float *folded = checked_malloc(elements * sizeof(float)), *values = checked_malloc(elements * sizeof(float));
     for (size_t r = 0; r < w->rows; ++r)
         for (size_t c = 0; c < n; ++c) folded[r * n + c] = w->data[r * n + c] * g[c];
-    const struct matrix original = {folded, w->rows, n};
+    const struct matrix original = {folded, w->rows, n, false};
     float *work = checked_malloc(elements * sizeof(float));
     memcpy(work, folded, elements * sizeof(float));
     quantize_prepared(work, w->rows, p, SENSITIVITY_ANCHOR, values, NULL);
@@ -323,7 +323,7 @@ static void measure(const struct matrix *w, const double *h, const struct prepar
         if (lower && b == SENSITIVITY_ANCHOR - 1) memcpy(lower, values, elements * sizeof(float));
         if (anchored && b == SENSITIVITY_ANCHOR) memcpy(anchored, values, elements * sizeof(float));
         if (b == SENSITIVITY_ANCHOR) {
-            anchor = replace(context, &(struct matrix){values, w->rows, n});
+            anchor = replace(context, &(struct matrix){values, w->rows, n, false});
             if (held) *heldout = output_error(w, values, held);
         }
     }
@@ -491,7 +491,7 @@ void sensitivity_measure(const struct reference *r, struct rows calibration, str
         out->elements[last] = (uint64_t)m->vocab * W;
         h = identity_moment(W);
         prepare(h, W, &p);
-        measure(&(struct matrix){r->embedding, m->vocab, W}, h, &p, out->kl + last * QUANT_WIDTHS, replace_embedding, &context, NULL, NULL, NULL, NULL, NULL,
+        measure(&(struct matrix){r->embedding, m->vocab, W, false}, h, &p, out->kl + last * QUANT_WIDTHS, replace_embedding, &context, NULL, NULL, NULL, NULL, NULL,
                 out->table + last * TABLE_WIDTHS, true, ratios + last * RATIOS);
         quant_prepared_free(&p);
         free(h);

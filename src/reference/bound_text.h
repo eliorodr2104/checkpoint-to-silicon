@@ -7,6 +7,7 @@
 
 struct model;
 struct tensor;
+struct binding;
 struct reference;
 struct application;
 struct interpret_taps;
@@ -25,7 +26,7 @@ void bound_text_reference_forward(const struct reference *reference, const uint3
 void bound_text_reference_carry(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry,
                                 float *merged, FILE *trace);
 struct matrix;
-struct matrix bound_text_read_weight(const struct tensor *tensor, float **owned);  // owned: free() when done, or NULL
+struct matrix bound_text_read_weight(const struct binding *binding, float **owned);  // owned: free() when done, or NULL
 void bound_text_embed(const struct reference *reference, const uint32_t *ids, unsigned tokens, float *carry, float *row);
 // PLE's actual fetched features, before its projected key/value, for a single row.
 float *bound_text_ple_inputs(const struct model *model, unsigned layer, const uint32_t *ids, unsigned tokens);

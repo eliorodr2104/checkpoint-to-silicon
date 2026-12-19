@@ -41,7 +41,7 @@ static float *widen(const struct tensor *t, size_t rows, size_t columns)
 
 static struct matrix matrix(const struct tensor *t, size_t rows, size_t columns)
 {
-    return (struct matrix){widen(t, rows, columns), rows, columns};
+    return (struct matrix){widen(t, rows, columns), rows, columns, false};
 }
 
 static unsigned count(const struct json *object, const char *key, double fallback)
@@ -145,7 +145,7 @@ static float *from_codes(const struct inkling *k, size_t i, size_t rows, size_t 
 static struct matrix coded(const struct inkling *k, unsigned l, int slot, const struct tensor *t, size_t rows, size_t columns)
 {
     float *values = from_codes(k, inkling_matrix(l, slot), rows, columns);
-    return values ? (struct matrix){values, rows, columns} : matrix(t, rows, columns);
+    return values ? (struct matrix){values, rows, columns, false} : matrix(t, rows, columns);
 }
 
 void inkling_layer_open(const struct inkling *k, unsigned l, struct inkling_layer *y)
@@ -370,7 +370,7 @@ static void inkling_slots(const struct inkling *k, const struct block *b, unsign
         struct matrix *x = slot + o->first - slot_first[o->tech];  // indexed by enum slot
         switch (o->tech) {
         case TECH_NORM:
-            if (!x[SLOT_NORM_WEIGHT].data) x[SLOT_NORM_WEIGHT] = (struct matrix){after ? y->mlp_norm : y->norm[norms++], W, 1};
+            if (!x[SLOT_NORM_WEIGHT].data) x[SLOT_NORM_WEIGHT] = (struct matrix){after ? y->mlp_norm : y->norm[norms++], W, 1, false};
             break;
         case TECH_ATTENTION:
             after = true;
@@ -381,7 +381,7 @@ static void inkling_slots(const struct inkling *k, const struct block *b, unsign
             x[SLOT_RELATIVE_PROJ].data = y->relative_proj, x[SLOT_K_CONV].data = y->k_conv, x[SLOT_V_CONV].data = y->v_conv;
             break;
         case TECH_READ:
-            x[SLOT_READ_QUERIES] = reads++ ? (struct matrix){y->mlp_query, 1, W} : (struct matrix){y->attention_queries, y->queries, W};
+            x[SLOT_READ_QUERIES] = reads++ ? (struct matrix){y->mlp_query, 1, W, false} : (struct matrix){y->attention_queries, y->queries, W, false};
             break;
         case TECH_CONV: x[SLOT_CONV_WEIGHT].data = convs++ ? y->mlp_conv : y->attention_conv; break;
         case TECH_MOE: x[SLOT_ROUTER] = y->router, x[SLOT_ROUTER_BIAS].data = y->router_bias; break;
@@ -420,7 +420,7 @@ static struct matrix expert(const void *context, unsigned e, int which, float *i
             for (unsigned j = 0; j < r->used; ++j)
                 if (r->id[j] == e) {
                     ++r->stats.expert_hits;
-                    return (struct matrix){r->buffer[j], 2 * F, W};
+                    return (struct matrix){r->buffer[j], 2 * F, W, false};
                 }
         } else if (r->used < r->slots) {
             into = r->buffer[r->used];
@@ -429,7 +429,7 @@ static struct matrix expert(const void *context, unsigned e, int which, float *i
         ++r->stats.expert_widens;
     }
     inkling_expert_weights(x->k, x->layer, e, into, into + 2 * F * W);
-    return (struct matrix){into, 2 * F, W};
+    return (struct matrix){into, 2 * F, W, false};
 }
 
 static void copy_feature(uint16_t *feature, size_t stride, const float *hidden, size_t rows, size_t width)
@@ -614,7 +614,7 @@ static void head_block(const struct inkling *k, const float *hidden, size_t T, s
                        float *logits)
 {
     inkling_head_rows(k, first, count, w);
-    tech_linear(hidden, T, &(struct matrix){w, count, k->model->width}, NULL, logits);
+    tech_linear(hidden, T, &(struct matrix){w, count, k->model->width, false}, NULL, logits);
     for (size_t i = 0; i < T * count; ++i) logits[i] = tanhf(logits[i] / k->logit_cap) * k->logit_cap;
 }
 

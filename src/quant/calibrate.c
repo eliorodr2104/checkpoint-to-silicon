@@ -362,7 +362,7 @@ static void dense_head_done(struct calibration *x, float *word)
     struct reference *r = &x->q->values;
     if (x->m->tied_embeddings) free(r->embedding), r->embedding = word;
     else free(r->head.data);
-    r->head = (struct matrix){word, r->head.rows, x->m->width};
+    r->head = (struct matrix){word, r->head.rows, x->m->width, false};
     quantized_release(x->q, 0);
     if (r->mapped) {  // the word (and a separate embedding) are read from their codes when used: rows, or per scoring
         if (x->m->tied_embeddings) r->embedding = NULL;
@@ -525,16 +525,20 @@ static void hash_tensor(CC_SHA256_CTX *h, const struct model *m, const struct te
     hash_bytes(h, t->data, t->bytes);
 }
 
-// A binding's tensors, and for an encoded one (NVFP4, MXFP8) every tensor named after it (its block scales).
+// A binding's tensors and block scales; for an encoded one without bound scales (NVFP4, MXFP8) every tensor named
+// after it (its scales and factors).
 static void hash_binding(CC_SHA256_CTX *h, const struct model *m, const struct binding *b)
 {
     if (!b->tensor) return;
     const struct tensor *const *each = b->experts ? b->experts : &b->tensor;
     const size_t count = b->experts ? m->experts : 1;
-    for (size_t e = 0; e < count; ++e)
+    for (size_t e = 0; e < count; ++e) {
         if (each[e]) hash_tensor(h, m, each[e]);
+        const struct tensor *scale = b->expert_scales ? b->expert_scales[e] : e ? NULL : b->scale;
+        if (scale) hash_tensor(h, m, scale);
+    }
     hash_bytes(h, &b->row0, sizeof(b->row0)), hash_bytes(h, &b->stride, sizeof(b->stride));
-    if (b->source == SRC_PLAIN) return;
+    if (b->source == SRC_PLAIN || b->scale || b->expert_scales) return;
     const size_t n = strlen(b->tensor->name);
     for (size_t i = 0; i < m->tensor_count; ++i)
         if (m->tensors + i != b->tensor && !strncmp(m->tensors[i].name, b->tensor->name, n)) hash_tensor(h, m, m->tensors + i);
@@ -1503,7 +1507,7 @@ static float *head_codes(struct calibration *x, struct word_cache *cache)
             prepare(second_moment(final, N, W), W, &p);
             free(final);
         }
-        const struct matrix w = {x->store->model_matrix ? x->store->model_matrix(x, 0) : NULL, vocab, W};
+        const struct matrix w = {x->store->model_matrix ? x->store->model_matrix(x, 0) : NULL, vocab, W, false};
         word = quantize_one(&w, head, &p, q, 0, x->model_values || cache, 0);
         if (cache) {
             free(cache->packed), free(cache->values);
@@ -1551,7 +1555,7 @@ static void embedding_matrix(struct calibration *x)
     } else {
         struct prepared p;
         prepare(identity_moment(W), W, &p);
-        const struct matrix w = {x->store->model_matrix ? x->store->model_matrix(x, last) : NULL, (size_t)t->shape[0], W};
+        const struct matrix w = {x->store->model_matrix ? x->store->model_matrix(x, last) : NULL, (size_t)t->shape[0], W, false};
         embedding = quantize_one(&w, t, &p, q, last, x->model_values, 0);
         quant_prepared_free(&p);
         if (calibrate_cache) entry_write(&e, key, "matrix"), put_codes(&e, q, last), entry_commit(&e);
@@ -1730,7 +1734,7 @@ static void bound_projection_pass(struct calibration *x, const struct stream *st
         enum slot slot;
         if (matrix_input(x->m, i, &slot) != tap) continue;
         const struct tensor *t = x->c->matrices[i].binding->tensor;
-        const struct matrix m = {NULL, t->shape[0], columns};
+        const struct matrix m = {NULL, t->shape[0], columns, false};
         quantize_one(&m, t, &prepared, x->q, i, false, 0);
         quantized_release(x->q, i);
     }

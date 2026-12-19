@@ -285,7 +285,7 @@ const struct recipe recipes[] = {
                  {"model.llm.middle_cycle_cross_pass_queries", "ctl_mlp", SLOT_MESSAGE_QUERY, 0, 0, 2, 1},
                  {"model.llm.middle_cycle_cross_pass_kv_queries", "ctl_k", SLOT_MESSAGE_QUERY, 0, 0, 2, 0},
                  {"model.llm.middle_cycle_cross_pass_kv_queries", "ctl_v", SLOT_MESSAGE_QUERY, 0, 0, 2, 1}},
-     .ignored = {"model.visual."}, .companions = {"_scale", "_amax", "_outer_scale_denominator"},
+     .ignored = {"model.visual."}, .companions = {{"_scale"}, {"_amax"}, {"_outer_scale_denominator"}},
      .matrices = {{"q", "attn", SLOT_Q}, {"k", "attn", SLOT_K}, {"v", "attn", SLOT_V}, {"gate", "attn", SLOT_GATE},
                   {"o", "attn", SLOT_O}, {"experts", "mlp", SLOT_EXPERT_GATE_UP}},
      .residual = RESIDUAL_BLOCK_ATTENTION, .checkpoint_layout = CHECKPOINT_LOOPED_TEXT_V1},

@@ -503,7 +503,7 @@ void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c
     const struct tensor *router = op_binding(com, moe, (int)l, SLOT_ROUTER)->tensor;
     check(gate->tensor && down->tensor && gate->source == SRC_PLAIN && down->source == SRC_PLAIN,
           "calibrate: bound experts require plain stacked gate/up and down tensors");
-    const struct stacked_expert_source stacked = {gate->tensor, down->tensor, m};
+    const struct stacked_expert_source stacked = {.gate_up = gate->tensor, .down = down->tensor, .model = m};
     float *raw = checked_malloc((size_t)m->experts * W * sizeof(float));
     reference_widen(router, 0, (size_t)m->experts * W, raw);
     double *pool = pooled_moment(x, c.count * c.length, W);
@@ -914,7 +914,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             const struct tensor *router = op_binding(com, moe, (int)l, SLOT_ROUTER)->tensor;
             float *data = checked_malloc(E * W * sizeof(float));
             reference_widen(router, 0, E * W, data);
-            bound_weights.router = (struct matrix){data, E, W}, y = &bound_weights;
+            bound_weights.router = (struct matrix){data, E, W, false}, y = &bound_weights;
             layer = bound_text_layer_open(r, com->run + l);
             measure_bound_inputs(layer, &stream, c, row, x, W);
         } else {
@@ -1097,7 +1097,7 @@ static void applied_expert(const struct applied_job *j, struct applied_work *w, 
                            float *y)
 {
     const size_t W = j->k->model->width, F = j->p->hidden;
-    moe_expert_capped(j->p, &(struct matrix){(float *)gu, 2 * F, W}, &(struct matrix){(float *)down, W, F}, w->xe, n,
+    moe_expert_capped(j->p, &(struct matrix){(float *)gu, 2 * F, W, false}, &(struct matrix){(float *)down, W, F, false}, w->xe, n,
                       w->hidden, w->act, y, false, false);
 }
 

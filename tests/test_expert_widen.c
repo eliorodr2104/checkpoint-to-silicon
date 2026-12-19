@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "../src/frontend/nvfp4.h"
+#include "../src/reference/interpret.h"
 
 enum { W = 160, F = 96, E = 3 };
 static uint8_t gu_values[E * 2 * F * W], gu_scales[E * 2 * F * W / 16];
@@ -110,8 +111,51 @@ static void check_layout(bool nvfp4)
     stream_close(&file);
 }
 
+// The block-scaled sources a companion scale tags (composition.h, enum source), on hand-computed blocks.
+static void check_scaled_sources(void)
+{
+    uint8_t pairs[32], e8m0[2] = {128, 125}, e4m3[32];
+    for (unsigned i = 0; i < 32; ++i) pairs[i] = (uint8_t)(i % 16 | (15 - i % 16) << 4), e4m3[i] = (uint8_t)(0x38 + i);
+    const float scales[1] = {0.25f};
+    uint16_t bf16[32];
+    for (unsigned i = 0; i < 32; ++i) {
+        const float v = 0.01f * (float)i - 0.1f;
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        bf16[i] = (uint16_t)(bits >> 16);
+    }
+    const struct tensor fp4 = {"w", DTYPE_U8, 2, {1, 32}, pairs, 32}, fp4_scale = {"w_scale", DTYPE_U8, 2, {1, 2}, e8m0, 2};
+    const struct tensor fp8 = {"v", DTYPE_F8_E4M3, 2, {1, 32}, e4m3, 32};
+    const struct tensor blocks = {"b", DTYPE_BF16, 2, {1, 32}, (const uint8_t *)bf16, 64};
+    const struct tensor f32_scale = {"s", DTYPE_F32, 2, {1, 1}, (const uint8_t *)scales, 4};
+    float out[64];
+    reference_widen_binding(&(struct binding){.tensor = &fp4, .source = SRC_MXFP4, .scale = &fp4_scale}, 0, 0, 64, out);
+    for (unsigned i = 0; i < 64; ++i) {
+        const uint8_t pair = pairs[i / 2];
+        assert(out[i] == E2M1[i % 2 ? pair >> 4 : pair & 15] * (i < 32 ? 2.0f : 0.25f));
+    }
+    reference_widen_binding(&(struct binding){.tensor = &fp8, .source = SRC_MXFP8, .scale = &f32_scale}, 0, 0, 32, out);
+    for (unsigned i = 0; i < 32; ++i) assert(out[i] == fp8_e4m3(e4m3[i]) * 0.25f);
+    reference_widen_binding(&(struct binding){.tensor = &blocks, .source = SRC_E4M3_BLOCKS, .scale = &f32_scale}, 0, 0, 32, out);
+    for (unsigned i = 0; i < 32; ++i) {
+        const uint32_t bits = (uint32_t)bf16[i] << 16;
+        float v;
+        memcpy(&v, &bits, sizeof(v));
+        assert(out[i] == e4m3_round(v / 0.25f) * 0.25f && (i != 1 || out[i] != v));
+    }
+    float x[64];
+    for (unsigned i = 0; i < 64; ++i) x[i] = 0.37f * (float)i - 5;
+    float y[2], w[128] = {0};
+    w[3] = 1, w[64 + 40] = 1;
+    tech_linear(x, 1, &(struct matrix){w, 2, 64, true}, NULL, y);
+    // Block 0 peaks at 5 (scale 2^-6), block 1 at 18.31 (scale 2^-4): each input is E4M3 at its block's scale.
+    assert(y[0] == e4m3_round(x[3] * 64) / 64 && y[1] == e4m3_round(x[40] * 16) / 16 && y[1] != x[40]);
+    printf("test_expert_widen: MXFP4, MXFP8 and E4M3-block sources and the rounded inputs of their products match\n");
+}
+
 int main(void)
 {
+    check_scaled_sources();
     reclaimable_scratch();
     check_layout(true);
     check_layout(false);

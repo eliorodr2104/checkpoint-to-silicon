@@ -74,7 +74,7 @@ int main(int argc, char **argv)
     struct matrix matrices[6];
     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {
         const unsigned j = (unsigned)(s - SLOT_NGRAM_KEY);
-        matrices[j] = bound_text_read_weight(bound(c, op, (int)layer, s)->tensor, owned + j);
+        matrices[j] = bound_text_read_weight(bound(c, op, (int)layer, s), owned + j);
         if (s >= SLOT_NGRAM_KEY_NORM && s <= SLOT_NGRAM_CONV_NORM)
             for (unsigned i = 0; i < N; ++i) matrices[j].data[i] += 1.f;
     }

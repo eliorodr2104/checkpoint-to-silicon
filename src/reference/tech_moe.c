@@ -16,6 +16,13 @@
 struct matrix reference_stacked_expert(const void *context, unsigned expert, int which, float *into)
 {
     const struct stacked_expert_source *source = context;
+    const struct binding *each = which == 2 ? source->down_each : which == 1 ? source->up_each : NULL;
+    if (each) {
+        const struct tensor *t = each->experts[expert];
+        const size_t rows = t->shape[0], columns = t->shape[1] * (each->source == SRC_MXFP4 ? 2 : 1);
+        reference_widen_binding(each, expert, 0, rows * columns, into);
+        return (struct matrix){into, rows, columns, binding_rounds_input(each)};
+    }
     const struct tensor *t = which == 2 ? source->down : source->gate_up;
     check(which >= 0 && which <= 2 && t && t->rank == 3 && expert < t->shape[0],
           "reference: invalid stacked expert access");
@@ -24,7 +31,7 @@ struct matrix reference_stacked_expert(const void *context, unsigned expert, int
     reference_widen(t, first, rows * columns, into);
     if (source->model && memory_budget && t->dtype == DTYPE_BF16)
         model_drop_range(source->model, t->data + first * sizeof(uint16_t), rows * columns * sizeof(uint16_t));
-    return (struct matrix){into, rows, columns};
+    return (struct matrix){into, rows, columns, false};
 }
 
 void moe_route_softmax(float *score, size_t T, size_t E, size_t K, bool renormalize, const unsigned *widths,
@@ -252,7 +259,7 @@ static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const str
             if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * W, x + i / K * W, W * sizeof(float)), ++n;
         if (!n) continue;
         const struct matrix gu = weights->expert(weights->context, e, 3, expert);
-        const struct matrix dw = {gu.data + 2 * F * W, W, F};
+        const struct matrix dw = {gu.data + 2 * F * W, W, F, false};
         moe_expert_capped(p, &gu, &dw, in, n, hidden, act, down, vendor, nvfp4);
         for (size_t i = 0; i < n; ++i)
             for (size_t c = 0; c < W; ++c) out[rows[i] * W + c] += down[i * W + c] * row_weight[i];

@@ -63,7 +63,9 @@ struct recipe {
     struct recipe_draft_tensor draft_tensors[8];
     const char *ignored[4];                 // name prefixes no op binds (a vision tower)
     const char *external[8];                // named metadata, table parts or weights outside the bounded forward
-    const char *companions[4];              // suffixes of tensors stored with a bound one (block scales)
+    // Tensors stored with a bound one: its name with suffix in place of `of` (NULL: appended). scale: the bound tensor's
+    // block scales (composition.h, enum source), else only accounted for.
+    struct recipe_companion { const char *suffix, *of; bool scale; } companions[4];
     struct recipe_matrix matrices[12];
     unsigned matrix_blocks[12];            // allowed block indices for a matrix entry; zero means every block
     enum residual residual;

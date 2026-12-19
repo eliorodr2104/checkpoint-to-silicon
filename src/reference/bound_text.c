@@ -18,18 +18,22 @@ const struct tensor *bound_text_head(const struct model *m)
     return op_binding(c, c->epilogue + c->epilogue_count - 1, -1, SLOT_UNEMBED_WEIGHT)->tensor;
 }
 
-struct matrix bound_text_read_weight(const struct tensor *t, float **owned)
+struct matrix bound_text_read_weight(const struct binding *b, float **owned)
 {
+    const struct tensor *t = b->tensor;
     if (!t) return (struct matrix){0};
+    check(!b->row0 && !b->stride && !b->experts, "reference: unsupported bound tensor layout %s", t->name);
     float *view;
-    if (t->dtype == DTYPE_F32) {
+    size_t columns = t->rank > 1 ? t->shape[1] : 1;
+    if (t->dtype == DTYPE_F32 && b->source == SRC_PLAIN) {
         view = (float *)t->data;
     } else {
-        const size_t n = tensor_elements(t);
+        if (b->source == SRC_MXFP4) columns *= 2;
+        const size_t n = t->shape[0] * columns;
         view = *owned = checked_malloc(n * sizeof(float));
-        reference_widen(t, 0, n, view);
+        reference_widen_binding(b, 0, 0, n, view);
     }
-    return (struct matrix){view, t->shape[0], t->rank > 1 ? t->shape[1] : 1};
+    return (struct matrix){view, t->shape[0], columns, binding_rounds_input(b)};
 }
 
 struct gather_job {
@@ -127,14 +131,14 @@ struct bound_text_layer {
 static struct matrix bound_weight(const struct reference *r, const struct binding *binding, size_t i, float **owned)
 {
     const struct tensor *t = binding->tensor;
-    if (!r->packed || !r->packed[i]) return bound_text_read_weight(t, owned);
+    if (!r->packed || !r->packed[i]) return bound_text_read_weight(binding, owned);
     check(t && t->rank == 2, "reference: expected a bound matrix");
     const size_t rows = t->shape[0], columns = t->shape[1];
     struct rotation rotation = rotation_make(columns);
     *owned = checked_malloc(rows * columns * sizeof(float));
     unpack_matrix(r->packed[i], rows, columns, r->bits[i], &rotation, *owned);
     rotation_free(&rotation);
-    return (struct matrix){*owned, rows, columns};
+    return (struct matrix){*owned, rows, columns, false};
 }
 
 static struct matrix bound_expert(const void *context, unsigned expert, int which, float *out)
@@ -153,7 +157,7 @@ static struct matrix bound_expert(const void *context, unsigned expert, int whic
     const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
     unpack_matrix(at, rows, columns, which == 2 ? expert_down_width(format) : gate,
                   which == 2 ? &layer->down_rotation : &layer->gate_rotation, out);
-    return (struct matrix){out, rows, columns};
+    return (struct matrix){out, rows, columns, false};
 }
 
 struct bound_text_layer *bound_text_layer_open(const struct reference *r, const struct application *a)
@@ -171,14 +175,14 @@ struct bound_text_layer *bound_text_layer_open(const struct reference *r, const 
             const unsigned at = o->first + s - slot_first[o->tech];
             const struct binding *binding = c->bindings[a->layer] + at;
             if (s == SLOT_EXPERT_GATE_UP) layer->source.gate_up = binding->tensor;
+            else if (s == SLOT_EXPERT_UP && binding->experts) layer->source.up_each = binding;
+            else if (s == SLOT_EXPERT_DOWN && binding->experts) layer->source.down_each = binding;
             else if (s == SLOT_EXPERT_DOWN) layer->source.down = binding->tensor;
             else if (binding->tensor && !layer->slot[at].data) {
-                check(!binding->row0 && !binding->stride && !binding->experts && binding->source == SRC_PLAIN,
-                      "reference: unsupported bound tensor layout %s", binding->tensor->name);
                 size_t k = first;
                 while (k < end && c->matrices[k].binding != binding) ++k;
                 layer->slot[at] = k < end ? bound_weight(r, binding, k, layer->owned + at)
-                                         : bound_text_read_weight(binding->tensor, layer->owned + at);
+                                         : bound_text_read_weight(binding, layer->owned + at);
             }
         }
     }
@@ -305,7 +309,7 @@ void bound_text_merge(const struct model *m, unsigned tokens, const float *carry
     float *owned[4] = {0};
     for (enum slot slot = SLOT_HYPER_NORM; slot < SLOT_HYPER_INJECT; ++slot) {
         const unsigned at = slot - SLOT_HYPER_NORM;
-        weights[at] = bound_text_read_weight(op_binding(c, merge, -1, slot)->tensor, owned + at);
+        weights[at] = bound_text_read_weight(op_binding(c, merge, -1, slot), owned + at);
     }
     interpret_hyper_read(&merge->p.hyper, weights, carry, c->width, tokens, merged, NULL);
     for (unsigned i = 0; i < 4; ++i) free(owned[i]);

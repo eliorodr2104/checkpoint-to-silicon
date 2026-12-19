@@ -12,8 +12,9 @@
 #include "../common/score.h"
 #include "../ir/model.h"
 
-// One weight matrix in FP32, rows x columns, row-major (the checkpoint's [out, in] layout).
-struct matrix { float *data; size_t rows, columns; };
+// One weight matrix in FP32, rows x columns, row-major (the checkpoint's [out, in] layout). round_input: its source is
+// block-scaled, so its products read the input rounded as binding_rounds_input says (tech_linear).
+struct matrix { float *data; size_t rows, columns; bool round_input; };
 
 struct reference_layer {
     float *attention_norm, *ffn_norm, *q_bias, *k_bias, *v_bias, *o_bias, *q_norm, *k_norm;  // NULL when absent
@@ -68,6 +69,9 @@ struct reference_layer *reference_layer(const struct reference *reference, unsig
 void reference_release(const struct reference *reference, unsigned l);
 // Elements [first, first + count) of a checkpoint tensor in FP32.
 void reference_widen(const struct tensor *tensor, size_t first, size_t count, float *out);
+// The same for a binding's tensor (expert e's when it holds one tensor per expert) in its source format, block scales
+// applied: the one widening of every block-scaled source (first and count whole blocks of 32 for those).
+void reference_widen_binding(const struct binding *binding, unsigned expert, size_t first, size_t count, float *out);
 // One layer's weights alone, widened (reference_layer_close frees them).
 void reference_layer_open(struct reference_layer *layer, const struct model *model, unsigned index);
 void reference_layer_close(struct reference_layer *layer, const struct model *model);

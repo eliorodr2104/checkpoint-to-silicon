@@ -46,8 +46,11 @@ extern const enum slot slot_first[TECH_COUNT + 1];
 const char *tech_name(enum tech tech);
 const char *slot_label(enum slot slot);
 
-// How a binding's tensor is stored in the checkpoint.
-enum source { SRC_PLAIN, SRC_NVFP4, SRC_MXFP8 };
+// How a binding's tensor is stored in the checkpoint, told by its dtype and its companion block scale (binding scale).
+// With a scale, one per 32 columns, E8M0 (U8) or FP32: MXFP4 (U8 pairs of E2M1, the even column in the low nibble),
+// MXFP8 (float8_e4m3fn) and E4M3 blocks (BF16, FP16 or FP32 values the vendor rounds to float8_e4m3fn under the scale).
+// Without one: U8 is NVFP4 and float8_e4m3fn MXFP8 with factors read by tensor name (src/frontend/nvfp4.c).
+enum source { SRC_PLAIN, SRC_NVFP4, SRC_MXFP8, SRC_MXFP4, SRC_E4M3_BLOCKS };
 
 // One tensor, or rows of one, an op uses. Experts: either one stacked tensor (experts x rows x columns) or, when the
 // checkpoint has one tensor per expert, experts holds them (count entries).
@@ -56,7 +59,14 @@ struct binding {
     const struct tensor **experts;
     uint32_t row0, stride;                // rows used: row0, row0 + stride, ... (interleaved gate/up: stride 2)
     enum source source;
+    const struct tensor *scale, **expert_scales;  // the block scales (per expert with experts), NULL: none
 };
+// A block-scaled source's product reads its input rounded to float8_e4m3fn per block of 32, under the power of two
+// that puts the block's largest magnitude in [256, 512) (the vendor's dynamic FP8 activations).
+static inline bool binding_rounds_input(const struct binding *b)
+{
+    return (b->scale || b->expert_scales) && b->source != SRC_NVFP4;
+}
 
 enum rope { ROPE_NONE, ROPE_PLAIN, ROPE_SCALED_LINEAR, ROPE_SCALED_BANDS };
 enum router_score { SCORE_SOFTMAX, SCORE_SIGMOID };

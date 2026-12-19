@@ -321,6 +321,24 @@ static bool shaped(const struct tensor *t, uint64_t rows, uint64_t columns)
     return columns ? t->rank == 2 && t->shape[0] == rows && t->shape[1] == columns : t->rank == 1 && t->shape[0] == rows;
 }
 
+// The same in the binding's source format: MXFP4 stores two columns per byte.
+static bool shaped_as(const struct binding *b, const struct tensor *t, uint64_t rows, uint64_t columns)
+{
+    return b->source == SRC_MXFP4 ? columns % 2 == 0 && shaped(t, rows, columns / 2) : shaped(t, rows, columns);
+}
+
+// A scaled binding's scales: rows x (columns / 32), E8M0 or FP32.
+static void check_scale(const struct binding *b, const struct tensor *t, const struct tensor *scale)
+{
+    check(scale, "tensor %s: missing block scales", t->name);
+    const uint64_t columns = t->rank == 2 ? t->shape[1] * (b->source == SRC_MXFP4 ? 2 : 1) : 0;
+    check(b->source != SRC_NVFP4 && t->rank == 2 && scale->rank == 2 && scale->shape[0] == t->shape[0]
+          && columns % 32 == 0 && scale->shape[1] == columns / 32 && (scale->dtype == DTYPE_U8 || scale->dtype == DTYPE_F32),
+          "tensor %s: unsupported block scales %s", t->name, scale->name);
+}
+
+static bool index_slot(enum slot s) { return s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM; }
+
 // Required bindings and the shapes of the common slots; the other slots are checked where they are widened.
 static void check_op(const struct composition *c, const struct op *o, int layer, const struct model *m)
 {
@@ -339,8 +357,8 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
             check(!b->tensor, "layer %d: unexpected n-gram injection tensor %s", layer, b->tensor->name);
             continue;
         }
-        const bool index_slot = s >= SLOT_QSA_QK && s <= SLOT_QSA_K_NORM;
-        const bool index_required = index_slot && o->p.attention.index_heads;
+        const bool indexing = index_slot(s);
+        const bool index_required = indexing && o->p.attention.index_heads;
         const bool required = index_required || s == SLOT_Q || s == SLOT_K || s == SLOT_V || s == SLOT_O || s == SLOT_FFN_GATE
                               || s == SLOT_FFN_UP || s == SLOT_FFN_DOWN || s == SLOT_ROUTER || s == SLOT_EXPERT_DOWN
                               || s == SLOT_CONV_WEIGHT || s == SLOT_EMBED_WEIGHT || s == SLOT_UNEMBED_WEIGHT
@@ -352,13 +370,19 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
                                   && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         check(b->tensor || !required, "layer %d: %s has no %s (%s)", layer, o->label, slot_label(s), m->model_type);
         if (!b->tensor) continue;
-        if (index_slot)
+        if (indexing)
             check(index_required && !b->stride && !b->row0 && b->source == SRC_PLAIN && b->tensor->dtype == DTYPE_BF16,
                   "tensor %s: expected a plain BF16 sparse index weight", b->tensor->name);
         if (o->tech == TECH_HYPER_READ || o->tech == TECH_DELTANET || o->tech == TECH_NGRAM)
-            check(!b->stride && !b->row0 && (b->tensor->dtype == DTYPE_BF16 || b->tensor->dtype == DTYPE_F32),
+            check(!b->stride && !b->row0 && !b->scale && (b->tensor->dtype == DTYPE_BF16 || b->tensor->dtype == DTYPE_F32),
                   "tensor %s: expected a plain BF16 or F32 mixer tensor", b->tensor->name);
-        if (b->stride || b->source != SRC_PLAIN) continue;
+        const bool scaled = b->scale || b->expert_scales;
+        if (b->scale) check_scale(b, b->tensor, b->scale);
+        for (unsigned e = 0; b->expert_scales && e < o->p.moe.experts; ++e) {
+            check(b->experts && b->experts[e], "layer %d: expert %u has scales and no %s", layer, e, slot_label(s));
+            check_scale(b, b->experts[e], b->expert_scales[e]);
+        }
+        if (b->stride || (b->source != SRC_PLAIN && !scaled)) continue;
         const struct attention_p *a = &o->p.attention;
         const uint64_t Q = (uint64_t)a->heads * a->head_dim, KV = (uint64_t)a->kv_heads * a->head_dim;
         const struct delta_p *d = &o->p.delta;
@@ -417,7 +441,7 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
         if (s == SLOT_EXPERT_GATE || s == SLOT_EXPERT_UP || s == SLOT_EXPERT_DOWN) {
             const bool down = s == SLOT_EXPERT_DOWN;
             for (unsigned e = 0; b->experts && e < o->p.moe.experts; ++e)
-                check(b->experts[e] && shaped(b->experts[e], down ? W : o->p.moe.hidden, down ? o->p.moe.hidden : W),
+                check(b->experts[e] && shaped_as(b, b->experts[e], down ? W : o->p.moe.hidden, down ? o->p.moe.hidden : W),
                       "layer %d: expert %u's %s is missing or does not match config.json", layer, e, slot_label(s));
             if (!b->experts)
                 check(b->tensor->rank == 3 && b->tensor->shape[0] == o->p.moe.experts
@@ -429,7 +453,7 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
                   && b->tensor->shape[1] == 2ull * o->p.moe.hidden && b->tensor->shape[2] == W,
                   "tensor %s: invalid stacked gate and up geometry", b->tensor->name);
         } else if (rows) {
-            check(shaped(b->tensor, rows, columns), "tensor %s: shape does not match config.json (expected %llu x %llu)",
+            check(shaped_as(b, b->tensor, rows, columns), "tensor %s: shape does not match config.json (expected %llu x %llu)",
                   b->tensor->name, (unsigned long long)rows, (unsigned long long)columns);
         }
     }
@@ -445,8 +469,35 @@ static void check_op(const struct composition *c, const struct op *o, int layer,
 static void bind(struct binding *b, const struct tensor *t, const struct recipe_tensor *p, unsigned row0)
 {
     check(!b->tensor, "tensor %s: a second tensor for one slot (%s)", t->name, b->tensor->name);
-    *b = (struct binding){t, NULL, row0, p->stride, t->dtype == DTYPE_U8 ? SRC_NVFP4 : t->dtype == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_PLAIN};
+    b->tensor = t, b->row0 = row0, b->stride = p->stride;  // its scales may be bound already
+    b->source = t->dtype == DTYPE_U8 ? SRC_NVFP4 : t->dtype == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_PLAIN;
 }
+
+// A block-scale companion t of the tensor bound (or to be bound) at b; expert: its expert, -1 for a whole tensor.
+static void attach_scale(struct binding *b, const struct tensor *t, int expert, unsigned experts)
+{
+    if (expert < 0) {
+        check(!b->scale, "tensor %s: a second scale for one slot", t->name);
+        b->scale = t;
+        return;
+    }
+    check((unsigned)expert < experts, "tensor %s: expert out of range", t->name);
+    if (!b->expert_scales) check((b->expert_scales = calloc(experts, sizeof(*b->expert_scales))), "out of memory");
+    check(!b->expert_scales[expert], "tensor %s: duplicate expert scale", t->name);
+    b->expert_scales[expert] = t;
+}
+
+// The source of a scaled binding from its values' dtype and its scales' (composition.h, enum source).
+static void tag_source(struct binding *b)
+{
+    const struct tensor *scale = b->expert_scales ? b->expert_scales[0] : b->scale;
+    check(b->tensor || (!b->scale && !b->expert_scales), "compose: block scales without their tensor");
+    if (!b->tensor || !scale) return;
+    const enum dtype values = b->tensor->dtype;
+    b->source = values == DTYPE_U8 ? (scale->dtype == DTYPE_F8_E4M3 ? SRC_NVFP4 : SRC_MXFP4)
+                : values == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_E4M3_BLOCKS;
+}
+
 
 // A tensor of the draft head: its model-level ones bind into draft.model, its layer's into the row bindings[layers]
 // under the name the same tensor has in a stored layer (draft_prefix swapped for layer_prefix).
@@ -459,7 +510,7 @@ static bool bind_draft(struct composition *c, const struct recipe *r, const stru
         if (!match(d->pattern, t->name, numbers, &found)) continue;
         struct binding *b = c->draft.model + d->role;
         check(!b->tensor, "tensor %s: a second tensor for one draft slot (%s)", t->name, b->tensor->name);
-        *b = (struct binding){t, NULL, 0, 0, SRC_PLAIN};
+        *b = (struct binding){.tensor = t};
         return true;
     }
     const char *at = strstr(r->draft_prefix, "%d"), *layer_at = strstr(r->layer_prefix, "%d");
@@ -477,7 +528,7 @@ static bool bind_draft(struct composition *c, const struct recipe *r, const stru
     check(length > 0 && (size_t)length < sizeof(name), "tensor %s: name too long", t->name);
     for (const struct recipe_tensor *p = r->tensors; p < r->tensors + RECIPE_TENSORS && p->pattern; ++p) {
         if (!match(p->pattern, name, numbers, &found) || found != 1 || numbers[0] != (int)n) continue;
-        if (p->slot >= SLOT_QSA_QK && p->slot <= SLOT_QSA_K_NORM && !indexed) return true;
+        if (index_slot(p->slot) && !indexed) return true;
         unsigned j = 0;
         while (j < labels->count && strcmp(labels->name[j], p->label)) ++j;
         check(j < labels->count, "compose: no op %s", p->label);
@@ -621,45 +672,56 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         }
         if (ignored) { ++c->tensors_ignored; continue; }
         char stripped[256];
+        const struct recipe_companion *companion = NULL;
         for (int pass = 0; pass < 2 && !bound; ++pass) {
             const char *name = t->name;
-            if (pass) {  // a companion: the name of a bound tensor plus a recipe suffix
+            if (pass) {  // a companion: the name of a bound tensor with a recipe suffix in place of its own
                 name = NULL;
-                for (int k = 0; k < 4 && r->companions[k] && !name; ++k) {
-                    const size_t n = strlen(t->name), s = strlen(r->companions[k]);
-                    if (n > s && n - s < sizeof(stripped) && !strcmp(t->name + n - s, r->companions[k]))
-                        snprintf(stripped, sizeof(stripped), "%.*s", (int)(n - s), t->name), name = stripped;
+                for (const struct recipe_companion *k = r->companions; k < r->companions + 4 && k->suffix && !name; ++k) {
+                    const size_t n = strlen(t->name), s = strlen(k->suffix);
+                    if (n <= s || strcmp(t->name + n - s, k->suffix)) continue;
+                    const int length = snprintf(stripped, sizeof(stripped), "%.*s%s", (int)(n - s), t->name, k->of ? k->of : "");
+                    check(length > 0 && (size_t)length < sizeof(stripped), "tensor %s: name too long", t->name);
+                    name = stripped, companion = k;
                 }
                 if (!name) break;
             }
             for (const struct recipe_tensor *p = r->tensors; p < r->tensors + RECIPE_TENSORS && p->pattern; ++p) {
                 int n[2], found;
                 if (!match(p->pattern, name, n, &found)) continue;
-                bound = true;
-                if (p->slot >= SLOT_QSA_QK && p->slot <= SLOT_QSA_K_NORM && !v[F_QSA_CONTEXT]) {
-                    ignored = true;
+                if (index_slot(p->slot) && !v[F_QSA_CONTEXT]) {
+                    bound = ignored = true;
                     break;
                 }
-                if (pass) break;
+                if (pass && !companion->scale) {
+                    bound = true;
+                    break;
+                }
                 const int layer = found ? n[0] - p->layer_offset : -1;
                 check(layer < (int)c->layers, "tensor %s: layer out of range", t->name);
                 if (layer < 0 && !p->loop_stride) {
                     const struct op *o = labelled(c->prologue, c->prologue_count, p->label);
                     if (!o) o = labelled(c->epilogue, c->epilogue_count, p->label);
                     check(o, "compose: no model-level op %s", p->label);
-                    bind(c->model_bindings + o->first + (p->slot - slot_first[o->tech]), t, p, 0);
+                    struct binding *b = c->model_bindings + o->first + (p->slot - slot_first[o->tech]);
+                    if (pass) attach_scale(b, t, -1, experts);
+                    else bind(b, t, p, 0);
+                    bound = true;
                     continue;
                 }
                 unsigned j = 0;
                 while (j < layer_labels.count && strcmp(layer_labels.name[j], p->label)) ++j;
                 check(j < layer_labels.count, "compose: no op %s", p->label);
                 const unsigned first = layer_labels.first[j] + (p->slot - slot_first[layer_labels.tech[j]]);
+                // One name may serve different ops by block (a projection of the recurrent or the attention mixer):
+                // a stored layer binds it to the label its block has.
+                if (layer >= 0 && !(layer_labels.blocks[j] & (1ull << c->block_of[layer] | 1ull << looped[layer]))) continue;
                 for (unsigned l = layer < 0 ? c->loop.start : (unsigned)layer;
                      l < (layer < 0 ? c->loop.end : (unsigned)layer + 1); ++l) {
-                    const uint64_t used = 1ull << c->block_of[l] | 1ull << looped[l];
-                    check(layer < 0 || (layer_labels.blocks[j] & used), "tensor %s: layer %u has no op %s", t->name, l, p->label);
                     struct binding *b = c->bindings[l] + first;
-                    if (found == 2) {  // one tensor per expert
+                    if (pass) {
+                        attach_scale(b, t, found == 2 ? n[1] : -1, experts);
+                    } else if (found == 2) {  // one tensor per expert
                         check(n[1] >= 0 && (unsigned)n[1] < experts, "tensor %s: expert out of range", t->name);
                         if (!b->experts) b->experts = calloc(experts, sizeof(*b->experts)), b->tensor = t;
                         check(b->experts && !b->experts[n[1]], "tensor %s: duplicate expert", t->name);
@@ -668,13 +730,17 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
                         bind(b, t, p, layer < 0 ? p->loop_stride * (l - c->loop.start) + p->loop_row : 0);
                     }
                 }
+                bound = true;
             }
         }
-        check(bound, "tensor %s: unknown for model_type %s", t->name, m->model_type);
+        check(bound, "tensor %s: unknown for model_type %s, or no op of its layer binds it", t->name, m->model_type);
         if (ignored) ++c->tensors_ignored;
         else ++c->tensors_bound;
     }
     free(looped);
+    for (unsigned l = 0; l <= c->layers; ++l)  // a scale can come before or after its tensor
+        for (unsigned i = 0; i < layer_labels.bindings; ++i) tag_source(c->bindings[l] + i);
+    for (unsigned i = 0; i < model_labels.bindings; ++i) tag_source(c->model_bindings + i);
 
     // The unembedding: its own tensor, else the embedding when tied.
     const struct op *embed = labelled(c->prologue, c->prologue_count, "embed"), *head = NULL;
@@ -771,7 +837,7 @@ void composition_cut(struct composition *c, unsigned layers)
     while (a < c->run_count && c->run[a].layer < layers) ++a;
     c->run_count = a;
     for (unsigned l = layers; l <= c->layers; ++l) {  // the last row is the draft layer's: a cut model has no draft
-        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
+        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts), free(c->bindings[l][i].expert_scales);
         free(c->bindings[l]);
     }
     c->bindings[layers] = calloc(c->blocks[0].bindings ? c->blocks[0].bindings : 1, sizeof(struct binding));
@@ -840,7 +906,7 @@ void composition_free(struct composition *c)
     if (!c) return;
     for (unsigned b = 0; b < c->block_count; ++b) free(c->blocks[b].ops);
     for (unsigned l = 0; l <= c->layers; ++l) {
-        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts);
+        for (unsigned i = 0; i < c->blocks[0].bindings; ++i) free(c->bindings[l][i].experts), free(c->bindings[l][i].expert_scales);
         free(c->bindings[l]);
     }
     free(c->blocks), free(c->block_of), free(c->run), free(c->ngram_layer), free(c->bindings), free(c->matrices), free(c);
@@ -886,7 +952,8 @@ static void print_op(FILE *out, const struct composition *c, const struct op *o,
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1] && layer >= -1; ++s) {
         const struct binding *b = op_binding(c, o, layer, s);
         if (!b->tensor) continue;
-        fprintf(out, "%s%s%s", any ? " " : "", slot_label(s), b->experts ? "[e]" : b->source == SRC_NVFP4 ? ":nvfp4" : b->source == SRC_MXFP8 ? ":mxfp8" : "");
+        static const char *const sources[] = {"", ":nvfp4", ":mxfp8", ":mxfp4", ":e4m3"};
+        fprintf(out, "%s%s%s%s", any ? " " : "", slot_label(s), b->experts ? "[e]" : "", sources[b->source]);
         any = true;
     }
     fputs("]\n", out);

@@ -26,7 +26,7 @@ struct bound_mtp *bound_mtp_open(const struct reference *r, unsigned variant)
     struct bound_mtp *m = calloc(1, sizeof(*m));
     check(m, "out of memory");
     m->reference = r, m->variant = variant;
-    for (unsigned k = 0; k < DRAFT_ROLES; ++k) m->weight[k] = bound_text_read_weight(c->draft.model[k].tensor, m->owned + k);
+    for (unsigned k = 0; k < DRAFT_ROLES; ++k) m->weight[k] = bound_text_read_weight(c->draft.model + k, m->owned + k);
     m->application = (struct application){(uint16_t)c->draft.block, (uint16_t)c->layers, 0, 0};
     return m;
 }
