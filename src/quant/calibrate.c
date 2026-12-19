@@ -143,7 +143,8 @@ static int input_of(enum slot slot, bool alias)
     case SLOT_Q: case SLOT_GATE: return TAP_Q;
     case SLOT_K: return alias ? TAP_Q : TAP_K;
     case SLOT_V: return alias ? TAP_Q : TAP_V;
-    case SLOT_DELTA_QKV: case SLOT_DELTA_Z: case SLOT_DELTA_A: case SLOT_DELTA_B: return TAP_Q;
+    case SLOT_DELTA_QKV: case SLOT_DELTA_Q: case SLOT_DELTA_K: case SLOT_DELTA_V:
+    case SLOT_DELTA_Z: case SLOT_DELTA_A: case SLOT_DELTA_B: return TAP_Q;
     case SLOT_O: case SLOT_DELTA_OUT: return TAP_O;
     case SLOT_FFN_GATE: case SLOT_FFN_UP: return TAP_MLP;
     case SLOT_FFN_DOWN: return TAP_DOWN;
@@ -1672,7 +1673,9 @@ static void bound_pass(struct calibration *x, const struct stream *stream, const
     struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
     bound_text_layer_set_ple(layer, x->ple_bundle);
     struct bound_tap tap = {inputs, moment, L, columns, slot, false};
-    const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap, .attention_only = slot != TAP_MLP};
+    // Stop at the first write unless the tap reads past it (an FFN's or experts' input, a dense FFN's down input).
+    const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap,
+                                        .attention_only = slot != TAP_MLP && slot != TAP_DOWN};
     for (size_t r = 0; r < x->rows.count; ++r) {
         stream_read(stream, r, 1, row);
         tap.seen = false;
@@ -1711,6 +1714,8 @@ static float *bound_staged_final(struct calibration *x) { return bound_final_fro
 static const struct store bound_store = {.streamed = true, .final = bound_final};
 static const struct store bound_head_store = {.streamed = true, .final = bound_staged_final};
 
+// The layer's matrices reading `tap`, GPTQ against its moment; nothing when none reads it. A block-scaled source is
+// quantized from its widened values (its scales applied).
 static void bound_projection_pass(struct calibration *x, const struct stream *stream, const struct application *a, float *row,
                                   int tap)
 {
@@ -1724,7 +1729,8 @@ static void bound_projection_pass(struct calibration *x, const struct stream *st
               "calibrate: incompatible bound projection in layer %u", a->layer);
         columns = t->shape[1];
     }
-    check(columns && columns % QUANT_GROUP == 0, "calibrate: unsupported bound projection input width %zu", columns);
+    if (!columns) return;
+    check(columns % QUANT_GROUP == 0, "calibrate: unsupported bound projection input width %zu", columns);
     double *moment = moment_new(columns);
     bound_pass(x, stream, a, row, tap, columns, moment, NULL, NULL);
     moment_scale(moment, columns, x->rows.count * x->rows.length);
@@ -1733,10 +1739,15 @@ static void bound_projection_pass(struct calibration *x, const struct stream *st
     for (size_t i = first; i < end; ++i) {
         enum slot slot;
         if (matrix_input(x->m, i, &slot) != tap) continue;
-        const struct tensor *t = x->c->matrices[i].binding->tensor;
-        const struct matrix m = {NULL, t->shape[0], columns, false};
-        quantize_one(&m, t, &prepared, x->q, i, false, 0);
+        const struct binding *b = x->c->matrices[i].binding;
+        const struct tensor *t = b->tensor;
+        const bool scaled = b->scale || b->source != SRC_PLAIN;
+        float *widened = scaled ? checked_malloc(t->shape[0] * columns * sizeof(float)) : NULL;
+        if (scaled) reference_widen_binding(b, 0, 0, t->shape[0] * columns, widened);
+        const struct matrix m = {widened, t->shape[0], columns, false};
+        quantize_one(&m, scaled ? NULL : t, &prepared, x->q, i, false, 0);
         quantized_release(x->q, i);
+        free(widened);
     }
     quant_prepared_free(&prepared);
 }
@@ -1746,9 +1757,9 @@ static void check_bound_calibration(const struct calibration *x, size_t first, s
 {
     const struct composition *c = x->c;
     const size_t L = x->rows.length;
-    check(x->q->values.mapped && c->residual.kind == RESIDUAL_HYPER && c->run_count == c->layers
-          && !c->loop.passes && x->rows.ids && L && x->rows.count && L <= c->context,
-          "calibrate: expected mapped hyper blocks and complete rows within dense scope");
+    check(x->q->values.mapped && (c->residual.kind == RESIDUAL_HYPER || c->residual.kind == RESIDUAL_STREAMS)
+          && c->run_count == c->layers && !c->loop.passes && x->rows.ids && L && x->rows.count && L <= c->context,
+          "calibrate: expected mapped hyper or streams blocks and complete rows within dense scope");
     check(options && !options->targets, "calibrate: bound decoder requires routed expert fitting without router refit");
     for (size_t i = first; i < end; ++i) {
         const struct matrix_entry *e = c->matrices + i;
@@ -1766,9 +1777,14 @@ static void bound_application_codes(struct calibration *x, const struct applicat
 {
     bound_projection_pass(x, input, a, row, TAP_Q);
     bound_projection_pass(x, input, a, row, TAP_O);
-    bound_pass(x, input, a, row, TAP_MLP, x->m->width, NULL, inputs, NULL);
-    quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
-    if (memory_budget) scratch_drop(inputs);
+    bound_projection_pass(x, input, a, row, TAP_MLP);  // a dense FFN's up (and gate), then its down
+    bound_projection_pass(x, input, a, row, TAP_DOWN);
+    const struct op *moe;
+    if (calibrate_collection(x->c, a->layer, &moe) != SIZE_MAX) {
+        bound_pass(x, input, a, row, TAP_MLP, x->m->width, NULL, inputs, NULL);
+        quantize_bound_experts(x->q, a->layer, x->rows, options, inputs);
+        if (memory_budget) scratch_drop(inputs);
+    }
     bound_pass(x, input, a, row, -1, 0, NULL, NULL, output);
     for (size_t i = composition_matrix_begin(x->c, a->layer); i < composition_matrix_begin(x->c, a->layer + 1); ++i) {
         check(x->q->packed[i], "calibrate: missing codes for %s", x->c->matrices[i].label);
@@ -1840,9 +1856,8 @@ static void quantized_arrays(struct quantized_model *q, const struct model *m, c
         q->expert_bits = checked_malloc((size_t)m->layers * E * sizeof(unsigned));
         for (size_t i = 0; i < (size_t)m->layers * E; ++i) {
             const struct op *moe;
-            const size_t matrix = calibrate_collection(c, (unsigned)(i / E), &moe);
-            check(matrix != SIZE_MAX, "quantize: missing expert matrix");
-            q->expert_bits[i] = experts->bits ? experts->bits[i] : bits[matrix];
+            const size_t matrix = calibrate_collection(c, (unsigned)(i / E), &moe);  // SIZE_MAX: a layer without experts
+            q->expert_bits[i] = matrix == SIZE_MAX ? WIDTH_PRUNED : experts->bits ? experts->bits[i] : bits[matrix];
         }
         q->values.expert_bits = q->expert_bits;
     }

@@ -366,8 +366,13 @@ unsigned *parse_widths(const struct model *m, const struct json *root, const cha
     for (size_t l = 0; l < (m->experts ? m->layers : 0); ++l) {
         const struct op *moe;
         const size_t slot = calibrate_collection(m->composition, (unsigned)l, &moe);
-        check(slot != SIZE_MAX, "%s: layer %zu has no expert collection", file, l);
         const struct json *row = experts ? experts->items + l : NULL;
+        if (slot == SIZE_MAX) {  // a layer without experts (a dense FFN between MoE layers): no widths, null or []
+            check(!row || row->type == JSON_NULL || (row->type == JSON_ARRAY && !row->count),
+                  "%s: layer %zu has no expert collection", file, l);
+            for (size_t e = 0; e < m->experts; ++e) widths[count + l * m->experts + e] = WIDTH_PRUNED;
+            continue;
+        }
         check(!row || (row->type == JSON_ARRAY && row->count == m->experts), "%s: incomplete expert widths for layer %zu", file, l);
         for (size_t e = 0; e < m->experts; ++e) {
             unsigned *width = widths + count + l * m->experts + e;

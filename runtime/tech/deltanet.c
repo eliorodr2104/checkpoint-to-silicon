@@ -26,7 +26,7 @@ static inline unsigned deltanet_width(const struct deltanet_p *p) { return 2 * p
 static void deltanet_conv_channels(const struct deltanet_p *p, const float *weight, float *ring, unsigned position,
                                    const float *in, unsigned T, float *out, unsigned c0, unsigned c1)
 {
-    const unsigned C = deltanet_width(p), back = p->taps - 1;
+    const unsigned C = deltanet_conv_width(p), back = p->taps - 1;
     for (unsigned t = 0; t < T; ++t) {
         const unsigned at = position + t;
         float *y = out + (size_t)t * C;
@@ -48,7 +48,7 @@ static void deltanet_conv_channels(const struct deltanet_p *p, const float *weig
 static void deltanet_conv(const struct deltanet_p *p, const float *weight, float *ring, unsigned position, const float *in,
                           unsigned T, float *out)
 {
-    deltanet_conv_channels(p, weight, ring, position, in, T, out, 0, deltanet_width(p));
+    deltanet_conv_channels(p, weight, ring, position, in, T, out, 0, deltanet_conv_width(p));
 }
 
 static void deltanet_inputs(const struct deltanet_p *p, const float *a_log, const float *dt_bias, float *qkv, const float *a,
@@ -451,11 +451,22 @@ static void deltanet_gated_norm(const struct deltanet_p *p, const float *weight,
                                 float *y)
 {
     for (size_t r = 0; r < (size_t)T * p->v_heads; ++r) {
-        const float *x = o + r * p->dv, *gate = z + r * p->dv;
+        const float *x = o + r * p->dv, *gate = z + r * p->dv, *w = weight + (p->head_norm ? r % p->v_heads * p->dv : 0);
+        if (p->gate_first) {  // o act(z) into y first (y may be o: elementwise), then its norm
+            float *h = y + r * p->dv;
+            for (unsigned j = 0; j < p->dv; j += 4) {
+                const float32x4_t zg = vld1q_f32(gate + j);
+                vst1q_f32(h + j, vmulq_f32(vld1q_f32(x + j), p->sigmoid_gate ? tech_sigmoid(zg) : tech_silu(zg)));
+            }
+            const float32x4_t inverse = vdupq_n_f32(1 / sqrtf(tech_dot(h, h, p->dv) / p->dv + p->eps));
+            for (unsigned j = 0; j < p->dv; j += 4)
+                vst1q_f32(y + r * p->dv + j, vmulq_f32(vmulq_f32(vld1q_f32(h + j), inverse), vld1q_f32(w + j)));
+            continue;
+        }
         const float32x4_t inverse = vdupq_n_f32(1 / sqrtf(tech_dot(x, x, p->dv) / p->dv + p->eps));
         for (unsigned j = 0; j < p->dv; j += 4) {
             const float32x4_t zg = vld1q_f32(gate + j), act = p->sigmoid_gate ? tech_sigmoid(zg) : tech_silu(zg);
-            vst1q_f32(y + r * p->dv + j, vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(x + j), inverse), vld1q_f32(weight + j)), act));
+            vst1q_f32(y + r * p->dv + j, vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(x + j), inverse), vld1q_f32(w + j)), act));
         }
     }
 }

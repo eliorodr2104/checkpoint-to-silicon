@@ -52,6 +52,7 @@ static bool product_slot(enum slot s)
            || s == SLOT_SHARED_GATE || s == SLOT_SHARED_UP || s == SLOT_SHARED_DOWN || s == SLOT_SHARED_EXPERT_GATE
            || s == SLOT_NGRAM_KEY || s == SLOT_NGRAM_VALUE
            || s == SLOT_DELTA_QKV || s == SLOT_DELTA_Z || s == SLOT_DELTA_A || s == SLOT_DELTA_B || s == SLOT_DELTA_OUT
+           || s == SLOT_DELTA_Q || s == SLOT_DELTA_K || s == SLOT_DELTA_V
            || s == SLOT_HYPER_DOWN || s == SLOT_HYPER_UP || s == SLOT_HYPER_INJECT;
 }
 
@@ -91,6 +92,12 @@ static size_t packed_matrix(const struct composition *c, const struct binding *b
 bool general_source_binding(const struct composition *c, const struct binding *b, enum slot slot)
 {
     return b && b->tensor && !expert_slot(slot) && (!c->tied || slot != SLOT_EMBED_WEIGHT) && packed_matrix(c, b) == SIZE_MAX;
+}
+
+static const struct binding *bound(const struct composition *c, const struct op *o, int layer, enum slot s)
+{
+    const struct binding *b = op_binding(c, o, layer, s);
+    return b && b->tensor ? b : NULL;
 }
 
 // One binding into the payload, once.
@@ -154,21 +161,41 @@ static void put(struct payload *p, const struct quantized_model *q, const struct
     place[places++] = x;
 }
 
+// Separate q, k and v convolutions ([channel][tap] each) as the runtime's one [tap][q | k | v channels], placed as q's.
+static void put_delta_convs(struct payload *p, const struct composition *c, const struct op *o, int layer)
+{
+    const struct binding *b[3] = {bound(c, o, layer, SLOT_DELTA_Q_CONV), bound(c, o, layer, SLOT_DELTA_K_CONV),
+                                  bound(c, o, layer, SLOT_DELTA_V_CONV)};
+    if (!b[0] || placed_of(b[0])) return;
+    const unsigned taps = o->p.delta.taps;
+    size_t channels = 0;
+    for (int i = 0; i < 3; ++i) {
+        check(b[i] && b[i]->source == SRC_PLAIN && !b[i]->scale && tensor_elements(b[i]->tensor) % taps == 0,
+              "lower: DeltaNet %s: separate convolutions need q, k and v [channel][tap]", o->label);
+        channels += tensor_elements(b[i]->tensor) / taps;
+    }
+    float *v = checked_malloc(channels * taps * sizeof(float));
+    for (int i = 0, at = 0; i < 3; at += (int)(tensor_elements(b[i]->tensor) / taps), ++i)
+        for (uint64_t ch = 0; ch < tensor_elements(b[i]->tensor) / taps; ++ch)
+            for (unsigned tap = 0; tap < taps; ++tap) v[tap * channels + at + ch] = element(b[i]->tensor, ch * taps + tap);
+    const struct placed x = {b[0], append(p, v, channels * taps * sizeof(float)), 0};
+    free(v);
+    place = realloc(place, (places + 1) * sizeof(*place));
+    check(place != NULL, "out of memory");
+    place[places++] = x;
+}
+
 static void put_op(struct payload *p, const struct quantized_model *q, const struct composition *c, const struct op *o, int layer,
                    const struct readout_order *words)
 {
+    if (o->tech == TECH_DELTANET) put_delta_convs(p, c, o, layer);
     for (enum slot s = slot_first[o->tech]; s < slot_first[o->tech + 1]; ++s) {
+        if (s == SLOT_DELTA_K_CONV || s == SLOT_DELTA_V_CONV) continue;  // in q's (put_delta_convs)
         const bool norm_offset = s == SLOT_HYPER_NORM || s == SLOT_QSA_Q_NORM || s == SLOT_QSA_K_NORM
                                  || (s >= SLOT_NGRAM_KEY_NORM && s <= SLOT_NGRAM_CONV_NORM)
                                  || (o->tech == TECH_ATTENTION && o->p.attention.qk_norm_offset && (s == SLOT_Q_NORM || s == SLOT_K_NORM));
         put(p, q, c, op_binding(c, o, layer, s), s, layer, words, norm_offset);
     }
-}
-
-static const struct binding *bound(const struct composition *c, const struct op *o, int layer, enum slot s)
-{
-    const struct binding *b = op_binding(c, o, layer, s);
-    return b && b->tensor ? b : NULL;
 }
 
 static void weight_of(FILE *f, const struct composition *c, const struct op *o, int layer, enum slot s)
@@ -198,14 +225,24 @@ static void hyper_weights(FILE *f, const struct composition *c, const struct op 
 // Attention's q, k/v and o, DeltaNet's input and output projections, and a barrier for unknown expert matrices.
 unsigned general_plan_entries(const struct op *o)
 {
-    return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_DELTANET ? 2 : o->tech == TECH_MOE;
+    return o->tech == TECH_ATTENTION ? 3 : o->tech == TECH_DELTANET || o->tech == TECH_FFN ? 2 : o->tech == TECH_MOE;
 }
 
 static bool has_state(const struct op *o) { return o->tech == TECH_ATTENTION; }
 
+// The convolved channels: q | k | v, k and v once per update.
 static size_t delta_channels(const struct delta_p *d)
 {
-    return 2 * (size_t)d->qk_heads * d->key_width + (size_t)d->v_heads * d->value_width;
+    const size_t u = d->updates > 1 ? d->updates : 1;
+    return (1 + u) * d->qk_heads * d->key_width + u * d->v_heads * d->value_width;
+}
+
+// runtime/tech/deltanet_driver.c's delta_row_floats.
+static size_t delta_row_floats(const struct delta_p *d)
+{
+    const size_t K = (size_t)d->qk_heads * d->key_width, V = (size_t)d->v_heads * d->value_width, H = d->v_heads;
+    const size_t U = d->updates > 1 ? d->updates : 1, C = 2 * K + V;
+    return 2 * (delta_channels(d) + V) + H + H * U + (U > 1 ? U * (C + 2 * H + V) : 0);
 }
 
 static const enum slot delta_projection[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_A, SLOT_DELTA_B, SLOT_DELTA_OUT};
@@ -380,13 +417,27 @@ static void hyper_buffer_kinds(const struct composition *c, const struct block *
     }
 }
 
+// A block kind no application runs is not lowered (a recipe's kinds absent from the layer pattern).
+static bool block_runs(const struct composition *c, unsigned b)
+{
+    for (unsigned a = 0; a < c->run_count; ++a)
+        if (c->run[a].block == b) return true;
+    return false;
+}
+
 static void check_general(const struct composition *c)
 {
     check(c->prologue_count >= 1 && c->prologue[0].tech == TECH_EMBED && (c->prologue_count == 1 || c->prologue[1].tech == TECH_NORM),
           "lower: the general driver takes an embedding and an optional norm before the first layer");
     const unsigned e = c->epilogue_count;
-    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
-    if (hyper) {
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER, streams = c->residual.kind == RESIDUAL_STREAMS;
+    if (streams) {
+        const struct op *read = c->epilogue;
+        check(c->prologue_count == 1 && e == 2 && read->tech == TECH_STREAM_READ && read[1].tech == TECH_UNEMBED
+                  && !read->in[0] && read->out[0] && read[1].in[0] == read->out[0]
+                  && read->p.stream.streams == c->residual.streams && c->width % 4 == 0,
+              "lower: the streams driver requires embedding, final streams read and readout");
+    } else if (hyper) {
         const struct op *merge = c->epilogue, *head = merge + 1;
         check(c->prologue_count == 1 && e == 2 && merge->tech == TECH_HYPER_READ && head->tech == TECH_UNEMBED
                   && !merge->in[0] && !merge->in[1] && !merge->in[2] && merge->out[0] && merge->out[0] < BUFFERS
@@ -402,15 +453,23 @@ static void check_general(const struct composition *c)
     }
     unsigned window = 0;
     for (unsigned b = 0; b < c->block_count; ++b) {
+        if (!block_runs(c, b)) continue;
         if (hyper) hyper_buffer_kinds(c, c->blocks + b, (enum hyper_buffer[BUFFERS]){0});
         unsigned mixers = 0;
         for (unsigned i = 0; i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             check(o->tech == TECH_READ || o->tech == TECH_NORM || o->tech == TECH_MESSAGE || o->tech == TECH_ATTENTION
                       || o->tech == TECH_CONV || o->tech == TECH_WRITE || o->tech == TECH_MOE || o->tech == TECH_DELTANET
-                      || (hyper && (o->tech == TECH_HYPER_READ || o->tech == TECH_HYPER_WRITE || o->tech == TECH_NGRAM)),
+                      || (hyper && (o->tech == TECH_HYPER_READ || o->tech == TECH_HYPER_WRITE || o->tech == TECH_NGRAM))
+                      || (streams && (o->tech == TECH_STREAM_READ || o->tech == TECH_STREAM_WRITE || o->tech == TECH_FFN)),
                   "lower: technology %s (op %s) is not in the general driver yet", tech_name(o->tech), o->label);
             check(o->tech != TECH_CONV || o->p.conv.channels == c->width, "lower: conv %s: not over the width", o->label);
+            check(o->tech != TECH_STREAM_READ || (!o->in[0] && o->out[0] && o->p.stream.streams == c->residual.streams),
+                  "lower: stream read %s: expected the carry in and a row out", o->label);
+            check(o->tech != TECH_STREAM_WRITE || (o->in[0] && o->out[0] == BUFFER_CARRY && o->p.stream.streams == c->residual.streams),
+                  "lower: stream write %s: expected a row in and the carry out", o->label);
+            check(o->tech != TECH_FFN || (o->in[0] && o->out[0] && o->p.ffn.hidden % 4 == 0),
+                  "lower: FFN %s: expected row buffers and whole tiles", o->label);
             check(o->tech != TECH_WRITE || c->residual.kind == RESIDUAL_BLOCK_ATTENTION, "lower: the general driver's writes are "
                   "block attention residuals");
             if (o->tech == TECH_MOE && o->p.moe.shared_hidden)
@@ -480,6 +539,32 @@ double general_fixed_bytes(const struct model *m)
     }
     free(seen);
     return bytes;
+}
+
+// Sign tables for the input widths of quantized matrices other than the width, the hidden and the query widths
+// (runtime rotation_of looks them up in rotation_extra).
+static void emit_rotations(FILE *out, const struct quantized_model *q, unsigned width, unsigned hidden, unsigned query)
+{
+    const struct composition *c = q->values.model->composition;
+    unsigned seen[64], count = 0;
+    for (size_t i = 0; i < c->matrix_count; ++i) {
+        const struct tensor *t = c->matrices[i].binding->tensor;
+        if (!q->bits[i] || !t || t->rank != 2) continue;
+        const unsigned n = (unsigned)(t->shape[1] * (c->matrices[i].binding->source == SRC_MXFP4 ? 2 : 1));
+        bool known = n == width || n == hidden || n == query;
+        for (unsigned j = 0; j < count && !known; ++j) known = seen[j] == n;
+        if (known) continue;
+        check(count < sizeof(seen) / sizeof(*seen), "lower: too many matrix input widths");
+        char upper[16], lower[16];
+        snprintf(upper, sizeof(upper), "E%u", n), snprintf(lower, sizeof(lower), "e%u", n);
+        signs(out, upper, lower, n);
+        seen[count++] = n;
+    }
+    if (!count) return;
+    fprintf(out, "#define MODEL_ROTATIONS %u\nstatic const struct { unsigned n, block; const signed char *signs; } rotation_extra[] = {", count);
+    for (unsigned j = 0; j < count; ++j)
+        fprintf(out, "%s{%u, MODEL_ROTATION_BLOCK_E%u, rotation_e%u}", j ? ", " : "", seen[j], seen[j], seen[j]);
+    fputs("};\n", out);
 }
 
 static void emit_dspark(FILE *out, const struct model *m)
@@ -594,7 +679,7 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                         i, rows, injection++);
         }
     } else fprintf(f, "    row_t *b[%d] = {s->h};\n", BUFFERS);
-    fputs("    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model;\n", f);
+    fputs("    float *conv = conv_state + r->conv * CONV_RING;\n    (void)conv, (void)model, (void)position;\n", f);
     if (slots)
         fprintf(f, "    // Compiler-assigned row slots for this visit (%u before reuse, excluding kernel-private scratch).\n"
                    "    row_t *scratch[%u];\n"
@@ -620,6 +705,15 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
             break;
         case TECH_HYPER_WRITE:
             fprintf(f, "    hyper_write(&%s, s->hyper, b[%u][0], inject[%u], T);\n", constant, o->in[0], o->in[1]);
+            break;
+        case TECH_STREAM_READ:
+            fprintf(f, "    stream_read(&%s, &w->%s, s->streams, 0, T, b[%u]);\n", constant, field, o->out[0]);
+            break;
+        case TECH_STREAM_WRITE:
+            fprintf(f, "    stream_write(&%s, &w->%s, s->streams, b[%u], T);\n", constant, field, o->in[0]);
+            break;
+        case TECH_FFN:
+            fprintf(f, "    ffn_op(&%s, &w->%s, b[%u], T, b[%u], r->plan + %u);\n", constant, field, o->in[0], o->out[0], plan_in);
             break;
         case TECH_READ:
             fprintf(f, "    residual_read(s, b[%u], w->%s, %u, 0, T, (row_t *const[]){b[%u], b[%u], b[%u]});  // %s\n", o->in[0],
@@ -772,7 +866,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
 {
     const struct model *m = q->values.model;
     const struct composition *c = m->composition;
-    const bool hyper = c->residual.kind == RESIDUAL_HYPER;
+    const bool hyper = c->residual.kind == RESIDUAL_HYPER, streams = c->residual.kind == RESIDUAL_STREAMS;
     check_general(c);
     check_ple(m);
     if (hyper) reuse = false;  // the width-only row planner does not model the injection buffers
@@ -783,9 +877,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     bool indexed = false;
     unsigned delta_dk = 0, delta_dv = 0;
     size_t delta_workspace = 0;
-    unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0, shared_hidden = 0;
+    unsigned hyper_rank = hyper ? c->epilogue[0].p.hyper.rank : 0, shared_hidden = 0, ffn_hidden = 0;
     for (unsigned b = 0; b < c->block_count; ++b)
-        for (unsigned i = 0; i < c->blocks[b].count; ++i) {
+        for (unsigned i = 0; block_runs(c, b) && i < c->blocks[b].count; ++i) {
             const struct op *o = c->blocks[b].ops + i;
             if (o->tech == TECH_CONV) taps = o->p.conv.taps > taps ? o->p.conv.taps : taps;
             if (o->tech == TECH_MOE) {
@@ -793,10 +887,11 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 if (o->p.moe.shared_hidden > shared_hidden) shared_hidden = o->p.moe.shared_hidden;
             }
             if (o->tech == TECH_MESSAGE) rank = o->p.message.rank;
+            if (o->tech == TECH_FFN && o->p.ffn.hidden > ffn_hidden) ffn_hidden = o->p.ffn.hidden;
             if (o->tech == TECH_HYPER_READ && o->p.hyper.rank > hyper_rank) hyper_rank = o->p.hyper.rank;
             if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
-                const size_t rows = 2 * (delta_channels(d) + (size_t)d->v_heads * (d->value_width + 1));
+                const size_t rows = delta_row_floats(d);
                 if (rows > delta_workspace) delta_workspace = rows;
                 if (d->key_width > delta_dk) delta_dk = d->key_width;
                 if (d->value_width > delta_dv) delta_dv = d->value_width;
@@ -819,7 +914,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             dynamic = a->kv_heads * a->taps > dynamic ? a->kv_heads * a->taps : dynamic;
             taps = a->taps > taps ? a->taps : taps;
         }
-    check(heads && hidden, "lower: the general driver needs an attention and a MoE op (dense FFN layers: not yet)");
+    if (!hidden) hidden = ffn_hidden;
+    check(hidden, "lower: the general driver needs a MoE or FFN op");
+    if (!heads) heads = kv_heads = 1, head = 64;  // no attention: a minimal KV shape the runtime keeps unused
     check(head % 64 == 0 || (head < 64 && head % 16 == 0), "lower: a head of %u dimensions (64k, or 16, 32, 48)", head);
     check(rank % 8 == 0, "lower: message gate rank %u (a multiple of 8)", rank);
     for (unsigned b = 0; b < c->block_count; ++b)
@@ -898,8 +995,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     unsigned context = indexed ? c->context : m->context && m->context < 32768 ? m->context : 32768;
     // KV capacity follows the emitted context limit.
     if (rope && c->context < context) context = c->context;
-    const struct op *final_norm = hyper ? NULL : c->epilogue + c->epilogue_count - 2;
-    const float norm_eps = hyper ? c->epilogue[0].p.hyper.eps : final_norm->p.norm.eps;
+    const struct op *final_norm = hyper || streams ? NULL : c->epilogue + c->epilogue_count - 2;
+    const float norm_eps = hyper ? c->epilogue[0].p.hyper.eps : streams ? c->epilogue[0].p.stream.eps : final_norm->p.norm.eps;
     fprintf(out, "#define MODEL_WIDTH %u\n#define MODEL_HIDDEN %u\n#define MODEL_HEADS %u\n#define MODEL_KV_HEADS %u\n"
                  "#define MODEL_HEAD_WIDTH %u\n#define MODEL_Q %u\n#define MODEL_KV %u\n#define MODEL_LAYERS %u\n"
                  "#define MODEL_VOCAB %u\n#define MODEL_CONTEXT %u\n#define MODEL_NORM_EPS %.9ef\n#define MODEL_ATTENTION_SCALE %.9ef\n"
@@ -917,7 +1014,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (hyper)
         fprintf(out, "#define MODEL_HYPER_STREAMS %u\n#define MODEL_HYPER_RANK_MAX %u\n#define MODEL_HYPER_BUFFERS %u\n",
                 c->residual.streams, hyper_rank, BUFFERS);
+    else if (streams) fprintf(out, "#define MODEL_STREAMS %u\n", c->residual.streams);
     else emit_dspark(out, m);
+    if (ffn_hidden) fprintf(out, "#define MODEL_FFN_HIDDEN %u\n", ffn_hidden);
     if (indexed) fputs("#define MODEL_QSA 1\n", out);
     if (shared_hidden) fprintf(out, "#define MODEL_MOE_SHARED_HIDDEN %u\n", shared_hidden);
     if (m->ple) emit_ple(out, m, weights_path, ple_hash, published);
@@ -926,6 +1025,7 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     signs(out, "WIDTH", "width", c->width);
     signs(out, "HIDDEN", "hidden", hidden);
     if (heads * head != c->width && heads * head != hidden) signs(out, "Q", "q", heads * head);
+    emit_rotations(out, q, c->width, hidden, heads * head);
     if (rope) {
         const unsigned pairs = rotary_dimensions(rope) / 2;
         fprintf(out, "#define MODEL_GENERAL_ROTARY_PAIRS %u\nstatic const float model_frequency[MODEL_HEAD_WIDTH / 2] = {", pairs);
@@ -946,6 +1046,10 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         hyper_weights(out, c, c->epilogue, -1);
         fputs(";\n", out);
     }
+    if (streams) {
+        fputs("static const struct stream_read_w final_read = {", out), vector_of(out, c, c->epilogue, -1, SLOT_STREAM_READ_LOGIT);
+        fputs(", ", out), vector_of(out, c, c->epilogue, -1, SLOT_STREAM_NORM), fputs("};\n", out);
+    }
 
     // Per block kind its struct (field o<i>_<label> per op that reads weights) and one row per stored layer of that kind.
     char name[96], field[96];
@@ -965,6 +1069,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             }
             else if (o->tech == TECH_DELTANET) fprintf(out, " struct delta_w %s;", field);
             else if (o->tech == TECH_HYPER_READ) fprintf(out, " struct hyper_w %s;", field);
+            else if (o->tech == TECH_STREAM_READ) fprintf(out, " struct stream_read_w %s;", field);
+            else if (o->tech == TECH_STREAM_WRITE) fprintf(out, " struct stream_write_w %s;", field);
+            else if (o->tech == TECH_FFN) fprintf(out, " struct ffn_w %s;", field);
             else if (o->tech == TECH_NGRAM) fprintf(out, " struct ple_w %s;", field);
             else if (o->tech == TECH_MESSAGE) fprintf(out, " struct message_w %s;", field);
             else if (o->tech == TECH_MOE) {
@@ -987,6 +1094,25 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 case TECH_NORM: vector_of(out, c, o, l, SLOT_NORM_WEIGHT); break;
                 case TECH_CONV: vector_of(out, c, o, l, SLOT_CONV_WEIGHT); break;
                 case TECH_HYPER_READ: hyper_weights(out, c, o, l); break;
+                case TECH_STREAM_READ: case TECH_STREAM_WRITE: {
+                    const enum slot first = o->tech == TECH_STREAM_READ ? SLOT_STREAM_READ_LOGIT : SLOT_STREAM_WRITE_LOGIT;
+                    for (enum slot j = first; j < first + 2; ++j) {
+                        check(bound(c, o, l, j) && !placed_of(bound(c, o, l, j))->bits, "lower: %s: missing F32 vector", o->label);
+                        fputs(j == first ? "{" : ", ", out), vector_of(out, c, o, l, j);
+                    }
+                    fputs("}", out);
+                    break;
+                }
+                case TECH_FFN:
+                    check(o->p.ffn.activation == ACT_RELU2_TANH ? !bound(c, o, l, SLOT_FFN_GATE) : placed_of(bound(c, o, l, SLOT_FFN_GATE))->bits,
+                          "lower: FFN %s: expected a quantized gate exactly with SwiGLU", o->label);
+                    for (enum slot j = SLOT_FFN_GATE; j <= SLOT_FFN_DOWN; ++j) {
+                        check(j == SLOT_FFN_GATE || (bound(c, o, l, j) && placed_of(bound(c, o, l, j))->bits),
+                              "lower: FFN %s: up and down must be quantized matrices", o->label);
+                        fputs(j == SLOT_FFN_GATE ? "{" : ", ", out), weight_of(out, c, o, l, j);
+                    }
+                    fputs("}", out);
+                    break;
                 case TECH_NGRAM:
                     for (enum slot s = SLOT_NGRAM_KEY; s <= SLOT_NGRAM_CONV; ++s) {
                         const struct placed *w = placed_of(bound(c, o, l, s));
@@ -1017,9 +1143,24 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                     break;
                 }
                 case TECH_DELTANET: {
-                    static const enum slot vectors[] = {SLOT_DELTA_CONV, SLOT_DELTA_A_LOG, SLOT_DELTA_DT_BIAS, SLOT_DELTA_NORM};
-                    for (unsigned j = 0; j < sizeof(delta_projection) / sizeof(*delta_projection); ++j) {
-                        const enum slot slot = delta_projection[j];
+                    // delta_w: qkv, z, a, b, out, the vectors, then q, k and v when split (qkv {0, 0}); a split op's
+                    // convolutions are one vector placed as q's (put_delta_convs).
+                    const bool split = bound(c, o, l, SLOT_DELTA_Q) != NULL;
+                    const enum slot vectors[] = {split ? SLOT_DELTA_Q_CONV : SLOT_DELTA_CONV, SLOT_DELTA_A_LOG, SLOT_DELTA_DT_BIAS,
+                                                 SLOT_DELTA_NORM};
+                    static const enum slot weights[] = {SLOT_DELTA_QKV, SLOT_DELTA_Z, SLOT_DELTA_A, SLOT_DELTA_B, SLOT_DELTA_OUT,
+                                                        SLOT_DELTA_Q, SLOT_DELTA_K, SLOT_DELTA_V};
+                    fputs("{", out);
+                    for (unsigned j = 0; j < sizeof(weights) / sizeof(*weights); ++j) {
+                        for (unsigned k = 0; j == 5 && k < sizeof(vectors) / sizeof(*vectors); ++k)
+                            fputs(", ", out), vector_of(out, c, o, l, vectors[k]);
+                        if (j == 5 && !split) break;
+                        const enum slot slot = weights[j];
+                        if (j) fputs(", ", out);
+                        if (split && slot == SLOT_DELTA_QKV) {
+                            fputs("{0, 0}", out);
+                            continue;
+                        }
                         const struct binding *binding = bound(c, o, l, slot);
                         const struct placed *w = placed_of(binding);
                         check(w, "lower: DeltaNet %s: missing projection %s", o->label, slot_label(slot));
@@ -1029,15 +1170,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                             check(t->rank == 2 && t->shape[0] % tile == 0 && t->shape[1] % QUANT_GROUP == 0,
                                   "lower: DeltaNet %s: projection %s must have complete packed tiles and input groups", o->label, slot_label(slot));
                         }
-                        if (slot == SLOT_DELTA_OUT && w->bits) {
-                            const unsigned v = o->p.delta.v_heads * o->p.delta.value_width;
-                            check(v == c->width || v == heads * head || v == hidden,
-                                  "lower: DeltaNet %s: quantized output projection needs an emitted input rotation", o->label);
-                        }
-                        fputs(j ? ", " : "{", out), weight_of(out, c, o, l, slot);
+                        weight_of(out, c, o, l, slot);
                     }
-                    for (unsigned j = 0; j < sizeof(vectors) / sizeof(*vectors); ++j)
-                        fputs(", ", out), vector_of(out, c, o, l, vectors[j]);
                     fputs("}", out);
                     break;
                 }
@@ -1089,8 +1223,21 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
             if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
                 const unsigned V = d->v_heads * d->value_width, rows[] = {(unsigned)delta_channels(d), V, d->v_heads, d->v_heads};
-                delta_ahead(out, c, o, l, delta_projection, rows, 4, c->width);
+                const unsigned K = d->qk_heads * d->key_width, U = d->updates > 1 ? d->updates : 1;
+                static const enum slot split[] = {SLOT_DELTA_Q, SLOT_DELTA_K, SLOT_DELTA_V, SLOT_DELTA_Z};
+                if (bound(c, o, l, SLOT_DELTA_Q))
+                    delta_ahead(out, c, o, l, split, (const unsigned[]){K, U * K, U * V, V}, 4, c->width);
+                else delta_ahead(out, c, o, l, delta_projection, rows, 4, c->width);
                 delta_ahead(out, c, o, l, delta_projection + 4, &c->width, 1, V);
+            }
+            if (o->tech == TECH_FFN) {  // up (and gate), then down
+                const unsigned F = o->p.ffn.hidden, gate = bound(c, o, l, SLOT_FFN_GATE) != NULL;
+                fprintf(out, "    {%u, {%u, %u}, %u, {", 1 + gate, F, gate ? F : 0, c->width);
+                weight_of(out, c, o, l, SLOT_FFN_UP);
+                if (gate) fputs(", ", out), weight_of(out, c, o, l, SLOT_FFN_GATE);
+                fprintf(out, "}, false},\n    {1, {%u}, %u, {", c->width, F);
+                weight_of(out, c, o, l, SLOT_FFN_DOWN);
+                fputs("}, false},\n", out);
             }
             if (o->tech != TECH_ATTENTION) continue;
             const unsigned Q = heads * head, C = o->p.attention.kv_heads * head, gate = bound(c, o, l, SLOT_GATE) != NULL;
@@ -1159,9 +1306,18 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                             name, p->taps, p->dilation, 1 + (p->taps - 1) * p->dilation, p->eps);
             } else if (o->tech == TECH_DELTANET) {
                 const struct delta_p *d = &o->p.delta;
-                fprintf(f, "static const struct deltanet_p %s = {%u, %u, %u, %u, %u, %u, %.9ef, %s};\n",
+                const struct binding *norm = bound(c, o, l, SLOT_DELTA_NORM);
+                const bool head_norm = norm && tensor_elements(norm->tensor) == (uint64_t)d->v_heads * d->value_width;
+                fprintf(f, "static const struct deltanet_p %s = {%u, %u, %u, %u, %u, %u, %.9ef, %s, %u, %s, %s, %s};\n",
                         name, d->qk_heads, d->v_heads, d->key_width, d->value_width, d->taps, d->taps > 1 ? d->taps - 1 : 1,
-                        d->eps, d->sigmoid_gate ? "true" : "false");
+                        d->eps, d->sigmoid_gate ? "true" : "false", d->updates > 1 ? d->updates : 1, d->gate_first ? "true" : "false",
+                        head_norm ? "true" : "false", bound(c, o, l, SLOT_DELTA_Q) ? "true" : "false");
+            } else if (o->tech == TECH_STREAM_READ || o->tech == TECH_STREAM_WRITE) {
+                fprintf(f, "static const struct stream_c %s = {%u, %.9ef, %.9ef};\n", name, o->p.stream.streams, o->p.stream.eps,
+                        o->p.stream.max_forget);
+            } else if (o->tech == TECH_FFN) {
+                fprintf(f, "static const struct ffn_op_c %s = {%u, %s, %.9ef};\n", name, o->p.ffn.hidden,
+                        o->p.ffn.activation == ACT_RELU2_TANH ? "true" : "false", o->p.ffn.clamp);
             } else if (o->tech == TECH_MOE) {
                 const struct binding *router = bound(c, o, l, SLOT_ROUTER);
                 emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits);
@@ -1172,6 +1328,8 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (hyper)
         fprintf(f, "static const struct hyper_p final_merge_shape = {%u, MODEL_WIDTH, %u, %.9ef};\n",
                 c->residual.streams, c->epilogue[0].p.hyper.rank, c->epilogue[0].p.hyper.eps);
+    if (streams)
+        fprintf(f, "static const struct stream_c final_read_shape = {%u, %.9ef, 0};\n", c->residual.streams, c->epilogue[0].p.stream.eps);
     fputs("struct run_entry { unsigned block, row, layer, control, state, plan; size_t conv; const struct moe_w *next; unsigned next_layer; };\n"
           "static float conv_state[MODEL_CONV_FLOATS], moe_hidden[BLOCK][MODEL_HIDDEN], moe_up[BLOCK][MODEL_HIDDEN];\n", f);
     bool *planned_blocks = checked_malloc(c->block_count * sizeof(*planned_blocks));
@@ -1236,13 +1394,14 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
               "    for (unsigned t = 0; t < T; ++t) embed(ids[t], embedded[t]);\n"
               "    s.hyper = hyper_begin(embedded, T);\n#if MODEL_PLE_FORMAT\n    s.ids = ids;\n#endif\n", f);
     else fputs("    s.h = take();\n    for (unsigned t = 0; t < T; ++t) embed(ids[t], s.h[t]);\n", f);
+    if (streams) fputs("    s.streams = streams_begin(s.h, T);\n", f);
     if (c->prologue_count == 2) {
         fprintf(f, "    %s(s.h, ", norm), vector_of(f, c, c->prologue + 1, -1, SLOT_NORM_WEIGHT);
         fprintf(f, ", %.9ef, T, s.h);\n", c->prologue[1].p.norm.eps);
     }
-    fputs(hyper ? "    const bool capture = false;\n" : "    const bool capture = mtp_capture_active();\n", f);
+    fputs(hyper || streams ? "    const bool capture = false;\n" : "    const bool capture = mtp_capture_active();\n", f);
     fputs("    for (unsigned a = 0; a < MODEL_RUN; ++a) {\n        const struct run_entry *r = model_run + a;\n", f);
-    if (!hyper)
+    if (!hyper && !streams)
         fputs("        carry_control(&s, r->control, T);\n"
               "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n", f);
     fputs("        switch (r->block) {\n", f);
@@ -1269,6 +1428,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
     if (hyper) {
         fputs("        row_t *x = (row_t *)hyper_rows_storage(1, 0, T - first);\n"
               "        hyper_read_rows(&final_merge_shape, &final_merge, s.hyper, first, T - first, x, NULL);\n", f);
+    } else if (streams) {
+        fputs("        row_t *x = take();\n"
+              "        stream_read(&final_read_shape, &final_read, s.streams, first, T - first, x);\n", f);
     } else {
         fputs("        row_t *x = take();\n", f);
         if (c->epilogue_count == 3) {

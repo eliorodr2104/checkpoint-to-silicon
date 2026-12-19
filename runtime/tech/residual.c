@@ -54,6 +54,9 @@ static void give(row_t *b)
 
 struct carry {
     row_t *h, *B[MODEL_LAYERS + 2], *pre_h, *previous[CARRY_SOURCES];
+#ifdef MODEL_STREAMS
+    float *streams;  // [tokens][streams][width] (tech/streams.c)
+#endif
 #if MODEL_HYPER_STREAMS
     float *hyper;  // [tokens][streams][width], independent of the width-only block residual
 #if MODEL_PLE_FORMAT

@@ -905,8 +905,7 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
                 indexed = true;
             }
         }
-        check(indexed, "compose: no indexed attention layer");
-        c->indexed_attention = indexed;
+        c->indexed_attention = indexed;  // false: no attention at all (a recurrent pattern), nothing to index
     }
     // The quantizable matrices: the unembedding, each layer's, the embedding when untied.
     size_t per_layer = 0;

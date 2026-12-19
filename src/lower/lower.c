@@ -53,8 +53,9 @@ void signs(FILE *out, const char *upper, const char *lower, size_t n)
 }
 
 // The composition's expert collection: per stored layer the matrix of the quantized list that holds its MoE op's experts
-// (calibrate_collection: the op's first entry), and their shape. One collection today: every MoE op of the trunk, one
-// shape, so the table is layers x experts (lower checks it; an MTP head's experts would be a second collection).
+// (calibrate_collection: the op's first entry; SIZE_MAX: a layer without experts, all of its entries pruned), and their
+// shape. One collection today: every MoE op of the trunk, one shape, so the table is layers x experts (lower checks it;
+// an MTP head's experts would be a second collection). op NULL: no MoE op at all.
 struct collection { const struct op *op; size_t *matrix; unsigned layers, experts, hidden; };
 static struct collection collection_of(const struct composition *c)
 {
@@ -62,12 +63,12 @@ static struct collection collection_of(const struct composition *c)
     for (unsigned l = 0; l < c->layers; ++l) {
         const struct op *o;
         k.matrix[l] = calibrate_collection(c, l, &o);
-        check(k.matrix[l] != SIZE_MAX, "lower: layer %u has no MoE op; dense and MoE layers in one model are not in the runtime yet", l);
+        if (k.matrix[l] == SIZE_MAX) continue;
         check(!k.op || (o->p.moe.experts == k.op->p.moe.experts && o->p.moe.hidden == k.op->p.moe.hidden),
               "lower: MoE ops of two shapes are two expert collections, not in the runtime yet");
         k.op = o;
     }
-    k.experts = k.op->p.moe.experts, k.hidden = (k.op->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
+    if (k.op) k.experts = k.op->p.moe.experts, k.hidden = (k.op->p.moe.hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP;
     return k;
 }
 
@@ -202,6 +203,7 @@ void reorder_staged_experts(const struct composition *c, const char *path, const
     check(strspn(pin, "0123456789abcdef") == 64 && pin[64] == ':' && pin[65] == '/',
           "--expert-order: expected SHA256:/absolute/path");
     const struct collection k = collection_of(c);
+    check(k.op, "--expert-order: no experts");
     const unsigned L = k.layers, E = k.experts;
     const size_t count = (size_t)L * E, W = c->width, F = k.hidden;
     char *text = read_text(header, NULL);
@@ -293,6 +295,10 @@ unsigned write_experts(const struct quantized_model *q, FILE *schedule, const ch
 {
     const struct composition *c = q->values.model->composition;
     const struct collection k = collection_of(c);
+    if (!k.op) {  // no experts: no expert file
+        free(k.matrix);
+        return 0;
+    }
     const unsigned L = k.layers, E = k.experts;
     const size_t F = k.hidden, W = c->width, count = (size_t)L * E;
     const char *policy = getenv("MODELC_EXPERT_ORDER");

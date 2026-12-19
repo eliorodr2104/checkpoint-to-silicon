@@ -14,7 +14,19 @@ struct deltanet_p {
     unsigned qk_heads, v_heads, dk, dv, taps, ring;  // dk, dv multiples of 32; ring >= taps - 1 (+ draft depth)
     float eps;                                        // the gated norm's
     bool sigmoid_gate;                                // the gated norm's act: sigmoid, else SiLU
+    // updates > 1: per token one q and `updates` (k, v, beta) per head, [head][update][dim], the decay before the first
+    // update and the output after the last; the input channels q | k | v are qk dk + updates (qk dk + v dv).
+    unsigned updates;
+    bool gate_first, head_norm, split;  // the norm of o act(z) (else act(z) after it); weights per value head; q, k, v
+                                        // as three projections
 };
+
+// The convolution's channels (its ring's row): deltanet_width with one update.
+static inline unsigned deltanet_conv_width(const struct deltanet_p *p)
+{
+    const unsigned u = p->updates > 1 ? p->updates : 1;
+    return p->qk_heads * p->dk * (1 + u) + u * p->v_heads * p->dv;
+}
 
 // Causal depthwise convolution with SiLU of T tokens starting at `position`, reading earlier inputs from the ring and
 // storing these into it.
@@ -49,6 +61,7 @@ static void deltanet_chunk_sme(const struct deltanet_p *p, float *state, const f
 // The state between the vendor's layout [v_heads][dk][dv] and the tiled one (snapshots, tests).
 static void deltanet_tile(const struct deltanet_p *p, const float *plain, float *tiled);
 static void deltanet_untile(const struct deltanet_p *p, const float *tiled, float *plain);
-// y [T][v_heads dv] = RMSNorm(o) weight act(z) per value head (z [T][v_heads dv]); y may be o.
+// y [T][v_heads dv] = RMSNorm(o) weight act(z) per value head (z [T][v_heads dv]), or RMSNorm(o act(z)) weight with
+// gate_first; weight [dv], or [v_heads][dv] with head_norm. y may be o.
 static void deltanet_gated_norm(const struct deltanet_p *p, const float *weight, const float *o, const float *z, unsigned T,
                                 float *y);

@@ -67,10 +67,10 @@ int main(void)
     for (unsigned j = 0; j < D; ++j) operands.norm[j] = 1 + fixture(j, 9);
     const struct deltanet_shape shape = {MODEL_WIDTH, 1, H, D, D, TAPS, 1e-6f, true, 1, false, false};
     const struct deltanet_weights reference = {qkv, z, b, a, conv, operands.a_log, operands.dt_bias, operands.norm, out};
-    const struct deltanet_p config = {1, H, D, D, TAPS, TAPS - 1, shape.eps, shape.sigmoid_gate};
+    const struct deltanet_p config = {1, H, D, D, TAPS, TAPS - 1, shape.eps, shape.sigmoid_gate, 1, false, false, false};
 #define OFF(name) ((uintptr_t)operands.name - (uintptr_t)weight_start)
     const struct delta_w w = {{OFF(qkv), 0}, {OFF(z), 0}, {OFF(a), 0}, {OFF(b), 0}, {OFF(out), 0},
-                              OFF(conv), OFF(a_log), OFF(dt_bias), OFF(norm)};
+                              OFF(conv), OFF(a_log), OFF(dt_bias), OFF(norm), {0, 0}, {0, 0}, {0, 0}};
 #undef OFF
     row_t input[TOKENS], y[TOKENS], stepwise[TOKENS], expected[TOKENS], suffix[TOKENS];
     for (unsigned t = 0; t < TOKENS; ++t)

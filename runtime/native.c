@@ -52,8 +52,11 @@ struct qsa_c { unsigned heads, dim, group, budget; size_t qk, q_norm, k_norm; };
 struct delta_w {
     struct weight qkv, z, a, b, out;  // bits 0: a BF16 matrix kept in the core payload
     size_t conv, a_log, dt_bias, norm;
+    struct weight q, k, v;  // deltanet_p.split: the input projections in place of qkv
 };
 struct hyper_w { size_t norm, down, up, inject; };
+struct stream_read_w { size_t logit, norm; };          // F32 vectors of tech/streams.c
+struct stream_write_w { size_t logit, retention; };
 #include "tech/ngram_hash.h"
 struct ple_w { size_t key, value, norm_key, norm_query, norm_conv, conv; };
 struct ple_layer_desc { unsigned layer; uint64_t offset, rows; struct ngram_hash_p hash; };
@@ -971,6 +974,13 @@ static void rotation_of(unsigned n, unsigned *block, const signed char **signs)
         *block = MODEL_ROTATION_BLOCK_Q, *signs = rotation_q;
         return;
     }
+#endif
+#ifdef MODEL_ROTATIONS
+    for (unsigned i = 0; i < MODEL_ROTATIONS; ++i)  // the other input widths of quantized matrices (lower)
+        if (n == rotation_extra[i].n) {
+            *block = rotation_extra[i].block, *signs = rotation_extra[i].signs;
+            return;
+        }
 #endif
     check(n == MODEL_WIDTH || n == MODEL_HIDDEN, "rotation needs a model dimension");
     *block = n == MODEL_WIDTH ? MODEL_ROTATION_BLOCK_WIDTH : MODEL_ROTATION_BLOCK_HIDDEN;
@@ -4046,6 +4056,9 @@ static void df_block(unsigned position);
 #endif
 #if MODEL_PLE_FORMAT
 #include "tech/ngram_driver.c"
+#endif
+#ifdef MODEL_STREAMS
+#include "tech/streams.c"
 #endif
 #define MODEL_FORWARD_ONLY (MODEL_DELTANET_STATES || MODEL_PLE_FORMAT || MODEL_QSA)
 #include "tech/sme_attention.c"
