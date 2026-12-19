@@ -12,7 +12,11 @@ import subprocess
 import sys
 import tempfile
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # plain `make test` on a Python without NumPy; PYTHON=build/certify-venv/bin/python runs it
+    print("check_hybrid_reference: SKIPPED (no NumPy in this Python)")
+    sys.exit(0)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from make_tiny_inkling import bf16, write_safetensors
