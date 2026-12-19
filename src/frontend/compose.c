@@ -1170,13 +1170,15 @@ void composition_features(FILE *out, const struct composition *c)
         if (index)
             fprintf(out, "  sparse index    top %u of groups of %u, %u heads x %u\n", index->p.attention.index_budget, index->p.attention.index_group,
                     index->p.attention.index_heads, index->p.attention.index_dim);
-        fprintf(out, "  expert tiers    %s\n", !moe ? "refused: no MoE" : streams ? "refused: latent MoE not lowered yet" : "applies");
-        fprintf(out, "  kv formats      %s\n", !attention ? "refused: no attention" : streams ? "refused: attention under streams not lowered yet"
-                : "applies: the runtime's formats (MODEL_KV)");
+        const bool latent = moe && moe->p.moe.latent;
+        fprintf(out, "  expert tiers    %s\n", !moe ? "refused: no MoE"
+                : latent ? "applies: mapped and streamed within MODEL_BUDGET; widths explicit (--bits), gate-free experts are not measured"
+                : "applies");
+        fprintf(out, "  kv formats      %s\n", !attention ? "refused: no attention" : "applies: the runtime's formats (MODEL_KV)");
         fprintf(out, "  sme prefill     applies on SME targets: quantized products (NEON otherwise)\n");
         if (streams) fprintf(out, "  metal           refused: no Metal kernels for the streams residual (link builds none)\n");
-        fprintf(out, "  native lowering %s\n", streams && (index || moe) ? "refused: attention and latent MoE layers under the streams residual not lowered yet"
-                : streams ? "applies: CPU" : index ? "applies: CPU with sparse indexed attention" : "applies: CPU with dense-context attention");
+        fprintf(out, "  native lowering %s\n", index ? "applies: CPU with sparse indexed attention (MODEL_QSA=1)"
+                : attention ? "applies: CPU with dense-context attention" : "applies: CPU");
         return;
     }
     unsigned formats = 0, positional = 0, rings = 0, restart = 1, metal = !c->loop.passes && c->residual.kind == RESIDUAL_SUM;

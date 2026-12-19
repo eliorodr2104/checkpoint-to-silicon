@@ -1068,6 +1068,8 @@ int compile_model(const struct compile_options *o)
     model_open(&m, o->model);
     compile_options_check(&m, o);
     lower_general_check(m.composition);
+    check(o->bits || !m.experts || (model_expert_matrices(&m) == 3 && model_expert_width(&m) == m.width),
+          "compile: gate-free or latent experts are not measured; give their widths (--bits)");
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "compile: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");

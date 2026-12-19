@@ -238,7 +238,8 @@ def main():
             json.dumps({"weight_map": {k: s for s, keys in shards.items() for k in keys}}))
         shown = subprocess.run([binary, "inspect", directory], capture_output=True, text=True, check=True).stdout
         for line in ("4 stored layers", "block recurrent, applications 0", "block ffn, applications 1",
-                     "block recurrent_moe, applications 3", "block attention_moe, applications 2", "ignored 1"):
+                     "block recurrent_moe, applications 3", "block attention_moe, applications 2", "ignored 1",
+                     "native lowering applies: CPU with sparse indexed attention"):
             assert line in shown, f"inspect does not show {line!r}:\n{shown}"
         worst = 0.
         rng = np.random.default_rng(3)
