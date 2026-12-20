@@ -546,7 +546,8 @@ void reference_sweep(const struct reference *r, const struct stream *s, size_t r
 
 static struct score score_hidden(const struct matrix *head, int head_file, const float *hidden, const uint32_t *ids, size_t count,
                                  uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, float cap, const bool *keep);
-enum { SCORE_CHUNK = 64 };
+// SCORE_HELD: the logits a tiled readout holds at once, in chunk-rows of SCORE_CHUNK floats (256 MiB).
+enum { SCORE_CHUNK = 64, SCORE_HELD = (256 << 20) / (SCORE_CHUNK * sizeof(float)) };
 static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                       uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep);
 
@@ -850,15 +851,21 @@ static struct score score_hidden(const struct matrix *head, int head_file, const
     check(V > 0, "reference: empty vocabulary");
     for (size_t t = 1; t < count; ++t)
         if (ids[t] >= V) check(false, "reference: target token %u outside the readout vocabulary of %zu tokens", ids[t], V);
-    float *logits = checked_malloc(SCORE_CHUNK * V * sizeof(float));
+    // A tiled head is read once for several chunks of SCORE_CHUNK tokens (their logits held side by side), each chunk's
+    // products the same calls as alone: the tiles' reads, not the products, bounded the scoring.
+    const size_t chunks = (count - 1 + SCORE_CHUNK - 1) / SCORE_CHUNK, held = head_file >= 0 ? SCORE_HELD / V : 1;
+    const size_t group = held < 1 ? 1 : held < chunks ? held : chunks;
+    float *logits = checked_malloc(group * SCORE_CHUNK * V * sizeof(float));
     float *tile = head_file >= 0 ? checked_malloc(SCORE_CHUNK * INKLING_HEAD_BLOCK * sizeof(float)) : NULL;
     const size_t page = tile && !head->data ? (size_t)getpagesize() : 1;
     double nll[SCORE_CHUNK], kl[SCORE_CHUNK];
     size_t best[SCORE_CHUNK];
-    for (size_t t0 = 0; t0 + 1 < count; t0 += SCORE_CHUNK) {
-        size_t n = count - 1 - t0 < SCORE_CHUNK ? count - 1 - t0 : SCORE_CHUNK;
+    for (size_t g0 = 0; g0 + 1 < count; g0 += group * SCORE_CHUNK) {
         double start = seconds();
-        if (!tile) tech_linear(hidden + t0 * W, n, head, NULL, logits);
+        const size_t end = g0 + group * SCORE_CHUNK < count - 1 ? g0 + group * SCORE_CHUNK : count - 1;
+        if (!tile)
+            for (size_t t0 = g0; t0 < end; t0 += SCORE_CHUNK)
+                tech_linear(hidden + t0 * W, end - t0 < SCORE_CHUNK ? end - t0 : SCORE_CHUNK, head, NULL, logits + (t0 - g0) * V);
         else for (size_t first = 0, cols; first < V; first += cols) {
             cols = inkling_head_tile_rows(V - first);
             const size_t offset = first * W * sizeof(float), prefix = offset % page;
@@ -866,20 +873,27 @@ static struct score score_hidden(const struct matrix *head, int head_file, const
             void *view = head->data ? NULL : mmap(NULL, bytes, PROT_READ, MAP_SHARED, head_file, (off_t)(offset - prefix));
             check(view != MAP_FAILED, "reference: could not map readout tile");
             float *weights = view ? (float *)((char *)view + prefix) : head->data + first * W;
-            tech_linear(hidden + t0 * W, n, &(struct matrix){weights, cols, W, false}, NULL, tile);
-            for (size_t t = 0; t < n; ++t) memcpy(logits + t * V + first, tile + t * cols, cols * sizeof(float));
+            for (size_t t0 = g0; t0 < end; t0 += SCORE_CHUNK) {
+                const size_t n = end - t0 < SCORE_CHUNK ? end - t0 : SCORE_CHUNK;
+                tech_linear(hidden + t0 * W, n, &(struct matrix){weights, cols, W, false}, NULL, tile);
+                for (size_t t = 0; t < n; ++t) memcpy(logits + (t0 - g0 + t) * V + first, tile + t * cols, cols * sizeof(float));
+            }
             if (view) check(!munmap(view, bytes), "reference: could not unmap readout tile");
         }
-        for (size_t i = 0; cap && i < n * V; ++i) logits[i] = tanhf(logits[i] / cap) * cap;  // a softcapped readout
+        for (size_t i = 0; cap && i < (end - g0) * V; ++i) logits[i] = tanhf(logits[i] / cap) * cap;  // a softcapped readout
         timers[TIME_LOGITS] += seconds() - start, start = seconds();
-        parallel_for(n, 1, &(struct score_job){logits, V, ids + t0 + 1, nll, best, top ? top + t0 * REFERENCE_TOP : NULL,
-                                                logp ? logp + t0 * REFERENCE_TOP : NULL, ref_top ? ref_top + t0 * REFERENCE_TOP : NULL,
-                                                ref_logp ? ref_logp + t0 * REFERENCE_TOP : NULL, kl, keep}, score_distributions);
-        for (size_t i = 0; i < n; ++i) {  // added in order
-            score.nll += nll[i];
-            if (ref_top) score.kl += kl[i];
-            score.hits += best[i] == ids[t0 + i + 1];
-            ++score.tokens;
+        for (size_t t0 = g0; t0 < end; t0 += SCORE_CHUNK) {
+            const size_t n = end - t0 < SCORE_CHUNK ? end - t0 : SCORE_CHUNK;
+            parallel_for(n, 1, &(struct score_job){logits + (t0 - g0) * V, V, ids + t0 + 1, nll, best,
+                                                    top ? top + t0 * REFERENCE_TOP : NULL, logp ? logp + t0 * REFERENCE_TOP : NULL,
+                                                    ref_top ? ref_top + t0 * REFERENCE_TOP : NULL,
+                                                    ref_logp ? ref_logp + t0 * REFERENCE_TOP : NULL, kl, keep}, score_distributions);
+            for (size_t i = 0; i < n; ++i) {  // added in order
+                score.nll += nll[i];
+                if (ref_top) score.kl += kl[i];
+                score.hits += best[i] == ids[t0 + i + 1];
+                ++score.tokens;
+            }
         }
         timers[TIME_NORMALIZER] += seconds() - start;
     }
