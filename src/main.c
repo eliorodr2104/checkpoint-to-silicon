@@ -1107,6 +1107,9 @@ int main(int argc, char **argv)
                 o.reconstruct = !strcmp(argv[i + 1], "on");
             else return usage(false);
         }
+        // Without --memory the compile takes physical memory less a fifth. MODEL_MEMORY (the tests' native limit) keeps
+        // the unbudgeted, serial behaviour it had: a budget also sizes the native children (bench.c native_memory_room).
+        if (!memory_budget && !getenv("MODEL_MEMORY")) memory_budget = memory_default();
         check(o.reduction >= 0 && o.reduction < 100 && o.budget >= 0 && o.quality > 0 && o.stop >= 0 && o.stop < 100,
               "invalid reduction, budget, quality or stop");
         check(!o.prefer || !strcmp(o.prefer, "speed") || !strcmp(o.prefer, "eco"), "--prefer: speed or eco");

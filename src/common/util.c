@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 struct parallel_job { size_t count, chunk; const void *context; void (*body)(const void *, size_t, size_t); };
@@ -67,6 +68,14 @@ void parallel_for(size_t count, size_t chunk, const void *context, void (*body)(
 _Thread_local double timers[TIMERS];
 
 size_t memory_budget;
+
+size_t memory_default(void)
+{
+    uint64_t bytes = 0;
+    size_t size = sizeof(bytes);
+    check(!sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) && bytes, "cannot read the physical memory size");
+    return (size_t)(bytes / 5 * 4);
+}
 
 static size_t memory_in_use(bool include_resident)
 {

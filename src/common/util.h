@@ -81,6 +81,9 @@ void parallel_for(size_t count, size_t chunk, const void *context, void (*body)(
 // Stages that can trade memory for time (experts, matrices or row blocks quantized side by side) take as many workers as
 // fit; without a budget they run one at a time, as before. No output depends on the number of workers.
 extern size_t memory_budget;
+// The budget a compile takes when neither --memory nor MODEL_MEMORY names one: physical memory less a fifth (16 GB: 12.8 GB)
+// for the system and the other processes. Threads are every core already (thread_cap).
+size_t memory_default(void);
 // This process's physical footprint now (pages read through a file mapping, which the system can drop, not counted).
 size_t memory_footprint(void);
 // Workers whose memory fits the budget's room left now: fixed bytes once, each per worker; at most `most` and the cores.
