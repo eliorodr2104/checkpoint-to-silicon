@@ -124,6 +124,7 @@ def nll(logits, ids):
 def budget_compile(d, run, c2si):
     """compile --budget through the automatic path (expert measurement, allocation, gate) under MODEL_MEMORY, twice: the
     second run must reuse the sensitivity table, the gate teacher and every calibrated layer, and give the same payload.
+    The calibration records keep one carry (MODELC_CACHE_CARRY=last), the newest record's.
     --quality 10: on this random fixture 4-bit embedding rows alone cost 0.4 nats (the MoE allocator's widest)."""
     reports, logs = [], []
     for attempt in (1, 2):
@@ -132,8 +133,8 @@ def budget_compile(d, run, c2si):
                    "--sensitivity", d / "sensitivity", "--cache", d / "cache", "--memory", "1", "--target", "m4",
                    "--report", d / f"report-{attempt}.json"]
         (d / "cache").mkdir(exist_ok=True)
-        p = subprocess.run(list(map(str, command)), env=dict(run.env, DEVELOPER_DIR=os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")),
-                           capture_output=True)
+        p = subprocess.run(list(map(str, command)), env=dict(run.env, MODELC_CACHE_CARRY="last",
+                           DEVELOPER_DIR=os.environ.get("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")), capture_output=True)
         logs.append(p.stderr.decode())
         assert not p.returncode, f"compile --budget failed:\n{logs[-1][-2000:]}"
         reports.append(json.loads((d / f"report-{attempt}.json").read_text()))
@@ -144,6 +145,8 @@ def budget_compile(d, run, c2si):
         assert line in logs[1], f"second compile did not reuse: {line}"
     layers = len(re.findall(r"quantize: bound layer \d+ ", logs[1]))
     assert layers and len(re.findall(r"quantize: bound layer \d+ from cache", logs[1])) == layers, "layers recalibrated"
+    segments = sorted(p.stat().st_size for p in (d / "cache").glob("*.segment"))
+    assert len(segments) > 1 and segments[-1] > sum(segments[:-1]), f"more than one record keeps a carry: {segments}"
     for part in ("payload", "experts"):  # the linked binary carries its own build identity
         assert first["sha256"][part] == second["sha256"][part], f"budget compile: the {part} differs"
     return (f"compile --budget: {first['weights_bytes']} bytes, experts {first['expert_width_counts']}, gate passed, "

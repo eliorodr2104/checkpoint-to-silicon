@@ -116,7 +116,22 @@ struct calibration {
     unsigned cached_carry[STATE_FIELDS];
     unsigned char rows_hash[CC_SHA256_DIGEST_LENGTH];
     unsigned char bound_hash[CC_SHA256_DIGEST_LENGTH];
+    // MODELC_CACHE_CARRY=last (streamed stores): only the newest record keeps its carry. carry_record and carry_codes:
+    // that record and where its carry starts; carryless: the last record read had none.
+    char carry_record[1024];
+    off_t carry_codes;
+    bool carryless;
 };
+
+// Whether a streamed store's records keep the carry only in the newest one (MODELC_CACHE_CARRY=last): a stored layer
+// holds its codes, and one carry of rows x width x streams floats (3 GB at 160 rows of 512 tokens of the hybrid
+// checkpoint) is on disk, not one per layer. A resume reads the codes of every record and the carry of the newest.
+static bool carry_last(const struct calibration *x)
+{
+    const char *v = getenv("MODELC_CACHE_CARRY");
+    check(!v || !*v || !strcmp(v, "last") || !strcmp(v, "all"), "MODELC_CACHE_CARRY: expected last or all");
+    return x->store->streamed && v && !strcmp(v, "last");
+}
 
 // ---- The composition's view: an entry's op and slot, a slot's input ----
 
@@ -893,8 +908,14 @@ static void segment_store(struct calibration *x, const struct segment *g)
         if (router) put(&e, x->q->routers[l], E * W * sizeof(float));
         if (E) put(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
+    const off_t codes = ftello(e.file);
     put_state(x, &e);
     entry_commit(&e);
+    if (!carry_last(x)) return;
+    // The previous record's carry is consumed: this one's follows it. Cut after the rename, so a crash keeps one.
+    check(!x->carry_record[0] || !truncate(x->carry_record, x->carry_codes), "cache: cannot drop the carry of %s",
+          x->carry_record);
+    snprintf(x->carry_record, sizeof(x->carry_record), "%s", e.path), x->carry_codes = codes;
 }
 
 static bool segment_load(struct calibration *x, struct segment *g)
@@ -918,8 +939,13 @@ static bool segment_load(struct calibration *x, struct segment *g)
         }
         if (E) get(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
+    const bool last = carry_last(x) && !calibrate_cache_only;
+    const off_t codes = ftello(e.file);
+    x->carryless = last && fgetc(e.file) == EOF;
+    check(!last || x->carryless || !fseeko(e.file, codes, SEEK_SET), "cache: cannot read %s", e.path);
     if (calibrate_cache_only) skip_state(x, &e, g);
-    else get_state(x, &e);
+    else if (!x->carryless) get_state(x, &e);
+    if (last) snprintf(x->carry_record, sizeof(x->carry_record), "%s", e.path), x->carry_codes = codes;
     entry_finish_read(&e);
     g->ready |= R_CACHED;
     return true;
@@ -1868,6 +1894,8 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
                 fprintf(stderr, "quantize: bound layer %u from cache\n", l);
                 continue;
             }
+            check(!x->carryless, "cache: no record of bound layer %u follows the one whose carry was dropped "
+                                 "(MODELC_CACHE_CARRY=last); remove %s", l, calibrate_cache);
             x->hits = false;
         }
         check(!calibrate_cache_only, "cache-only: missing bound layer %u", l);
