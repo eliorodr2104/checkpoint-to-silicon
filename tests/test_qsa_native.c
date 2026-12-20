@@ -26,7 +26,7 @@ static const struct fixture_weights operands __attribute__((used, section("__MOD
 };
 _Static_assert(sizeof(operands) == OPERAND_BYTES, "fixture payload");
 static const struct qsa_c indexer = {HEADS, DIM, GROUP, BUDGET, 0, offsetof(struct fixture_weights, q_norm),
-                                     offsetof(struct fixture_weights, k_norm), {0, 0}, SIZE_MAX, SIZE_MAX, SIZE_MAX, 0};
+                                     offsetof(struct fixture_weights, k_norm), {0, 0, false}, SIZE_MAX, SIZE_MAX, SIZE_MAX, 0};
 
 static void vendor_norm_rotate(double *x, const float *norm, unsigned position)
 {
@@ -129,7 +129,7 @@ static struct weight packed_fixture(unsigned matrix, unsigned rows)
             }
         }
     }
-    return (struct weight){(size_t)((uintptr_t)packed[matrix] - (uintptr_t)weight_start), 4};
+    return (struct weight){(size_t)((uintptr_t)packed[matrix] - (uintptr_t)weight_start), 4, false};
 }
 
 static void check_block(row_t input[TOKENS])

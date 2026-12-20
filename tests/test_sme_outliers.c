@@ -35,7 +35,7 @@ static struct weight test_matrix(void)
                 }
         }
     }
-    return (struct weight){(uintptr_t)packed - (uintptr_t)weight_start, BITS};
+    return (struct weight){(uintptr_t)packed - (uintptr_t)weight_start, BITS, false};
 }
 
 static void set_input(void)

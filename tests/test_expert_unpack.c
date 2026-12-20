@@ -47,7 +47,7 @@ static void check_format(unsigned format, unsigned fill)
     const unsigned gate = expert_gate_width(format), down = expert_down_width(format);
     const size_t raw = 2 * file_matrix_bytes(gate, F, MODEL_WIDTH) + file_matrix_bytes(down, MODEL_WIDTH, F);
     const size_t unpacked = 2 * matrix_bytes(gate == 1 ? 2 : gate, F, MODEL_WIDTH) + matrix_bytes(down == 1 ? 2 : down, MODEL_WIDTH, F);
-    const struct weight w = {2 * EXPERT_ALIGN, format};
+    const struct weight w = {2 * EXPERT_ALIGN, format, false};
     // Sizes: the transfer is the aligned extent, the slot layout the compute descriptor, and the extent grows by the
     // ternary matrices' difference to 2 bits when unpacked.
     assert(expert_transfer_bytes(&collection, w) == (raw + EXPERT_ALIGN - 1) / EXPERT_ALIGN * EXPERT_ALIGN);
@@ -55,7 +55,7 @@ static void check_format(unsigned format, unsigned fill)
     assert(t1_growth(&collection, format) == unpacked - raw && unpacked > raw);
     assert(expert_layout(format) == expert_compute_format(format));
     tier.prefix_bytes = 1u << 20;
-    entry = (struct weight){0, format};
+    entry = (struct weight){0, format, false};
     assert(!in_prefix(&collection, 0, 0));  // a ternary matrix keeps the expert out of the mapped prefix
     entry.bits = expert_projection_v1(2, 3);
     assert(in_prefix(&collection, 0, 0));

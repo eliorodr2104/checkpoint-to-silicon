@@ -78,7 +78,7 @@ bool gpu_hybrid_expert_groups(const struct gpu_expert_input *inputs, const struc
         }
         for (unsigned j = 0; j < count; ++j) {
             const struct gpu_expert_matrix *m = matrices + g * count + j;
-            struct weight w = {(uintptr_t)m->packed - (uintptr_t)weight_start, m->bits};
+            struct weight w = {(uintptr_t)m->packed - (uintptr_t)weight_start, m->bits, false};
             quant_rows(w, m->rows, &a, m->out, 0, m->rows);
         }
     }

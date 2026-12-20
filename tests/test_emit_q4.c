@@ -91,7 +91,7 @@ static void check_width(unsigned cols)
 {
     enum { ROWS = 36 };
     unsigned char *base = fixture(ROWS, cols);
-    struct weight w = {(size_t)((uintptr_t)base - (uintptr_t)weight_start), 4};
+    struct weight w = {(size_t)((uintptr_t)base - (uintptr_t)weight_start), 4, false};
     for (unsigned first = 0; first < 2; ++first)
         for (unsigned mode = 0; mode < 3; ++mode) {
             const unsigned tokens = mode == 2 ? 2 : 1;
@@ -108,7 +108,7 @@ static void check_width(unsigned cols)
 #if USE_EMITTED_Q4
 static double time_q4(const unsigned char *base, unsigned rows, unsigned repetitions, bool emitted, float *y)
 {
-    const struct weight w = {(size_t)((uintptr_t)base - (uintptr_t)weight_start), 4};
+    const struct weight w = {(size_t)((uintptr_t)base - (uintptr_t)weight_start), 4, false};
     const double start = milliseconds();
     for (unsigned n = 0; n < repetitions; ++n) {
         if (emitted) quant_rows_at(w, rows, &input, n & 1, 1, y, 0, rows);

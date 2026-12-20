@@ -26,7 +26,7 @@ static void fixture_dispatch_async(dispatch_queue_t, dispatch_block_t);
 #undef pthread_cond_wait
 
 enum { EXTENT = MODEL_EXPERT_SLOT_BYTES, TOKENS = 35 };
-static const struct weight extents[] = {{0, 2}, {EXTENT, 2}, {0, 2}, {EXTENT, 2}};
+static const struct weight extents[] = {{0, 2, false}, {EXTENT, 2, false}, {0, 2, false}, {EXTENT, 2, false}};
 static const struct expert_collection collection = {2, MODEL_EXPERTS, MODEL_WIDTH, 0, extents, NULL};
 static const struct moe_c moe_fixture = {.experts = &collection, .top_k = 1, .renormalize = true};
 static const struct moe_w router = {0, SIZE_MAX}, next = {2 * MODEL_WIDTH * sizeof(uint16_t), SIZE_MAX};
