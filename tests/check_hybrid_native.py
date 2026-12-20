@@ -47,13 +47,14 @@ PATTERN = CASES[0][0]
 # whole steps and, through this random fixture's top-k routing and index selections, whole nats on some positions. In
 # NumPy a relative perturbation of 1e-5 of every rounded input moves 40 tokens by 0.008 nats per token with the rounding
 # and by 4e-6 without. Measured with it: native and packed up to 0.026 (M- mixed, 6 tokens), prefill and token steps
-# 0.0026 (M-*EME mixed); without it 0.017 and 7.7e-5.
+# 0.0026 (M-*EME mixed); without it 0.017 and 7.7e-5. The runtime rounds only with MODEL_FP8_INPUTS=1 (off by default):
+# without it the residual-plane link differs from packed by 0.19 nats on M-*EME at 8 bits, so the check selects it.
 PACKED_NLL_LIMIT = 0.04   # per token (the compiler search's agreement limit is 0.025, check_qwen4_native)
 ORACLE_NLL_LIMIT = 0.1    # per token, packed codes against the NumPy forward of the source (loose)
 MODE_NLL_LIMIT = 4e-3     # per token, chunked prefill against token steps and the direct scan
 SETTINGS = dict(MODELC_THREADS="1", VECLIB_MAXIMUM_THREADS="1", MODELC_MOE_ROWS="1", MODELC_MOE_REFIT="0",
                 MODEL_THREADS="1", MODEL_PREFILL="neon", MODEL_DECODE="cpu", MODEL_KV="0", MODEL_DRAFT="0",
-                MODEL_LOCK="0", MODEL_MEMORY="128M")
+                MODEL_LOCK="0", MODEL_MEMORY="128M", MODEL_FP8_INPUTS="1")
 CHARACTERS = " !\"#$%&'()*+,-"  # the fixture tokenizer's byte tokens below the vocabulary of 48
 
 

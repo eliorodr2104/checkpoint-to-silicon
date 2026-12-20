@@ -176,7 +176,7 @@ static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights,
     if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up into output[0], then its activation (down's input)
         quant_multiply_many(1, weights + 1, output, rows, x, MODEL_EXPERT_WIDTH, tokens, false, INPUT_GATE_UP);
         moe_relu2(c, output[0], tokens * hidden);
-        if (c->round_inputs) e4m3_blocks(output[0], (size_t)tokens * hidden);
+        if (fp8_inputs && c->round_inputs) e4m3_blocks(output[0], (size_t)tokens * hidden);
         return;
     }
     if (sme_capped_epilogue && c->gate_cap && sme_fused && hidden % 32 == 0) {
@@ -378,7 +378,7 @@ static void group_gate_up(const struct phase *p, unsigned u)
     const unsigned block = group.block, first = begin / block * block;
     if (atomic_fetch_add_explicit(group_ready[j] + begin / block, end - begin, memory_order_acq_rel) + (end - begin) == block)
         for (unsigned t = 0; t < n; ++t) {
-            if (group.c->round_inputs) e4m3_blocks(hidden + (size_t)t * F + first, block);
+            if (fp8_inputs && group.c->round_inputs) e4m3_blocks(hidden + (size_t)t * F + first, block);
             prepare_span(&group_down_in, hidden + (size_t)t * F, r0 + t, first, first + block);
         }
 }

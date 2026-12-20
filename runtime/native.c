@@ -34,8 +34,12 @@
 #include "tech/kv_head_formats.h"
 
 // round_input: the matrix's products read their input rounded to E4M3 blocks (tech/e4m3_blocks.h; the composition's
-// binding round_input, the checkpoint's dynamic FP8 activations).
+// binding round_input, the checkpoint's dynamic FP8 activations), when MODEL_FP8_INPUTS=1 selects it (fp8_inputs).
 struct weight { size_t offset; unsigned bits; bool round_input; };
+// Off by default: on a 6-layer cut of the hybrid checkpoint the rounding moved the native logits further from the FP32
+// reference (which rounds), KL 0.0088 against 0.0084 nats per token, since it turns the int8 activations' small
+// differences into whole E4M3 steps; prefill +2%, decode +0.5%.
+static bool fp8_inputs;
 // Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
 // TABLE_PREFIX bytes before offset, rows in panels of TABLE_PANEL. The compiler's QUANT_TABLE, TABLE_PREFIX, TABLE_PANEL.
 #define WEIGHT_TABLE 16
@@ -2593,7 +2597,7 @@ static void quant_multiply_run(unsigned count, const struct weight *weight, floa
                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
     unsigned rounding = 0;
-    for (unsigned k = 0; k < count; ++k) rounding += weight[k].round_input;
+    for (unsigned k = 0; fp8_inputs && k < count; ++k) rounding += weight[k].round_input;
     if (rounding && rounding < count) {  // one input read both as it is and rounded: a run for each
         enum { MOST = 8 };
         struct weight w[2][MOST];
@@ -6563,6 +6567,8 @@ int main(int argc, char **argv)
              "MODEL_THREADS=N: pool threads (default: all cores). MODEL_SME_UNITS=1: SME GEMM on the P cluster's unit only\n"
              "(default 2: also the E cluster's; panel path only). MODEL_SME_FUSED=0: SME through int8/int16 panels in memory\n"
              "(default: each pool unit converts and multiplies its own rows); MODEL_SME_CHAIN=0: down's input not from gate/up.\n"
+             "MODEL_FP8_INPUTS=1: products of matrices whose checkpoint declares dynamic FP8 activations read their inputs\n"
+             "rounded to E4M3 blocks of 32, as the reference does (default 0).\n"
              "MODEL_SME_OUTLIERS=1: experimental int16 promotion for outlier tiles of SME down projections running in int8.\n"
              "MODEL_SME_CAPPED=1: apply the softcapped expert activation in the fused SME worker epilogue.\n"
              "MODEL_SME_HYPER=0: hyper-connection products of SME_TOKENS tokens or more on NEON dot products, not FP32 outer\n"
@@ -6898,6 +6904,7 @@ int main(int argc, char **argv)
           "MODEL_PREFILL: auto, cpu, neon, gpu, split or hybrid");
     metal_request.backend = prefill_on;
     const bool hybrid_requested = !strcmp(prefill_on, "hybrid");
+    fp8_inputs = setting("FP8_INPUTS", 0, 1);
 #if MODEL_MIXED_HYPER
     mixed_hyper = setting("HYPER_MIXED", 0, 1);
 #else
