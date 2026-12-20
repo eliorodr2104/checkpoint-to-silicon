@@ -415,3 +415,101 @@ Open after phase F:
 - The FP32 reference rounds each expert's input again for every expert a token reaches
   (`src/reference/tech_moe.c:297`, through `tech_linear`, `src/reference/interpret.c:21`); the scalar rounding showed
   in samples of the gate teacher next to the widening of MXFP4 experts.
+
+Phase P (compile time of large MoE checkpoints; every change generic; cut runs only, no full compile):
+
+- Changes that only change how (bits checked): GPTQ repair builds its per-row systems 16 rows at a time and factors
+  four rows side by side (6b51586); the compiler rounds E4M3 blocks with the runtime's NEON kernel (f6b2ec9); the
+  readout scores up to 256 MiB of logits per pass over a tiled head (8bfa6eb); MXFP4 sources widen 32 values at a
+  time with NEON (62d7ab3); calibration passes that tap only a two-matrix MoE's expert inputs or its shared expert's
+  down input skip the routed experts (15764e2). Payloads of tiny-qwen3moe, tiny-qwen2, tiny-inkling2 and the M-*EME
+  fixture (`compile --budget`) are byte-identical to HEAD 014869e's after each of them, and so are the sensitivity
+  tables (the hybrid's apart from its key, which carries the reference build). On the 6-layer cut the `bits` table
+  at `MODELC_MOE_ROWS=2` equals HEAD's apart from its key, and so does the allocation.
+- A change of what is measured (068f6b9): pruned and ternary experts are measured on every layer only when
+  `MODELC_MOE_LOW` offers them; the check layer still measures both for its probes. Without the offer the allocator
+  never chooses them, so the allocation cannot change; tiny-qwen3moe's and the fixture's payloads are identical, their
+  tables hold null for those widths off the check layer. A later `MODELC_MOE_LOW` run measures such a table again.
+  `test_moe_small`'s tiny mode, which checks those widths on every layer, now offers them (d6a3702); its KL lines are
+  the same as before.
+- `MODELC_CACHE_CARRY=last` (calibration `--cache`, streamed stores, which the bound path uses): only the newest
+  segment record keeps the carry; writing a record truncates the previous one to its codes. A resume reads every
+  record's codes and the newest carry; a miss after a record without carry stops and names the cache (1a7de28). The
+  fixture test runs with it (the second run reuses every layer, same payload, one record larger than all the
+  others). Off by default: a changed setting at layer k can then only resume from the newest record.
+- `MODELC_LAYERS` now also cuts `compile` and `gate` (the gate teacher is keyed on the layer count), so a cut binary
+  is gated against the cut model's own teacher (aef0a59).
+- Tests after aef0a59: the payloads above (`compile --budget`, `MODELC_MOE_ROWS=2`, `MODEL_MEMORY=2G`) are still
+  HEAD 014869e's: tiny-qwen3moe e44d11c25bde110b (experts 7c364270b8d520e4), tiny-qwen2 867d35618cc0debb, tiny-inkling2
+  b2b1da02c5f6089e (experts 59411cda9ce6e6e6), M-*EME 8860114871734877 (experts ddefe6b805e8f376). The recipe lines of
+  `test-planning` and `test`, one at a time: 87 pass and 3 fail, the three that failed before this phase (`make
+  test-chat`, `tests/test_qwen4_tools.py`, and qwen2.5-0.5b-instruct's model, tokenizer and reference tests); the run
+  before d6a3702 also failed `test_moe_small` on tiny-qwen3moe. `make test-hybrid-native test-hybrid-reference
+  test-mapped PYTHON=build/certify-venv/bin/python` passes.
+
+Measured on the 6-layer cut (`MODELC_LAYERS=6`: 3 DeltaNet, 2 dense FFN, 1 attention+MoE layer; `--memory 8`,
+`MODEL_MEMORY=10G`, other processes light):
+
+| Run | HEAD 014869e (phase F) | Phase P |
+| --- | --- | --- |
+| `bits`, `MODELC_MOE_ROWS=2` | 1,428 s, RSS 6.1 GB; reference 35 s, MoE layer 689 s, 10 probes 581 s | 816 s, RSS 7.1 GB; reference 26 s, MoE layer 316 s, probes 353 s |
+| `bits`, default 32 rows (81,920 tokens) | not run | 1,317 s, RSS 6.1 GB; MoE layer 758 s (a test ran beside it for its first 3 minutes), 5 other layers 66 s, probes 344 s |
+| `bits`, default rows, first 7 stored layers (2 MoE) | phase Q, 2 rows: 2,445 s | 2,119 s, RSS 6.5 GB; reference 37 s; MoE layer 5 (check layer, ternary, 2 and 3 bits) 755 s, MoE layer 6 (2 and 3 bits) 630 s; 11 probes 506 s. The `.partial` kept 4.1 GB of codes for the probes (check layer and anchors) until the end. |
+| `lower`, MX4 experts, 81,920 tokens | 1,298 s, RSS 6.0 GB; layers 42/169/41/163/42/576 s | 927 s, RSS 6.2 GB; layers 41/138/41/135/41/337 s; head and embedding about 190 s |
+| `lower`, 3-bit experts | not run | 1,303 s, RSS 7.6 GB; MoE layer 712 s (GPTQ of 512 experts adds about 360 s) |
+| `gate-teacher` of the cut (320 rows of 512, FP32 reference) | not run | 850 s |
+| `gate` of the cut binary, teacher cached | not run | 1,082 s (prefill 64 and decode 16 rows per language), RSS 3.0 GB; inside the gate, worst bound +2.4% (math, decode), KL 0.0002-0.0003 |
+| `link` | | 15 s |
+
+Projection for the 44 stored layers (28 MoE, 12 DeltaNet only, 4 dense FFN), one `--budget` attempt, from the cut's
+per-layer times; not measured on the full checkpoint:
+
+| Stage | Estimate | Basis |
+| --- | --- | --- |
+| Gate teacher | 1.3-2 h, once per reference build | phase F measured 2 h for the whole model; the readout and widening changes took 30% off a 10-row score on the cut. Cached in `build/cache`, keyed on the binary's reference objects: these commits invalidate phase F's teacher. |
+| Search reference panels (90 rows) | 0.4-0.6 h, once per reference build | 90/320 of the teacher |
+| Sensitivity, 28 MoE layers | 4.9 h | 755 s for the check layer, 630 s for each other MoE layer (measured above); 16 other layers about 4 min |
+| Probes (11) | about 1 h | 506 s on 7 layers, scaled by the reference's cost per row (whole model / 7-layer cut, about 7) |
+| Calibration, MX4 experts | 3.1 h | 12 × 41 + 4 × 137 + 28 × 337 s + 190 s; each MoE layer whose experts get an affine width adds up to 360 s |
+| C search panels (90 packed rows) | 0.5 h | assumed like the reference panels |
+| Lower, link | 0.2 h | writing the 48 GB expert file; link is a clone |
+| Native gate | 2-3.5 h | the cut took 18 min; the whole model reads most of a MoE layer's experts per prefill row and about 0.9 GB of experts per decode token from the SSD when they are not resident |
+| Total | about 13-16 h | was about 20 h |
+
+Disk, without `--cache` (codes, stream and scratch are unlinked files in `MODELC_TMPDIR`): sensitivity about 5 GB
+of kept anchor and check-layer codes in the table's `.partial` directory (3-bit codes 1.31 GB per MoE layer, 2-bit
+and ternary 0.91 GB; removed when the table is written); calibration grows the codes file to the payload (48 GB of
+MX4 experts plus about 3 GB core) beside a 3 GB stream (81,920 tokens × 3072 × 3 streams × 4 bytes) and the
+moments park file; lower punches each expert out of the codes file as it writes it to the expert file, so the peak
+stays about 55 GB; link clones `weights.bin`. After the run the package holds about 51 GB. `--cache` stores every
+layer's codes again in its records, so with all-MX4 experts it needs about 51 GB more (with `MODELC_CACHE_CARRY=last`;
+130 GB more without it) and does not fit the 82-88 GB free.
+
+Starting the full compile (not run): with no `MODEL_MEMORY` in the environment and no `--memory`, it takes memory
+less a fifth and every core; codes, stream and scratch go to `MODELC_TMPDIR` on the data volume:
+
+```
+B=data/builds/NemoChonk-Nano-95B-A7B-P; mkdir -p $B/tmp
+MODELC_TMPDIR=$PWD/$B/tmp build/c2si compile data/models/NemoChonk-Nano-95B-A7B-Preview -o $B/model \
+  --budget 48000000000 --corpora data/corpora --sensitivity $B/sensitivity.json --report $B/report.json 2> $B/compile.log
+```
+
+A restart with the same binary and arguments reuses the finished sensitivity layers (`$B/sensitivity.json.partial`),
+then the table, the gate teacher and the search panels (`build/cache`); calibration starts again. A rebuilt binary
+changes the reference id and measures the teacher and panels again. 48 GB is about 3 GB below all-MX4 experts (47.9
+GB) plus the core (about 3 GB, assumed): about a quarter of the experts at 3 bits (1.31 GB per layer against MX4's
+1.71 GB) or narrower dense matrices, as the table prices them. If the gate fails, about 51 GB keeps every expert at
+MX4, whose bytes are the checkpoint's own.
+
+Open after phase P:
+
+- The native gate's cost on the whole model is not measured; it is now the second largest stage.
+- Calibration's MoE layer is dominated by moments (206 s of 927 s on the cut) and BLAS (163 s); `bound_text_sweep`
+  still runs a two-matrix MoE row by row (row batching is off for MoEs with a second input), widening every expert
+  once per row.
+- Peak RSS of `bits` at 2 rows rose from 6.1 to 7.1 GB with `--memory 8` (the batched repair's buffers, which
+  `quantize_prepared_bytes` counts); 3-bit experts in `lower` reached 7.6 GB.
+- The FP32 reference still rounds each expert's input once per expert it reaches
+  (`src/reference/tech_moe.c:297`), now with the NEON kernel.
+- A crash during calibration without `--cache` restarts calibration; the sensitivity table (and its `.partial`
+  layers), the gate teacher and the search panels are reused when the binary is the same.
