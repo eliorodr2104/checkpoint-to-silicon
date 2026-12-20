@@ -12,8 +12,8 @@
 #include "../common/score.h"
 #include "../ir/model.h"
 
-// One weight matrix in FP32, rows x columns, row-major (the checkpoint's [out, in] layout). round_input: its source is
-// block-scaled, so its products read the input rounded as binding_rounds_input says (tech_linear).
+// One weight matrix in FP32, rows x columns, row-major (the checkpoint's [out, in] layout). round_input: its products read
+// the input rounded to E4M3 blocks (its binding's round_input; tech_linear).
 struct matrix { float *data; size_t rows, columns; bool round_input; };
 
 struct reference_layer {

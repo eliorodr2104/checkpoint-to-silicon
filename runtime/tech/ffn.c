@@ -69,7 +69,10 @@ static void moe_latent(const struct moe_c *c, const struct moe_w *w, const struc
     row_t *shared = (row_t *)(sum + T);
     unsigned latent = MODEL_EXPERT_WIDTH, width = MODEL_WIDTH;
     if (l->down.bits) quant_multiply_many(1, &l->down, (float *const[]){in[0]}, &latent, z[0], MODEL_WIDTH, T, false, INPUT_OTHER);
-    moe_experts(c, w, next, next_layer, layer, z, l->down.bits ? in : (latent_t *)z, T, sum, hidden, up, plan);
+    else if (c->round_inputs) memcpy(in, z, (size_t)T * sizeof(latent_t));  // the router reads z unrounded
+    // The experts' input as their products read it: every expert path (grouped, SME, MX4) reads this one copy.
+    if (c->round_inputs) e4m3_blocks(in[0], (size_t)T * MODEL_EXPERT_WIDTH);
+    moe_experts(c, w, next, next_layer, layer, z, l->down.bits || c->round_inputs ? in : (latent_t *)z, T, sum, hidden, up, plan);
 #ifdef MODEL_FFN_HIDDEN
     if (c->shared_hidden) ffn_op(&(struct ffn_op_c){c->shared_hidden, true, c->clamp}, &l->shared, x, T, shared, plan);
 #endif

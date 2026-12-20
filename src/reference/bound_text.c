@@ -33,7 +33,7 @@ struct matrix bound_text_read_weight(const struct binding *b, float **owned)
         view = *owned = checked_malloc(n * sizeof(float));
         reference_widen_binding(b, 0, 0, n, view);
     }
-    return (struct matrix){view, t->shape[0], columns, binding_rounds_input(b)};
+    return (struct matrix){view, t->shape[0], columns, b->round_input};
 }
 
 struct gather_job {
@@ -138,7 +138,7 @@ static struct matrix bound_weight(const struct reference *r, const struct bindin
     *owned = checked_malloc(rows * columns * sizeof(float));
     unpack_matrix(r->packed[i], rows, columns, r->bits[i], &rotation, *owned);
     rotation_free(&rotation);
-    return (struct matrix){*owned, rows, columns, false};
+    return (struct matrix){*owned, rows, columns, binding->round_input};
 }
 
 static struct matrix bound_expert(const void *context, unsigned expert, int which, float *out)
@@ -158,7 +158,8 @@ static struct matrix bound_expert(const void *context, unsigned expert, int whic
     const size_t rows = which == 2 ? W : F, columns = which == 2 ? F : W;
     unpack_matrix(at, rows, columns, which == 2 ? expert_down_width(format) : gate,
                   which == 2 ? &layer->down_rotation : &layer->gate_rotation, out);
-    return (struct matrix){out, rows, columns, false};
+    const struct binding *each = which == 2 ? layer->source.down_each : layer->source.up_each;
+    return (struct matrix){out, rows, columns, each && each->round_input};
 }
 
 struct bound_text_layer *bound_text_layer_open(const struct reference *r, const struct application *a)

@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "../runtime/tech/e4m3_blocks.h"
 #include "../src/frontend/nvfp4.h"
 #include "../src/reference/interpret.h"
 
@@ -153,8 +154,49 @@ static void check_scaled_sources(void)
     printf("test_expert_widen: MXFP4, MXFP8 and E4M3-block sources and the rounded inputs of their products match\n");
 }
 
+// The runtime's NEON rounding of product inputs against the reference's (moe_quantize_input, tech_linear's): the same
+// bits on random blocks over many magnitudes, on E4M3 midpoints and their neighbours, on blocks whose largest magnitude
+// sits just below a power of two or in the saturated range (448, 512) of its scale, on tiny values and on zeros.
+static void check_input_rounding(void)
+{
+    enum { N = 32 * 4096 };
+    static float x[N], want[N], got[N];
+    uint64_t state = 20261220;
+    const float steps[] = {1, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f, 2};
+    for (size_t b = 0; b < N / 32; ++b) {
+        const int exponent = (int)(b % 61) - 40;  // block magnitudes from 2^-40 to 2^20
+        for (size_t i = 0; i < 32; ++i) {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            const float unit = (float)(state >> 40) / (float)(1u << 24) * 2 - 1;  // [-1, 1)
+            float v = ldexpf(unit, exponent);
+            const unsigned kind = (unsigned)(state >> 20) % 8;
+            const float s = ldexpf(1, exponent - 9), m = steps[state >> 12 & 7];
+            if (kind == 1) v = copysignf((m + 0.0625f) * ldexpf(1, (int)(state >> 8 & 7)) * s, unit);  // a midpoint
+            if (kind == 2) v = nextafterf(v, 0);
+            if (kind == 3) v = (state >> 16 & 1) ? 0.0f : -0.0f;
+            if (kind == 4) v = ldexpf(unit, exponent - 20);  // far below the block's scale: subnormal E4M3 or zero
+            x[b * 32 + i] = v;
+        }
+        if (b % 5 == 0) x[b * 32 + 7] = nextafterf(ldexpf(1, exponent), 0);  // largest just below a power of two
+        if (b % 5 == 1) x[b * 32 + 9] = ldexpf(470, exponent - 9);           // saturates at 448 times its scale
+        if (b % 97 == 0) memset(x + b * 32, 0, 32 * sizeof(float));
+    }
+    memcpy(want, x, sizeof(x)), memcpy(got, x, sizeof(x));
+    moe_quantize_input(want, N / 32, 32, false);
+    e4m3_blocks(got, N);
+    assert(!memcmp(want, got, sizeof(want)));
+    float y[64];
+    for (unsigned i = 0; i < 64; ++i) y[i] = 0.37f * (float)i - 5;
+    memcpy(want, y, sizeof(y));
+    e4m3_blocks_round(want, 64);
+    e4m3_blocks(y, 64);
+    assert(!memcmp(want, y, sizeof(y)) && want[40] != 0.37f * 40 - 5);
+    printf("test_expert_widen: NEON E4M3 block rounding equals the reference's on %d values\n", N);
+}
+
 int main(void)
 {
+    check_input_rounding();
     check_scaled_sources();
     reclaimable_scratch();
     check_layout(true);

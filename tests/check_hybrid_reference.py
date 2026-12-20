@@ -38,7 +38,10 @@ P = dict(n_layers=len(PATTERN), hybrid_layer_pattern=PATTERN, layer_naming_conve
          moe=dict(num_experts=EXPERTS, num_experts_per_tok=TOP, expert_hidden_dim=EXPERT_HIDDEN,
                   expert_latent_dim=LATENT, num_shared_experts=1, num_expert_groups=1, expert_latent_rms_norm=True,
                   shortcut_moe_pos1=True, use_load_balancing_bias=True, router_bias_space="score",
-                  renorm_strategy="NORMALIZED_SIGMOID", routed_scale=2.5))
+                  renorm_strategy="NORMALIZED_SIGMOID", routed_scale=2.5),
+         # The block-scaled matrices' products read their inputs as dynamic FP8 E4M3 blocks of 32 (mx below).
+         quantization=dict(qformat_weight="fp8_e4m3", qscheme_weight="BLOCK", block_size_in=32, block_size_out=1,
+                           use_ue8m0_for_qscales=True, qdynamic_act=True, qformat_act="fp8_e4m3", qscheme_act="BLOCK"))
 
 
 def round_fp8(z):

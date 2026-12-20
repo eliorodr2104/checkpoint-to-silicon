@@ -576,12 +576,14 @@ static void attach_scale(struct binding *b, const struct tensor *t, int expert, 
     b->expert_scales[expert] = t;
 }
 
-// The source of a scaled binding from its values' dtype and its scales' (composition.h, enum source).
-static void tag_source(struct binding *b)
+// The source of a scaled binding from its values' dtype and its scales' (composition.h, enum source); round: the
+// checkpoint's block-scaled matrices read dynamic FP8 block activations.
+static void tag_source(struct binding *b, bool round)
 {
     const struct tensor *scale = b->expert_scales ? b->expert_scales[0] : b->scale;
     check(b->tensor || (!b->scale && !b->expert_scales), "compose: block scales without their tensor");
     if (!b->tensor || !scale) return;
+    b->round_input = round;
     const enum dtype values = b->tensor->dtype;
     b->source = values == DTYPE_U8 ? (scale->dtype == DTYPE_F8_E4M3 ? SRC_NVFP4 : SRC_MXFP4)
                 : values == DTYPE_F8_E4M3 ? SRC_MXFP8 : SRC_E4M3_BLOCKS;
@@ -858,8 +860,8 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
     }
     free(looped), free(stored);
     for (unsigned l = 0; l <= c->layers; ++l)  // a scale can come before or after its tensor
-        for (unsigned i = 0; i < layer_labels.bindings; ++i) tag_source(c->bindings[l] + i);
-    for (unsigned i = 0; i < model_labels.bindings; ++i) tag_source(c->model_bindings + i);
+        for (unsigned i = 0; i < layer_labels.bindings; ++i) tag_source(c->bindings[l] + i, v[F_ROUND_INPUTS] != 0);
+    for (unsigned i = 0; i < model_labels.bindings; ++i) tag_source(c->model_bindings + i, v[F_ROUND_INPUTS] != 0);
 
     // The unembedding: its own tensor, else the embedding when tied.
     const struct op *embed = labelled(c->prologue, c->prologue_count, "embed"), *head = NULL;
@@ -931,6 +933,14 @@ struct composition *compose(struct model *m, const struct recipe *r, const struc
         *e = (struct matrix_entry){"embedding", -1, op_binding(c, embed, -1, SLOT_EMBED_WEIGHT)};
     }
     return c;
+}
+
+bool composition_rounds_inputs(const struct composition *c)
+{
+    for (unsigned l = 0; l <= c->layers; ++l)
+        for (unsigned i = 0; i < c->blocks[0].bindings; ++i)
+            if (c->bindings[l][i].round_input) return true;
+    return false;
 }
 
 size_t composition_matrix_begin(const struct composition *c, unsigned layer)

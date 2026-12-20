@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../common/minifloat.h"
 #include "interpret.h"
 #include "tech_deltanet.h"
 #include "tech_hyper.h"
@@ -17,7 +18,7 @@ void tech_linear(const float *x, size_t count, const struct matrix *w, const flo
     if (w->round_input) {
         rounded = checked_malloc(count * w->columns * sizeof(float));
         memcpy(rounded, x, count * w->columns * sizeof(float));
-        moe_quantize_input(rounded, count, w->columns, false);
+        e4m3_blocks_round(rounded, count * w->columns);
         x = rounded;
     }
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)count, (int)w->rows, (int)w->columns, 1, x,

@@ -65,13 +65,10 @@ struct binding {
     uint32_t row0, stride;                // rows used: row0, row0 + stride, ... (interleaved gate/up: stride 2)
     enum source source;
     const struct tensor *scale, **expert_scales;  // the block scales (per expert with experts), NULL: none
+    // Its products read their input rounded to float8_e4m3fn in blocks of 32 under power-of-two scales
+    // (e4m3_blocks_round): the checkpoint declares dynamic FP8 block activations for its block-scaled matrices.
+    bool round_input;
 };
-// A block-scaled source's product reads its input rounded to float8_e4m3fn per block of 32, under the power of two
-// that puts the block's largest magnitude in [256, 512) (the vendor's dynamic FP8 activations).
-static inline bool binding_rounds_input(const struct binding *b)
-{
-    return (b->scale || b->expert_scales) && b->source != SRC_NVFP4;
-}
 
 enum rope { ROPE_NONE, ROPE_PLAIN, ROPE_SCALED_LINEAR, ROPE_SCALED_BANDS };
 enum router_score { SCORE_SOFTMAX, SCORE_SIGMOID };
@@ -197,6 +194,8 @@ struct composition {
 void composition_free(struct composition *composition);
 // Entries of stored layer l are [begin(l), begin(l+1)); model-level entries are outside this range.
 size_t composition_matrix_begin(const struct composition *composition, unsigned layer);
+// Whether any binding's products read rounded inputs (round_input): caches of calibration and measurement key on it.
+bool composition_rounds_inputs(const struct composition *composition);
 // The first `layers` stored layers only (a cut of a model, MODELC_LAYERS): their applications and matrices, the
 // model-level ones kept. Not inside or after a loop.
 void composition_cut(struct composition *composition, unsigned layers);

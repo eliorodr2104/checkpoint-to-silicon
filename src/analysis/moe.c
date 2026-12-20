@@ -1339,7 +1339,7 @@ static void moe_key(const struct model *m, const char (*checkpoint)[65], struct 
 {
     const bool bound = m->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
     const size_t size = 16 + m->file_count * 64 + (c.count * c.length + held.count * held.length) * sizeof(uint32_t)
-                        + 32 + (bound ? 192 : 0);
+                        + 32 + (bound ? 224 : 0);
     uint8_t *bytes = checked_malloc(size);
     size_t used = 0;
     const int version = MOE_VERSION;
@@ -1358,6 +1358,8 @@ static void moe_key(const struct model *m, const char (*checkpoint)[65], struct 
         if (modelc_reference_id) memcpy(bytes + used, modelc_reference_id, 65), used += 65;
         const size_t geometry[] = {c.count, c.length, held.count, held.length};
         memcpy(bytes + used, geometry, sizeof(geometry)), used += sizeof(geometry);
+        static const char rounded[] = "e4m3 block inputs 1";  // the experts' inputs measured rounded
+        if (composition_rounds_inputs(m->composition)) memcpy(bytes + used, rounded, sizeof(rounded)), used += sizeof(rounded);
     }
     sha256_bytes(bytes, used, key);
     free(bytes);

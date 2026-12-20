@@ -205,7 +205,7 @@ static void put_op(struct payload *p, const struct quantized_model *q, const str
 static void weight_of(FILE *f, const struct composition *c, const struct op *o, int layer, enum slot s)
 {
     const struct placed *x = placed_of(bound(c, o, layer, s));
-    fprintf(f, "{%zu, %u}", x ? x->offset : 0, x ? x->bits : 0);
+    fprintf(f, "{%zu, %u%s}", x ? x->offset : 0, x ? x->bits : 0, x && x->bits && x->binding->round_input ? ", true" : "");
 }
 
 static void vector_of(FILE *f, const struct composition *c, const struct op *o, int layer, enum slot s)
@@ -1374,8 +1374,12 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
                 fprintf(f, "static const struct ffn_op_c %s = {%u, %s, %.9ef};\n", name, o->p.ffn.hidden,
                         o->p.ffn.activation == ACT_RELU2_TANH ? "true" : "false", o->p.ffn.clamp);
             } else if (o->tech == TECH_MOE) {
-                const struct binding *router = bound(c, o, l, SLOT_ROUTER);
-                emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits);
+                const struct binding *router = bound(c, o, l, SLOT_ROUTER), *up = bound(c, o, l, SLOT_EXPERT_UP);
+                const struct binding *down = bound(c, o, l, SLOT_EXPERT_DOWN);
+                const bool round = up && up->round_input;
+                check(!up || !down || (round == down->round_input && (!round || gate_free(o))),
+                      "lower: MoE %s: expert inputs rounded to E4M3 blocks need gate-free experts that round both", o->label);
+                emit_moe(f, name, &o->p.moe, router && router->tensor->dtype == DTYPE_BF16 && !placed_of(router)->bits, round);
                 fprintf(f, "_Static_assert(%u <= MODEL_EXPERTS_PER_TOKEN, \"%s: the routes' bound\");\n", o->p.moe.top_k, name);
             }
         }

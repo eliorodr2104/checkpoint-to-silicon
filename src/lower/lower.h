@@ -30,7 +30,7 @@ void reorder_staged_experts(const struct composition *, const char *path, const 
                             const char *pin, size_t file_bytes);
 unsigned write_experts(const struct quantized_model *quantized, FILE *schedule, const char *path);
 // A MoE op's parameters as the runtime's static const struct moe_c name (of the collection model_collections[0]).
-void emit_moe(FILE *out, const char *name, const struct moe_p *moe, bool bf16_router);
+void emit_moe(FILE *out, const char *name, const struct moe_p *moe, bool bf16_router, bool round_inputs);
 // The general driver (general.c): lower's branch for compositions with block residuals or a loop. Payload by binding
 // (codes for the matrix list, BF16 as stored for the product matrices that are not in it, F32 vectors), per block kind
 // its weight table, the run list and forward.h's block functions; returns the payload size.

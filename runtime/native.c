@@ -30,9 +30,12 @@
 
 #include "expert_format.h"
 #include "expert_layout.h"
+#include "tech/e4m3_blocks.h"
 #include "tech/kv_head_formats.h"
 
-struct weight { size_t offset; unsigned bits; };
+// round_input: the matrix's products read their input rounded to E4M3 blocks (tech/e4m3_blocks.h; the composition's
+// binding round_input, the checkpoint's dynamic FP8 activations).
+struct weight { size_t offset; unsigned bits; bool round_input; };
 // Table-format widths (runtime/tech/table.c): bits = WEIGHT_TABLE | 3 or 4, the matrix's 16 int8 levels in the
 // TABLE_PREFIX bytes before offset, rows in panels of TABLE_PANEL. The compiler's QUANT_TABLE, TABLE_PREFIX, TABLE_PANEL.
 #define WEIGHT_TABLE 16
@@ -101,6 +104,7 @@ struct moe_c {
     unsigned shared_hidden;
     bool bf16_router;  // the router stored as BF16 (tech/bf16.c), else FP16
     float clamp, eps;  // clamp: gate-free experts, relu2(z) = (clamp max(tanh(z / clamp), 0))^2; eps: the latent norm's
+    bool round_inputs; // gate-free experts: up and down read their inputs rounded to E4M3 blocks (tech/e4m3_blocks.h)
 };
 // A gate-free MoE's quantized matrices outside the experts (tech/ffn.c moe_latent): the latent reduction and expansion
 // (bits 0: none) with the latent sum's RMSNorm, and the shared expert (up, down).
@@ -109,7 +113,11 @@ struct latent_moe_w { struct weight down, up; size_t norm; struct ffn_w shared; 
 // readout): the matrices one pool phase reads, idle workers prefetch them. count 0: not known before the phase runs (a
 // MoE layer's experts).
 struct ahead { unsigned count, rows[4], cols; struct weight weight[4]; bool gated; };
+// Lowering writes a weight's round_input (and a MoE's round_inputs) only where it is set; elsewhere it is false.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "schedule.h"
+#pragma clang diagnostic pop
 #ifndef MODEL_QSA
 #define MODEL_QSA 0
 #endif
@@ -2584,6 +2592,29 @@ static bool compact_available(void)
 static void quant_multiply_run(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
+    unsigned rounding = 0;
+    for (unsigned k = 0; k < count; ++k) rounding += weight[k].round_input;
+    if (rounding && rounding < count) {  // one input read both as it is and rounded: a run for each
+        enum { MOST = 8 };
+        struct weight w[2][MOST];
+        float *out[2][MOST];
+        unsigned r[2][MOST], n[2] = {0, 0};
+        check(!gated && count <= MOST, "a gated pair, or over 8 matrices, reading one input both ways");
+        for (unsigned k = 0; k < count; ++k) {
+            const unsigned b = weight[k].round_input;
+            w[b][n[b]] = weight[k], out[b][n[b]] = y[k], r[b][n[b]++] = rows[k];
+        }
+        quant_multiply_run(n[0], w[0], out[0], r[0], x, cols, tokens, false, kind);
+        quant_multiply_run(n[1], w[1], out[1], r[1], x, cols, tokens, false, kind);
+        return;
+    }
+    if (rounding) {  // a private copy: the caller's input stays as it is
+        static struct scratch rounded;
+        float *copy = scratch_workspace(&rounded, (size_t)tokens * cols * sizeof(float), (size_t)BLOCK * MAX_COLS * sizeof(float));
+        memcpy(copy, x, (size_t)tokens * cols * sizeof(float));
+        e4m3_blocks(copy, (size_t)tokens * cols);
+        x = copy;
+    }
 #if SME_PREFILL
     if (use_sme && tokens >= sme_tokens && kind != INPUT_READOUT && sme_takes(count, rows, gated, kind)) {
         // Four matrices (DeltaNet's input projection, MODEL_SME_DELTA4): the precision of q/k/v, the nearest input in the mask.
@@ -2762,11 +2793,11 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
     if (projected_expert(gate.bits)) {
         const unsigned width = expert_gate_width(gate.bits);
         const size_t offset = gate.offset + (which - EXPERT_FIRST) * matrix_bytes(width, c->hidden, MODEL_EXPERT_WIDTH);
-        return (struct weight){offset, which == 2 ? expert_down_width(gate.bits) : width};
+        return (struct weight){offset, which == 2 ? expert_down_width(gate.bits) : width, false};
     }
     const size_t levels = gate.bits & WEIGHT_TABLE ? TABLE_PREFIX : 0;  // each matrix's table before its rows
     return (struct weight){gate.offset + (which - EXPERT_FIRST) * matrix_bytes(gate.bits, c->hidden, MODEL_EXPERT_WIDTH) + levels,
-                           gate.bits};
+                           gate.bits, false};  // the MoE rounds its experts' inputs itself (moe_c round_inputs)
 }
 
 // The expert file groups extents by per-layer routing rank. The expert budget is split between a clean mapped prefix
@@ -3388,7 +3419,7 @@ static void open_experts(const struct compiled_model *model, bool borrow)
 
 static struct weight at_address(const unsigned char *address, unsigned bits)
 {
-    return (struct weight){(size_t)((uintptr_t)address - (uintptr_t)weight_start), bits};  // weight_base undoes it
+    return (struct weight){(size_t)((uintptr_t)address - (uintptr_t)weight_start), bits, false};  // weight_base undoes it
 }
 
 #include "tech/demand_trace.h"

@@ -211,7 +211,7 @@ static const struct recipe megatron_hybrid = {
      {F_MAX_FORGET, "residual.wide_residual.retention.max_forget", 0},
      {F_DENSE_INDEX_LIMIT, "dsa.topk", 0}, {F_QSA_HEADS, "dsa.n_heads", 0}, {F_QSA_DIM, "dsa.head_dim", 0},
      {F_QSA_KV_HEADS, NULL, 1}, {F_QSA_GROUP, NULL, 1}, {F_QSA_CONTEXT, "max_position_embeddings", 0},
-     {F_INDEX_EPS, "dsa.norm_eps", 1e-6}},
+     {F_INDEX_EPS, "dsa.norm_eps", 1e-6}, {F_ROUND_INPUTS, "quantization.qdynamic_act", 0}},
     .pattern_key = "hybrid_layer_pattern", .pattern_blocks = {"M", "-", "ME", "*E"}, .pattern_join = 'E',
     .blocks = {{"recurrent", {MG_READ("attn_read", 1), MG_DELTA, MG_WRITE("attn_write")}},
                {"ffn", {MG_READ("ffn_read", 1), OP(TECH_FFN, "ffn", 1, 0, 0, 2, 0, 0, OP_RELU2, 0), MG_WRITE("ffn_write")}},
@@ -298,6 +298,13 @@ const struct recipe *params_recipe(const struct json *params)
           "params.json: unsupported residual");
     check(dsa && json_number(dsa, "rope_head_dim", -1) == 0 && !json_bool(dsa, "ssmax_scaling", false),
           "params.json: unsupported sparse attention (dsa)");
+    // Dynamic activations: those of the block-scaled matrices' products, FP8 E4M3 blocks of 32 under UE8M0 scales.
+    const struct json *quantization = json_get(params, "quantization");
+    check(!json_bool(quantization, "qdynamic_act", false)
+          || (!strcmp(json_string(quantization, "qformat_act", ""), "fp8_e4m3")
+              && !strcmp(json_string(quantization, "qscheme_act", ""), "BLOCK")
+              && json_number(quantization, "block_size_in", 0) == 32 && json_bool(quantization, "use_ue8m0_for_qscales", false)),
+          "params.json: unsupported dynamic activation quantization");
     // The index's selection is shared between attention layers by dsa.sharing: every attention layer computing its own
     // ("full") is supported; a layer reusing another's selection ("shared") is not.
     const struct json *sharing = json_get(dsa, "sharing");

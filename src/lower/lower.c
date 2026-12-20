@@ -93,12 +93,12 @@ static void emit_moe_bounds(FILE *out, const struct composition *c)
     fprintf(out, "#define MODEL_EXPERTS %u\n#define MODEL_EXPERTS_PER_TOKEN %u\n", experts, top);
 }
 
-void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_router)
+void emit_moe(FILE *out, const char *name, const struct moe_p *e, bool bf16_router, bool round_inputs)
 {
-    fprintf(out, "static const struct moe_c %s = {model_collections, %u, %s, %s, %.9ef, %.9ef, %.9ef, %u, %s, %.9ef, %.9ef};\n", name,
+    fprintf(out, "static const struct moe_c %s = {model_collections, %u, %s, %s, %.9ef, %.9ef, %.9ef, %u, %s, %.9ef, %.9ef, %s};\n", name,
             e->top_k, e->score == SCORE_SIGMOID ? "true" : "false", e->renormalize ? "true" : "false", e->scale, e->gate_cap,
             e->up_cap, e->shared_hidden, bf16_router ? "true" : "false",
-            e->activation == ACT_SWIGLU ? 0 : e->clamp, e->eps);
+            e->activation == ACT_SWIGLU ? 0 : e->clamp, e->eps, round_inputs ? "true" : "false");
 }
 
 // The expert file: each expert one extent gate | up | down (gate-free: up | down) at a 16 KB boundary, in
@@ -568,9 +568,12 @@ static void metal_plan(FILE *out, bool full, unsigned mask)
 
 static void emit_metal(FILE *schedule, const struct composition *c, const unsigned *bits, size_t count, bool indexed)
 {
-    const char *lacks = indexed ? "sparse index attention uses CPU" : metal_lacks(c, bits, count);
+    // The Metal kernels read their inputs as they are: products of rounded inputs (binding round_input) stay on the CPU.
+    const bool rounded = composition_rounds_inputs(c);
+    const char *lacks = rounded ? "E4M3 block inputs use CPU" : indexed ? "sparse index attention uses CPU" : metal_lacks(c, bits, count);
     fprintf(schedule, "#define MODEL_GPU %d\n#define MODEL_GPU_LACKS \"%s\"\n", !lacks, lacks ? lacks : "");
     if (!lacks) { metal_plan(schedule, true, 0); return; }
+    if (rounded) { metal_plan(schedule, false, 0); return; }
     const bool general = lower_general_kind(c);
     bool residual = general && c->epilogue_count && weighted_read(c, c->epilogue, -1);
     bool hyper = general && c->epilogue_count && c->epilogue[0].tech == TECH_HYPER_READ;
@@ -791,7 +794,7 @@ static void write_forward(const struct composition *c, const char *path, bool gp
                         o->p.ffn.hidden, name);
             } else if (o->tech == TECH_MOE) {
                 const struct moe_p *e = &o->p.moe;
-                emit_moe(f, name, e, false);
+                emit_moe(f, name, e, false, false);
                 fprintf(f, "_Static_assert(%u <= MODEL_EXPERTS_PER_TOKEN && %u == MODEL_HIDDEN, \"%s: the routes' bound, and the rotation "
                            "tables have the model's one inner width\");\n", e->top_k, (e->hidden + QUANT_GROUP - 1) / QUANT_GROUP * QUANT_GROUP, name);
             }

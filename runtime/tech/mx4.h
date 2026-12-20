@@ -1,7 +1,8 @@
 // MXFP4 matrices as checkpoints store them (WIDTH_MX4, src/quant/quant.h): rows x cols / 2 bytes of E2M1 pairs (the even
-// column in the low nibble), then rows x cols / 32 E8M0 block scales. Products read float inputs, unrotated and
-// unrounded, as the packed reference does (its unpack_matrix gives the same values). NEON only: the SME expert path
-// multiplies int8 panels of rotated inputs against affine codes, which an E2M1 matrix would need its own kernel for.
+// column in the low nibble), then rows x cols / 32 E8M0 block scales. Products read float inputs, unrotated (rounded to
+// E4M3 blocks by the MoE when the experts declare it), as the packed reference does (its unpack_matrix gives the same
+// values). NEON only: the SME expert path multiplies int8 panels of rotated inputs against affine codes, which an E2M1
+// matrix would need its own kernel for.
 #pragma once
 #include <arm_neon.h>
 #include <math.h>

@@ -21,7 +21,7 @@ struct matrix reference_stacked_expert(const void *context, unsigned expert, int
         const struct tensor *t = each->experts[expert];
         const size_t rows = t->shape[0], columns = t->shape[1] * (each->source == SRC_MXFP4 ? 2 : 1);
         reference_widen_binding(each, expert, 0, rows * columns, into);
-        return (struct matrix){into, rows, columns, binding_rounds_input(each)};
+        return (struct matrix){into, rows, columns, each->round_input};
     }
     const struct tensor *t = which == 2 ? source->down : source->gate_up;
     check(which >= 0 && which <= 2 && t && t->rank == 3 && expert < t->shape[0],
@@ -172,6 +172,10 @@ void moe_quantize_input(float *x, size_t rows, size_t columns, bool nvfp4)
 {
     const size_t block = nvfp4 ? 16 : 32;
     check(columns % block == 0, "reference: %zu columns are not whole blocks of %zu", columns, block);
+    if (!nvfp4) {
+        e4m3_blocks_round(x, rows * columns);
+        return;
+    }
     for (size_t r = 0; r < rows; ++r) {
         float *row = x + r * columns, amax = 0;
         for (size_t c = 0; c < columns; ++c) amax = fmaxf(amax, fabsf(row[c]));
@@ -180,11 +184,6 @@ void moe_quantize_input(float *x, size_t rows, size_t columns, bool nvfp4)
             float *v = row + b, top = 0;
             for (size_t i = 0; i < block; ++i) top = fmaxf(top, fabsf(v[i]));
             if (top == 0) continue;
-            if (!nvfp4) {
-                const float s = ldexpf(1, (int)floorf(log2f(top)) - 8);
-                for (size_t i = 0; i < block; ++i) v[i] = e4m3_round(v[i] / s) * s;
-                continue;
-            }
             float best[16], error[2] = {0, 0}, candidate[2][16];
             for (int k = 0; k < 2; ++k) {  // map the block's maximum to 6 (k 0) or to 4 (k 1)
                 const float scale = alpha * e4m3_round(top / (alpha * (k ? 4 : 6)));

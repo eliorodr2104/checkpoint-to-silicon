@@ -661,6 +661,10 @@ static void bound_cache_context(struct calibration *x)
     CC_SHA256_Init(&h);
     static const char version[] = "bound text calibration 1";
     hash_bytes(&h, version, sizeof(version));
+    if (composition_rounds_inputs(x->c)) {  // the taps of matrices rounding their inputs are rounded too
+        static const char rounded[] = "e4m3 block inputs 1";
+        hash_bytes(&h, rounded, sizeof(rounded));
+    }
     hash_applications(&h, x->c->run, x->c->run_count);
     char digest[65], *config = model_config_path(x->m->directory);
     sha256_file(config, digest);
@@ -1661,12 +1665,15 @@ static struct stream bound_rows(struct calibration *x, float *row, float *embedd
     return stream;
 }
 
+// What a pass collects at input `slot` (-1: none, the pass writes the layer's output): its rows (inputs, rounded to E4M3
+// blocks when round: as the products reading them see them), or its moment as it is and its moment rounded (rounded:
+// matrices rounding their inputs read the same input as others that do not).
 struct bound_tap {
     float *inputs;
-    double *moment;
+    double *moment, *rounded;
     size_t tokens, columns;
     int slot;
-    bool seen;
+    bool round, seen;
 };
 
 static void collect_bound_tap(void *context, int slot, const float *in, size_t tokens, size_t columns)
@@ -1676,16 +1683,23 @@ static void collect_bound_tap(void *context, int slot, const float *in, size_t t
     check(!tap->seen && tokens == tap->tokens && columns == tap->columns, "calibrate: wrong bound input tap shape");
     tap->seen = true;
     if (tap->moment) moment_add(tap->moment, in, tokens, columns);
-    else memcpy(tap->inputs, in, tokens * columns * sizeof(float));
+    if (!tap->inputs && !tap->rounded) return;
+    float *copy = tap->inputs ? tap->inputs : checked_malloc(tokens * columns * sizeof(float));
+    memcpy(copy, in, tokens * columns * sizeof(float));
+    if (tap->round || tap->rounded) e4m3_blocks_round(copy, tokens * columns);
+    if (tap->rounded) moment_add(tap->rounded, copy, tokens, columns);
+    if (copy != tap->inputs) free(copy);
 }
 
 static void bound_pass(struct calibration *x, const struct stream *stream, const struct application *a, float *row,
-                       int slot, size_t columns, double *moment, float *inputs, const struct stream *next)
+                       struct bound_tap tap, const struct stream *next)
 {
     const size_t L = x->rows.length;
+    const int slot = tap.slot;
+    float *const inputs = tap.inputs;
+    tap.tokens = L;
     struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
     bound_text_layer_set_ple(layer, x->ple_bundle);
-    struct bound_tap tap = {inputs, moment, L, columns, slot, false};
     // Stop at the first write unless the tap reads past it (an FFN's or MoE's inputs).
     const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap,
                                         .attention_only = slot <= TAP_O || slot == TAP_INDEX};
@@ -1695,7 +1709,7 @@ static void bound_pass(struct calibration *x, const struct stream *stream, const
     for (size_t r = 0; r < x->rows.count; ++r) {
         stream_read(stream, r, 1, row);
         tap.seen = false;
-        if (inputs) tap.inputs = inputs + r * L * columns;
+        if (inputs) tap.inputs = inputs + r * L * tap.columns;
         bound_text_apply(layer, x->rows.ids + r * L, (unsigned)L, row, slot >= 0 ? &taps : NULL, slot >= 0 && !past_moe);
         if (slot < 0) stream_write(next, r, 1, row);
         else check(tap.seen, "calibrate: missing bound input tap %d in layer %u", slot, a->layer);
@@ -1713,7 +1727,7 @@ static float *bound_final_from(struct calibration *x, const struct stream *input
     if (!input) {
         stream = bound_rows(x, row, out, L);
         for (unsigned j = 0; j < x->c->run_count; ++j)
-            bound_pass(x, &stream, x->c->run + j, row, -1, 0, NULL, NULL, &stream);
+            bound_pass(x, &stream, x->c->run + j, row, (struct bound_tap){.slot = -1}, &stream);
         input = &stream;
     }
     for (size_t r = 0; r < x->rows.count; ++r) {
@@ -1736,22 +1750,25 @@ static void bound_projection_pass(struct calibration *x, const struct stream *st
                                   int tap)
 {
     size_t first, end, columns = 0;
+    bool reads[2] = {false, false};  // matrices reading the input as it is, and rounded (round_input)
     layer_entries(x->c, a->layer, &first, &end);
     for (size_t i = first; i < end; ++i) {
         enum slot slot;
         if (matrix_input(x->m, i, &slot) != tap) continue;
-        const struct tensor *t = x->c->matrices[i].binding->tensor;
+        const struct binding *b = x->c->matrices[i].binding;
+        const struct tensor *t = b->tensor;
         check(t && t->rank == 2 && (!columns || columns == t->shape[1]),
               "calibrate: incompatible bound projection in layer %u", a->layer);
-        columns = t->shape[1];
+        columns = t->shape[1], reads[b->round_input] = true;
     }
     if (!columns) return;
     check(columns % QUANT_GROUP == 0, "calibrate: unsupported bound projection input width %zu", columns);
-    double *moment = moment_new(columns);
-    bound_pass(x, stream, a, row, tap, columns, moment, NULL, NULL);
-    moment_scale(moment, columns, x->rows.count * x->rows.length);
-    struct prepared prepared;
-    prepare(moment, columns, &prepared);
+    double *moment[2] = {reads[0] ? moment_new(columns) : NULL, reads[1] ? moment_new(columns) : NULL};
+    bound_pass(x, stream, a, row, (struct bound_tap){.moment = moment[0], .rounded = moment[1], .columns = columns,
+                                                     .slot = tap}, NULL);
+    struct prepared prepared[2];
+    for (int r = 0; r < 2; ++r)
+        if (moment[r]) moment_scale(moment[r], columns, x->rows.count * x->rows.length), prepare(moment[r], columns, prepared + r);
     for (size_t i = first; i < end; ++i) {
         enum slot slot;
         if (matrix_input(x->m, i, &slot) != tap) continue;
@@ -1761,11 +1778,12 @@ static void bound_projection_pass(struct calibration *x, const struct stream *st
         float *widened = scaled ? checked_malloc(t->shape[0] * columns * sizeof(float)) : NULL;
         if (scaled) reference_widen_binding(b, 0, 0, t->shape[0] * columns, widened);
         const struct matrix m = {widened, t->shape[0], columns, false};
-        quantize_one(&m, scaled ? NULL : t, &prepared, x->q, i, false, 0);
+        quantize_one(&m, scaled ? NULL : t, prepared + b->round_input, x->q, i, false, 0);
         quantized_release(x->q, i);
         free(widened);
     }
-    quant_prepared_free(&prepared);
+    for (int r = 0; r < 2; ++r)
+        if (moment[r]) quant_prepared_free(prepared + r);
 }
 
 static void check_bound_calibration(const struct calibration *x, size_t first, size_t end,
@@ -1803,14 +1821,18 @@ static void bound_application_codes(struct calibration *x, const struct applicat
         const size_t N = x->rows.count * x->rows.length, D = model_expert_width(x->m);
         check(D <= x->m->width, "calibrate: experts wider than the model");
         float *routed = moe->in[1] ? checked_malloc(N * x->m->width * sizeof(float)) : NULL;
-        if (routed) bound_pass(x, input, a, row, TAP_ROUTED, x->m->width, NULL, routed, NULL);
-        bound_pass(x, input, a, row, moe->in[1] ? TAP_EXPERT : TAP_MLP, D, NULL, inputs, NULL);
+        if (routed) bound_pass(x, input, a, row, (struct bound_tap){.inputs = routed, .columns = x->m->width, .slot = TAP_ROUTED}, NULL);
+        // The experts' inputs as their products read them; the router reads the routed input as it is.
+        const bool round = op_binding(x->c, moe, (int)a->layer, SLOT_EXPERT_UP)->round_input;
+        check(!round || routed, "calibrate: rounded expert inputs need the router's own input");
+        bound_pass(x, input, a, row, (struct bound_tap){.inputs = inputs, .columns = D, .slot = moe->in[1] ? TAP_EXPERT : TAP_MLP,
+                                                        .round = round}, NULL);
         quantize_bound_experts(x->q, a->layer, x->rows, options, inputs, routed);
         free(routed);
         if (memory_budget) scratch_drop(inputs);
     }
     bound_projection_pass(x, input, a, row, TAP_LATENT);  // the expansion, on the quantized experts' normed sum
-    bound_pass(x, input, a, row, -1, 0, NULL, NULL, output);
+    bound_pass(x, input, a, row, (struct bound_tap){.slot = -1}, output);
     for (size_t i = composition_matrix_begin(x->c, a->layer); i < composition_matrix_begin(x->c, a->layer + 1); ++i) {
         check(x->q->packed[i], "calibrate: missing codes for %s", x->c->matrices[i].label);
         quantized_release(x->q, i);

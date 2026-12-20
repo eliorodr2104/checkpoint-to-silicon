@@ -92,6 +92,7 @@ build/c2si: build/modelc
 build/test_group32: runtime/tech/group32.h runtime/tech/group32_kernel.h runtime/tech/mapped_matrix.h \
                     runtime/tech/affine_tile.h runtime/tech/hadamard.h runtime/tech/tile_format.h
 build/test_dflash_cache: runtime/tech/dflash_cache.h
+build/test_expert_widen: runtime/tech/e4m3_blocks.h
 build/test_draft_policy: runtime/tech/draft_policy.h runtime/tech/draft_rank.h runtime/tech/verify_batch.h
 build/test_draft_residency: runtime/tech/draft_residency.h
 build/test_%: tests/test_%.c $(OBJECTS) $(HEADERS) | build

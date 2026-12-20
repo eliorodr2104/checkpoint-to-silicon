@@ -8,7 +8,8 @@
 
 // Config fields a composition reads. Defaults when a recipe gives no key or the key is absent: kv_heads = heads,
 // head_dim = width / heads, local_* = the global ones, local_extent = window, expert_hidden = hidden,
-// readout = vocab; else the key's fallback.
+// readout = vocab; else the key's fallback. round_inputs: nonzero when the block-scaled matrices' products read
+// dynamic FP8 block activations (binding round_input).
 enum field {
     F_LAYERS, F_WIDTH, F_VOCAB, F_READOUT, F_CONTEXT, F_HIDDEN, F_HEADS, F_KV_HEADS, F_HEAD_DIM, F_LOCAL_HEADS,
     F_LOCAL_KV_HEADS, F_LOCAL_HEAD_DIM, F_EPS, F_THETA, F_TIED, F_WINDOW, F_EXTENT, F_LOCAL_EXTENT, F_EXPERTS, F_TOP_K,
@@ -17,7 +18,7 @@ enum field {
     F_DELTA_HEADS, F_DELTA_VALUE_HEADS, F_DELTA_KEY_WIDTH, F_DELTA_VALUE_WIDTH, F_DELTA_TAPS, F_DENSE_INDEX_LIMIT,
     F_NGRAM_EMBED, F_NGRAM_TAPS, F_NGRAM_DILATION,
     F_QSA_HEADS, F_QSA_KV_HEADS, F_QSA_DIM, F_QSA_GROUP, F_QSA_CONTEXT, F_INDEX_EPS, F_DELTA_UPDATES, F_MAX_FORGET,
-    F_ACT_CLAMP, F_LATENT, F_FIELDS
+    F_ACT_CLAMP, F_LATENT, F_ROUND_INPUTS, F_FIELDS
 };
 // keys: config names separated by '|' (the first present wins), a '.' descends into an object.
 struct recipe_key { enum field field; const char *keys; double fallback; };

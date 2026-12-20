@@ -173,9 +173,10 @@ static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights,
                            unsigned hidden, const float *x, unsigned tokens)
 {
     const unsigned rows[] = {hidden, hidden};
-    if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up into output[0], then its activation
+    if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up into output[0], then its activation (down's input)
         quant_multiply_many(1, weights + 1, output, rows, x, MODEL_EXPERT_WIDTH, tokens, false, INPUT_GATE_UP);
         moe_relu2(c, output[0], tokens * hidden);
+        if (c->round_inputs) e4m3_blocks(output[0], (size_t)tokens * hidden);
         return;
     }
     if (sme_capped_epilogue && c->gate_cap && sme_fused && hidden % 32 == 0) {
@@ -196,7 +197,7 @@ static void moe_sme_expert(const struct moe_c *c, struct weight where, const flo
                            float *down)
 {
     const struct expert_collection *experts = c->experts;
-    const struct weight gate_up[2] = {MODEL_EXPERT_MATRICES == 3 ? expert_matrix(experts, where, 0) : (struct weight){0, 0},
+    const struct weight gate_up[2] = {MODEL_EXPERT_MATRICES == 3 ? expert_matrix(experts, where, 0) : (struct weight){0, 0, false},
                                       expert_matrix(experts, where, 1)};
     const struct weight own = expert_matrix(experts, where, 2);
     float *gate_up_out[2] = {hidden, up};
@@ -372,9 +373,14 @@ static void group_gate_up(const struct phase *p, unsigned u)
         for (unsigned t = 0; t < n; ++t)
             moe_activate(group.c, hidden + (size_t)t * F + begin, up + (size_t)t * F + begin, end - begin);
     }
+    // The unit completing a rotation block prepares its columns of down's input (rounded first when down reads it so:
+    // a block holds whole groups of 32, which MX4 downs read from group_hidden).
     const unsigned block = group.block, first = begin / block * block;
     if (atomic_fetch_add_explicit(group_ready[j] + begin / block, end - begin, memory_order_acq_rel) + (end - begin) == block)
-        for (unsigned t = 0; t < n; ++t) prepare_span(&group_down_in, hidden + (size_t)t * F, r0 + t, first, first + block);
+        for (unsigned t = 0; t < n; ++t) {
+            if (group.c->round_inputs) e4m3_blocks(hidden + (size_t)t * F + first, block);
+            prepare_span(&group_down_in, hidden + (size_t)t * F, r0 + t, first, first + block);
+        }
 }
 
 static void group_down_task(const struct phase *p, unsigned u)

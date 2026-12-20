@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "../common/minifloat.h"
 #include "../common/util.h"
 #include "../frontend/corpus.h"
 #include "../reference/bound_text.h"
@@ -124,13 +125,14 @@ static void prepare_moment(double *h, size_t n, struct prepared *p)
 }
 
 // d = SiLU(x G^T) * (x U^T) for n rows of x (d: n x F; scratch n x F), or relu2(x U^T) with the clamp of a gate-free
-// expert (clamp > 0; gate unused).
+// expert (clamp > 0; gate unused), rounded to E4M3 blocks when down reads it so (round).
 static void down_inputs(const float *x, size_t n, const float *gate, const float *up, size_t F, size_t W, float *scratch,
-                        float *d, float clamp)
+                        float *d, float clamp, bool round)
 {
     if (clamp > 0) {
         product(x, n, up, F, W, d);
         tech_relu2_tanh(d, n * F, clamp);
+        if (round) e4m3_blocks_round(d, n * F);
         return;
     }
     product(x, n, gate, F, W, d);
@@ -308,6 +310,7 @@ struct experts_job {
     const float *signs;
     const uint32_t *partner;
     float clamp;               // gate-free experts (up, relu2, down) with this clamp, 0: SwiGLU
+    bool round;                // gate-free experts' inputs rounded to E4M3 blocks (binding round_input): x is, d is made so
     const struct moe_p *route; // measure: the router's score (NULL: reference_route) and its selection bias (sigmoid)
     const float *bias;
 };
@@ -417,7 +420,7 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
         quantize_prepared(w->wu, F, &p, gate, w->vu, codes);
         quant_prepared_free(&p);
     }
-    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
+    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
     j->samples[e] = sample_weight(w->gate, n, o->weighting);
     down_products(w, F);
 }
@@ -440,7 +443,7 @@ static void quantize_down(void *context, unsigned worker, size_t item)
         const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
         if (!j->clamp) unpack_matrix(codes, F, W, gate, j->rotation, w->vg);
         unpack_matrix(codes + (j->clamp ? 0 : gate_bytes), F, W, gate, j->rotation, w->vu);
-        down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
+        down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
         down_moment(j, w, n);
         shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
         struct prepared p;
@@ -454,7 +457,7 @@ static void quantize_down(void *context, unsigned worker, size_t item)
     if (!n) return;
     unpack_matrix(codes, F, W, gate, j->rotation, w->vg);  // quantize_prepared's values, bit for bit
     unpack_matrix(codes + gate_bytes, F, W, gate, j->rotation, w->vu);
-    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, 0);
+    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, 0, false);
     product(w->d, n, w->vd, W, F, w->ye);
 }
 
@@ -497,7 +500,8 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
                               .pool = pool, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
                               .bits = bits,
                               .codes = q->packed[slot], .offset = offset, .rotation = &rotation,
-                              .clamp = moe->p.moe.activation == ACT_SWIGLU ? 0 : moe->p.moe.clamp};
+                              .clamp = moe->p.moe.activation == ACT_SWIGLU ? 0 : moe->p.moe.clamp,
+                              .round = stacked && stacked->up_each && stacked->up_each->round_input};
     ordered_for(E, workers, &job, quantize_gate_up, commit_down);
     if (job.pairs) moment_scale(job.down_pool, F, job.pairs);
     if (stream) {
@@ -633,7 +637,7 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     if (!j->clamp) fitting_weight(j, e, 0, w->wg);
     fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
     if (n) {
-        down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp);
+        down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp, j->round);
         product(w->d, n, w->wd, W, F, w->ye);
         if (j->samples) {
             j->samples[e] = sample_weight(w->gate, n, j->o->weighting);
@@ -646,7 +650,7 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
     for (size_t i = 0, c = 0; i <= j->N; ++i) {  // in chunks of most rows: xe, d and scratch are free once commit has them
         if (i < j->N && j->fall[i] == e) memcpy(w->xe + c * W, j->x + i * W, W * sizeof(float)), rows[c++] = i;
         if (c == most || (i == j->N && c)) {
-            down_inputs(w->xe, c, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp);
+            down_inputs(w->xe, c, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp, j->round);
             product(w->d, c, w->wd, W, F, w->yf);
             for (size_t t = 0; t < c; ++t)
                 for (size_t k = 0; k < W; ++k) j->fall_out[rows[t] * W + k] = (_Float16)w->yf[t * W + k];
@@ -730,7 +734,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
     if (gated) fitting_weight(j, e, 0, w->wg);
     fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
-    down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp);
+    down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp, j->round);
     product(w->d, n, w->wd, W, F, w->yf);
     shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
     down_moment(j, w, n);
@@ -761,7 +765,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
             quantize_prepared(w->vu, F, &p, b, w->vu, at ? at + gated * pack_bytes(F, W, b) : NULL);
             quantize_prepared(w->vd, W, &pd, b, w->vd, at ? at + (gated + 1) * pack_bytes(F, W, b) : NULL);
             if (n) {
-                down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp);
+                down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
                 product(w->d, n, w->vd, W, F, w->ye);
                 error = replay_error(j, w, n, language);
             }
@@ -803,7 +807,7 @@ static void sketch_expert(void *context, unsigned worker, size_t item)
     const unsigned e = (unsigned)item;
     reference_expert(m, j->y, e, 0, w->wg), reference_expert(m, j->y, e, 1, w->wu), reference_expert(m, j->y, e, 2, w->wd);
     for (size_t t = 0; t < S; ++t) memcpy(w->xe + t * W, j->x + t * (j->N / S) * W, W * sizeof(float));
-    down_inputs(w->xe, S, w->wg, w->wu, F, W, w->scratch, w->d, 0);
+    down_inputs(w->xe, S, w->wg, w->wu, F, W, w->scratch, w->d, 0, false);
     product(w->d, S, w->wd, W, F, w->ye);
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)S, MERGE_SKETCH, (int)W, 1, w->ye, (int)W, j->signs,
                 MERGE_SKETCH, 0, j->sketch + e * S * MERGE_SKETCH, MERGE_SKETCH);
@@ -831,9 +835,9 @@ static void merge_expert(void *context, unsigned worker, size_t item)
     reference_expert(m, j->y, c, 0, w->vg), reference_expert(m, j->y, c, 1, w->vu), reference_expert(m, j->y, c, 2, w->vd);
     double error = 0;
     if (n) {
-        down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, 0);
+        down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, 0, false);
         product(w->d, n, w->wd, W, F, w->yf);
-        down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, 0);
+        down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, 0, false);
         product(w->d, n, w->vd, W, F, w->ye);
         for (size_t t = 0; t < n; ++t)
             for (size_t k = 0; k < W; ++k) {
@@ -1039,6 +1043,9 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
                 }
                 advanced = true;
             } else measure_bound_inputs(layer, &stream, c, row, x, W);
+            // The experts' inputs as their products read them (the router reads its own, unrounded).
+            check(!up->round_input || moe->in[1], "experts: rounded expert inputs need the router's own input");
+            if (up->round_input) e4m3_blocks_round(x, N * D);
         } else {
             y = reference_layer(r, l);
             check(y->router.data != NULL, "experts: layer %u is dense", l);
@@ -1094,7 +1101,8 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
                                   .logits = logits, .fall = fall, .fall_out = fall_out, .by_language = domains ? domains->errors : NULL,
                                   .pair_errors = pair_errors, .pair_language = domains ? domains->pair_errors : NULL,
                                   .row_length = L, .language = domains ? domains->language : NULL, .route = route, .bias = bias,
-                                  .clamp = route && route->activation != ACT_SWIGLU ? route->clamp : 0};
+                                  .clamp = route && route->activation != ACT_SWIGLU ? route->clamp : 0,
+                                  .round = source.up_each && source.up_each->round_input};
         // The FP contribution and its expert-order accumulation still advance the carry.
         ordered_for(E, workers, &job, measure_outputs, restored ? commit_out : commit_outputs);
         if (!restored) {
