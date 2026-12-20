@@ -139,6 +139,106 @@ checkpoint.
   `norm_strategy` is `megatron`, so `mtp_norm_e` and `mtp_norm_h` apply before the linear and `mtp_norm` is the final
   norm. The MTP layer has its own indexer. How depth 3 is driven is not in the vendor repository: **unverified**.
 
+## Plan S: Metal for the streams composition (written during the full compile; nothing built yet)
+
+How the GPU works on the shared path today, and what that means here:
+
+- The compiler selects Metal at lower time and builds it at link time. `emit_metal` ([lower.c](../../src/lower/lower.c))
+  writes `MODEL_GPU`, `MODEL_GPU_LACKS` and a per-op mask (`HYBRID_*`, [metal_plan.h](../../runtime/metal_plan.h)) into
+  `schedule.h`. `runtime_build` ([link.c](../../src/emit/link.c)) compiles `prefill.metal`, `metal_ops.metal` and
+  `metal_experts.metal` with that schedule's `MODEL_*` constants. That specialization is the ahead-of-time microkernel.
+  No MSL is generated per model, and none should be: a technology's kernel is written once and specialized by the
+  constants.
+- **Full driver.** The whole-layer GPU loop exists only for dense stacks of RMS norm, attention and SwiGLU
+  (`metal_lacks`).
+- **Hybrid stacks (Qwen4, Inkling).** Selected ops get Metal kernels and every op keeps its CPU path. The run selects
+  them with `MODEL_PREFILL=hybrid` and `MODEL_HYBRID_OPS`.
+- **Measured on this M4,** the hybrid mode is slower than the CPU default:
+  - Qwen4 prefill: the best arm ties at 2,000 tokens and loses 2.6% at 4,096
+    ([RUN-METAL-BRANCHES](../roadmap/runtime.md#run-metal-branches)).
+  - Inkling 1,024-token prefill: 77.6 tok/s with Metal against 89.5 tok/s on CPU with SME
+    ([inkling-runtime](../measurements/inkling-runtime.md)).
+  - So "like Qwen4" means available per op, selected at link, on by default only after the 3% repeatable rule passes.
+- **Decode.** Decode reads the experts from unified memory, and the GPU adds no bandwidth there. Expect any gain in
+  prefill, not decode, until measured otherwise.
+- **This composition today.** `emit_metal` refuses every op as soon as any binding has `round_input` ("E4M3 block
+  inputs use CPU"), so `MODEL_GPU` is 0 and the mask is empty. Runtime rounding is off by default (Phase F), so the
+  refusal is stricter than the default runtime.
+
+Steps, in order. Each step adds one capability-selected technology, one mask bit and one tiny parity test against the
+CPU path (the `test_metal_ops.m` / `test_metal_groups.c` pattern). Each is also measured on the compiled package
+under the 3% rule.
+
+1. **Rounding gate.** Allow the mask when the runtime does not round (the default). Alternatively, give the
+   input-staging kernels the E4M3 block rounding: one max per 32 values and the same ties as `e4m3_blocks.h`, checked
+   bit for bit against it. Without this step nothing below can run.
+2. **Experts (`HYBRID_EXPERT`).**
+   - An MX4 variant of `affine_expert_project`: an E2M1 table times the E8M0 scale, the same value order as
+     `runtime/tech/mx4.h`.
+   - A two-matrix squared-ReLU activation kernel with clamp, beside `shared_activate_f32`.
+   - Experts on the latent input width.
+   - Latent reduce and expand are ordinary dense products: existing kernels at their widths, plus `rms_norm_f32` for
+     the latent norm.
+   - Measured go/no-go is required, because experts are where prefill spends its time.
+3. **Streams residual (`HYBRID_STREAMS`, new bit).** Stream read is a weighted sum of the streams, sigmoid of
+   `r_j`, followed by RMS norm. Stream write applies retention, `1 − max_forget·σ(−ρ_j)`, and adds `2σ(w_j)·y`. The
+   kernels follow `hyper_norm_f32` / `hyper_mix_f32`. Benefit: the carry stays on the device between ops.
+4. **Dense squared-ReLU FFN.** Existing product kernels plus the activation kernel from step 2.
+5. **Indexed attention.** As for Qwen4's QSA, the CPU owns index selection and the KV and index-key cache. Only the
+   ordered QK with the selection mask (`attention_qk_ordered`, `HYBRID_ATTENTION` without `_FULL`) may run on the
+   GPU.
+6. **Multi-update DeltaNet.** No Metal kernel exists for any model; Qwen4's DeltaNet layers run on the CPU too. A
+   chunked scan kernel with decay before update 0 and output after the last update is the largest item. Do it last,
+   only if steps 2–5 show the GPU winning prefill and the CPU scan is then the bottleneck.
+
+Done means the following.
+
+- **Fixture and inspect.** `check_hybrid_native` runs the hybrid prefill (`MODEL_PREFILL=hybrid`, full mask) against
+  the CPU binary on M-*EME within its limits. `inspect` lists each Metal op as applied or refused, with a reason.
+- **Measurement on the real package.**
+  - The ABBA protocol of `tools/final_test.sh` on the compiled package: prefill at 512, 2,000 and 4,096 tokens, and
+    decode.
+  - The default changes only on a repeatable 3% win.
+  - Results go in `docs/measurements`.
+
+## Plan T: retiring the side route (checklist)
+
+Delete only when the generic route reproduces what `tests/check_mapped_text.py` verifies. Each row maps a side-route
+check to its generic equivalent.
+
+| Side-route check | Generic route today | To do |
+| --- | --- | --- |
+| Logits match the NumPy oracle (`check`) | `check_hybrid_reference`: reference vs NumPy. `check_hybrid_native`: native vs packed reference, MX4 experts | — |
+| `score_test`: `score` rows equal the summed `logits` losses at `MODEL_BATCH` 1, 3 and 8; `score-routes` counts routes | `score` exists in `native.c`; `score-routes` does not (`native.c` has no such command) | Assert score/batch equality in `check_hybrid_native`. Route profiles: compare with the shared expert-trace output (`MODEL_EXPERT_TRACE`/`demand_trace.h`), or drop the check if the search no longer needs it |
+| `sweep_test`: rows across the KV spill window (`MODEL_KV_SPILL_RAM=6K`), `MODEL_SCORE_TOP`, prefill = decode (`MODEL_SCORE_STEP`), malformed requests refused | `native.c` has `MODEL_SCORE_TOP`, `MODEL_SCORE_STEP`, `MODEL_KV_SPILL_RAM`; `MODELC_WRITE_TOP` is only in `mapped.c` | Add the window, spill, prefill = decode and malformed-input cases to `check_hybrid_native`. Find how the shared gate writes its top file (it replaced `MODELC_WRITE_TOP`) |
+| `gate_test`: `gate-mapped` report (passed, rows, `bound_pct`) | The shared `c2si gate` ran on a 6-layer real cut in Phase P (inside the gate, KL 2e-4–3e-4) | Assert the report fields on the fixture with a shifted candidate (pass and fail) |
+| `expert_test`: `--expert-rms`, `--weights mixed`, `--standalone`, `expert_projections` counts, estimate bytes, lazy = batch-1 output, `MODEL_VERIFY` full/off | `compile --budget` picks MX4/Q3/ternary through the shared allocator (Phase Q). `MODEL_VERIFY` is in `native.c` | Assert the `info` counts and the verification failures on the generic package. `--expert-rms` and `--weights mixed` are side-route options and go away |
+| `automatic_test`: `--weights search` with `--cache`, refusal of invalid options, one routes file and one teacher file in the cache, gate report, reuse message on a rerun | `check_hybrid_native` compiles `--budget` twice: second run reuses table, teacher, panels and calibrated layers with the same payload | Assert refusals and single cache entries on the generic compile |
+
+Fold in before deleting, if not already shared:
+
+- Expert merge batching: the shared reference runs two-matrix experts in parallel (Phase Q).
+- The layerwise scoring window.
+- The FP32 KV spill: `kv_spill.h` is shared.
+
+Check each in `native.c` and port anything missing as its own technology.
+
+Delete, in one commit after the table is green:
+
+- `src/frontend/hybrid.c` (743 lines) and `runtime/mapped.c` (909).
+- `runtime/tech/mapped_matrix.h` (311). Its MX4 part already lives in `runtime/tech/mx4.h`; only `mapped.c` includes it.
+- `hybrid_package` and `hybrid_search` in `src/compile.c`, and `mapped_*` in `src/eval/eval.c`.
+- The `mapped` branch of `src/emit/link.c` and the `gate-mapped` command.
+- `--weights source|q8|q4|mixed|search` and `inspect --metadata-only/--expert-rms` on params directories.
+- `make test-mapped`, replaced by the extended `check_hybrid_native`.
+- `docs/measurements/mapped-text.md` is kept as a historical record with a note.
+- `data/builds/NemoChonk-Nano-95B-A7B-Preview/mapped-text` (2 MB) is the owner's to delete.
+
+Then:
+
+- The wiring check: `inspect` on the compiled package lists every selected technology.
+- `docs/spec.md`, roadmap, measurements, and the en / es-VE / it docs.
+
 ## Verification state of this note
 
 Read: the files linked above, `params.json`, the shard headers (shapes and dtypes listed in the table) and the
