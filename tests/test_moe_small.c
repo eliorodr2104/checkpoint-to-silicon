@@ -52,6 +52,7 @@ static double model_kl(const struct model *m, struct moe_setup *moe, const unsig
 static int tiny(const char *directory)
 {
     setenv("MODELC_MOE_ROWS", "4", 1);
+    setenv("MODELC_MOE_LOW", "3", 1);  // pruned and ternary offered, so measured on every layer
     struct model m;
     model_open(&m, directory);
     assert(m.experts == 8 && m.experts_per_token == 2);
