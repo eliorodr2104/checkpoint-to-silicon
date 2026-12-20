@@ -1700,12 +1700,13 @@ static void bound_pass(struct calibration *x, const struct stream *stream, const
     tap.tokens = L;
     struct bound_text_layer *layer = bound_text_layer_open(x->fp, a);
     bound_text_layer_set_ple(layer, x->ple_bundle);
+    // Inside a MoE op: its experts' and latent inputs, and a gate-free shared expert's down input (a dense FFN's, before
+    // any MoE, is tapped either way). Only the latent's reads the routed experts' sum.
+    const bool past_moe = slot == TAP_EXPERT || slot == TAP_LATENT || slot == TAP_DOWN;
     // Stop at the first write unless the tap reads past it (an FFN's or MoE's inputs).
     const struct interpret_taps taps = {.tap = collect_bound_tap, .context = &tap,
-                                        .attention_only = slot <= TAP_O || slot == TAP_INDEX};
-    // Inside a MoE op: its experts' and latent inputs, and a gate-free shared expert's down input (a dense FFN's, before
-    // any MoE, is tapped either way).
-    const bool past_moe = slot == TAP_EXPERT || slot == TAP_LATENT || slot == TAP_DOWN;
+                                        .attention_only = slot <= TAP_O || slot == TAP_INDEX,
+                                        .skip_routed = slot == TAP_EXPERT || slot == TAP_DOWN};
     for (size_t r = 0; r < x->rows.count; ++r) {
         stream_read(stream, r, 1, row);
         tap.seen = false;

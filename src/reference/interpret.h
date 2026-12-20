@@ -61,6 +61,9 @@ struct interpret_taps {
     void (*route)(void *context, const uint32_t *chosen, size_t T);
     void *context;
     bool attention_only;
+    // Two-matrix MoE: a pass tapping only its experts' or shared expert's inputs skips the routed experts (its output
+    // is then not the layer's).
+    bool skip_routed;
     // Softmax MoE: one weighted term of the routed sum, before the shared expert.
     void (*routed_term)(void *context, unsigned expert, float weight, const float *output, size_t width);
 };

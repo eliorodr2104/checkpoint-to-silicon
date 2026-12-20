@@ -323,6 +323,11 @@ static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const 
     if (p->latent) tech_linear(z, T, M(LATENT_DOWN), NULL, latent);
     else memcpy(latent, z, T * W * sizeof(float));
     if (taps && taps->tap) taps->tap(taps->context, TAP_EXPERT, latent, T, D);
+    if (taps && taps->skip_routed) {
+        memset(out, 0, T * W * sizeof(float));
+        free(score), free(weight), free(latent), free(sum);
+        return;
+    }
     memset(sum, 0, T * D * sizeof(float));
     size_t *count = calloc(E, sizeof(size_t)), most = 0;
     check(count, "out of memory");
