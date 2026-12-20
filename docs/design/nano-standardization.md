@@ -351,3 +351,67 @@ Open after phase Q:
 - `--cache` writes about 3 GB of carry per stored layer (measured), about 130 GB for 44 layers.
 - Not measured: the full compile, and whether its candidate payload and expert file fit the free disk. The expert
   file is 48 GB with all experts at MX4.
+
+Phase F (FP8 activation rounding as one technology; compile resource defaults):
+
+- The rounding is a binding property, `round_input` (`src/ir/composition.h`), set by the recipe from the checkpoint's
+  `quantization` (`qdynamic_act` with `fp8_e4m3`, `BLOCK`, `block_size_in` 32 and UE8M0 scales; any other declared
+  dynamic activation format is refused), only on block-scaled bindings. It no longer follows the source dtype: a
+  scaled checkpoint without the declaration is not rounded. One function rounds everywhere in the compiler
+  (`e4m3_blocks_round`, `src/common/minifloat.h`): the FP32 reference, the packed reference (which did not round
+  before), the gate teacher, calibration and expert fitting. Its block exponent now comes from `ilogbf`; the former
+  `floorf(log2f(top))` gave the next exponent for tops within a float rounding below a power of two. The same
+  function serves Inkling's vendor MXFP8 path, so such blocks change there.
+- Calibration sees rounded inputs: the taps of rounding matrices give moments of rounded inputs, and both moments
+  when one input feeds both kinds (attention `wq` with the index's BF16 `wk`, the shared expert with the router and
+  the latent reduction). The experts' latent inputs and gate-free down inputs are rounded when fitting and measuring.
+  Calibration and sensitivity-table caches key on it.
+- Runtime: `runtime/tech/e4m3_blocks.h`, a NEON kernel equal bit for bit to the reference function. `test_expert_widen`
+  compares them on 131,072 values: random blocks over 2^-40 to 2^20, E4M3 midpoints and neighbours, tops just below
+  powers of two, saturation, tiny values, ±0. On a 6-layer cut of the real checkpoint, 42.7 M rounded inputs of the
+  FP32 reference (428 tokens of math text, a temporary check inside `tech_linear`, not committed) gave the same
+  bits from both. Lowering writes the flag on flagged weights and a MoE's `round_inputs`, and keeps such
+  compositions off the Metal paths. The runtime rounds in `quant_multiply_run` (a phase whose matrices read one input
+  both ways runs once per kind), on the latent MoE's expert input and on gate-free experts' down inputs (SME,
+  grouped and MX4 paths).
+- The runtime rounds only with `MODEL_FP8_INPUTS=1` (off by default). On the cut (first 6 stored layers, 8-bit
+  dense, MX4 experts, 4-bit head; five domains × 384 tokens) the native logits against the FP32 reference, which
+  rounds: KL 0.0084 nats per token off, 0.0088 on (top-1 84.7% and 84.3%); with 16-bit activations
+  (`RESIDUAL_INPUTS 63`) 0.0082 and 0.0087. The rounding turns the activations' small differences into whole E4M3
+  steps. In the NumPy oracle a relative perturbation of 1e-5 of every rounded input moves 40 tokens by 0.008 nats
+  per token with the rounding and by 4e-6 without. Not measured: `c2si gate` on a cut; `MODELC_LAYERS` does not cut
+  the gate's teacher (`src/main.c:481`), so a cut binary was gated against the whole model (KL 11).
+- Fixture drift (`check_hybrid_native`, nats per token; "before" is HEAD 806bdd4 with the packed reference not
+  rounding, "after" rounds in the packed reference and in the runtime, `MODEL_FP8_INPUTS=1`):
+
+| Case | native–NumPy before → after | native–packed before → after | packed–NumPy before → after | prefill–steps before → after |
+| --- | --- | --- | --- | --- |
+| M- 8-bit | 0.067 → 0.064 | 0.0048 → 0.014 | 0.068 → 0.078 | 2.9e-6 → 2e-5 |
+| M- mixed | 0.17 → 0.16 | 0.017 → 0.026 | 0.15 → 0.15 | 7.7e-5 → 4.5e-4 |
+| M-*EME 8-bit | 0.54 → 0.57 | 0.00058 → 0.015 | 0.52 → 0.33 | 1e-6 → 3e-4 |
+| M-*EME mixed | 0.53 → 0.12 | 0.0013 → 0.01 | 0.57 → 0.28 | 4.5e-6 → 2.6e-3 |
+| M-*EME MX4 experts | 0.61 → 0.64 | 0.00067 → 0.015 | 0.59 → 0.42 | 1.3e-5 → 2.9e-4 |
+
+  Native against NumPy stays dominated by the quantized random weights; it is not closed. With the runtime off and
+  the packed reference rounding, the residual-plane link differs from packed by 0.19 (M-*EME 8-bit) and the
+  default link's long row by 0.010 (on: 0.021). The check selects the rounding and its limits are 0.04 (native
+  against packed) and 4e-3 (modes); the compiler search keeps 0.025.
+- Speed with `MODEL_FP8_INPUTS=1` against off, alternating runs, medians: the cut, `bench 64` with 64 decode steps,
+  prefill 184.9 against 183.3 ms and decode 11.45 against 11.39 ms per token (+0.5%); 384-token prefill 853 against
+  837 ms (+1.9%). The M-*EME fixture (mixed widths, MX4 experts), 256-token prefill +6.7% and decode +3%. The cut's
+  `lower` (81,920 tokens, rounded calibration) took 1,298 s with a peak RSS of 6.0 GB (phase Q: 1,267 s).
+- Compile resources: without `--memory`, `compile`, `bits`, `quantize`, `lower`, `gate` and `gate-teacher` take
+  physical memory less a fifth (`memory_default`, `src/common/util.c`; 12.8 GB here) and every core. An inherited
+  `MODEL_MEMORY` keeps them unbudgeted as before, so the tests run as they did; `quantize-layer` keeps its explicit
+  flag. Lowered with the default and unbudgeted, tiny-qwen2, tiny-qwen3moe, tiny-inkling2 and the M-*EME fixture give
+  identical `weights.bin`, expert files, `schedule.h` and `forward.h`. Qwen4 itself could not be lowered here: only its
+  index and configuration are on disk.
+- The gate teacher of the whole model (5 domains × 64 rows of 512 tokens, FP8 rounding, 2 h) is cached in
+  `build/cache`; its NLL: en 2.129, it 2.459, code 0.855, math 1.158, reasoning 1.624 nats per token.
+
+Open after phase F:
+
+- Whether the whole model's gate prefers the runtime rounding: measured on the cut only.
+- The FP32 reference rounds each expert's input again for every expert a token reaches
+  (`src/reference/tech_moe.c:297`, through `tech_linear`, `src/reference/interpret.c:21`); the scalar rounding showed
+  in samples of the gate teacher next to the widening of MXFP4 experts.
