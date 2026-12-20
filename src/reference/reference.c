@@ -1,5 +1,6 @@
 #include "reference.h"
 
+#include <arm_neon.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <stdlib.h>
@@ -55,6 +56,28 @@ void reference_widen(const struct tensor *t, size_t first, size_t count, float *
 
 struct scaled_job { const struct tensor *t, *scale; enum source source; size_t first; float *out; };
 
+// One MXFP4 block (16 bytes of E2M1 pairs, the even value in the low nibble) times its scale: the bits of
+// E2M1[code] * scale, signed zero included. Twice the magnitude is an integer, so (2|v|) (scale / 2) is exact as theirs.
+static void mx4_widen(const uint8_t *pairs, float scale, float *out)
+{
+    static const uint8_t twice[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+    const uint8x16_t table = vld1q_u8(twice), bytes = vld1q_u8(pairs);
+    const uint8x16_t low = vandq_u8(bytes, vdupq_n_u8(15)), high = vshrq_n_u8(bytes, 4);
+    const uint8x16_t codes[2] = {vzip1q_u8(low, high), vzip2q_u8(low, high)};
+    const float half = scale * 0.5f;
+    for (unsigned h = 0; h < 2; ++h) {
+        const uint8x16_t magnitude = vqtbl1q_u8(table, codes[h]), sign = vshlq_n_u8(vandq_u8(codes[h], vdupq_n_u8(8)), 4);
+        const uint16x8_t m16[2] = {vmovl_u8(vget_low_u8(magnitude)), vmovl_high_u8(magnitude)};
+        const uint16x8_t s16[2] = {vmovl_u8(vget_low_u8(sign)), vmovl_high_u8(sign)};
+        for (unsigned k = 0; k < 4; ++k) {
+            const uint32x4_t m = k & 1 ? vmovl_high_u16(m16[k / 2]) : vmovl_u16(vget_low_u16(m16[k / 2]));
+            const uint32x4_t s = k & 1 ? vmovl_high_u16(s16[k / 2]) : vmovl_u16(vget_low_u16(s16[k / 2]));
+            const float32x4_t v = vmulq_n_f32(vcvtq_f32_u32(m), half);
+            vst1q_f32(out + 16 * h + 4 * k, vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(v), vshlq_n_u32(s, 24))));
+        }
+    }
+}
+
 // Blocks [begin, end) of 32 elements after first.
 static void widen_blocks(const void *context, size_t begin, size_t end)
 {
@@ -71,10 +94,7 @@ static void widen_blocks(const void *context, size_t begin, size_t end)
         }
         float *out = j->out + 32 * b;
         if (j->source == SRC_MXFP4) {
-            for (size_t i = 0; i < 32; i += 2) {
-                const uint8_t pair = j->t->data[(at + i) / 2];
-                out[i] = E2M1[pair & 15] * scale, out[i + 1] = E2M1[pair >> 4] * scale;
-            }
+            mx4_widen(j->t->data + at / 2, scale, out);
         } else if (j->source == SRC_MXFP8) {
             for (size_t i = 0; i < 32; ++i) out[i] = fp8_e4m3(j->t->data[at + i]) * scale;
         } else {

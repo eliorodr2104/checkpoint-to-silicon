@@ -135,6 +135,18 @@ static void check_scaled_sources(void)
         const uint8_t pair = pairs[i / 2];
         assert(out[i] == E2M1[i % 2 ? pair >> 4 : pair & 15] * (i < 32 ? 2.0f : 0.25f));
     }
+    static uint8_t every[128 * 6];  // all 256 byte pairs, twice, at the smallest, small, unit, large and largest scales
+    uint8_t exponents[48];
+    for (unsigned i = 0; i < sizeof(every); ++i) every[i] = (uint8_t)(i * 37 + i / 256);
+    for (unsigned b = 0; b < 48; ++b) exponents[b] = (const uint8_t[]){0, 1, 100, 127, 200, 254}[b % 6];
+    const struct tensor all = {"a", DTYPE_U8, 2, {1, 1536}, every, sizeof(every)}, all_scale = {"a_scale", DTYPE_U8, 2, {1, 48}, exponents, 48};
+    static float wide[1536];
+    reference_widen_binding(&(struct binding){.tensor = &all, .source = SRC_MXFP4, .scale = &all_scale}, 0, 0, 1536, wide);
+    for (unsigned i = 0; i < 1536; ++i) {
+        const uint8_t pair = every[i / 2];
+        const float want = E2M1[i % 2 ? pair >> 4 : pair & 15] * ldexpf(1, (int)exponents[i / 32] - 127);
+        assert(!memcmp(&want, wide + i, sizeof(want)));
+    }
     reference_widen_binding(&(struct binding){.tensor = &fp8, .source = SRC_MXFP8, .scale = &f32_scale}, 0, 0, 32, out);
     for (unsigned i = 0; i < 32; ++i) assert(out[i] == fp8_e4m3(e4m3[i]) * 0.25f);
     reference_widen_binding(&(struct binding){.tensor = &blocks, .source = SRC_E4M3_BLOCKS, .scale = &f32_scale}, 0, 0, 32, out);
