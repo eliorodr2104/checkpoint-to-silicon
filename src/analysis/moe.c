@@ -1004,6 +1004,31 @@ static bool anchor_errors(struct moe_sensitivity *t, const enum source *source, 
     return true;
 }
 
+// The widths measure_routed_experts measures on every layer. MXFP4 experts keep their source at fewer bytes than 4 bits
+// and no error (WIDTH_MX4), so 4 bits is not measured. Pruned and ternary experts are offered only on request
+// (MODELC_MOE_LOW), so only then measured everywhere (the check layer measures them for its probes); a table without
+// them is a miss for a later request (low_widths_measured).
+static unsigned routed_widths(const struct moe_sensitivity *t)
+{
+    const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
+    const unsigned low = (1u << WIDTH_PRUNED | 1u << WIDTH_TERNARY) & ~t->offered;
+    return (t->mx4 ? all & ~(1u << 4) : all) & ~low;
+}
+
+// Whether every measured layer of a loaded table has the low widths offered asks for (tables before routed_widths
+// measured them all).
+static bool low_widths_measured(const struct moe_sensitivity *t)
+{
+    for (size_t l = 0; l < t->layers; ++l) {
+        unsigned found = 0, any = 0;
+        for (size_t e = 0; e < t->experts; ++e)
+            for (unsigned b = 0; b < EXPERT_WIDTHS; ++b)
+                if (isfinite(t->errors[(l * t->experts + e) * EXPERT_WIDTHS + b])) found |= 1u << (b + EXPERT_MIN_BITS), any = 1;
+        if (any && (t->offered & (1u << WIDTH_PRUNED | 1u << WIDTH_TERNARY) & ~found)) return false;
+    }
+    return true;
+}
+
 static unsigned moe_probe_widths(const struct moe_sensitivity *t, unsigned *widths)
 {
     for (unsigned a = 0; a < t->anchor_count; ++a) widths[t->anchors[a]] |= 1u << 3;
@@ -1223,14 +1248,12 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     uint8_t **kept = calloc(L * EXPERT_WIDTHS, sizeof(uint8_t *));
     check(keep && kept, "out of memory");
     const unsigned check_layer = moe_probe_widths(t, keep);
+    keep[check_layer] |= 1u << WIDTH_PRUNED;  // its pruned probe, measured there whatever routed_widths says
     if (partial) partial_restore(partial, keep);
     fprintf(stderr, "experts: measuring %zu layers of %zu experts\n", L, E);
     const double layers_start = seconds();
     double *head = checked_malloc(W * W * sizeof(double));
-    // MXFP4 experts keep their source at fewer bytes than 4 bits and no error (WIDTH_MX4), so 4 bits is not measured.
-    const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
-    const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1,
-                                           .widths = moe_mx4_source(m) ? all & ~(1u << 4) : 0};
+    const struct expert_options options = {.weighting = weighting, .prior = prior, .focus = -1, .widths = routed_widths(t)};
     if (r->inkling) {
         enum source *source = t->anchor4 ? checked_malloc(L * sizeof(*source)) : NULL;
         unsigned *wanted = t->anchor4 ? checked_malloc(L * sizeof(*wanted)) : NULL;
@@ -1435,8 +1458,8 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
     // A table written without the pair table cannot serve a run that wants it: it is measured again.
     const struct json *first_layers = json_get(root, "layers");
     const bool paired = !t->pairs || (first_layers && first_layers->count && json_get(first_layers->items, "pairs"));
-    const bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
-                       && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0) && paired;
+    bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
+                 && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0) && paired;
     if (fresh) {
         const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
         check(layers && layers->count == t->layers && probes, "%s: not a table of this model", file);
@@ -1458,7 +1481,12 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
             check(!t->pairs || (pairs && pairs->count == t->experts * EXPERT_PAIRS), "%s: layer %u pairs", file, l);
             for (unsigned i = 0; t->pairs && i < t->experts * EXPERT_PAIRS; ++i) t->pairs[(size_t)l * t->experts * EXPERT_PAIRS + i] = get(pairs->items + i);
         }
-        fprintf(stderr, "sensitivity: read from %s\n", file);
+        fresh = low_widths_measured(t);
+        if (fresh) fprintf(stderr, "sensitivity: read from %s\n", file);
+        else {  // measured again: its uses recounted, its probes run again
+            memset(t->uses, 0, (size_t)t->layers * t->experts * sizeof(*t->uses));
+            t->probes = 0;
+        }
     }
     json_free(root);
     free(text);
@@ -1499,7 +1527,7 @@ static bool matching_domain_range(const struct moe_sensitivity *t, const struct 
                 else if (isfinite(parts[g]) && parts[g] >= 0 && (domains->counts[g * units + e] || !parts[g])) sum += parts[g];
                 else return false;
             }
-            if (missing == LANGUAGES && t->anchor4 && w >= WIDTH_TERNARY && w < 4) continue;
+            if (missing == LANGUAGES && ((t->anchor4 && w >= WIDTH_TERNARY && w < 4) || isnan(pooled))) continue;  // not measured
             if (missing || !isfinite(pooled) || fabs(sum - pooled) > 1e-8 * fmax(pooled, 1e-14)) return false;
         }
         for (unsigned w = 0; t->pairs && domains->pair_errors && w < EXPERT_PAIRS; ++w) {
@@ -1670,7 +1698,7 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
         measure_applied_experts(r, c, wanted, observed.errors, observed.pairs, observed.uses, NULL, NULL, residual, NULL, NULL, &local);
         if (source) complete = anchor_errors(&observed, source, false);
     } else {
-        const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1};
+        const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1, .widths = routed_widths(t)};
         measure_routed_experts(r, c, &options, observed.errors, observed.pairs, NULL, observed.uses, NULL, NULL, residual, NULL, &local, NULL);
     }
     const bool match = complete && !memcmp(observed.uses, t->uses, uses) && !memcmp(observed.errors, t->errors, errors)
@@ -1715,6 +1743,10 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
         check(!targets && (!file || checkpoint),
               "experts: bound sensitivity requires source hashes for caching and keeps the checkpoint router");
     moe_allocate_table(m, s);
+    // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
+    const char *low = getenv("MODELC_MOE_LOW");
+    s->moe->offered = low && *low ? (unsigned)atoi(low) : 0;
+    s->moe->mx4 = moe_mx4_source(m);
     s->moe->anchor4 = anchor4;
     s->moe->weighting = weighting, s->moe->prior = prior;
     const size_t applications = r->inkling ? m->composition->run_count : m->layers;

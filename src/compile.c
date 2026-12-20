@@ -155,9 +155,6 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
                                                x->recover_domains, x->require_pooled, s,
                                                target_needed ? &x->targets : NULL);
     free(boosted), free(hash);
-    // Low widths (P0, T1) only on request until a full build confirms them at the gate; T1 past the expected mapped prefix.
-    s->moe->offered = knob("MODELC_MOE_LOW", 0);
-    s->moe->mx4 = moe_mx4_source(m);
     const double prefix = getenv("MODELC_MOE_PREFIX") ? atof(getenv("MODELC_MOE_PREFIX")) : 3.0 * (1 << 30);
     s->moe->streamed = (unsigned)fmin(r->model->experts, prefix / (r->model->layers * moe_unit_bytes(r->model, matrix_count(r->model), 3)));
     if (x->refit && x->targets) {

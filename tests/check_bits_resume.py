@@ -81,12 +81,18 @@ def check(compiler, model, corpora):
                 assert done.stdout == reference.stdout and outputs(cache) == expected
 
             # A changed knob binds a different partial: nothing is restored, nothing mixed. A setting that is not in the
-            # table key (MODELC_MOE_LOW) must reject it too; the measurement itself stays the same.
+            # table key (MODELC_MOE_LOW) must reject it too. Offering pruned experts measures them on every layer: a
+            # table without them is measured again for it, and gives the bytes of a run that asked from the start.
             if full:
                 cache = interrupted(f"{tag}-low", 0, extra)
                 done = resume(cache, extra, MODELC_MOE_LOW="1")
                 assert f"0/{layers} layers restored" in done.stderr and "reference pass restored" not in done.stderr
-                assert outputs(cache)["s"] == expected["s"]
+                low = outputs(cache)
+                assert low["s"] != expected["s"]
+                whole = root / f"{tag}-whole" / "s"
+                again = run(compiler, model, corpora, whole, (), dict(MODELC_MOE_LOW="1"))
+                assert again.returncode == 0 and "sensitivity: read from" not in again.stderr, again.stderr
+                assert outputs(whole)["s"] == low["s"]
                 cache = interrupted(f"{tag}-weight", 0, extra)
                 done = resume(cache, extra, MODELC_MOE_WEIGHTING="2")
                 _, other = fresh(f"{tag}-weight-whole", extra, MODELC_MOE_WEIGHTING="2")
