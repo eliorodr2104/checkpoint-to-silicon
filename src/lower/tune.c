@@ -211,7 +211,7 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
     run_program((const char *const[]){"xcrun", "clang", "--version", NULL}, NULL, &tool);
     CC_SHA256_Update(&digest, tool, (CC_LONG)strlen(tool) + 1);
     free(tool);
-    run_program((const char *const[]){"xcrun", "--show-sdk-build-version", NULL}, NULL, &tool);
+    run_program((const char *const[]){"xcrun", "-sdk", "macosx", "--show-sdk-build-version", NULL}, NULL, &tool);  // the default SDK can be a CLT one xcodebuild cannot read
     CC_SHA256_Update(&digest, tool, (CC_LONG)strlen(tool) + 1);
     free(tool);
     hash_file(&digest, compiler);
