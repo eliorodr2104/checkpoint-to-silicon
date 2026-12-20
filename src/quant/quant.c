@@ -471,7 +471,14 @@ static bool cholesky_solve(double *a, double *b, size_t p)
         for (size_t k = 0; k < j; ++k) d -= a[j * p + k] * a[j * p + k];
         if (!(d > 0)) return false;
         a[j * p + j] = d = sqrt(d);
-        for (size_t i = j + 1; i < p; ++i) {
+        size_t i = j + 1;
+        for (; i + 4 <= p; i += 4) {  // four rows' sums side by side, each still over k in order
+            const double *x = a + j * p, *r0 = a + i * p, *r1 = r0 + p, *r2 = r1 + p, *r3 = r2 + p;
+            double v0 = r0[j], v1 = r1[j], v2 = r2[j], v3 = r3[j];
+            for (size_t k = 0; k < j; ++k) v0 -= r0[k] * x[k], v1 -= r1[k] * x[k], v2 -= r2[k] * x[k], v3 -= r3[k] * x[k];
+            a[i * p + j] = v0 / d, a[(i + 1) * p + j] = v1 / d, a[(i + 2) * p + j] = v2 / d, a[(i + 3) * p + j] = v3 / d;
+        }
+        for (; i < p; ++i) {
             double v = a[i * p + j];
             for (size_t k = 0; k < j; ++k) v -= a[i * p + k] * a[j * p + k];
             a[i * p + j] = v / d;
@@ -555,40 +562,41 @@ static void repair_identity_matrix(const struct repair_job *job, const uint8_t *
     }
 }
 
-static void repair_dense_matrix(const struct repair_job *job, const uint8_t *code, size_t k, double *a)
+// The matrices of REPAIR_BATCH rows from k (count of them) at once, a + b P^2 for row k + b: t holds a row's values
+// R floats apart, so a batch reads each stretch of t once rather than once per row. Every sum runs over i in order.
+enum { REPAIR_BATCH = 16 };
+static void repair_dense_matrices(const struct repair_job *job, size_t k, size_t count, double *a)
 {
     const size_t n = job->n, G = n / QUANT_GROUP, P = 2 * G, R = job->R;
-    double ss[QUANT_MAX_GROUPS], so[QUANT_MAX_GROUPS];
-    float *tk = checked_malloc(n * G * sizeof(float));  // this row's t, input-major: tk[i * G + gb]
-    for (size_t gb = 0; gb < G; ++gb)
-        for (size_t i = 0; i < n; ++i) tk[i * G + gb] = job->t[(gb * n + i) * R + k];
-    for (size_t ga = 0; ga < G; ++ga) {
-        for (size_t gb = 0; gb < G; ++gb) ss[gb] = so[gb] = 0;
-        for (size_t i = ga * QUANT_GROUP; i < (ga + 1) * QUANT_GROUP; ++i) {  // every sum over i in order, as before
-            const double c = code[i];
-            const float *ti = tk + i * G, *ui = job->u + i * G;
-            for (size_t gb = 0; gb < G; ++gb) ss[gb] += c * (double)ti[gb], so[gb] += c * (double)ui[gb];
-        }
+    double *c = checked_malloc(n * REPAIR_BATCH * sizeof(double));  // the rows' codes, input-major
+    for (size_t b = 0; b < count; ++b)
+        for (size_t i = 0; i < n; ++i) c[i * REPAIR_BATCH + b] = job->codes[(job->r0 + k + b) * n + i];
+    for (size_t ga = 0; ga < G; ++ga)
         for (size_t gb = 0; gb < G; ++gb) {
-            a[ga * P + gb] = ss[gb];
-            a[ga * P + G + gb] = so[gb];
-            a[(G + gb) * P + ga] = so[gb];
-            a[(G + ga) * P + G + gb] = job->oo[ga * G + gb];
+            double ss[REPAIR_BATCH] = {0}, so[REPAIR_BATCH] = {0};
+            for (size_t i = ga * QUANT_GROUP; i < (ga + 1) * QUANT_GROUP; ++i) {
+                const double *ci = c + i * REPAIR_BATCH;
+                const float *ti = job->t + (gb * n + i) * R + k, ui = job->u[i * G + gb];
+                for (size_t b = 0; b < count; ++b) ss[b] += ci[b] * (double)ti[b], so[b] += ci[b] * (double)ui;
+            }
+            for (size_t b = 0; b < count; ++b) {
+                double *ab = a + b * P * P;
+                ab[ga * P + gb] = ss[b];
+                ab[ga * P + G + gb] = so[b];
+                ab[(G + gb) * P + ga] = so[b];
+                ab[(G + ga) * P + G + gb] = job->oo[ga * G + gb];
+            }
         }
-    }
-    free(tk);
+    free(c);
 }
 
-// Row r0 + k of the chunk. Plain C in a fixed order, so the result does not depend on the thread.
-static void repair_row(void *context, size_t k)
+// Row r0 + k of the chunk with its matrix a (solved: P^2 of room). Plain C in a fixed order, so the result does not
+// depend on the thread.
+static void repair_row(const struct repair_job *job, size_t k, const double *a, double *solved)
 {
-    const struct repair_job *job = context;
     const size_t n = job->n, G = n / QUANT_GROUP, P = 2 * G, R = job->R;
     const uint8_t *code = job->codes + (job->r0 + k) * n;
-    double *a = checked_malloc(2 * P * P * sizeof(double)), *solved = a + P * P;
     double b[2 * QUANT_MAX_GROUPS], theta[2 * QUANT_MAX_GROUPS], old[2 * QUANT_MAX_GROUPS];
-    if (job->t) repair_dense_matrix(job, code, k, a);
-    else repair_identity_matrix(job, code, a);
     for (size_t ga = 0; ga < G; ++ga) {
         b[ga] = b[G + ga] = 0;
         for (size_t i = ga * QUANT_GROUP; i < (ga + 1) * QUANT_GROUP; ++i) {
@@ -621,7 +629,6 @@ static void repair_row(void *context, size_t k)
             if (objective(a, b, theta, P) < objective(a, b, old, P))
                 for (size_t g = 0; g < G; ++g) scale[g] = (float)theta[g], offset[g] = (float)theta[G + g];
         }
-        free(a);
         return;
     }
     if (cholesky_solve(solved, theta, P)) {
@@ -654,6 +661,20 @@ static void repair_row(void *context, size_t k)
             double *f = job->objective + 3 * (job->r0 + k);
             f[0] = f_old, f[1] = f_continuous, f[2] = fmin(f_best, f_old);
         }
+    }
+}
+
+// The rows of batch `batch` of the chunk: their matrices, then each row's refit.
+static void repair_batch(void *context, size_t batch)
+{
+    const struct repair_job *job = context;
+    const size_t P = 2 * job->n / QUANT_GROUP, k = batch * REPAIR_BATCH;
+    const size_t count = job->R - k < REPAIR_BATCH ? job->R - k : REPAIR_BATCH;
+    double *a = checked_malloc((count + 1) * P * P * sizeof(double)), *solved = a + count * P * P;
+    if (job->t) repair_dense_matrices(job, k, count, a);
+    for (size_t b = 0; b < count; ++b) {
+        if (!job->t) repair_identity_matrix(job, job->codes + (job->r0 + k + b) * job->n, a + b * P * P);
+        repair_row(job, k + b, a + b * P * P, solved);
     }
     free(a);
 }
@@ -713,7 +734,7 @@ static void repair(const float *w, const struct prepared *p, size_t rows, const 
         apply(t ? G + 1 : 1, &products_job, repair_products);
         struct repair_job job = {u, oo, t, g, n, r0, R, codes, units, offsets, scales, search, objective, ternary};
         const double t0 = seconds();
-        apply(R, &job, repair_row);
+        apply((R + REPAIR_BATCH - 1) / REPAIR_BATCH, &job, repair_batch);
         rows_seconds += seconds() - t0;
     }
     free(t), free(g), free(q);
@@ -828,7 +849,8 @@ size_t quant_prepare_bytes(size_t n)
 size_t quantize_prepared_bytes(size_t rows, size_t n)
 {
     return rows * n * (1 + sizeof(float)) + rows * (2 * n / QUANT_GROUP + 1 + GPTQ_BLOCK) * sizeof(float)
-           + (n / QUANT_GROUP + 2) * n * REPAIR_ROWS * sizeof(float) + 16 * n * (n / QUANT_GROUP) * sizeof(float);
+           + (n / QUANT_GROUP + 2) * n * REPAIR_ROWS * sizeof(float)  // and 16 repair batches at once:
+           + 16 * ((REPAIR_BATCH + 1) * 4 * (n / QUANT_GROUP) * (n / QUANT_GROUP) + REPAIR_BATCH * n) * sizeof(double);
 }
 
 void quant_prepared_free(struct prepared *p)
