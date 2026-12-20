@@ -298,13 +298,11 @@ static void score(const char *directory)
     model_close(&m);
 }
 
-static void cut_layers(struct model *m);
-
 static void hidden(const char *directory, const char *file)
 {
     struct model m;
     model_open(&m, directory);
-    cut_layers(&m);
+    model_cut(&m);
     struct reference r;
     reference_open(&r, &m);
     unsigned T;
@@ -448,7 +446,7 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
     struct model m;
     model_open(&m, o->model);
     compile_options_check(&m, o);
-    cut_layers(&m);
+    model_cut(&m);
     check(!o->domain_alloc || m.experts, "--domain-alloc on: requires a MoE model");
     composition_check_loop_passes(m.composition, o->loop_passes);
     if (m.experts) {
@@ -478,31 +476,13 @@ static void bits(const struct compile_options *o, bool candidates, bool projecti
     model_close(&m);
 }
 
-// MODELC_LAYERS: use a layer-limited MoE slice in quantize, lower, hidden and bits.
-static void cut_layers(struct model *m)
-{
-    const char *layers = getenv("MODELC_LAYERS");
-    if (layers && m->experts) {
-        check(atoi(layers) > 0 && (unsigned)atoi(layers) <= m->layers, "MODELC_LAYERS: 1 to %u", m->layers);
-        m->layers = (unsigned)atoi(layers);
-        composition_cut(m->composition, m->layers);
-        if (m->ple) {
-            ple_manifest_cut(m->ple, m->layers);
-            if (!m->ple->layer_count) {
-                ple_manifest_free(m->ple);
-                free(m->ple);
-                m->ple = NULL;
-            }
-        }
-    }
-}
 
 static void quantize(const struct compile_options *o)
 {
     struct model m;
     model_open(&m, o->model);
     compile_options_check(&m, o);
-    cut_layers(&m);
+    model_cut(&m);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "quantize: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     composition_check_loop_passes(m.composition, o->loop_passes);
@@ -555,7 +535,7 @@ static void lower_command(const struct compile_options *o)
     struct model m;
     model_open(&m, o->model);
     compile_options_check(&m, o);
-    cut_layers(&m);
+    model_cut(&m);
     lower_general_check(m.composition);
     composition_check_loop_passes(m.composition, o->loop_passes);
     unsigned *widths = read_widths(&m, o->bits);

@@ -53,6 +53,7 @@ void compile_options_check(const struct model *model, const struct compile_optio
 int gate_binary(const struct compile_options *options, const char *binary);
 // Score the original mapped checkpoint on the full gate rows and export only the teacher.
 int gate_export_teacher(const struct compile_options *options, const char *path);
+void model_cut(struct model *model);  // MODELC_LAYERS
 int gate_pinned_teacher(const struct compile_options *options, const char *binary, const char *teacher_pin, const char *report_pin);
 
 // Rows of 256 tokens on the valid split: calibration at least 4x the model's widest matrix input in tokens (at least

@@ -718,6 +718,26 @@ static int gate_evaluate(const struct compile_options *o, const char *binary, st
     return passed ? 0 : 2;
 }
 
+// MODELC_LAYERS: use a layer-limited MoE slice in quantize, lower, hidden, bits, compile and gate (the gate teacher
+// included, keyed on the layer count).
+void model_cut(struct model *m)
+{
+    const char *layers = getenv("MODELC_LAYERS");
+    if (layers && m->experts) {
+        check(atoi(layers) > 0 && (unsigned)atoi(layers) <= m->layers, "MODELC_LAYERS: 1 to %u", m->layers);
+        m->layers = (unsigned)atoi(layers);
+        composition_cut(m->composition, m->layers);
+        if (m->ple) {
+            ple_manifest_cut(m->ple, m->layers);
+            if (!m->ple->layer_count) {
+                ple_manifest_free(m->ple);
+                free(m->ple);
+                m->ple = NULL;
+            }
+        }
+    }
+}
+
 static int gate_command(const struct compile_options *o, const char *binary, const char *export_path)
 {
     if (export_path) {
@@ -728,6 +748,7 @@ static int gate_command(const struct compile_options *o, const char *binary, con
     }
     struct model m;
     model_open(&m, o->model);
+    model_cut(&m);
     check(!export_path || !m.context || m.context >= PANEL_LENGTH,
           "gate-teacher: checkpoint context is shorter than the full gate rows");
     const unsigned served = languages_served(&m, o->languages);
@@ -1069,6 +1090,7 @@ int compile_model(const struct compile_options *o)
     const bool sample = o->verification == COMPILE_VERIFY_SAMPLE, search = o->verification == COMPILE_VERIFY_SEARCH;
     struct model m;
     model_open(&m, o->model);
+    model_cut(&m);
     compile_options_check(&m, o);
     lower_general_check(m.composition);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
