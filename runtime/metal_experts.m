@@ -171,7 +171,8 @@ bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struc
 enum { BATCH_REGIONS = 8 };
 static struct metal_batch_kernels batch_kernels;
 static struct gpu_batch_config batch_config;
-static id<MTLBuffer> batch_stage, batch_scratch, batch_region[BATCH_REGIONS];
+static id<MTLBuffer> batch_stage, batch_scratch;
+static struct { id<MTLBuffer> buffer; uintptr_t start, end; } batch_region[BATCH_REGIONS];
 
 size_t gpu_batch_open(const struct gpu_batch_config *c, size_t budget)
 {
@@ -221,27 +222,43 @@ static bool batch_readable(uintptr_t base, size_t length)
 bool gpu_batch_bind(const void *bytes, size_t length)
 {
     if (!bytes) {
-        for (unsigned i = 0; i < BATCH_REGIONS; ++i) batch_region[i] = nil;
+        for (unsigned i = 0; i < BATCH_REGIONS; ++i) batch_region[i].buffer = nil, batch_region[i].start = batch_region[i].end = 0;
         return true;
     }
-    const uintptr_t base = (uintptr_t)bytes & ~(uintptr_t)(vm_page_size - 1), offset = (uintptr_t)bytes - base;
+    const uintptr_t start = (uintptr_t)bytes;
+    const uintptr_t base = start & ~(uintptr_t)(vm_page_size - 1), offset = start - base;
     size_t rounded;
     if (!batch_stage || !length || length > SIZE_MAX - offset || !metal_round(length + offset, vm_page_size, &rounded)
         || rounded > device.maxBufferLength || rounded > UINTPTR_MAX - base || !batch_readable(base, rounded)) return false;
     for (unsigned i = 0; i < BATCH_REGIONS; ++i)
-        if (!batch_region[i])
-            return (batch_region[i] = [device newBufferWithBytesNoCopy:(void *)base length:rounded
-                                                               options:MTLResourceStorageModeShared deallocator:nil]) != nil;
+        if (!batch_region[i].buffer) {
+            id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:(void *)base length:rounded
+                                                          options:MTLResourceStorageModeShared deallocator:nil];
+            if (!buffer) return false;
+            batch_region[i].buffer = buffer;
+            batch_region[i].start = start;
+            batch_region[i].end = start + length;
+            return true;
+        }
     return false;
 }
 
-static struct metal_loop_view batch_view(const unsigned char *p)
+static struct metal_loop_view batch_view(const unsigned char *p, size_t size)
 {
-    for (unsigned i = 0; i < BATCH_REGIONS && batch_region[i]; ++i) {
-        const uintptr_t offset = (uintptr_t)p - (uintptr_t)batch_region[i].contents;
-        if (offset < batch_region[i].length) return (struct metal_loop_view){batch_region[i], offset};
+    const uintptr_t addr = (uintptr_t)p;
+    if (!p || !size || addr > UINTPTR_MAX - size) return (struct metal_loop_view){nil, 0};
+    for (unsigned i = 0; i < BATCH_REGIONS && batch_region[i].buffer; ++i) {
+        if (addr >= batch_region[i].start && addr + size <= batch_region[i].end)
+            return (struct metal_loop_view){batch_region[i].buffer, addr - (uintptr_t)batch_region[i].buffer.contents};
     }
     return (struct metal_loop_view){nil, 0};
+}
+
+static size_t batch_expert_bytes(unsigned rows, unsigned cols, unsigned bits)
+{
+    if (bits < 2 || bits > 4 || !rows || !cols || cols % 64) return 0;
+    const size_t groups = cols / 64;
+    return (size_t)rows * groups * (2 + 8 * bits);
 }
 
 bool gpu_batch_experts(const struct gpu_batch_expert *experts, unsigned count, unsigned tokens, const float *x, float *out)
@@ -254,7 +271,12 @@ bool gpu_batch_experts(const struct gpu_batch_expert *experts, unsigned count, u
         unsigned routed = 0;
         for (unsigned i = 0; i < count; ++i) {
             const struct gpu_batch_expert *r = experts + i;
-            list[i] = (struct metal_batch_expert){batch_view(r->gate), batch_view(r->up), batch_view(r->down), r};
+            if (!r) return false;
+            list[i] = (struct metal_batch_expert){
+                batch_view(r->gate, batch_expert_bytes(c->hidden, c->width, r->gate_bits)),
+                batch_view(r->up, batch_expert_bytes(c->hidden, c->width, r->up_bits)),
+                batch_view(r->down, batch_expert_bytes(c->width, c->hidden, r->down_bits)),
+                r};
             routed += r->tokens;
         }
         const size_t plane = (size_t)METAL_BATCH_TOKENS * c->width * sizeof(float), row = (size_t)tokens * c->width * sizeof(float);

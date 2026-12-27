@@ -22,6 +22,7 @@ struct dspark_context_kv {
 
 // Project this layer's BF16 target features [count][taps][width] to context K/V in chronological order.
 // Keys leave this function normalized and rotated at absolute positions [position, position + count).
+size_t dspark_context_workspace(const struct dspark_checkpoint *model, size_t count);
 void dspark_build_context_kv(const struct dspark_checkpoint *model, unsigned layer, const uint16_t *features,
                              size_t count, size_t position, uint16_t *keys, uint16_t *values);
 

@@ -177,10 +177,17 @@ bool metal_batch_bf16(id<MTLComputeCommandEncoder> e, const struct metal_batch_k
                       struct metal_loop_view input, struct metal_loop_view out, const struct metal_batch_args *a)
 {
     unsigned inputs;
+    size_t weight_bytes = 0, input_bytes = 0, out_bytes = 0;
     if (!batch_shape(a, 1, 8, &inputs) || a->rows > UINT_MAX - METAL_BATCH_BF16_ROWS
-        || !fits(weights.buffer, weights.offset, (size_t)a->rows * a->cols * sizeof(uint16_t))
-        || !fits(input.buffer, input.offset, (size_t)inputs * a->cols * sizeof(float))
-        || !fits(out.buffer, out.offset, (size_t)a->tokens * a->rows * sizeof(float)))
+        || __builtin_mul_overflow((size_t)a->rows, a->cols, &weight_bytes)
+        || __builtin_mul_overflow(weight_bytes, sizeof(uint16_t), &weight_bytes)
+        || __builtin_mul_overflow((size_t)inputs, a->cols, &input_bytes)
+        || __builtin_mul_overflow(input_bytes, sizeof(float), &input_bytes)
+        || __builtin_mul_overflow((size_t)a->tokens, a->rows, &out_bytes)
+        || __builtin_mul_overflow(out_bytes, sizeof(float), &out_bytes)
+        || !fits(weights.buffer, weights.offset, weight_bytes)
+        || !fits(input.buffer, input.offset, input_bytes)
+        || !fits(out.buffer, out.offset, out_bytes))
         return false;
     [e setComputePipelineState:k->bf16[batch_slot(a->tokens)]];
     bind_view(e, weights, 0), bind_view(e, input, 1), bind_view(e, out, 2);
@@ -283,7 +290,9 @@ bool metal_batch_experts(id<MTLComputeCommandEncoder> e, const struct metal_batc
     if (!e || !k || !bytes || !holds(p->scratch, bytes) || !holds(p->input, row) || !holds(p->output, row)
         || !holds(p->width_signs, p->width) || !holds(p->hidden_signs, p->hidden)
         || !(p->gate_cap >= 0 && p->up_cap >= 0) || (p->gate_cap > 0) != (p->up_cap > 0)
-        || !apart(p->scratch, bytes, p->input, row) || !apart(p->scratch, bytes, p->output, row) || !apart(p->output, row, p->input, row))
+        || !apart(p->scratch, bytes, p->input, row) || !apart(p->scratch, bytes, p->output, row) || !apart(p->output, row, p->input, row)
+        || !apart(p->scratch, bytes, p->width_signs, p->width) || !apart(p->scratch, bytes, p->hidden_signs, p->hidden)
+        || !apart(p->output, row, p->width_signs, p->width) || !apart(p->output, row, p->hidden_signs, p->hidden))
         return false;
     for (unsigned i = 0; i < p->count; ++i) {
         const struct metal_batch_expert *x = p->experts + i;

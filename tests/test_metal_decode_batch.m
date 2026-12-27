@@ -200,7 +200,7 @@ static void parity(unsigned width, unsigned hidden)
         const struct gpu_batch_config config = {W, F, ROUTES, capped ? 5 : 0, capped ? 3 : 0, signs[0], signs[1]};
         assert(!gpu_batch_open(&config, 4096));
         assert(gpu_batch_open(&config, SIZE_MAX));
-        if (!batch_region[0]) assert(gpu_batch_bind(pool, pool_bytes));
+        if (!batch_region[0].buffer) assert(gpu_batch_bind(pool, pool_bytes));
         for (unsigned m = 0; m < 4; ++m) {
             struct error worst = {0};
             for (unsigned T = 1; T <= BLOCK; ++T) {
@@ -502,7 +502,7 @@ int main(int argc, char **argv)
         assert(metal_batch_open(&kernels, ^(NSString *name) { return pipeline(library, name); }));
         assert(!metal_batch_open(&(struct metal_batch_kernels){0}, ^(NSString *name) { (void)name; return (id<MTLComputePipelineState>)nil; }));
         expert_project = pipeline(library, @"affine_expert_project"), expert_project_pair = pipeline(library, @"affine_expert_project_pair");
-        pool_buffer = batch_region[0];
+        pool_buffer = batch_region[0].buffer;
         rows_buffer = [device newBufferWithLength:2 * sizeof(given) + sizeof(signs) options:MTLResourceStorageModeShared];
         work_buffer = [device newBufferWithLength:metal_batch_experts_scratch(2304, 1152, BLOCK, BLOCK * ROUTES) options:MTLResourceStorageModePrivate];
         assert(rows_buffer && work_buffer);

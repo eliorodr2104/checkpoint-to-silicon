@@ -155,14 +155,15 @@ static void attention(void)
         for (unsigned j = 0; j < D; ++j) assert(fabsf(four[j] - oracle[j]) < 1e-6f);
         compare(m, fp, eight, p, q);
         compare(m + 1, fp, four, p, q);
-        compare(m + 2, eight, four, q, q);
+        compare(m + 2, eight, four, q, q);  // same probabilities: KL is tautologically 0, so only value error is meaningful
     }
-    const char *names[] = {"8 vs fp16", "4 vs fp16", "4 vs 8"};
+    const char *names[] = {"8 vs fp16", "4 vs fp16", "4 vs 8 (value error only)"};
     for (unsigned i = 0; i < 3; ++i) {
         struct metrics a = m[i];
         double rel = sqrt(a.err / a.ref), cosine = a.dot / sqrt(a.ref * a.norm);
-        printf("%s max %.8g rel %.8g cosine %.9g KL %.8g\n", names[i], a.max, rel, cosine, a.kl / Q);
-        assert(rel < (i ? .09 : .012) && cosine > .995 && a.kl / Q < 1e-4);
+        if (i < 2) printf("%s max %.8g rel %.8g cosine %.9g KL %.8g\n", names[i], a.max, rel, cosine, a.kl / Q);
+        else printf("%s max %.8g rel %.8g cosine %.9g\n", names[i], a.max, rel, cosine);
+        assert(rel < (i ? .09 : .012) && cosine > .995 && (i == 2 || a.kl / Q < 1e-4));
     }
 }
 

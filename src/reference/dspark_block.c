@@ -90,20 +90,26 @@ static size_t lanes(size_t rows)
     return n < tiles ? n : tiles;
 }
 
+static size_t linear_workspace_for(size_t tokens, size_t cols, size_t workers)
+{
+    return (tokens * cols + workers * TILE_ROWS * (cols + tokens)) * sizeof(float);
+}
+
 size_t dspark_linear_workspace(size_t tokens, size_t rows, size_t cols)
 {
-    return (tokens * cols + lanes(rows) * TILE_ROWS * (cols + tokens)) * sizeof(float);
+    return linear_workspace_for(tokens, cols, lanes(rows));
 }
 
 void dspark_linear(bool packed, const uint16_t *weights, const uint16_t *input, size_t tokens, size_t rows, size_t cols,
                    uint16_t *out)
 {
-    float *wide = checked_malloc(dspark_linear_workspace(tokens, rows, cols));
+    const size_t workers = lanes(rows);
+    float *wide = checked_malloc(linear_workspace_for(tokens, cols, workers));
     for (size_t t = 0; t < tokens; ++t)
         for (size_t j = 0; j < cols; ++j) wide[j * tokens + t] = widen(input[t * cols + j]);
     struct product job = {.weights = weights, .input = wide, .tiles = wide + tokens * cols, .out = out, .tokens = tokens,
                           .rows = rows, .cols = cols, .packed = packed};
-    apply(lanes(rows), &job, product_lane);
+    apply(workers, &job, product_lane);
     free(wide);
 }
 
@@ -158,6 +164,15 @@ static void normalize_rotate(uint16_t *x, size_t heads, size_t dim, const uint16
             head[j] = bfloat16_bits(b * c + a * s);
         }
     }
+}
+
+size_t dspark_context_workspace(const struct dspark_checkpoint *m, size_t count)
+{
+    if (!count) return 0;
+    const size_t W = m->width, D = m->head_dim, K = (size_t)m->kv_heads * D;
+    const size_t most = count < 64 ? count : 64;
+    const size_t base = 3 * D * sizeof(float) + most * W * sizeof(uint16_t);
+    return base + dspark_linear_workspace(most, K, W);
 }
 
 void dspark_build_context_kv(const struct dspark_checkpoint *m, unsigned layer, const uint16_t *features,

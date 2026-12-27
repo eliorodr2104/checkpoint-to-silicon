@@ -141,7 +141,7 @@ static void mtp_commit(unsigned position, unsigned count)
     const size_t stride = (size_t)d->taps * MODEL_WIDTH, K = mtp.kv_width;
     check(position == mtp.committed && position < mtp.capacity && count && count <= mtp.pending && count <= mtp.capacity - position,
           "DSpark: invalid target tap commit");
-    const size_t context_work = ((size_t)3 * d->head_dim + d->width + d->taps) * sizeof(float) + d->width * sizeof(uint16_t);
+    const size_t context_work = dspark_context_workspace(d, count);
     memory_charge(context_work);
     for (unsigned l = 0; l < d->layers; ++l) {
         const struct mtp_layer_cache *c = mtp.cache + l;
@@ -200,8 +200,9 @@ static void mtp_propose(unsigned anchor, unsigned position, unsigned most, unsig
     dspark_anchor(anchor, &input);
     for (unsigned c = 0; c < MODEL_WIDTH; ++c) embedded[c] = bfloat16_bits(input[c]);
     const size_t W = d->width, D = d->head_dim, B = d->block, Q = (size_t)d->heads * D;
+    const size_t linear_max = MAX_2(dspark_linear_workspace(B, d->hidden, W), dspark_linear_workspace(B, W, d->hidden));
     const size_t block_work = (MAX_2(W, D) + (B + 1) * D + position + B) * sizeof(float)
-                            + (B * (W + Q + 2 * K) + 2 * d->hidden + Q) * sizeof(uint16_t);
+                            + (B * (W + Q + 2 * K) + 2 * d->hidden + Q) * sizeof(uint16_t) + linear_max;
     const size_t head_work = dspark_suggest_workspace(d, most), work = MAX_2(block_work, head_work);
     memory_charge(work);
     dspark_block_forward(d, embedded, position, mtp.past, mtp.hidden);
