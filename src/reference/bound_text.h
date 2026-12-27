@@ -61,4 +61,7 @@ static inline size_t bound_moe_rows(size_t length)
 // Forward independent rows with one weight load per layer. With groups, add route counts to [group, layer, expert].
 struct stream bound_text_sweep(const struct reference *reference, struct rows rows, size_t stride,
                                 const uint8_t *groups, uint64_t *counts);
+// The same from application `from` on, starting each row from its carry in prefix (read only) instead of its embedding.
+struct stream bound_text_sweep_from(const struct reference *reference, struct rows rows, size_t stride, unsigned from,
+                                    const struct stream *prefix);
 void bound_text_layer_close(struct bound_text_layer *layer);

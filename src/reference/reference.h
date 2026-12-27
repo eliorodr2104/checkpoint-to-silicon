@@ -154,6 +154,10 @@ void reference_score_bound_carry(const struct reference *reference, struct rows 
 // as the binaries' `score` with MODEL_SCORE_TOP.
 void reference_score_kl(const struct reference *reference, const uint32_t *ids, size_t rows, size_t count,
                         struct score *scores, const uint32_t *top, const float *logp);
+// reference_score_kl of the layers from `from` on: prefix holds per row of held its carry at that layer's input,
+// (held.length - 1) x width floats (bound decoder: x streams), read only. Not for the looped checkpoint.
+void reference_score_kl_from(const struct reference *reference, struct rows held, unsigned from,
+                             const struct stream *prefix, struct score *scores, const uint32_t *top, const float *logp);
 void reference_score_kept(const struct reference *reference, const uint32_t *ids, size_t rows, size_t count,
                           struct score *scores, const uint32_t *top, const float *logp, const bool *keep);
 

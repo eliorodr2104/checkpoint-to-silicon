@@ -5,6 +5,7 @@
 #include "inkling.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,11 +30,18 @@ static const struct tensor *named(const struct model *m, bool required, const ch
     return t;
 }
 
+// Set while inkling_open checks every layer: widen makes its checks (shape, dtype) and widens nothing.
+static _Thread_local bool check_only;
+
 // The tensor widened to FP32; it must hold rows x columns values (columns 1: a vector).
 static float *widen(const struct tensor *t, size_t rows, size_t columns)
 {
     check(tensor_elements(t) == rows * columns, "inkling: %s has %llu values, expected %zu x %zu", t->name,
           (unsigned long long)tensor_elements(t), rows, columns);
+    if (check_only) {
+        reference_widen(t, 0, 0, NULL);  // the dtype check alone
+        return NULL;
+    }
     float *out = checked_malloc(rows * columns * sizeof(float));
     reference_widen(t, 0, rows * columns, out);
     return out;
@@ -282,11 +290,13 @@ void inkling_open(struct inkling *k, const struct model *m)
         memcpy(k->message_queries + (4 * i + 3) * W, queries + (2 * i + 1) * W, W * sizeof(float));
     }
     free(queries), free(kv);
-    for (unsigned l = 0; l < m->layers; ++l) {  // every layer's weights present, so a bad checkpoint fails at open
+    check_only = true;  // every layer's weights present, so a bad checkpoint fails at open
+    for (unsigned l = 0; l < m->layers; ++l) {
         struct inkling_layer y;
         inkling_layer_open(k, l, &y);
         inkling_layer_close(&y);
     }
+    check_only = false;
     model_drop_pages(m);
 }
 
@@ -399,6 +409,7 @@ struct retained_experts {
     unsigned id[INKLING_RETAINED_EXPERTS], slots, used;
     bool second_batch;
     struct inkling_batch_stats stats;
+    pthread_mutex_t lock;  // the experts of one MoE are fetched by several workers at once
 };
 
 struct expert_source { const struct inkling *k; unsigned layer; struct retained_experts *retained; };
@@ -416,17 +427,19 @@ static struct matrix expert(const void *context, unsigned e, int which, float *i
     check(which == 3, "inkling: experts widen gate | up and down together");
     struct retained_experts *r = x->retained;
     if (r) {
+        float *held = NULL;
+        pthread_mutex_lock(&r->lock);
         if (r->second_batch) {
-            for (unsigned j = 0; j < r->used; ++j)
-                if (r->id[j] == e) {
-                    ++r->stats.expert_hits;
-                    return (struct matrix){r->buffer[j], 2 * F, W, false};
-                }
+            for (unsigned j = 0; j < r->used && !held; ++j)
+                if (r->id[j] == e) held = r->buffer[j];
         } else if (r->used < r->slots) {
             into = r->buffer[r->used];
             r->id[r->used++] = e;
         }
-        ++r->stats.expert_widens;
+        if (held) ++r->stats.expert_hits;
+        else ++r->stats.expert_widens;
+        pthread_mutex_unlock(&r->lock);
+        if (held) return (struct matrix){held, 2 * F, W, false};
     }
     inkling_expert_weights(x->k, x->layer, e, into, into + 2 * F * W);
     return (struct matrix){into, 2 * F, W, false};
@@ -535,7 +548,7 @@ struct inkling_batch_stats inkling_rows_batches(const struct inkling *k, const u
 {
     const struct composition *c = k->model->composition;
     const unsigned batches = ids[1] ? 2 : 1;
-    struct retained_experts retained = {0};
+    struct retained_experts retained = {.lock = PTHREAD_MUTEX_INITIALIZER};
     const size_t bytes = inkling_expert_widening_bytes(k);
     if (batches == 2 && bytes != SIZE_MAX)
         while (retained.slots < expert_slots && retained.slots < INKLING_RETAINED_EXPERTS) {

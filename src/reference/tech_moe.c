@@ -4,6 +4,7 @@
 // when the op has caps) of its tokens times their weight. Gate and up can use two products or one over the combined gate | up rows,
 // depending on the weight layout.
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -230,73 +231,65 @@ void moe_expert_capped(const struct moe_p *p, const struct matrix *gate_up, cons
     tech_linear(act, n, down_w, NULL, down);
 }
 
-// Sigmoid scores, top-k of scores + bias, the chosen scores renormalized (always) and times scale; experts from one
-// gate | up product, SwiGLU softcapped by the op's caps. vendor: the experts read their inputs quantized (the router
-// reads them in FP32), as the checkpoint's NVFP4 (nvfp4) or MXFP8 semantics say.
-static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
-                        bool nvfp4, const float *x, size_t T, float *out, uint32_t *chosen)
-{
-    const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
-    float *buffer[8];
-    const size_t floats[8] = {T * E, T * K, T * W, T * 2 * F, T * F, T * W, 2 * F * W + W * F, T};
-    for (int i = 0; i < 8; ++i) buffer[i] = checked_malloc(floats[i] * sizeof(float));
-    float *score = buffer[0], *weight = buffer[1], *in = buffer[2], *hidden = buffer[3], *act = buffer[4];
-    float *down = buffer[5], *expert = buffer[6], *row_weight = buffer[7], *quantized = NULL;
-    size_t *rows = checked_malloc(T * sizeof(size_t));
-    tech_linear(x, T, M(ROUTER), NULL, score);
-    moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
-    if (vendor) {
-        quantized = checked_malloc(T * W * sizeof(float));
-        memcpy(quantized, x, T * W * sizeof(float));
-        moe_quantize_input(quantized, T, W, nvfp4);
-        x = quantized;
-    }
-    memset(out, 0, T * W * sizeof(float));
-    for (uint32_t e = 0; e < E; ++e) {
-        size_t n = 0;
-        for (size_t i = 0; i < T * K; ++i)
-            if (chosen[i] == e) rows[n] = i / K, row_weight[n] = weight[i], memcpy(in + n * W, x + i / K * W, W * sizeof(float)), ++n;
-        if (!n) continue;
-        const struct matrix gu = weights->expert(weights->context, e, 3, expert);
-        const struct matrix dw = {gu.data + 2 * F * W, W, F, false};
-        moe_expert_capped(p, &gu, &dw, in, n, hidden, act, down, vendor, nvfp4);
-        for (size_t i = 0; i < n; ++i)
-            for (size_t c = 0; c < W; ++c) out[rows[i] * W + c] += down[i * W + c] * row_weight[i];
-    }
-    for (int i = 0; i < 8; ++i) free(buffer[i]);
-    free(rows), free(quantized);
-}
-
-// One two-matrix expert per worker (ordered_for): its tokens gathered, up, the activation and down on them; the outputs
-// added in id order, so the sums are the serial loop's whatever the workers.
+// One expert per worker (ordered_for), sigmoid routed: its tokens gathered (rows[]: their token numbers, increasing),
+// the products on them; the outputs added in id order, so the sums are the serial loop's whatever the workers.
 struct two_work { float *in, *hidden, *down, *expert, *row_weight; size_t *rows, n; };
 struct two_job {
     const struct moe_p *p;
     const struct layer_weights *weights;
-    const float *latent, *weight;
+    const float *latent, *weight;  // latent: the experts' input, T x D
     const uint32_t *chosen;
-    size_t T, K, D;
-    float *sum;
+    size_t T, L, K, D;
+    float *sum;  // T x D
     struct two_work *work;
+    bool vendor, nvfp4, nested;  // nested: several experts at once, each expert's own loops serial
 };
 
+static bool gather(const struct two_job *j, struct two_work *w, uint32_t e)
+{
+    w->n = 0;
+    for (size_t i = 0; i < j->T * j->K; ++i)
+        if (j->chosen[i] == e)
+            w->rows[w->n] = i / j->K, w->row_weight[w->n] = j->weight[i], ++w->n;
+    return w->n;
+}
+
+// Gated, softcapped experts from one gate | up product over all the gathered tokens. hidden: n x 3F (gate | up, act).
+static void capped_expert(void *context, unsigned worker, size_t item)
+{
+    const struct two_job *j = context;
+    struct two_work *w = j->work + worker;
+    const size_t W = j->D, F = j->p->hidden;
+    const uint32_t e = (uint32_t)item;
+    if (!gather(j, w, e)) return;
+    for (size_t a = 0; a < w->n; ++a) memcpy(w->in + a * W, j->latent + w->rows[a] * W, W * sizeof(float));
+    const bool serial = serial_apply;
+    serial_apply |= j->nested;
+    const struct matrix gu = j->weights->expert(j->weights->context, e, 3, w->expert);
+    const struct matrix dw = {gu.data + 2 * F * W, W, F, false};
+    moe_expert_capped(j->p, &gu, &dw, w->in, w->n, w->hidden, w->hidden + w->n * 2 * F, w->down, j->vendor, j->nvfp4);
+    serial_apply = serial;
+}
+
+// Gate-free experts: the tokens row by row (L tokens each), every row's products as in a call of its own.
 static void two_expert(void *context, unsigned worker, size_t item)
 {
     const struct two_job *j = context;
     struct two_work *w = j->work + worker;
-    const size_t D = j->D, F = j->p->hidden;
+    const size_t D = j->D, F = j->p->hidden, L = j->L;
     const uint32_t e = (uint32_t)item;
-    w->n = 0;
-    for (size_t i = 0; i < j->T * j->K; ++i)
-        if (j->chosen[i] == e)
-            w->rows[w->n] = i / j->K, w->row_weight[w->n] = j->weight[i], memcpy(w->in + w->n * D, j->latent + i / j->K * D, D * sizeof(float)), ++w->n;
-    if (!w->n) return;
+    if (!gather(j, w, e)) return;
     const struct matrix up = j->weights->expert(j->weights->context, e, 1, w->expert);
     const struct matrix dw = j->weights->expert(j->weights->context, e, 2, w->expert + F * D);
     check(up.rows == F && up.columns == D && dw.rows == D && dw.columns == F, "reference: invalid expert shapes");
-    tech_linear(w->in, w->n, &up, NULL, w->hidden);
-    tech_relu2_tanh(w->hidden, w->n * F, j->p->clamp);
-    tech_linear(w->hidden, w->n, &dw, NULL, w->down);
+    for (size_t a = 0, b; a < w->n; a = b) {
+        const size_t row = w->rows[a] / L;
+        for (b = a; b < w->n && w->rows[b] / L == row; ++b)
+            memcpy(w->in + (b - a) * D, j->latent + w->rows[b] * D, D * sizeof(float));
+        tech_linear(w->in, b - a, &up, NULL, w->hidden);
+        tech_relu2_tanh(w->hidden, (b - a) * F, j->p->clamp);
+        tech_linear(w->hidden, b - a, &dw, NULL, w->down + a * D);
+    }
 }
 
 static void two_add(void *context, unsigned worker, size_t item)
@@ -308,19 +301,73 @@ static void two_add(void *context, unsigned worker, size_t item)
         for (size_t c = 0; c < j->D; ++c) j->sum[w->rows[i] * j->D + c] += w->down[i * j->D + c] * w->row_weight[i];
 }
 
+// The most tokens one of E experts takes.
+static size_t most_chosen(const uint32_t *chosen, size_t count, size_t E)
+{
+    size_t *tokens = calloc(E, sizeof(size_t)), most = 0;
+    check(tokens, "out of memory");
+    for (size_t i = 0; i < count; ++i) if (++tokens[chosen[i]] > most) most = tokens[chosen[i]];
+    free(tokens);
+    return most;
+}
+
+// The experts of job on `workers` threads: per worker in (most x D), hidden (most x hidden), down (most x D) and the
+// expert's matrices (matrices floats).
+static void run_experts(struct two_job *j, size_t E, unsigned workers, size_t most, size_t hidden, size_t matrices,
+                        void (*expert)(void *context, unsigned worker, size_t item))
+{
+    struct two_work *work = checked_malloc(workers * sizeof(*work));
+    for (unsigned i = 0; i < workers; ++i)
+        work[i] = (struct two_work){checked_malloc(most * j->D * sizeof(float)), checked_malloc(most * hidden * sizeof(float)),
+                                    checked_malloc(most * j->D * sizeof(float)), checked_malloc(matrices * sizeof(float)),
+                                    checked_malloc(most * sizeof(float)), checked_malloc(most * sizeof(size_t)), 0};
+    j->work = work, j->nested = workers > 1;
+    ordered_for(E, workers, j, expert, two_add);
+    for (unsigned i = 0; i < workers; ++i)
+        free(work[i].in), free(work[i].hidden), free(work[i].down), free(work[i].expert), free(work[i].row_weight), free(work[i].rows);
+    free(work);
+}
+
+// Sigmoid scores, top-k of scores + bias, the chosen scores renormalized (always) and times scale; experts from one
+// gate | up product, SwiGLU softcapped by the op's caps. vendor: the experts read their inputs quantized (the router
+// reads them in FP32), as the checkpoint's NVFP4 (nvfp4) or MXFP8 semantics say. Within the memory budget (--memory)
+// several experts run at once, except inside a caller's own workers (the calibration's rows): those are busy already.
+static void moe_sigmoid(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights, bool vendor,
+                        bool nvfp4, const float *x, size_t T, float *out, uint32_t *chosen)
+{
+    const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden;
+    float *score = checked_malloc(T * E * sizeof(float)), *weight = checked_malloc(T * K * sizeof(float)), *quantized = NULL;
+    tech_linear(x, T, M(ROUTER), NULL, score);
+    moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
+    if (vendor) {
+        quantized = checked_malloc(T * W * sizeof(float));
+        memcpy(quantized, x, T * W * sizeof(float));
+        moe_quantize_input(quantized, T, W, nvfp4);
+        x = quantized;
+    }
+    memset(out, 0, T * W * sizeof(float));
+    const size_t most = most_chosen(chosen, T * K, E), matrices = 2 * F * W + W * F;
+    const size_t each = (most * (2 * W + 3 * F + 1) + matrices) * sizeof(float) + most * sizeof(size_t);
+    const unsigned workers = memory_budget && !serial_apply && pthread_main_np() ? memory_workers(0, each, (unsigned)E) : 1;
+    struct two_job job = {p, weights, x, weight, chosen, T, T, K, W, out, NULL, vendor, nvfp4, false};
+    run_experts(&job, E, workers, most, 3 * F, matrices, capped_expert);
+    free(score), free(weight), free(quantized);
+}
+
 // Sigmoid scores of the routed input z, top-k of scores + bias, the chosen scores renormalized and times scale; each
 // expert two products (up, down) around the op's activation, on z, or on its latent reduction (SLOT_LATENT_DOWN) whose
-// weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP). Within the memory budget (--memory)
+// weighted sum is RMSNorm'ed and expanded back (SLOT_LATENT_NORM, SLOT_LATENT_UP). Rows of L tokens, each row's
+// products as in a call of its own, every expert fetched once for all rows. Within the memory budget (--memory)
 // several experts run at once.
 static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const struct layer_weights *weights,
-                           const float *z, size_t T, float *out, uint32_t *chosen, const struct interpret_taps *taps)
+                           const float *z, size_t T, size_t L, float *out, uint32_t *chosen, const struct interpret_taps *taps)
 {
     const size_t W = M(ROUTER)->columns, E = p->experts, K = p->top_k, F = p->hidden, D = p->latent ? p->latent : W;
     float *score = checked_malloc(T * E * sizeof(float)), *weight = checked_malloc(T * K * sizeof(float));
     float *latent = checked_malloc(T * D * sizeof(float)), *sum = checked_malloc(T * D * sizeof(float));
-    tech_linear(z, T, M(ROUTER), NULL, score);
+    for (size_t r = 0; r < T; r += L) tech_linear(z + r * W, L, M(ROUTER), NULL, score + r * E);
     moe_route_sigmoid(score, T, E, K, M(ROUTER_BIAS)->data, p->scale, weights->widths, chosen, weight);
-    if (p->latent) tech_linear(z, T, M(LATENT_DOWN), NULL, latent);
+    if (p->latent) for (size_t r = 0; r < T; r += L) tech_linear(z + r * W, L, M(LATENT_DOWN), NULL, latent + r * D);
     else memcpy(latent, z, T * W * sizeof(float));
     if (taps && taps->tap) taps->tap(taps->context, TAP_EXPERT, latent, T, D);
     if (taps && taps->skip_routed) {
@@ -329,27 +376,17 @@ static void moe_two_matrix(const struct moe_p *p, const struct matrix *w, const 
         return;
     }
     memset(sum, 0, T * D * sizeof(float));
-    size_t *count = calloc(E, sizeof(size_t)), most = 0;
-    check(count, "out of memory");
-    for (size_t i = 0; i < T * K; ++i) if (++count[chosen[i]] > most) most = count[chosen[i]];
-    free(count);
+    const size_t most = most_chosen(chosen, T * K, E);
     const size_t each = (most * (2 * D + F + 1) + 2 * F * D) * sizeof(float) + most * sizeof(size_t);
     const unsigned workers = memory_budget ? memory_workers(0, each, (unsigned)E) : 1;
-    struct two_work *work = checked_malloc(workers * sizeof(*work));
-    for (unsigned i = 0; i < workers; ++i)
-        work[i] = (struct two_work){checked_malloc(most * D * sizeof(float)), checked_malloc(most * F * sizeof(float)),
-                                    checked_malloc(most * D * sizeof(float)), checked_malloc(2 * F * D * sizeof(float)),
-                                    checked_malloc(most * sizeof(float)), checked_malloc(most * sizeof(size_t)), 0};
-    struct two_job job = {p, weights, latent, weight, chosen, T, K, D, sum, work};
-    ordered_for(E, workers, &job, two_expert, two_add);
-    for (unsigned i = 0; i < workers; ++i)
-        free(work[i].in), free(work[i].hidden), free(work[i].down), free(work[i].expert), free(work[i].row_weight), free(work[i].rows);
+    struct two_job job = {p, weights, latent, weight, chosen, T, L, K, D, sum, NULL, false, false, false};
+    run_experts(&job, E, workers, most, F, 2 * F * D, two_expert);
     if (p->latent) {
         for (size_t t = 0; t < T; ++t) tech_rms_row(sum + t * D, M(LATENT_NORM)->data, D, p->eps, sum + t * D);
         if (taps && taps->tap) taps->tap(taps->context, TAP_LATENT, sum, T, D);
-        tech_linear(sum, T, M(LATENT_UP), NULL, out);
+        for (size_t r = 0; r < T; r += L) tech_linear(sum + r * D, L, M(LATENT_UP), NULL, out + r * W);
     } else memcpy(out, sum, T * W * sizeof(float));
-    free(work), free(score), free(weight), free(latent), free(sum);
+    free(score), free(weight), free(latent), free(sum);
 }
 
 // A gate-free shared expert's matrices are quantized ones (the matrix list): its down input is tapped (TAP_DOWN).
@@ -396,10 +433,9 @@ void tech_moe_rows(const struct moe_p *p, const struct matrix *w, const struct l
     }
     uint32_t *chosen = checked_malloc(T * p->top_k * sizeof(uint32_t));
     if (p->activation != ACT_SWIGLU) {
-        check(p->score == SCORE_SIGMOID && p->renormalize && M(ROUTER_BIAS)->data && (L == T || !weights->routed_input),
+        check(p->score == SCORE_SIGMOID && p->renormalize && M(ROUTER_BIAS)->data && (L == T || !(taps && taps->tap)),
               "reference: experts without a gate are implemented with sigmoid routing and a selection bias");
-        const float *z = weights->routed_input ? weights->routed_input : x;
-        for (size_t r = 0; r < T; r += L) moe_two_matrix(p, w, weights, z + r * W, L, out + r * W, chosen + r * p->top_k, taps);
+        moe_two_matrix(p, w, weights, weights->routed_input ? weights->routed_input : x, T, L, out, chosen, taps);
     } else if (p->score == SCORE_SIGMOID) {
         check(p->renormalize && p->gate_cap && p->up_cap && M(ROUTER_BIAS)->data,
               "reference: sigmoid routing is implemented with renormalized weights, a selection bias and softcaps");

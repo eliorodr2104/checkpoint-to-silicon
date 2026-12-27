@@ -534,14 +534,15 @@ size_t reference_score_batch(const struct reference *r, size_t T)
     return r->model->experts ? sweep_batch_rows(T) : 1;
 }
 
-void reference_sweep(const struct reference *r, const struct stream *s, size_t rows, size_t T, uint64_t *counts,
-                     const unsigned *group, uint8_t *trace)
+// reference_sweep from layer `from` on: the stream holds every row's residual at that layer's input.
+static void sweep_from(const struct reference *r, const struct stream *s, size_t rows, size_t T, unsigned from,
+                       uint64_t *counts, const unsigned *group, uint8_t *trace)
 {
     const struct model *m = r->model;
     const size_t K = m->experts_per_token, E = m->experts, batch = reference_score_batch(r, T);
     float *x = checked_malloc(batch * T * m->width * sizeof(float));
     uint32_t *chosen = counts || trace ? checked_malloc(batch * T * K * sizeof(uint32_t)) : NULL;
-    struct layer_sweep sweep = {.layers=m->layers, .rows=rows, .batch=batch};
+    struct layer_sweep sweep = {.layers=m->layers, .rows=rows, .batch=batch, .layer=from};
     const struct reference_layer *y = NULL;
     while (sweep_next(&sweep)) {
         const unsigned l = (unsigned)sweep.layer;
@@ -564,12 +565,20 @@ void reference_sweep(const struct reference *r, const struct stream *s, size_t r
     free(x), free(chosen);
 }
 
+void reference_sweep(const struct reference *r, const struct stream *s, size_t rows, size_t T, uint64_t *counts,
+                     const unsigned *group, uint8_t *trace)
+{
+    sweep_from(r, s, rows, T, 0, counts, group, trace);
+}
+
 static struct score score_hidden(const struct matrix *head, int head_file, const float *hidden, const uint32_t *ids, size_t count,
                                  uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, float cap, const bool *keep);
 // SCORE_HELD: the logits a tiled readout holds at once, in chunk-rows of SCORE_CHUNK floats (256 MiB).
 enum { SCORE_CHUNK = 64, SCORE_HELD = (256 << 20) / (SCORE_CHUNK * sizeof(float)) };
-static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
-                      uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep);
+// prefix (or NULL): the rows' carries at layer `from`'s input, in place of the embeddings and the layers before.
+static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, unsigned from,
+                      const struct stream *prefix, struct score *scores, uint32_t *top, float *logp,
+                      const uint32_t *ref_top, const float *ref_logp, const bool *keep);
 
 struct score reference_score(const struct reference *r, const uint32_t *ids, size_t count)
 {
@@ -586,7 +595,7 @@ struct score reference_score_top(const struct reference *r, const uint32_t *ids,
 void reference_score_rows(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                           uint32_t *top, float *logp)
 {
-    score_all(r, ids, rows, count, scores, top, logp, NULL, NULL, NULL);
+    score_all(r, ids, rows, count, 0, NULL, scores, top, logp, NULL, NULL, NULL);
 }
 
 void reference_score_kl(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
@@ -598,7 +607,18 @@ void reference_score_kl(const struct reference *r, const uint32_t *ids, size_t r
 void reference_score_kept(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
                           const uint32_t *top, const float *logp, const bool *keep)
 {
-    score_all(r, ids, rows, count, scores, NULL, NULL, top, logp, keep);
+    score_all(r, ids, rows, count, 0, NULL, scores, NULL, NULL, top, logp, keep);
+}
+
+void reference_score_kl_from(const struct reference *r, struct rows held, unsigned from, const struct stream *prefix,
+                             struct score *scores, const uint32_t *top, const float *logp)
+{
+    const struct composition *c = r->model->composition;
+    const bool bound = c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
+    check(!r->inkling && prefix && held.length >= 2 && from <= (bound ? c->run_count : r->model->layers)
+          && prefix->row_bytes == (held.length - 1) * r->model->width * (bound ? c->residual.streams : 1) * sizeof(float),
+          "reference: invalid scoring prefix");
+    score_all(r, held.ids, held.count, held.length, from, prefix, scores, NULL, NULL, top, logp, NULL);
 }
 
 static bool map_full_readout(size_t bytes, size_t vocab)
@@ -723,18 +743,20 @@ void reference_score_bound_carry(const struct reference *r, struct rows ids,
     score_bound(r, ids, read_carry, context, scores, top, logp, NULL, NULL, keep);
 }
 
-static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, struct score *scores,
-                      uint32_t *top, float *logp, const uint32_t *ref_top, const float *ref_logp, const bool *keep)
+static void score_all(const struct reference *r, const uint32_t *ids, size_t rows, size_t count, unsigned from,
+                      const struct stream *prefix, struct score *scores, uint32_t *top, float *logp,
+                      const uint32_t *ref_top, const float *ref_logp, const bool *keep)
 {
     check(count >= 2, "reference: nothing to score in rows of %zu tokens", count);
     if (r->model->composition->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1) {
         const struct composition *c = r->model->composition;
         check(count <= c->context, "reference: row exceeds the %u-position scope", c->context);
-        struct stream carries = rows > 1 ? bound_text_sweep(r, (struct rows){ids, rows, count - 1}, count, NULL, NULL)
-                                         : (struct stream){.fd = -1};
-        score_bound(r, (struct rows){ids, rows, count}, rows > 1 ? read_carry_stream : NULL, &carries,
+        const bool swept = rows > 1 || prefix;
+        struct stream carries = swept ? bound_text_sweep_from(r, (struct rows){ids, rows, count - 1}, count, from, prefix)
+                                      : (struct stream){.fd = -1};
+        score_bound(r, (struct rows){ids, rows, count}, swept ? read_carry_stream : NULL, &carries,
                     scores, top, logp, ref_top, ref_logp, keep);
-        if (rows > 1) stream_close(&carries);
+        if (swept) stream_close(&carries);
         return;
     }
     if (r->inkling) {  // layer-major over chunks of rows, then the head as the dense path reads it, softcapped
@@ -745,8 +767,10 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
         const size_t head_bytes = (size_t)k->unpadded * W * sizeof(float);
         const bool tiled = memory_budget && k->unpadded > INKLING_HEAD_BLOCK;
         const bool progress = head_bytes >= (128u << 20) && rows > chunk;
+        // Two batches per walk of the checkpoint while the second fits (bit for bit the single batches');
+        // MODELC_REFERENCE_PAIRED=0 turns it off.
         const char *pair_flag = getenv("MODELC_REFERENCE_PAIRED");
-        const bool pair_requested = pair_flag && !strcmp(pair_flag, "1");
+        const bool pair_requested = !pair_flag || strcmp(pair_flag, "0");
         const size_t pair_bytes = pair_requested ? paired_batch_bytes(k, chunk, T) : 0;
         const size_t expert_bytes = pair_requested ? inkling_expert_widening_bytes(k) : 0, page = (size_t)getpagesize();
         size_t paired = 0, opens = 0, serial_opens = 0;
@@ -821,7 +845,7 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
                 first += n;
             }
         }
-        if (pair_requested)
+        if (pair_requested && (pair_flag || progress))
             fprintf(stderr, "reference: paired %zu batch pairs, opened %zu layers (%zu serial), added carry bound %.1f MiB, "
                             "widened %zu experts, reused %zu\n",
                     paired, opens, serial_opens, (double)pair_bytes / (1 << 20), expert_widens, expert_hits);
@@ -832,10 +856,13 @@ static void score_all(const struct reference *r, const uint32_t *ids, size_t row
     const size_t W = r->model->width, T = count - 1;
     struct stream s = stream_open(T * W * sizeof(float));
     float *hidden = checked_malloc(T * W * sizeof(float));
-    for (size_t row = 0; row < rows; ++row)
-        reference_embed(r, NULL, ids + row * count, T, hidden), stream_write(&s, row, 1, hidden);
-    release_codes(r, embedding_slot(r->model), 1);
-    reference_sweep(r, &s, rows, T, NULL, NULL, NULL);
+    for (size_t row = 0; row < rows; ++row) {
+        if (prefix) stream_read(prefix, row, 1, hidden);
+        else reference_embed(r, NULL, ids + row * count, T, hidden);
+        stream_write(&s, row, 1, hidden);
+    }
+    if (!prefix) release_codes(r, embedding_slot(r->model), 1);
+    sweep_from(r, &s, rows, T, from, NULL, NULL, NULL);
     struct matrix head = r->head;  // a mapped reference widens its head for this call, from its codes once quantized
     if (!head.data && r->packed && r->packed[0]) {
         head.data = checked_malloc(head.rows * head.columns * sizeof(float));
