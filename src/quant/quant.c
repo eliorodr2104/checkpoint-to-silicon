@@ -1131,9 +1131,14 @@ void quantize_matrix(float *w, size_t rows, size_t n, double *h, unsigned bits, 
 
 void moment_product(const float *x, size_t count, size_t n, float *g)
 {
+    enum { TILE = 16 };  // the mirror, in tiles of cache lines
     BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: see the note above repair()
-    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)n, (int)n, (int)count, 1, x, (int)n, x, (int)n, 0, g, (int)n);
+    cblas_ssyrk(CblasRowMajor, CblasUpper, CblasTrans, (int)n, (int)count, 1, x, (int)n, 0, g, (int)n);
     BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t top = 0; top < n; top += TILE)
+        for (size_t left = top; left < n; left += TILE)
+            for (size_t i = top; i < top + TILE && i < n; ++i)
+                for (size_t j = left > i ? left : i + 1; j < left + TILE && j < n; ++j) g[j * n + i] = g[i * n + j];
 }
 
 void moment_sum(double *h, const float *g, size_t n)
