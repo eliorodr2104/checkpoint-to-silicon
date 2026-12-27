@@ -412,13 +412,17 @@ static void check_protocol(const char *directory)
 
     // A cached result can preserve the kernel choices while the expert comparison is pending.
     const struct expert_grid expert = expert_candidates(2ULL << 30, (double)(10ULL << 30), 4 << 20, 3072, 8);
-    assert(expert.slots[0] == 384 && expert.slots[1] == 256 && expert.slots[2] == 128 && expert.prefetch[2] == 4);
+    assert(expert.slots[0] == 384 && expert.slots[1] == 256 && expert.slots[2] == 128);
+    assert(expert.prefetch[0] == 8 && expert.prefetch[1] == 0);
     assert(!expert_candidates(2ULL << 30, (double)(1ULL << 30), 4 << 20, 3072, 8).slots[0]);
     stored.knobs[KNOB_SME_INT16] = 11;
     write_sweep_cache(cache, key, &stored, NULL);
     assert(read_sweep_cache(cache, key, formats, &expert, &loaded, NULL) && !loaded.expert_tuned);
     stored.expert_tuned = true;
     stored.knobs[KNOB_EXPERT_PREFETCH] = 4, stored.knobs[KNOB_EXPERT_SLOTS] = 256;
+    write_sweep_cache(cache, key, &stored, NULL);
+    assert(!read_sweep_cache(cache, key, formats, &expert, &loaded, NULL));  // no sweep measures a depth between
+    stored.knobs[KNOB_EXPERT_PREFETCH] = 8;
     write_sweep_cache(cache, key, &stored, NULL);
     assert(read_sweep_cache(cache, key, formats, &expert, &loaded, NULL) && loaded.expert_tuned);
     assert(!memcmp(stored.knobs, loaded.knobs, sizeof(stored.knobs)));
@@ -430,21 +434,35 @@ static void check_protocol(const char *directory)
     assert(text);
     tuning_defines(text, &loaded);
     assert(fclose(text) == 0);
-    assert(strstr(defines, "#define TUNE_EXPERT_PREFETCH 4\n") && strstr(defines, "#define TUNE_EXPERT_SLOTS 256\n"));
+    assert(strstr(defines, "#define TUNE_EXPERT_PREFETCH 8\n") && strstr(defines, "#define TUNE_EXPERT_SLOTS 256\n"));
     assert(strstr(defines, "#define TUNE_EXPERT_BUDGET 2147483648ULL\n"));
     assert(strstr(defines, "#define TUNE_EXPERT_BUDGET_LIMIT 2415919104ULL\n"));
     free(defines);
     struct environment env;
     const char *const *settings = environment(&env, &loaded, NULL);
-    bool dense_prefetch = false, expert_prefetch = false, expert_slots = false, sme_wide = false, sme_mask = false;
+    bool dense_prefetch = false, adaptive = false, explicit_depth = false, expert_slots = false, sme_wide = false, sme_mask = false;
     for (size_t i = 0; settings[i]; ++i) {
         dense_prefetch |= !strcmp(settings[i], "MODEL_PREFETCH_KB=4096");
-        expert_prefetch |= !strcmp(settings[i], "MODEL_PREFETCH=4");
+        adaptive |= !strcmp(settings[i], "MODEL_ADAPTIVE_PLAN=1");
+        explicit_depth |= !strncmp(settings[i], "MODEL_PREFETCH=", 15);
         expert_slots |= !strcmp(settings[i], "MODEL_SLOTS=256");
         sme_wide |= !strcmp(settings[i], "MODEL_SME_WIDE=3072");
         sme_mask |= !strcmp(settings[i], "MODEL_SME_INT16=11");
     }
-    assert(dense_prefetch && expert_prefetch && expert_slots && sme_wide && sme_mask);
+    assert(dense_prefetch && adaptive && !explicit_depth && expert_slots && sme_wide && sme_mask);
+    // Read-ahead off: explicit, both as the choice and as a candidate against the full depth.
+    struct tuning off = loaded;
+    off.knobs[KNOB_EXPERT_PREFETCH] = 0;
+    char none[48];
+    knob_setting(none, KNOB_EXPERT_PREFETCH, 0);
+    struct environment choice, candidate;
+    const char *const *const without[] = {environment(&choice, &off, NULL),
+                                          environment(&candidate, &loaded, (const char *const[]){none, NULL})};
+    for (size_t c = 0; c < 2; ++c) {
+        explicit_depth = false;
+        for (size_t i = 0; without[c][i]; ++i) explicit_depth |= !strcmp(without[c][i], "MODEL_PREFETCH=0");
+        assert(explicit_depth);
+    }
     loaded.sweeps_cached = true;
     char *report_text = NULL;
     text = open_memstream(&report_text, &size);

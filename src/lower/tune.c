@@ -68,7 +68,7 @@ static const unsigned POOL_VALUES[POOL_KNOBS][3] = {
 static const int POOL_COUNTS[POOL_KNOBS] = {3, 3, 2, 2, 3};
 
 struct expert_grid {
-    unsigned prefetch[3], slots[3];  // baseline first; 0 slots[0] means no stream to compare
+    unsigned prefetch[2], slots[3];  // baseline first; 0 slots[0] means no stream to compare
     size_t core_bytes;
 };
 
@@ -177,7 +177,7 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
 
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
-    static const char version[] = "modelc tune sweeps v8";
+    static const char version[] = "modelc tune sweeps v9";
     CC_SHA256_Update(&digest, version, sizeof(version));
     CC_SHA256_Update(&digest, r->runtime_id, 64);
     if (r->metallib) {
@@ -288,8 +288,7 @@ static bool read_sweep_cache(const char *path, const char *id, unsigned formats,
                  && trunc(mask->number) == mask->number
                  && measured && measured->type == JSON_BOOL && (!streamed || (expert && expert->slots[0]))
                  && prefetch && prefetch->type == JSON_NUMBER && slots && slots->type == JSON_NUMBER
-                 && (prefetch->number == 0 || (streamed && (prefetch->number == expert->prefetch[0]
-                                                            || prefetch->number == expert->prefetch[2])))
+                 && (prefetch->number == 0 || (streamed && prefetch->number == expert->prefetch[0]))
                  && (slots->number == 0 || (streamed && (slots->number == expert->slots[1] || slots->number == expert->slots[2])));
     for (int k = 0; valid && k < POOL_KNOBS; ++k) {
         const struct json *choice = pool->items + k;
@@ -445,6 +444,15 @@ void tuning_defaults(struct tuning *t, bool sme2)
     for (int k = 0; k < TUNE_KNOBS; ++k) t->knobs[k] = KNOBS[k].fallback;
 }
 
+// A knob's setting. The runtime takes any MODEL_PREFETCH as an explicit depth and then reads every expert it predicts,
+// even with MODEL_ADAPTIVE_PLAN=1; a shipped binary sets neither and reads only those worth it. So the full depth, the
+// starter binary's default, is measured by leaving MODEL_PREFETCH out. 0 turns read-ahead off either way.
+static void knob_setting(char text[48], int knob, unsigned value)
+{
+    if (knob == KNOB_EXPERT_PREFETCH && value) snprintf(text, 48, "MODEL_ADAPTIVE_PLAN=1");
+    else snprintf(text, 48, "MODEL_%s=%u", KNOBS[knob].env, value);
+}
+
 // The runtime's environment for a measurement: extra (NULL-terminated, or NULL), then the choices made so far that
 // extra does not set.
 struct environment { char text[TUNE_KNOBS + 4][48]; const char *list[TUNE_KNOBS + 10]; };
@@ -457,7 +465,7 @@ static const char *const *environment_limit(struct environment *e, const struct 
     for (int k = 0; k < TUNE_KNOBS + 4; ++k) {
         if ((k == KNOB_EXPERT_PREFETCH || k == KNOB_EXPERT_SLOTS) &&
             (!t->expert_tuned || (k == KNOB_EXPERT_SLOTS && !t->knobs[k]))) continue;
-        if (k < TUNE_KNOBS && KNOBS[k].env) snprintf(e->text[used], 48, "MODEL_%s=%u", KNOBS[k].env, t->knobs[k]);
+        if (k < TUNE_KNOBS && KNOBS[k].env) knob_setting(e->text[used], k, t->knobs[k]);
         else if (k == TUNE_KNOBS && t->threads) snprintf(e->text[used], 48, "MODEL_THREADS=%u", t->threads);
         else if (k == TUNE_KNOBS + 1) snprintf(e->text[used], 48, "MODEL_SME_UNITS=%u", t->sme_units);
         else if (k == TUNE_KNOBS + 2 && t->expert_budget) snprintf(e->text[used], 48, "MODEL_BUDGET=%zu", t->expert_budget);
@@ -938,7 +946,7 @@ static bool sweep(struct tuning *t, const char *binary, int knob, const unsigned
     double time[SWEEP_MOST] = {1}, second[SWEEP_MOST] = {quality ? 0 : 1}, nll[2][2 * 64];
     int verdict[SWEEP_MOST] = {0};
     for (int c = 0; c < n; ++c) {
-        snprintf(setting[c], sizeof(setting[c]), "MODEL_%s=%u", KNOBS[knob].env, values[c]);
+        knob_setting(setting[c], knob, values[c]);
         extra[c][0] = setting[c];
         for (int i = 0; paths && paths[i]; ++i) extra[c][i + 1] = paths[i];
     }
@@ -997,7 +1005,8 @@ static struct expert_grid expert_candidates(size_t budget, double file, unsigned
     // The first value is the runtime's untuned default (native.c TUNE_EXPERT_SLOT_SHARE quarters of the budget).
     const size_t share = budget / 4 * 3 / slot_bytes;
     grid.slots[0] = (unsigned)(share > entries ? entries : share), grid.slots[1] = (unsigned)(slots / 2), grid.slots[2] = (unsigned)(slots / 4);
-    grid.prefetch[0] = top, grid.prefetch[1] = 0, grid.prefetch[2] = top / 2;
+    // No depth between: only MODEL_PREFETCH could set it, and that drops the filter the shipped binary runs (knob_setting).
+    grid.prefetch[0] = top, grid.prefetch[1] = 0;
     return grid;
 }
 
@@ -1284,7 +1293,7 @@ static bool tune_kernel_sweeps(const char *binary, const struct target *target, 
         const char *path[] = {"MODEL_PREFILL=neon", NULL};
         measured_experts = t->expert_tuned = true;
         t->knobs[KNOB_EXPERT_PREFETCH] = expert->prefetch[0], t->knobs[KNOB_EXPERT_SLOTS] = expert->slots[0];
-        if (!sweep(t, binary, KNOB_EXPERT_PREFETCH, expert->prefetch, expert->prefetch[2] ? 3 : 2, EXPERT_DECODE, path, p, 0, work)
+        if (!sweep(t, binary, KNOB_EXPERT_PREFETCH, expert->prefetch, 2, EXPERT_DECODE, path, p, 0, work)
             || !sweep(t, binary, KNOB_EXPERT_SLOTS, expert->slots, 3, EXPERT_DECODE, path, p, 0, work)) return false;
         if (t->knobs[KNOB_EXPERT_SLOTS] == expert->slots[0]) t->knobs[KNOB_EXPERT_SLOTS] = 0;
         fprintf(stderr, "time: tune: streamed experts %.1f s at %.2f GiB of expert bytes per server\n",
