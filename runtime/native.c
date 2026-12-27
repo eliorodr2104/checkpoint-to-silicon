@@ -7177,6 +7177,9 @@ int main(int argc, char **argv)
                                  | (MODEL_GPU_HYBRID_ATTENTION || MODEL_GPU_HYBRID_MESSAGE ? HYBRID_BF16 : 0);
 #endif
         hybrid_ops = metal_request.mask & supported;
+#if MODEL_COMPACT_SHARED
+        hybrid_ops &= ~HYBRID_SHARED;  // compact Q8 shared experts always run on CPU; do not reserve unused Metal scratch
+#endif
         size_t budget = memory.bounded ? memory_room() : SIZE_MAX, expert_headroom = 0;
         unsigned expert_capacity = BLOCK < MODEL_CONTEXT ? BLOCK : MODEL_CONTEXT;
 #if SME_PREFILL

@@ -278,12 +278,24 @@ static void bf16_sme_task(const struct phase *p, unsigned u)
                        bf.T - t0 < 32 ? bf.T - t0 : 32);
 }
 
+static void bf16_permanent_peak(size_t *reserved, size_t bytes)
+{
+    bytes = page_bytes(bytes);
+    if (!memory.bounded || bytes <= *reserved) return;
+    memory.fixed += bytes - *reserved;
+    *reserved = bytes;
+    memory_fit();
+}
+
 static void panel_multiply(unsigned count, const struct bf16_job *jobs, unsigned cols, unsigned T, const unsigned *bits)
 {
     static float *xt;
-    static size_t capacity;
+    static size_t capacity, xt_reserved, panel_reserved;
     const size_t floats = (size_t)(T + 31) / 32 * 32 * cols;
+    const size_t panel_bytes = page_bytes((size_t)cols * 32 * sizeof(float));
+    bf16_permanent_peak(&panel_reserved, (size_t)(workers + 1) * panel_bytes);
     if (floats > capacity) {
+        bf16_permanent_peak(&xt_reserved, floats * sizeof(float));
         free(xt);
         xt = aligned_alloc(128, floats * sizeof(float));
         check(xt != NULL, "bf16 allocation failed");

@@ -478,7 +478,10 @@ static struct shared_job {
 static void shared_compute(void);
 static bool shared_on_sme(unsigned T)
 {
-#if SME_PREFILL
+#if SME_PREFILL && MODEL_COMPACT_SHARED
+    // On NEON, after an SME hyper read g32_product's workspace may still have to grow: run after moe_block releases slots.
+    return use_sme && T >= sme_tokens;
+#elif SME_PREFILL
     return sme_shared && use_sme && T >= sme_tokens;  // MODEL_SME_SHARED
 #else
     (void)T;
@@ -489,6 +492,9 @@ static bool shared_on_sme(unsigned T)
 // While the read behind `ready` (1: in memory) is still in flight.
 static void shared_ahead(_Atomic uint32_t *ready)
 {
+#if MODEL_COMPACT_SHARED
+    if (shared_job.c && shared_job.c->shared_hidden > MODEL_WIDTH) return;
+#endif
     if (shared_job.state == SHARED_ARMED && ready && !atomic_load_explicit(ready, memory_order_acquire) && !shared_on_sme(shared_job.T))
         shared_compute();
 }

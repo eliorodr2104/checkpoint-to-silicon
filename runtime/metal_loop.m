@@ -401,9 +401,14 @@ bool metal_batch_routed(id<MTLComputeCommandEncoder> e, const struct metal_batch
         {p->router, (size_t)p->experts * p->width * sizeof(uint16_t)}, {p->table, p->experts * sizeof(struct metal_route_expert)},
         {p->width_signs, p->width}, {p->hidden_signs, p->hidden}, {p->choice, sizeof(struct metal_route_choice)},
         {p->halted, sizeof(unsigned)}, {p->input, row}, {p->bias, p->experts * sizeof(float)}};  // the bias last: sigmoid only
-    for (unsigned i = 0; i < sizeof(parts) / sizeof(*parts) - !p->sigmoid; ++i)
+    const unsigned part_count = (unsigned)(sizeof(parts) / sizeof(*parts)) - !p->sigmoid;
+    for (unsigned i = 0; i < part_count; ++i)
         if (!fits(parts[i].view.buffer, parts[i].view.offset, parts[i].bytes) || !apart(p->scratch, bytes, parts[i].view, parts[i].bytes)
             || !apart(p->output, row, parts[i].view, parts[i].bytes)) return false;
+    // Writable router outputs (`choice` at index 4, `halted` at index 5) must not alias any other view.
+    for (unsigned w = 4; w <= 5; ++w)
+        for (unsigned i = 0; i < part_count; ++i)
+            if (i != w && !apart(parts[w].view, parts[w].bytes, parts[i].view, parts[i].bytes)) return false;
 
     const unsigned routed = p->tokens * p->top_k;
     const struct route_layout l = route_layout(p->width, p->hidden, p->tokens, p->experts, p->top_k);

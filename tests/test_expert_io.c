@@ -314,6 +314,7 @@ static void check_shared(void)
             input[t][j] = (t & 1 ? -1.f : 1.f) * ((int)((17 * j + 23 * t) % 97) - 48) / 48.f;
     reset_slots(0, sizeof(packed));
     moe_block(&moe, &router, NULL, 0, 0, input, ROWS, routed, hidden, up, 0);
+    const size_t saved_fixed = memory.fixed;
     memory.bounded = true;
     memory.total = 8 * (1u << 20);
 #if SME_PREFILL
@@ -408,6 +409,7 @@ static void check_shared(void)
     assert(!memory.scratch);
     memory.bounded = false;
     memory.total = 0;
+    memory.fixed = saved_fixed;
     puts("test_expert_io: shared BF16 expert agrees with the gated and ungated oracle and streamed decode");
 }
 

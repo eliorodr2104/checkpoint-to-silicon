@@ -356,6 +356,8 @@ static void refuses(void)
     REFUSED(p.experts = 4), REFUSED(p.width = 96), REFUSED(p.widths = 0), REFUSED(p.widths = 1 << 5), REFUSED(p.layer = UINT_MAX);
     REFUSED(p.gate_cap = 1), REFUSED(p.output = p.input), REFUSED(p.scratch = p.input), REFUSED(p.router.offset = pool_bytes - 4096);
     REFUSED(p.table.offset += 4), REFUSED(p.halted.buffer = nil), REFUSED(p.output = p.table);
+    REFUSED(p.choice = p.halted), REFUSED(p.choice = p.table), REFUSED(p.choice = p.input);
+    REFUSED(p.halted = p.table), REFUSED(p.halted = p.input);
     REFUSED((p.sigmoid = true, p.bias.offset = shared_buffer.length));
     metal_pass_cancel(&pass);
     printf("invalid shapes, ranges, widths and overlaps encode nothing\n");

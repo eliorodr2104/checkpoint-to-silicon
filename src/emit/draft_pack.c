@@ -242,16 +242,21 @@ static FILE *pack_open(const char *output)
     const int fd = mkstemp(staged);
     check(fd >= 0, "draft-pack: cannot create %s: %s", staged, strerror(errno));
     check(!atexit(discard_pack), "draft-pack: cannot register cleanup");
-    const mode_t mask = umask(0);
-    umask(mask);
-    FILE *f = fdopen(fd, "wb");
-    check(f && !fchmod(fd, 0666 & ~mask), "draft-pack: cannot write %s", staged);
+    FILE *f = fdopen(fd, "wb");  // keep mkstemp's 0600 mode private until pack_publish sets the final mode
+    check(f, "draft-pack: cannot write %s", staged);
     return f;
 }
 
 static void pack_publish(FILE *f, const char *output, unsigned flags)
 {
-    const bool written = !fflush(f) && !fsync(fileno(f));
+    const mode_t mask = umask(0);
+    umask(mask);
+    mode_t mode = 0666 & ~mask;
+    if (!flags) {
+        struct stat existing;
+        if (!lstat(output, &existing) && S_ISREG(existing.st_mode)) mode = existing.st_mode & 0777;
+    }
+    const bool written = !fflush(f) && !fchmod(fileno(f), mode) && !fsync(fileno(f));
     check(!fclose(f) && written, "draft-pack: cannot write %s", output);
     check(!renamex_np(staged, output, flags), "draft-pack: cannot publish %s: %s", output, strerror(errno));
     free(staged), staged = NULL;
