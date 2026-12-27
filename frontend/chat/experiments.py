@@ -1,11 +1,94 @@
 """Discover decoder experiments and build a compatible environment for serve."""
 
+import json
 from pathlib import Path
+import re
 import tempfile
 
 
+GIB = 1 << 30
+MEMORY_VALUE = re.compile(r'\s*(\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)([kKmMgG](?:i?B)?)?')
 SWITCHES = {'borrow': 'MODEL_EXPERT_BORROW', 'scheduler': 'MODEL_EXPERT_SCHEDULER',
             'ple': 'MODEL_PLE_PREFETCH'}
+
+
+def memory_bytes(value):
+    match = MEMORY_VALUE.fullmatch(value)
+    if not match:
+        raise ValueError('MODEL_MEMORY must be a number in KiB, MiB or GiB. Bare numbers are GiB.')
+    amount, suffix = match.groups()
+    unit = {'K': 1 << 10, 'M': 1 << 20, 'G': GIB}[suffix[0].upper() if suffix else 'G']
+    raw = float(amount) * unit
+    if not 1 <= raw < 1 << 64:
+        raise ValueError('MODEL_MEMORY is outside the native size range.')
+    return int(raw)
+
+
+def _config_json(folder, binary):
+    candidates = [binary.with_name(binary.name + '.config.json'), folder / 'config.json']
+    if folder.name == 'chat-metadata':
+        candidates.append(folder.parent / 'config.json')
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size <= 16 * 1024 * 1024:
+                data = json.loads(path.read_text())
+                if isinstance(data, dict):
+                    return data
+        except (OSError, UnicodeError, ValueError):
+            continue
+    return None
+
+
+def compact_kv_bytes(folder, binary, info, context):
+    """Estimate compact KV5 RAM bytes for `context` from model metadata, or None if unknown."""
+    if type(context) is not int or context <= 0:
+        return None
+    config = _config_json(folder, binary)
+    if not config:
+        return None
+    text = config if 'hidden_size' in config else config.get('text_config', config)
+    if not isinstance(text, dict):
+        return None
+    kv_heads = text.get('num_key_value_heads') or text.get('num_attention_heads')
+    head_dim = text.get('head_dim')
+    if head_dim is None:
+        hidden, heads = text.get('hidden_size'), text.get('num_attention_heads')
+        if type(hidden) is int and type(heads) is int and heads > 0 and hidden % heads == 0:
+            head_dim = hidden // heads
+    layer_types = text.get('layer_types')
+    if isinstance(layer_types, list) and layer_types:
+        kv_layers = sum(1 for kind in layer_types if kind in ('full_attention', 'hybrid'))
+    else:
+        kv_layers = info.get('layers') or text.get('num_hidden_layers')
+    if (type(kv_heads) is not int or kv_heads <= 0
+            or type(head_dim) is not int or head_dim <= 0
+            or type(kv_layers) is not int or kv_layers <= 0):
+        return None
+    groups = (context + 127) // 128
+    compact_block = 128 * (2 * head_dim) + (head_dim + 128) * 4
+    ring = kv_layers * 2 * 128 * kv_heads * head_dim * 2
+    return ring + groups * kv_layers * kv_heads * compact_block
+
+
+def _exceeds_memory_budget(folder, binary, info, env, context):
+    raw_mem = env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY')
+    if not raw_mem:
+        return False
+    try:
+        budget = memory_bytes(raw_mem)
+    except ValueError:
+        return False
+    ctx = context if type(context) is int and context > 0 else info.get('context_limit')
+    kv_bytes = compact_kv_bytes(folder, binary, info, ctx)
+    if kv_bytes is None:
+        return False
+    weights = info.get('weights_bytes', 0)
+    weights = weights if type(weights) is int and weights > 0 else 0
+    experts = info.get('expert_file_bytes', 0)
+    experts = experts if type(experts) is int and experts > 0 else 0
+    # Leave room for fixed/workspace allocations and, for MoE models, up to 1 GiB of expert residency.
+    reserve = (256 << 20) + min(experts, GIB)
+    return kv_bytes > budget - weights - reserve
 
 
 def draft_assets(binary, folder, requested):
@@ -28,7 +111,7 @@ def thread_count(binary, env):
 
 
 class DecoderSettings:
-    def __init__(self, binary, folder, info, env):
+    def __init__(self, binary, folder, info, env, *, context=None):
         self.base_env = dict(env)
         self.modes = modes = {}
         self.spill_dir = env.get('C2SI_CHAT_KV_SPILL') or env.get('MODEL_KV_SPILL')
@@ -44,6 +127,11 @@ class DecoderSettings:
         self.legacy_lookup_on_disk = info.get('legacy_lookup_disk5_available') is True
         self.lookup_formats = info.get('forward_lookup_kv_formats', 1)
         self.lookup_on_disk = info.get('forward_lookup_disk5_available') is True
+        self.sme = info.get('sme') is True
+        self.sme_tokens = info.get('sme_tokens', 32) if self.sme else 0
+        if type(self.sme_tokens) is not int:
+            self.sme_tokens = 0
+        self.gpu_hybrid = info.get('gpu_hybrid') is True
         self.yarn_limit = info.get('yarn_original', 0)
         if type(self.yarn_limit) is not int or env.get('MODEL_YARN', env.get('QWEN_YARN')) == '0':
             self.yarn_limit = 0
@@ -73,12 +161,22 @@ class DecoderSettings:
         if self.spill_dir and not spill:
             self.notices.append('This decoder keeps context in RAM. Disk KV requires a decoder linked with compact spill.')
         mask = info.get('kv_formats', 0)
-        # Draft depth never opts out of disk KV. External MTP heads require explicit RAM KV.
-        use_disk = spill and (self.spill_dir or ('MODEL_KV' not in env and env.get('C2SI_CHAT_NO_KV_SPILL') != '1'))
+        no_spill = env.get('C2SI_CHAT_NO_KV_SPILL') == '1'
+        dflash_env = (spill and self.forward_lookup and self.lookup_on_disk and self.aligned_replay
+                      and self.turn_reuse and info.get('disk5_dflash_replay') is True
+                      and 'MODEL_KV' not in env and not no_spill
+                      and env.get('MODEL_DRAFT') == '2'
+                      and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1')
+        exceeds_ram = ('MODEL_KV' not in env and not no_spill
+                       and _exceeds_memory_budget(folder, binary, info, env, context))
+        # Prefer RAM KV5 while context fits in memory; use disk5 only when exceeding budget or explicitly requested.
+        use_disk = spill and (bool(self.spill_dir) or dflash_env or exceeds_ram)
         if type(mask) is int and mask > 0:
             formats = tuple(f'kv{i}' for i in range(6) if mask & (1 << i))
             configured = env.get('MODEL_KV')
-            preferred = 0 if info.get('kv') == 5 and 'kv0' in formats else info.get('kv', 0)
+            preferred = (5 if (spill or info.get('kv') == 5) and 'kv5' in formats
+                         else 0 if f"kv{info.get('kv', 0)}" not in formats and 'kv0' in formats
+                         else info.get('kv', 0))
             current = ('disk5' if use_disk and ('kv5' in formats or self.spill_dir)
                        else f'kv{configured if configured is not None else preferred}')
             options = formats + (('disk5',) if spill and 'kv5' in formats else ())
@@ -158,9 +256,9 @@ class DecoderSettings:
             env.pop(key, None)
         if 'kv' in active:
             env['MODEL_KV'] = '5' if disk else kv.removeprefix('kv')
+        if self.compact_head and draft in (None, 'off', 'dflash2'):
+            env.setdefault('MODEL_HEAD_GREEDY', '1')
         if disk:
-            if self.compact_head and draft in (None, 'off', 'dflash2'):
-                env.setdefault('MODEL_HEAD_GREEDY', '1')
             if self.routed and self.lookup_on_disk:
                 env.setdefault('MODEL_EXPERT_READY', '1')
             default = 'aligned' if self.aligned_replay else '0'
@@ -209,8 +307,21 @@ class DecoderSettings:
         elif 'draft' not in active:
             env.pop('MODEL_MTP_DIR', None)
             env.pop('QWEN_MTP_DIR', None)
-        if disk or draft in ('lookup2', 'dspark2'):
-            env.update(MODEL_PREFILL='neon', MODEL_DECODE='cpu', MODEL_SKIP='0')
+        if disk or draft in ('lookup2', 'dflash2', 'dspark2'):
+            env.update(MODEL_DECODE='cpu', MODEL_SKIP='0')
+        if disk:
+            if draft == 'lookup2' and not self.forward_lookup:
+                env['MODEL_PREFILL'] = 'neon'
+            elif env.get('MODEL_PREFILL') in ('gpu', 'split') or (
+                    env.get('MODEL_PREFILL') == 'hybrid' and not self.gpu_hybrid):
+                # Allow auto/cpu (SME) on disk5 without forcing NEON.
+                env['MODEL_PREFILL'] = 'auto'
+        if draft in ('lookup2', 'dflash2') and self.forward_lookup:
+            if self.sme and self.sme_tokens > 3 and self.base_env.get('MODEL_PREFILL') != 'neon':
+                env['MODEL_PREFILL'] = 'cpu'
+                env['MODEL_SME_DECODE'] = '0'
+            else:
+                env['MODEL_PREFILL'] = 'neon'
         if disk:
             if draft == 'default' and (env.get('MODEL_MTP_DIR') or env.get('QWEN_MTP_DIR')):
                 raise ValueError('External draft weights require RAM KV. Choose KV0 or use --no-kv-spill.')

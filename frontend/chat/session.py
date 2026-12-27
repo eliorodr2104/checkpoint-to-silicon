@@ -21,7 +21,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(ROOT))
 
 from frontend.chat import qwen4
-from frontend.chat.experiments import DecoderSettings
+from frontend.chat.experiments import DecoderSettings, GIB, MEMORY_VALUE, memory_bytes
 from frontend.chat.run import Engine, chat_assets, no_visible_answer, starts_in_reasoning
 from frontend.chat.template import encode_tool_messages, template_files
 from tools.model_spec import native_context
@@ -41,7 +41,6 @@ MAX_INPUT = 2 * 65536 + 32
 DEFAULT_OUTPUT_TOKENS = 4096
 CONTINUATION_SECONDS = 120
 CONTEXT_INTERVAL = 16
-GIB = 1 << 30
 TOOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 CONTEXT_FILES = ('AGENTS.md', 'CLAUDE.md')
 MAX_CONTEXT_BYTES = 4096  # project instructions share an 8K-token window with the chat
@@ -55,7 +54,6 @@ COMPACT_PROMPT = (
     '## Goal, ## Constraints & Preferences, ## Progress (Done, In Progress, Blocked), ## Key Decisions, '
     '## Next Steps, ## Critical Context. Keep file paths, names and numbers exact. Be brief.')
 MAX_COMPACT_TOOL_CHARS = 2000
-MEMORY_VALUE = re.compile(r'\s*(\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)([kKmMgG](?:i?B)?)?')
 
 
 class Wire:
@@ -358,24 +356,28 @@ class TurnStats:
         return '   '.join(parts)
 
 
-def memory_bytes(value):
-    match = MEMORY_VALUE.fullmatch(value)
-    if not match:
-        raise ValueError('MODEL_MEMORY must be a number in KiB, MiB or GiB. Bare numbers are GiB.')
-    amount, suffix = match.groups()
-    unit = {'K': 1 << 10, 'M': 1 << 20, 'G': GIB}[suffix[0].upper() if suffix else 'G']
-    raw = float(amount) * unit
-    if not 1 <= raw < 1 << 64:
-        raise ValueError('MODEL_MEMORY is outside the native size range.')
-    return int(raw)
-
-
 def physical_memory_gib():
     try:
         pages, size = os.sysconf('SC_PHYS_PAGES'), os.sysconf('SC_PAGE_SIZE')
         return pages * size // GIB if pages > 0 and size > 0 else 0
     except (OSError, ValueError):
         return 0
+
+
+def default_memory_setting(info=None, total_gib=None):
+    """Derive a default MODEL_MEMORY cap from host RAM and embedded model weights."""
+    if total_gib is None:
+        total_gib = physical_memory_gib()
+    weights = info.get('weights_bytes', 0) if isinstance(info, dict) else 0
+    weights = weights if type(weights) is int and weights > 0 else 0
+    # Leave roughly half of physical RAM as OS headroom (3G fallback if unknown),
+    # while always covering embedded weights plus 1 GiB for workspace and KV.
+    base = min(total_gib, max(3, total_gib // 2)) if total_gib > 0 else 3
+    minimum = (weights + 2 * GIB - 1) // GIB if weights > 0 else 0
+    gib = max(base, minimum)
+    if total_gib > 0:
+        gib = min(total_gib, gib)
+    return f'{gib}G'
 
 
 class SessionEngine(Engine):
@@ -446,7 +448,8 @@ class Chat:
         self.spec, self.context, self.templated = spec, context, templated
         self.context_max, self.used = context, 0
         self.output_limit = min(DEFAULT_OUTPUT_TOKENS, context)
-        self.ram = memory_bytes(engine.environment.get('env', {}).get('MODEL_MEMORY', '3G'))
+        env = engine.environment.get('env', {})
+        self.ram = memory_bytes(env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY') or '3G')
         self.ram_max = physical_memory_gib()
         self.weights_bytes = weights_bytes
         self.effort, self.effort_options, self.render_effort = effort, effort_options, render_effort
@@ -1054,18 +1057,19 @@ def open_chat(binary, folder, workspace):
 
     files, _, profile, spec = chat_assets(folder, binary)
     env = dict(os.environ)
-    env.setdefault('MODEL_MEMORY', '3G')
     # Query intrinsic capabilities even if a shell requested QSA on another model.
     info_env = {key: value for key, value in env.items() if key not in ('MODEL_QSA', 'QWEN_QSA')}
     process = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True, timeout=15, env=info_env)
     info = json.loads(process.stdout)
     if not isinstance(info, dict):
         raise ValueError('Native info must contain a JSON object.')
-    decoder = DecoderSettings(binary, folder, info, env)
-    env = decoder.environment()
+    if 'MODEL_MEMORY' not in env:
+        env['MODEL_MEMORY'] = env['QWEN_MEMORY'] if 'QWEN_MEMORY' in env else default_memory_setting(info)
     context = native_context(spec, info)
     if context is None:
         raise ValueError('Cannot determine the native context length.')
+    decoder = DecoderSettings(binary, folder, info, env, context=context)
+    env = decoder.environment()
     try:
         tokenizer = Tokenizer.from_file(str(files['tokenizer.json']))
     except Exception as error:
