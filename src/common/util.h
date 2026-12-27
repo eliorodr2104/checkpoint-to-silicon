@@ -37,12 +37,19 @@ void stream_write(const struct stream *stream, size_t row, size_t rows, const vo
 void stream_read(const struct stream *stream, size_t row, size_t rows, void *data);
 void stream_close(struct stream *stream);
 
+// A temporary directory this process owns: SIGINT and SIGTERM remove it before they end the process, still by that signal.
+// Forget it once it is gone or published. SIGKILL and other signals leave it behind.
+void temp_dir_remove_on_signal(const char *path);
+void temp_dir_forget(const char *path);
+
 // The whole file, NUL-terminated (size excludes the NUL).
 char *read_text(const char *path, size_t *size);
 char *path_join(const char *directory, const char *name);
 // name in the directory of path ("dir/schedule.3.h", "forward.h": "dir/forward.h").
 char *path_sibling(const char *path, const char *name);
 bool file_exists(const char *path);
+// A copy of path that exec does not look up on PATH: a bare NAME becomes ./NAME.
+char *program_path(const char *path);
 
 // Runs argv[0] from PATH and fails unless it exits with 0. input (a file path, or NULL) becomes its stdin; with output,
 // stdout is captured into a malloc'd NUL-terminated string.

@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <spawn.h>
@@ -334,6 +336,78 @@ const char *compiler_tmpdir(void)
     return directory && *directory ? directory : "/tmp";
 }
 
+// The work, package, mapped-link and runtime directories nest at most three deep; the fourth slot is spare.
+enum { TEMP_DIRS = 4 };
+static char *_Atomic temp_dirs[TEMP_DIRS];
+static pid_t temp_dirs_owner;
+static int stop_pipe[2];
+
+// The handler only passes the signal on. It can interrupt an SME kernel, where the thread is in streaming mode and most
+// NEON instructions trap, so even functions listed as async-signal-safe (execve, with its argv built here) die of SIGILL.
+static void stop_requested(int number)
+{
+    const int saved = errno;
+    const char byte = (char)number;
+    if (getpid() != temp_dirs_owner || write(stop_pipe[1], &byte, 1) != 1) signal(number, SIG_DFL), raise(number);
+    errno = saved;
+}
+
+// An ordinary thread, but the others still run and may hold any lock: no exit(), no allocation. execve ends them all at
+// once, so none writes into a directory being removed; a fresh shell removes the directories, then dies by the signal,
+// so the caller sees the status it would see without a handler. atexit handlers do not run, as with the default action.
+static void *stop_thread(void *unused)
+{
+    (void)unused;
+    char number;
+    ssize_t got;
+    do got = read(stop_pipe[0], &number, 1); while (got < 0 && errno == EINTR);
+    if (got != 1) return NULL;
+    char *argv[5 + TEMP_DIRS + 1] = {
+        "/bin/sh", "-c",  // the last exit: bash checks for its own SIGINT only before another command
+        "s=$1; shift; trap '' INT TERM; /bin/rm -rf -- \"$@\"; trap - INT TERM; kill -s \"$s\" $$; exit 1",
+        "sh", number == SIGINT ? "INT" : "TERM"};
+    size_t used = 5;
+    for (size_t i = 0; i < TEMP_DIRS; ++i) {
+        char *path = atomic_load(temp_dirs + i);
+        if (path) argv[used++] = path;
+    }
+    if (used > 5) execve(argv[0], argv, (char *[]){NULL});
+    signal(number, SIG_DFL);  // nothing to remove, or no shell
+    kill(getpid(), number);
+    return NULL;
+}
+
+void temp_dir_remove_on_signal(const char *path)
+{
+    if (!temp_dirs_owner) {
+        temp_dirs_owner = getpid();
+        pthread_t thread;
+        check(!pipe(stop_pipe) && !fcntl(stop_pipe[0], F_SETFD, FD_CLOEXEC) && !fcntl(stop_pipe[1], F_SETFD, FD_CLOEXEC)
+              && !pthread_create(&thread, NULL, stop_thread, NULL) && !pthread_detach(thread), "cannot watch for signals");
+        struct sigaction action = {.sa_handler = stop_requested, .sa_flags = SA_RESTART}, old;
+        sigemptyset(&action.sa_mask);
+        const int numbers[] = {SIGINT, SIGTERM};
+        for (size_t i = 0; i < 2; ++i)  // a signal the caller ignores (nohup, a background job) stays ignored
+            check(!sigaction(numbers[i], NULL, &old) && (old.sa_handler == SIG_IGN || !sigaction(numbers[i], &action, NULL)),
+                  "cannot handle signals: %s", strerror(errno));
+    }
+    char *copy = checked_strdup(path);
+    for (size_t i = 0; i < TEMP_DIRS; ++i) {
+        char *empty = NULL;
+        if (atomic_compare_exchange_strong(temp_dirs + i, &empty, copy)) return;
+    }
+    fail("too many temporary directories");
+}
+
+void temp_dir_forget(const char *path)
+{
+    // The copy is never freed: stop_thread may hold it, and rm must not get a reused allocation.
+    for (size_t i = 0; i < TEMP_DIRS; ++i) {
+        const char *registered = atomic_load(temp_dirs + i);
+        if (registered && !strcmp(registered, path)) atomic_store(temp_dirs + i, NULL);
+    }
+}
+
 // Scratch memory backed by an unlinked file in TMPDIR (MAP_SHARED): its pages are the file's, outside the process
 // footprint, and the system writes them out rather than swapping when memory is short. For bulky data that stays cold
 // for a while (codes kept for later probes).
@@ -453,6 +527,11 @@ char *path_sibling(const char *path, const char *name)
     char *sibling = path_join(directory, name);
     free(directory);
     return sibling;
+}
+
+char *program_path(const char *path)
+{
+    return strchr(path, '/') ? checked_strdup(path) : path_join(".", path);
 }
 
 bool file_exists(const char *path)

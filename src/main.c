@@ -674,6 +674,18 @@ static size_t parse_memory_gib(const char *text)
     return (size_t)bytes;
 }
 
+// The range of a percentage: --reduction [0, 100), 0 for unset; --quality any positive increase of the perplexity.
+static double parse_percent(const char *option, const char *text)
+{
+    const bool reduction = !strcmp(option, "--reduction");
+    char *end;
+    errno = 0;
+    const double v = strtod(text, &end);
+    check(!errno && end != text && !*end && isfinite(v) && (reduction ? v >= 0 && v < 100 : v > 0),
+          "%s expects %s, got \"%s\"", option, reduction ? "a percentage from 0 to below 100" : "a positive percentage", text);
+    return v;
+}
+
 static double parse_expert_rms(const char *text)
 {
     char *end;
@@ -1012,7 +1024,7 @@ int main(int argc, char **argv)
                 o.corpora = argv[i + 1];
                 corpora_selected = true;
             }
-            else if (!strcmp(argv[i], "--reduction")) o.reduction = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--reduction")) o.reduction = parse_percent(argv[i], argv[i + 1]);
             else if (!strcmp(argv[i], "--budget")) {
                 char *end;
                 errno = 0;
@@ -1020,7 +1032,7 @@ int main(int argc, char **argv)
                 check(!errno && end != argv[i + 1] && !*end && isfinite(o.budget) && o.budget > 0,
                       "--budget expects a positive number of bytes, got %s", argv[i + 1]);
             }
-            else if (!strcmp(argv[i], "--quality")) o.quality = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--quality")) o.quality = parse_percent(argv[i], argv[i + 1]);
             else if (!strcmp(argv[i], "--bits")) o.bits = argv[i + 1];
             else if (!strcmp(argv[i], "--qsa-context"))
                 check(!setenv("MODELC_QSA_CONTEXT", argv[i + 1], 1), "--qsa-context: cannot set the indexed context");
@@ -1097,8 +1109,7 @@ int main(int argc, char **argv)
         // Without --memory the compile takes physical memory less a fifth. MODEL_MEMORY (the tests' native limit) keeps
         // the unbudgeted, serial behaviour it had: a budget also sizes the native children (bench.c native_memory_room).
         if (!memory_budget && !getenv("MODEL_MEMORY")) memory_budget = memory_default();
-        check(o.reduction >= 0 && o.reduction < 100 && o.budget >= 0 && o.quality > 0 && o.stop >= 0 && o.stop < 100,
-              "invalid reduction, budget, quality or stop");
+        check(o.stop >= 0 && o.stop < 100, "--stop expects a percentage from 0 to below 100");
         check(!o.prefer || !strcmp(o.prefer, "speed") || !strcmp(o.prefer, "eco"), "--prefer: speed or eco");
         check(!o.domain_alloc || !o.bits, "--domain-alloc on: cannot be combined with --bits");
         check(!projections || candidates, "--projection-candidates on requires --domain-alloc candidates");
@@ -1106,7 +1117,7 @@ int main(int argc, char **argv)
         check(o.focus < 0 || ((o.languages ? o.languages : LANGUAGES_ALL) >> o.focus & 1),
               "--focus: one of the --languages");
         if (detached) {
-            check(candidate_report && isfinite(o.quality), "gate: detached mode requires --candidate-report and a finite quality limit");
+            check(candidate_report, "gate: detached mode requires --candidate-report");
             return gate_pinned_teacher(&o, o.bits, teacher_pin, candidate_report);
         }
         if (teacher_command) return gate_export_teacher(&o, o.bits);
@@ -1125,21 +1136,15 @@ int main(int argc, char **argv)
             check(!o.expert_rms || o.hybrid_mode == HYBRID_MIXED, "--expert-rms requires --weights mixed");
             check(!o.source_weights || argc == 7 + o.standalone + 2*(o.expert_rms > 0), "unexpected mapped option");
             if (o.side_search) {
-                for (int j = 3; j < argc; j += 2) {
+                for (int j = 3; j < argc; j += 2)
                     check(!strcmp(argv[j], "-o") || !strcmp(argv[j], "--weights") || !strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget") ||
                           !strcmp(argv[j], "--corpora") || !strcmp(argv[j], "--cache") || !strcmp(argv[j], "--stop"), "compile: unsupported hybrid option %s", argv[j]);
-                    if (!strcmp(argv[j], "--quality") || !strcmp(argv[j], "--budget")) {
-                        char *end;
-                        double value = strtod(argv[j+1], &end);
-                        check(!*end && value > 0 && isfinite(value), "compile: invalid %s", argv[j]);
-                    }
-                }
             }
             check(*o.output, "compile: empty output path");
-            char *local = strchr(o.output, '/') ? NULL : path_join(".", o.output);
-            if (local) o.output = local;
+            char *output = program_path(o.output);
+            o.output = output;
             int result = compile_model(&o);
-            free(local);
+            free(output);
             return result;
         }
         return 0;

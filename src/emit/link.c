@@ -103,6 +103,7 @@ static void mapped_cleanup(void)
     unlink(mapped_header);
     unlink(mapped_binary);
     rmdir(mapped_dir);
+    temp_dir_forget(mapped_dir);
     free(mapped_header);
     free(mapped_binary);
     free(mapped_dir);
@@ -114,6 +115,7 @@ void link_mapped_text(const char *output, const char *schedule, size_t length, c
     check(!file_exists(output), "link: output exists: %s", output);
     mapped_dir = path_sibling(output, ".mapped-XXXXXX");
     check(mkdtemp(mapped_dir), "link: cannot stage mapped binary: %s", strerror(errno));
+    temp_dir_remove_on_signal(mapped_dir);
     mapped_header = path_join(mapped_dir, "mapped_schedule.h");
     mapped_binary = path_join(mapped_dir, "decoder");
     check(!atexit(mapped_cleanup), "link: cannot register cleanup");
@@ -158,7 +160,9 @@ static char *pending_runtime;
 
 static void discard_runtime(void)
 {
-    if (pending_runtime) removefile(pending_runtime, NULL, REMOVEFILE_RECURSIVE);
+    if (!pending_runtime) return;
+    removefile(pending_runtime, NULL, REMOVEFILE_RECURSIVE);
+    temp_dir_forget(pending_runtime);
     pending_runtime = NULL;
 }
 
@@ -170,6 +174,7 @@ void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
     check(!pending_runtime && !atexit(discard_runtime), "link: cannot register runtime cleanup");
     check(mkdtemp(r->scratch), "mkdtemp: %s", strerror(errno));
     pending_runtime = r->scratch;
+    temp_dir_remove_on_signal(r->scratch);
     r->metallib = path_join(r->scratch, "prefill.metallib"), r->metal_object = path_join(r->scratch, "metal.o");
     snprintf(r->mcpu, sizeof(r->mcpu), "-mcpu=%s", cpu);
 
@@ -374,10 +379,10 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
     // A source decoder references shards directly and has no compact payload yet.
     struct mapped payload = weights ? map_file(weights) : (struct mapped){0};
     char *info_text;
-    char *local = strchr(output, '/') ? NULL : path_join(".", output);
-    const char *info[] = {local ? local : output, "info", NULL};
+    char *program = program_path(output);
+    const char *info[] = {program, "info", NULL};
     run_program(info, NULL, &info_text);
-    free(local);
+    free(program);
     const char *error = NULL;
     struct json *info_json = json_parse(info_text, &error);
     check(info_json, "%s info: %s", output, error);
