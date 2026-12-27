@@ -4,11 +4,13 @@
 //                             target readout and target features: latency and size, not acceptance
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../src/common/util.h"
@@ -370,6 +372,208 @@ static void check_matrix(const struct dspark_checkpoint *bf16, const struct dspa
     free(a), free(x), free(y);
 }
 
+// Element (r, c) read from the format's own description (dspark.h), sharing no code with dspark_widen.
+static double element(bool packed, const uint16_t *weights, size_t cols, size_t r, size_t c)
+{
+    if (!packed) return widen(weights[r * cols + c]);
+    const uint8_t *group = (const uint8_t *)weights + (r * (cols / 64) + c / 64) * 36;
+    _Float16 head[2];
+    memcpy(head, group, sizeof(head));
+    const unsigned byte = group[4 + c % 32];
+    return (double)head[0] + (double)head[1] * (c % 64 < 32 ? byte & 15 : byte >> 4);
+}
+
+static double bf16(double x) { return widen(bfloat16_bits((float)x)); }
+
+static void rms_norm(double *x, const uint16_t *gain, size_t n, double eps)
+{
+    double squares = 0;
+    for (size_t i = 0; i < n; ++i) squares += x[i] * x[i];
+    for (size_t i = 0; i < n; ++i) x[i] = bf16(x[i] / sqrt(squares / (double)n + eps) * widen(gain[i]));
+}
+
+// Context K/V against the definition in FP64, one token and one row at a time, rounded to BF16 where the drafter rounds.
+static void check_context(const struct dspark_checkpoint *d, size_t count, size_t position)
+{
+    const size_t w = d->width, dim = d->head_dim, K = (size_t)d->kv_heads * dim, taps = d->taps;
+    uint16_t *features = random_words(count * taps * w, 0, 1), *kv = checked_malloc(2 * count * K * sizeof(*kv));
+    uint16_t *oracle = checked_malloc(2 * count * K * sizeof(*oracle));
+    double *mixed = checked_malloc((w + K + taps) * sizeof(*mixed)), *key = mixed + w, *alpha = key + K;
+    struct error keys = {0}, values = {0};
+    for (unsigned l = 0; l < d->layers; ++l) {
+        const struct dspark_layer *layer = d->layer + l;
+        double mass = 0;
+        for (size_t i = 0; i < taps; ++i) mass += exp(widen(layer->fuse[i]));
+        for (size_t i = 0; i < taps; ++i) alpha[i] = bf16(exp(widen(layer->fuse[i])) / mass);
+        for (size_t t = 0; t < count; ++t) {
+            for (size_t c = 0; c < w; ++c) {
+                mixed[c] = 0;
+                for (size_t i = 0; i < taps; ++i) mixed[c] += alpha[i] * widen(features[(t * taps + i) * w + c]);
+            }
+            rms_norm(mixed, layer->dflare_norm, w, d->eps);
+            for (size_t r = 0; r < K; ++r) {
+                double k = 0, v = 0;
+                for (size_t c = 0; c < w; ++c) {
+                    k += element(d->packed, layer->k_ctx, w, r, c) * mixed[c];
+                    v += element(d->packed, layer->v_ctx, w, r, c) * mixed[c];
+                }
+                key[r] = bf16(k), oracle[(count + t) * K + r] = bfloat16_bits((float)v);
+            }
+            for (size_t h = 0; h < K; h += dim) {
+                rms_norm(key + h, layer->k_ctx_norm, dim, d->eps);
+                for (size_t i = 0; i < dim / 2; ++i) {
+                    const double angle = (double)(position + t) * pow(d->theta, -2.0 * (double)i / (double)dim);
+                    const double a = key[h + i], b = key[h + dim / 2 + i];
+                    oracle[t * K + h + i] = bfloat16_bits((float)(a * cos(angle) - b * sin(angle)));
+                    oracle[t * K + h + dim / 2 + i] = bfloat16_bits((float)(b * cos(angle) + a * sin(angle)));
+                }
+            }
+        }
+        dspark_build_context_kv(d, l, features, count, position, kv, kv + count * K);
+        compare(&keys, oracle, kv, count * K), compare(&values, oracle + count * K, kv + count * K, count * K);
+    }
+    printf("context K/V      %s vs FP64 oracle, %zu tokens from %zu: keys rel. RMS %.2g (max %.2g), values %.2g (max %.2g)\n",
+           d->packed ? "Q4" : "BF16", count, position, relative(&keys), keys.worst, relative(&values), values.worst);
+    // A BF16 unit is 2^-8 of the value; a kernel that differs only in summation order moves a few results by one.
+    check(relative(&keys) < 2e-3 && relative(&values) < 1e-3, "context K/V differ from the oracle");
+    free(features), free(kv), free(oracle), free(mixed);
+}
+
+// body() in a child must fail with `message`; its own diagnostics stay out of the test's output.
+static void rejects(const char *label, const char *message, void (*body)(void *), void *context)
+{
+    int ends[2], status;
+    char text[1024];
+    size_t n = 0;
+    check(!pipe(ends), "test: pipe failed");
+    fflush(NULL);
+    const pid_t child = fork();
+    check(child >= 0, "test: fork failed");
+    if (!child) {
+        dup2(ends[1], STDERR_FILENO), close(ends[0]), close(ends[1]);
+        body(context);
+        _exit(0);
+    }
+    close(ends[1]);
+    for (ssize_t got; n < sizeof(text) - 1 && (got = read(ends[0], text + n, sizeof(text) - 1 - n)) > 0;) n += (size_t)got;
+    text[n] = '\0';
+    close(ends[0]);
+    check(waitpid(child, &status, 0) == child, "test: waitpid failed");
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 1 && strstr(text, message), "%s: expected \"%s\", got status %d: %s",
+          label, message, status, text);
+}
+
+struct paths { const char *directory, *file; };
+static void open_sidecar(void *context)
+{
+    const struct paths *p = context;
+    struct dspark_checkpoint d;
+    dspark_checkpoint_open(&d, p->directory, p->file);
+}
+static void pack_sidecar(void *context)
+{
+    const struct paths *p = context;
+    serial_apply = true;  // dispatch workers do not survive a fork
+    draft_pack(p->directory, p->file, 4);
+}
+
+static void write_sidecar(const char *path, uint64_t length, const char *header, const uint8_t *payload, size_t bytes)
+{
+    FILE *f = fopen(path, "wb");
+    const size_t n = strlen(header);
+    check(f && fwrite(&length, 8, 1, f) == 1 && fwrite(header, 1, n, f) == n && fwrite(payload, 1, bytes, f) == bytes && !fclose(f),
+          "test: cannot write %s", path);
+}
+
+// Every malformed Q4 sidecar stops at open, before a kernel can read past a tensor.
+static void check_malformed(const char *directory, const char *sidecar)
+{
+    size_t size;
+    char *raw = read_text(sidecar, &size), *path = path_join(directory, "bad.safetensors");
+    uint64_t length;
+    memcpy(&length, raw, 8);
+    const uint8_t *payload = (const uint8_t *)raw + 8 + length;
+    const size_t bytes = size - 8 - length;
+    char *header = checked_malloc(length + 1);
+    memcpy(header, raw + 8, length), header[length] = '\0';
+    struct paths bad = {directory, path};
+#define GATE "\"layers.0.mlp.gate_proj.weight.q4g64\":{\"dtype\":\"U8\",\"shape\":[1024,144]"
+    const struct { const char *label, *from, *to; long extra; const char *message; } cases[] = {
+        {"truncated payload", "", "", -1, "data outside the file"},
+        {"trailing payload", "", "", 4, "unclaimed bytes"},
+        {"offset past the file", "\"data_offsets\":[0,32]", "\"data_offsets\":[0,9007199254740992]", 0, "data outside the file"},
+        {"reversed offsets", "\"data_offsets\":[0,32]", "\"data_offsets\":[32,0]", 0, "data outside the file"},
+        {"overflowing shape", GATE, "\"layers.0.mlp.gate_proj.weight.q4g64\":{\"dtype\":\"U8\",\"shape\":[9223372036854775808,144]", 0,
+         "shape size overflow"},
+        {"shape and size differ", GATE, "\"layers.0.mlp.gate_proj.weight.q4g64\":{\"dtype\":\"U8\",\"shape\":[1024,143]", 0,
+         "size does not match shape"},
+        {"wrong group width", GATE, "\"layers.0.mlp.gate_proj.weight.q4g64\":{\"dtype\":\"U8\",\"shape\":[144,1024]", 0,
+         "wrong packed shape"},
+        {"wrong dtype", GATE, "\"layers.0.mlp.gate_proj.weight.q4g64\":{\"dtype\":\"I8\",\"shape\":[1024,144]", 0, "wrong packed shape"},
+        {"missing tensor", "layers.1.self_attn.q_proj.weight.q4g64", "layers.1.self_attn.q_proj.weight.q4g32", 0, "wrong packed shape"},
+        {"duplicate tensor", "layers.0.mlp.up_proj.weight.q4g64", "layers.0.mlp.gate_proj.weight.q4g64", 0, "duplicate tensor"},
+        {"unknown tensor", "{\"fuse_weight\"", "{\"extra\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"fuse_weight\"", 0,
+         "expected 54 tensors, got 55"},
+    };
+#undef GATE
+    const size_t count = sizeof(cases) / sizeof(*cases);
+    uint8_t *longer = calloc(1, bytes + 8);
+    check(longer, "out of memory");
+    memcpy(longer, payload, bytes);
+    for (size_t i = 0; i < count; ++i) {
+        const char *at = strstr(header, cases[i].from);
+        check(at, "test: %s: nothing to replace", cases[i].label);
+        char *changed = checked_malloc(length + strlen(cases[i].to) + 2);
+        sprintf(changed, "%.*s%s%s", (int)(at - header), header, cases[i].to, at + strlen(cases[i].from));
+        if (strlen(changed) % 2) strcat(changed, " ");  // the tensors' alignment is not under test
+        write_sidecar(path, strlen(changed), changed, longer, (size_t)((long)bytes + cases[i].extra));
+        rejects(cases[i].label, cases[i].message, open_sidecar, &bad);
+        free(changed);
+    }
+    // One tensor's range moved onto its neighbour's, the sizes still adding up.
+    const char *names[] = {"\"layers.0.mlp.gate_proj.weight.q4g64\"", "\"layers.0.mlp.up_proj.weight.q4g64\""};
+    char *range[2];
+    for (int i = 0; i < 2; ++i) range[i] = strstr(strstr(header, names[i]), "\"data_offsets\":[") + 16;
+    const size_t digits = strcspn(range[0], "]");
+    check(digits == strcspn(range[1], "]"), "test: the ranges differ in length");
+    memcpy(range[1], range[0], digits);
+    write_sidecar(path, length, header, payload, bytes);
+    rejects("overlapping tensors", "overlaps", open_sidecar, &bad);
+    write_sidecar(path, UINT64_MAX, header, payload, bytes);
+    rejects("overflowing header length", "past the end", open_sidecar, &bad);
+    write_sidecar(path, length, "", payload, 100);
+    rejects("truncated header", "past the end", open_sidecar, &bad);
+    check(!truncate(path, 5), "test: truncate failed");
+    rejects("truncated length", "too short", open_sidecar, &bad);
+    unlink(path);
+    printf("malformed Q4     %zu sidecars rejected at open\n", count + 4);
+    free(longer), free(header), free(path), free(raw);
+}
+
+// A pack that fails leaves neither its output nor a partial file, and never touches an existing one.
+static void check_failed_pack(const char *source, const char *packed, const char *sidecar)
+{
+    struct stat before, after;
+    check(!stat(sidecar, &before), "test: missing pack");
+    rejects("existing output", "must not exist", pack_sidecar, &(struct paths){source, sidecar});
+    check(!stat(sidecar, &after) && before.st_ino == after.st_ino && before.st_size == after.st_size, "a refused pack changed its output");
+
+    char *weights = path_join(source, "mtp.safetensors"), *output = path_join(packed, "failed.safetensors");
+    FILE *f = fopen(weights, "r+b");
+    uint16_t last, nan = 0x7fc0;  // in the last tensor, once the file is mostly written
+    check(f && !fseek(f, -2, SEEK_END) && fread(&last, 2, 1, f) == 1 && !fseek(f, -2, SEEK_END) && fwrite(&nan, 2, 1, f) == 1 && !fflush(f),
+          "test: cannot change %s", weights);
+    rejects("non-finite weight", "non-finite value", pack_sidecar, &(struct paths){source, output});
+    check(!fseek(f, -2, SEEK_END) && fwrite(&last, 2, 1, f) == 1 && !fclose(f), "test: cannot restore %s", weights);
+    DIR *directory = opendir(packed);
+    check(directory, "test: opendir failed");
+    for (const struct dirent *e; (e = readdir(directory));)
+        check(!strstr(e->d_name, "failed") && !strstr(e->d_name, ".part."), "a failed pack left %s", e->d_name);
+    closedir(directory);
+    puts("failed pack      no output and no partial file left");
+    free(weights), free(output);
+}
+
 int main(int argc, char **argv)
 {
     check(argc <= 2, "usage: test_dspark_q4 [DIR]");
@@ -397,6 +601,11 @@ int main(int argc, char **argv)
     printf("sidecar          BF16 %zu bytes, Q4 %zu bytes (%.2fx smaller)\n", bf16.sidecar_bytes, q4.sidecar_bytes, ratio);
     check(ratio > 3, "test: compression ratio %.2f", ratio);
     check_matrix(&bf16, &q4);
+    const uint64_t before = seed;  // the agreement counts below are for one fixed sequence
+    // 130 tokens cross two of the kernel's 64-token blocks.
+    check_context(&bf16, argc == 2 ? 2 : 130, 37), check_context(&q4, argc == 2 ? 2 : 130, 37);
+    seed = before;
+    if (argc == 1) check_malformed(packed, sidecar), check_failed_pack(root, packed, sidecar);
 
     const size_t w = bf16.width, v = bf16.vocab, r = bf16.rank, B = bf16.block, steps = B - 1, history = argc == 2 ? 512 : 100;
     const size_t trials = argc == 2 ? 12 : 200, scalar_trials = argc == 2 ? 3 : 20;

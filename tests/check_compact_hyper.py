@@ -115,7 +115,18 @@ def check(cli, work):
         return binary, payload
 
     mixed = ["--hyper", "mixed"]
-    invoke([*link, work / "invalid"], MODELC_HYPER_COMPACT="1", reject=b"MODELC_HYPER_COMPACT")
+    compact_env = dict(MODELC_HYPER_COMPACT="1")
+    shared_env = dict(compact_env, MODELC_SHARED_COMPACT="1")
+    # Settings are checked before anything is read: the pinned receipt of these links does not exist.
+    absent = [*link[:-1], f"{'0' * 64}:{work / 'absent'}", work / "invalid"]
+    invoke(absent, **compact_env, reject=b"MODELC_HYPER_COMPACT")
+    invoke([*absent, *mixed], MODELC_HYPER_COMPACT="2", reject=b"MODELC_HYPER_COMPACT")
+    invoke([*absent, *mixed], MODELC_SHARED_COMPACT="1", reject=b"MODELC_SHARED_COMPACT")
+    invoke([*absent, *mixed], **compact_env, MODELC_SHARED_COMPACT="yes", reject=b"MODELC_SHARED_COMPACT")
+    runtime = Path(__file__).resolve().parents[1] / "runtime/tech/moe.c"
+    hooked = "MODEL_COMPACT_SHARED" in runtime.read_text()
+    if not hooked:
+        invoke([*absent, *mixed], **shared_env, reject=b"no packed shared expert")
     schedule = lower / "schedule.h"
     old = schedule.read_bytes()
     sealed = receipt.read_bytes()
@@ -126,6 +137,11 @@ def check(cli, work):
     receipt.write_text(json.dumps(invalid))
     invoke([*link[:-1], q.pinned(receipt), work / "invalid", *mixed],
            MODELC_HYPER_COMPACT="1", reject=b"compact hyper:")
+    if hooked:
+        schedule.write_bytes(old.replace(b"struct shared_moe_w o", b"struct shared_moe_x o", 1))
+        invalid["files"]["schedule.h"]["sha256"] = digest(schedule)
+        receipt.write_text(json.dumps(invalid))
+        invoke([*link[:-1], q.pinned(receipt), work / "invalid", *mixed], **shared_env, reject=b"compact shared:")
     assert not (work / "invalid").exists() and not list(work.glob("invalid.part.*"))
     schedule.write_bytes(old)
     receipt.write_bytes(sealed)
@@ -150,18 +166,37 @@ def check(cli, work):
         for pos, count in [(down, projection), (up, projection), (inject, injection)]:
             if pos != b"SIZE_MAX":
                 assert original_data[int(pos):int(pos)+count*2] not in blob
+    binaries = [base, packed]
+    if hooked:
+        small, shared = model("shared", *mixed, **shared_env)
+        # Gate, up and down of the four 128 x 128 shared experts: BF16 to a half scale and 32 bytes per group.
+        matrix = 128 * 128
+        assert compact["bytes"] - shared["bytes"] == 12 * (matrix * 2 - matrix // 32 * 34)
+        assert json.loads((work / "shared/model.json").read_bytes())["shared_expert"] == "compact-q8g32-v1"
+        blob = small.read_bytes()
+        experts = [list(map(int, e)) for e in re.findall(rb"\{(\d+), (\d+), (\d+), (\d+)\}\}", old)]
+        experts = [e for e in experts if e[1] - e[0] == e[2] - e[1] == matrix * 2]
+        assert len(experts) == 4
+        for *matrices, mix in experts:
+            assert not any(original_data[pos:pos+matrix*2] in blob for pos in matrices)
+            assert original_data[mix:mix+256] in blob
+        binaries.append(small)
+    else:
+        print("shared experts: skipped, runtime/tech/moe.c has no MODEL_COMPACT_SHARED path")
     raw = invoke([base, "logits", "1"], ids)
     assert raw == invoke([paired, "logits", "1"], ids)
     result = invoke([packed, "logits", "1"], ids)
     assert result == invoke([packed, "logits", "1"], ids, MODEL_HYPER_MIXED="1")
     compare(logits(raw, [row])[0], logits(result, [row])[0])
-    for binary in (base, packed):
+    if hooked:
+        compare(logits(raw, [row])[0], logits(invoke([small, "logits", "1"], ids), [row])[0])
+    for binary in binaries:
         score = invoke([binary, "score"], ids)
         stepped = invoke([binary, "score"], ids, MODEL_SCORE_STEP="1")
         gap = abs(score_scores(score, [row])[0] - score_scores(stepped, [row])[0]) / (len(row) - 1)
         print(binary.parent.name, "prefill vs decode NLL/token gap", gap)
         assert gap < NATIVE_MODE_LIMIT
-    order = [(base, {}), (paired, {"MODEL_HYPER_MIXED": "1"}), (packed, {})]
+    order = [(base, {}), (paired, {"MODEL_HYPER_MIXED": "1"}), *((b, {}) for b in binaries[1:])]
     for binary, mode in order + order[::-1]:
         data = invoke([binary, "serve"], (b"generate 32\n" + ids) * 8, **mode)
         metrics = [json.loads(line[8:]) for line in data.splitlines() if line.startswith(b"METRICS ")]

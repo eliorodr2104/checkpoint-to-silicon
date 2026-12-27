@@ -54,6 +54,11 @@ static bool mtp_wanted(const char *directory)
 static void mtp_open(const char *directory)
 {
     if (mtp.readout) return;
+    // The draft kernels run on dispatch workers, whose one cap is MODELC_THREADS. It is read at the first product, below.
+    if (SETTING("THREADS")) {
+        number(SETTING("THREADS"), POOL_MAX, "invalid MODEL_THREADS");
+        check(!setenv("MODELC_THREADS", SETTING("THREADS"), 1), "DSpark: cannot cap the draft threads");
+    }
     struct dspark_checkpoint *d = &mtp.draft;
     dspark_checkpoint_open(d, directory, NULL);
     check(d->width == MODEL_WIDTH && d->vocab == MODEL_VOCAB && d->padded_vocab == MODEL_DSPARK_PADDED
@@ -80,7 +85,8 @@ static void mtp_open(const char *directory)
     }
     mtp.kv_width = mtp_product(d->kv_heads, d->head_dim);
     if (SETTING("VERBOSE"))
-        fprintf(stderr, "DSpark: %zu bytes of BF16 weights, %zu bytes of folded correction\n", mtp.weight_bytes, mtp.fold_bytes);
+        fprintf(stderr, "DSpark: %zu bytes of %s draft weights, %zu bytes of BF16 readout, %zu bytes of folded correction\n",
+                d->sidecar_bytes, d->packed ? "Q4" : "BF16", d->head_bytes, mtp.fold_bytes);
 }
 
 static void mtp_request_begin(const char *directory, unsigned format, unsigned capacity)

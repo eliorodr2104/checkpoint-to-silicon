@@ -291,6 +291,27 @@ static unsigned hyper_geometry(const struct composition *c, unsigned *reads)
     return rank;
 }
 
+// The width of the shared experts to pack, and how many matrix triples the schedule must hold.
+static unsigned shared_geometry(const struct composition *c, size_t channels, unsigned *experts)
+{
+    unsigned hidden = 0;
+    *experts = 0;
+    for (unsigned a = 0; a < c->run_count; ++a) {
+        const struct block *k = c->blocks + c->run[a].block;
+        for (unsigned i = 0; i < k->count; ++i) {
+            if (k->ops[i].tech != TECH_MOE || !k->ops[i].p.moe.shared_hidden) continue;
+            const unsigned f = k->ops[i].p.moe.shared_hidden;
+            // The runtime packs its inputs in the hyper reads' workspace, so they may not be wider than those.
+            check(!(f % 32) && !(c->width % 32) && f <= channels && (!hidden || hidden == f),
+                  "compact shared: expected a uniform group-aligned width");
+            hidden = f;
+            ++*experts;
+        }
+    }
+    check(hidden, "compact shared: no shared experts");
+    return hidden;
+}
+
 static void widen_hyper(float *w, const uint16_t *raw, size_t n)
 {
     for (size_t j = 0; j < n; ++j) {
@@ -344,7 +365,7 @@ static void emit_mixed_hyper(const struct composition *c, const char *path, stru
 struct core_ref {
     char *digits;
     size_t offset;
-    enum { KEEP, DOWN, UP, INJECT } product;
+    enum { KEEP, DOWN, UP, INJECT, SHARED_IN, SHARED_OUT } product;
 };
 
 struct core_refs { struct core_ref *v; size_t n, capacity; };
@@ -380,6 +401,22 @@ static char *hyper_offsets(struct core_refs *refs, char *p, size_t channels, uns
         p += 10;
     }
     check(*p == '}', "compact hyper: malformed read");
+    return p + 1;
+}
+
+// {gate, up, down, mix}: three BF16 matrices of one size, back to back. The mixing row stays BF16.
+static char *shared_offsets(struct core_refs *refs, char *p, size_t elements)
+{
+    const size_t first = refs->n;
+    check(*p == '{', "compact shared: missing expert");
+    for (unsigned j = 0; j < 3; ++j) {
+        p = core_offset(refs, p + 1, j < 2 ? SHARED_IN : SHARED_OUT);
+        check(refs->v[first + j].offset == refs->v[first].offset + 2 * j * elements && !strncmp(p, ", ", 2),
+              "compact shared: noncontiguous projection");
+        ++p;
+    }
+    p = core_offset(refs, p + 1, KEEP);
+    check(*p == '}', "compact shared: malformed expert");
     return p + 1;
 }
 
@@ -426,7 +463,8 @@ static int by_core_offset(const void *a, const void *b)
     return (x->offset > y->offset) - (x->offset < y->offset);
 }
 
-static struct core_refs hyper_directory(char *text, size_t channels, unsigned rank, unsigned expected)
+static struct core_refs hyper_directory(char *text, size_t channels, unsigned rank, unsigned expected,
+                                        size_t shared_elements, unsigned experts)
 {
     struct core_refs refs = {0};
     char *p = strstr(text, "static const struct weight embedding = ");
@@ -437,7 +475,7 @@ static struct core_refs hyper_directory(char *text, size_t channels, unsigned ra
     p = strstr(p, "static const struct hyper_w final_merge = ");
     check(p && (p = strchr(p, '{')), "compact hyper: missing final merge");
     p = hyper_offsets(&refs, p, channels, rank, true);
-    unsigned reads = 0;
+    unsigned reads = 0, shared = 0;
     while ((p = strchr(p, '\n')) && !strncmp(++p, "struct block_", 13)) {
         const char *fields = strchr(p, '{');
         check(fields && (p = strstr(p, " = {\n")), "compact hyper: missing block table");
@@ -449,6 +487,9 @@ static struct core_refs hyper_directory(char *text, size_t channels, unsigned ra
                 if (!strncmp(type, " struct hyper_w ", 16)) {
                     p = hyper_offsets(&refs, p, channels, rank, false);
                     ++reads;
+                } else if (shared_elements && !strncmp(type, " struct shared_moe_w ", 21)) {
+                    p = shared_offsets(&refs, p, shared_elements);
+                    ++shared;
                 } else if (!strncmp(type, " size_t ", 8)) p = core_offset(&refs, p, KEEP);
                 else p = core_fields(&refs, p, !strncmp(type, " struct qsa_c ", 14));
                 type = strchr(type, ';');
@@ -463,6 +504,7 @@ static struct core_refs hyper_directory(char *text, size_t channels, unsigned ra
         }
         check(!strncmp(p, "};\n", 3), "compact hyper: malformed block table");
     }
+    check(shared == experts, "compact shared: expected %u experts, found %u", experts, shared);
     check(reads == expected && p && !strncmp(p, "#define MODEL_PLAN ", 19) &&
           (p = strstr(p, "static const struct ahead model_plan[MODEL_PLAN] = {\n")),
           "compact hyper: incomplete reads or prefetch plan");
@@ -480,29 +522,35 @@ static struct core_refs hyper_directory(char *text, size_t channels, unsigned ra
 
 // Rewrite only the private snapshot. The write cursor never passes unread input. Authenticate
 // both streams, including every untouched byte, before allowing any QSA or draft addendum.
-static void compact_hyper(const struct composition *c, char **paths, struct artifact *artifacts)
+static void compact_hyper(const struct composition *c, char **paths, struct artifact *artifacts, bool shared)
 {
-    unsigned reads;
+    unsigned reads, experts = 0;
     const unsigned rank = hyper_geometry(c, &reads), streams = c->residual.streams;
-    const size_t channels = (size_t)c->width * streams;
+    const size_t channels = (size_t)c->width * streams, width = c->width;
+    const size_t hidden = shared ? shared_geometry(c, channels, &experts) : 0;
+    const size_t shape[][2] = {[DOWN] = {rank, channels}, [UP] = {channels, rank}, [INJECT] = {streams, channels},
+                               [SHARED_IN] = {hidden, width}, [SHARED_OUT] = {width, hidden}};
     check(c->epilogue_count && c->epilogue->tech == TECH_HYPER_READ && c->epilogue->p.hyper.rank == rank,
           "compact hyper: incompatible final merge");
     size_t length;
     char *text = read_text(paths[SCHEDULE], &length), sha[65];
     sha256_bytes((uint8_t *)text, length, sha);
     check(!strcmp(sha, artifacts[SCHEDULE].sha) && strlen(text) == length, "compact hyper: schedule changed");
-    struct core_refs refs = hyper_directory(text, channels, rank, reads);
+    struct core_refs refs = hyper_directory(text, channels, rank, reads, hidden * width, experts);
     const size_t original = artifacts[CORE].bytes;
     FILE *core = fopen(paths[CORE], "r+b");
     char *extra = NULL;
     size_t extra_bytes;
     FILE *table = open_memstream(&extra, &extra_bytes);
     check(core && table, "compact hyper: cannot open snapshot");
+    // moe.c comes before group32.h, so the schedule declares the kernel its shared experts call.
+    if (shared) fputs("\n#define MODEL_COMPACT_SHARED 1\nstatic void g32_product(size_t offset, unsigned bits, unsigned rows, "
+                      "unsigned cols, const float *x, float *y, unsigned tokens);", table);
     fprintf(table, "\n#define MODEL_COMPACT_HYPER 1\n#define MODEL_MIXED_HYPER 1\n#define MIX_RANK %u\n#define MIX_CHANNELS %zu\n"
                    "static const struct mixed_projection {size_t source, down, up; unsigned db, ub;} mixed_rows[]={\n", rank, channels);
     CC_SHA256_CTX source, target;
     CC_SHA256_Init(&source), CC_SHA256_Init(&target);
-    size_t at = 0, out = 0, down = 0;
+    size_t at = 0, out = 0, down = 0, shared_saved = 0;
     unsigned db = 0, q4 = 0;
     enum { CHUNK = 1 << 20 };
     size_t capacity = CHUNK;
@@ -528,8 +576,7 @@ static void compact_hyper(const struct composition *c, char **paths, struct arti
               "compact hyper: invalid offset width");
         memcpy(ref->digits, digits, width);
         if (!ref->product) continue;
-        const size_t rows = ref->product == UP ? channels : ref->product == DOWN ? rank : streams;
-        const size_t cols = ref->product == UP ? rank : channels, count = rows * cols;
+        const size_t rows = shape[ref->product][0], cols = shape[ref->product][1], count = rows * cols;
         check(count * 2 <= original - at && count <= UINT32_MAX / 2 && !(out % 4), "compact hyper: invalid projection extent");
         if (count * 2 > capacity) {
             capacity = count * 2;
@@ -539,7 +586,7 @@ static void compact_hyper(const struct composition *c, char **paths, struct arti
         CC_SHA256_Update(&source, raw, (CC_LONG)(count * 2));
         float *w = checked_malloc(count * sizeof(*w));
         widen_hyper(w, raw, count);
-        unsigned bits = ref->product == INJECT ? 8 : hyper_bits(w, count);
+        unsigned bits = ref->product >= INJECT ? 8 : hyper_bits(w, count);
         q4 += bits == 4;
         size_t bytes;
         void *packed = draft_quantize(w, rows, cols, bits, &bytes);
@@ -549,6 +596,7 @@ static void compact_hyper(const struct composition *c, char **paths, struct arti
         check(bytes < count * 2 && !(bytes % 4) && fwrite(packed, 1, bytes, core) == bytes, "compact hyper: pack failed");
         CC_SHA256_Update(&target, packed, (CC_LONG)bytes);
         free(packed);
+        if (ref->product >= SHARED_IN) shared_saved += count * 2 - bytes;
         at += count * 2, out += bytes;
     }
     free(raw), free(refs.v);
@@ -570,7 +618,9 @@ static void compact_hyper(const struct composition *c, char **paths, struct arti
     free(text);
     file_hash_free(artifacts[SCHEDULE].proof);
     artifacts[SCHEDULE] = hash_artifact(paths[SCHEDULE], sha, length, NULL);
-    fprintf(stderr, "compact hyper: %u Q4 and %u Q8 matrices, %zu saved bytes\n", q4, 3 * reads + 2 - q4, original - out);
+    fprintf(stderr, "compact hyper: %u Q4 and %u Q8 matrices, %zu saved bytes\n", q4, 3 * reads + 2 - q4,
+            original - out - shared_saved);
+    if (shared) fprintf(stderr, "compact shared: %u Q8 matrices, %zu saved bytes\n", 3 * experts, shared_saved);
 }
 
 static size_t append_qsa_weight(struct payload *payload, const struct tensor *t, bool norm)
@@ -703,7 +753,7 @@ static void validate_exported_assets(const struct staged_link_request *r, const 
 static void candidate_report(const struct staged_link_request *r, const char *lower, const char *binary,
                              const struct artifact *artifacts, const struct artifact *executable,
                              const struct artifact *experts, const char *ple, size_t ple_bytes,
-                             const struct artifact *base, const char *df_config, size_t df_bytes, unsigned groups, unsigned q3, bool compact, char pin[65])
+                             const struct artifact *base, const char *df_config, size_t df_bytes, unsigned groups, unsigned q3, bool compact, bool shared, char pin[65])
 {
     char *text = NULL, readout_mask[65];
     size_t bytes = 0;
@@ -730,6 +780,7 @@ static void candidate_report(const struct staged_link_request *r, const char *lo
     if (groups) fprintf(out, ",\"head_layout\":{\"groups\":%u,\"q3_after\":%u}", groups, q3);
     if (compact) fputs(",\"hyper\":\"compact-g32-v1\"", out);
     else if (r->mixed_hyper) fputs(",\"hyper\":\"mixed-g32-v1\"", out);
+    if (shared) fputs(",\"shared_expert\":\"compact-q8g32-v1\"", out);
     if (r->dflash && r->compact == 1)
         fprintf(out, ",\"dflash\":{\"checkpoint_sha256\":\"%.64s\",\"config_sha256\":\"%s\","
                      "\"format\":\"mixed-g32-v1\",\"embedded_bytes\":%zu,\"shared_readout\":true,\"shared_embedding\":true}",
@@ -784,8 +835,23 @@ static void sync_package(const char *directory)
     check(fd >= 0 && !fsync(fd) && !close(fd), "link-staged: cannot sync candidate directory");
 }
 
+static bool compact_setting(const char *name, bool allowed, const char *needs)
+{
+    const char *mode = getenv(name);
+    const bool on = mode && !strcmp(mode, "1");
+    check(!mode || !strcmp(mode, "0") || (on && allowed), "%s: expected 0 or 1 with %s", name, needs);
+    return on;
+}
+
 void link_staged_package(const struct staged_link_request *r)
 {
+    const bool compact = compact_setting("MODELC_HYPER_COMPACT", r->mixed_hyper, "--hyper mixed");
+    const bool shared = compact_setting("MODELC_SHARED_COMPACT", compact, "MODELC_HYPER_COMPACT=1");
+    if (shared) {  // a runtime without the packed kernel would read the Q8 bytes as BF16
+        char *kernel = read_text(RUNTIME_DIR "/tech/moe.c", NULL);
+        check(strstr(kernel, "MODEL_COMPACT_SHARED"), "MODELC_SHARED_COMPACT: the runtime has no packed shared expert");
+        free(kernel);
+    }
     char lower[65] = {0};
     check(strspn(r->lower, "0123456789abcdef") == 64 && r->lower[64] == ':' && r->lower[65] == '/',
           "link-staged: expected a SHA256:/absolute/path lower receipt pin");
@@ -833,11 +899,7 @@ void link_staged_package(const struct staged_link_request *r)
     }
     struct draft_layout layout = {0};
     if (r->draft_routes) layout = layout_readout(m->composition, r->draft_routes, lower, paths, &artifacts[CORE]);
-    const char *mode = getenv("MODELC_HYPER_COMPACT");
-    const bool compact = mode && !strcmp(mode, "1");
-    check(!mode || !strcmp(mode, "0") || (compact && r->mixed_hyper),
-          "MODELC_HYPER_COMPACT: expected 0 or 1 with --hyper mixed");
-    if (compact) compact_hyper(m->composition, paths, artifacts);
+    if (compact) compact_hyper(m->composition, paths, artifacts, shared);
     const struct artifact base = artifacts[CORE];
     if (r->qsa_weights) upgrade_qsa(m->composition, paths, artifacts);
     char df_config[65] = {0};
@@ -883,7 +945,7 @@ void link_staged_package(const struct staged_link_request *r)
         check(sha256_file_cached(ple_path, ple, published_ple) && !strcmp(ple, artifacts[PLE].sha),
               "link-staged: published PLE does not match the lowered bundle");
     candidate_report(r, lower, binary, artifacts, &executable, &experts,
-                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, &base, df_config, artifacts[CORE].bytes - before_df, layout.groups, layout.q3, compact, pin);
+                     published_ple ? ple : NULL, (size_t)artifacts[PLE].bytes, &base, df_config, artifacts[CORE].bytes - before_df, layout.groups, layout.q3, compact, shared, pin);
     sync_package(pending);
     check(sha256_file_cached(binary, executable.sha, executable.proof) && sha256_file_cached(expert_path, experts.sha, experts.proof) &&
           (!published_ple || sha256_file_cached(ple_path, ple, published_ple)), "link-staged: output changed before publication");

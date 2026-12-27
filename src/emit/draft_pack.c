@@ -1,9 +1,11 @@
 #include "draft_pack.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../common/util.h"
@@ -229,6 +231,32 @@ static void dspark_group(const float *x, uint8_t *out)
     for (int j = 0; j < DSPARK_GROUP / 2; ++j) out[4 + j] = (uint8_t)(best[j] | best[j + DSPARK_GROUP / 2] << 4);
 }
 
+// A pack appears under its name whole or not at all: it is written to OUTPUT.part.XXXXXX and renamed once on disk.
+static char *staged;
+static void discard_pack(void) { if (staged) unlink(staged); }
+
+static FILE *pack_open(const char *output)
+{
+    staged = checked_malloc(strlen(output) + sizeof(".part.XXXXXX"));
+    sprintf(staged, "%s.part.XXXXXX", output);
+    const int fd = mkstemp(staged);
+    check(fd >= 0, "draft-pack: cannot create %s: %s", staged, strerror(errno));
+    check(!atexit(discard_pack), "draft-pack: cannot register cleanup");
+    const mode_t mask = umask(0);
+    umask(mask);
+    FILE *f = fdopen(fd, "wb");
+    check(f && !fchmod(fd, 0666 & ~mask), "draft-pack: cannot write %s", staged);
+    return f;
+}
+
+static void pack_publish(FILE *f, const char *output, unsigned flags)
+{
+    const bool written = !fflush(f) && !fsync(fileno(f));
+    check(!fclose(f) && written, "draft-pack: cannot write %s", output);
+    check(!renamex_np(staged, output, flags), "draft-pack: cannot publish %s: %s", output, strerror(errno));
+    free(staged), staged = NULL;
+}
+
 struct dspark_rows { const struct tensor *t; uint8_t *out; };
 static void dspark_rows(const void *context, size_t begin, size_t end)
 {
@@ -243,6 +271,8 @@ static void dspark_rows(const void *context, size_t begin, size_t end)
 
 static void dspark_pack(const char *directory, const char *output)
 {
+    struct stat status;
+    check(lstat(output, &status) && errno == ENOENT, "draft-pack: cannot create %s (it must not exist)", output);
     struct dspark_checkpoint d;
     dspark_checkpoint_open(&d, directory, NULL);
     check(!d.packed, "draft-pack: the DSpark sidecar is already packed");
@@ -265,8 +295,7 @@ static void dspark_pack(const char *directory, const char *output)
     n += (size_t)snprintf(header + n, room - n, "}");
     while (n % 8) header[n++] = ' ';
     const uint64_t length = n;
-    FILE *f = fopen(output, "wbx");
-    check(f, "draft-pack: cannot create %s (it must not exist)", output);
+    FILE *f = pack_open(output);
     check(fwrite(&length, sizeof(length), 1, f) == 1 && fwrite(header, 1, n, f) == n, "draft-pack: write failed");
     for (size_t i = 0; i < m->tensor_count; ++i) {
         const struct tensor *t = m->tensors + i;
@@ -280,7 +309,7 @@ static void dspark_pack(const char *directory, const char *output)
         check(fwrite(job.out, 1, bytes, f) == bytes, "draft-pack: write failed");
         free(job.out);
     }
-    check(fclose(f) == 0, "draft-pack: cannot close %s", output);
+    pack_publish(f, output, RENAME_EXCL);
     fprintf(stderr, "draft-pack: DSpark sidecar, %zu tensors, %zu to %zu bytes\n", m->tensor_count, d.sidecar_bytes, 8 + n + at);
     free(header);
     dspark_checkpoint_close(&d);
@@ -383,8 +412,7 @@ void draft_pack(const char *directory, const char *output, unsigned bits)
         header_bytes = need;
     }
     (void)offset;
-    FILE *f = fopen(output, "wb");
-    check(f, "draft-pack: cannot write %s", output);
+    FILE *f = pack_open(output);
     char *page = calloc(1, PAGE);
     check(page, "out of memory");
     check(fwrite(header, 1, h, f) == h, "draft-pack: write failed");
@@ -395,7 +423,7 @@ void draft_pack(const char *directory, const char *output, unsigned bits)
         const size_t pad = (PAGE - e->bytes % PAGE) % PAGE;
         check(fwrite(page, 1, pad, f) == pad, "draft-pack: write failed");
     }
-    check(fclose(f) == 0, "draft-pack: cannot close %s", output);
+    pack_publish(f, output, 0);
     fprintf(stderr, "draft-pack: %u tensors, experts at %u bits\n", p.count, bits);
     free(page), free(lines), free(header);
     model_close(&m);
