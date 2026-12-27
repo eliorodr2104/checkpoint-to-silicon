@@ -9,10 +9,12 @@ enum expert_prefetch_mode {
 
 // Experimental windows in resolved reads and eligible prefetch opportunities.
 enum { EXPERT_PREFETCH_WINDOW = 32, EXPERT_PREFETCH_PROBE_AFTER = 128, EXPERT_PREFETCH_PRESSURE_RECOVERY = 64 };
+// A prediction runs the next layer's router. Opportunities in a row without a read worth issuing, then the ones skipped.
+enum { EXPERT_PREFETCH_BARREN = 128, EXPERT_PREFETCH_BARREN_SKIP = 1024 };
 
 struct expert_prefetch_policy {
     enum expert_prefetch_mode mode;
-    unsigned useful, waste, pressure_hold, probe_after;
+    unsigned useful, waste, pressure_hold, probe_after, barren;
 };
 
 struct expert_prefetch_tuning {
@@ -37,7 +39,15 @@ static enum expert_prefetch_basis expert_prefetch_basis(const struct expert_pref
 static void expert_prefetch_rebase(struct expert_prefetch_policy *policy, enum expert_prefetch_basis basis)
 {
     policy->mode = basis == EXPERT_PREFETCH_EXPLICIT ? EXPERT_PREFETCH_FULL : EXPERT_PREFETCH_REDUCED;
-    policy->useful = policy->waste = policy->probe_after = 0;
+    policy->useful = policy->waste = policy->probe_after = policy->barren = 0;
+}
+
+// After each prediction: did it issue a read?
+static void expert_prefetch_issued(struct expert_prefetch_policy *policy, bool issued)
+{
+    policy->barren = issued ? 0 : policy->barren + 1;
+    if (policy->barren < EXPERT_PREFETCH_BARREN) return;
+    policy->mode = EXPERT_PREFETCH_OFF, policy->probe_after = EXPERT_PREFETCH_BARREN_SKIP, policy->barren = 0;
 }
 
 static void expert_prefetch_observe(struct expert_prefetch_policy *policy, bool useful)

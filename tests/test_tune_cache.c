@@ -412,7 +412,7 @@ static void check_protocol(const char *directory)
 
     // A cached result can preserve the kernel choices while the expert comparison is pending.
     const struct expert_grid expert = expert_candidates(2ULL << 30, (double)(10ULL << 30), 4 << 20, 3072, 8);
-    assert(expert.slots[0] == 384 && expert.slots[1] == 256 && expert.slots[2] == 128);
+    assert(expert.slots[0] == 512 && expert.slots[1] == 256 && expert.slots[2] == 128);
     assert(expert.prefetch[0] == 8 && expert.prefetch[1] == 0);
     assert(!expert_candidates(2ULL << 30, (double)(1ULL << 30), 4 << 20, 3072, 8).slots[0]);
     stored.knobs[KNOB_SME_INT16] = 11;

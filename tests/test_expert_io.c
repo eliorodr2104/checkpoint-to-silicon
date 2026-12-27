@@ -227,6 +227,14 @@ static void check_routes(void)
                 assert(n == tokens[e] && scanned == n);
             }
         }
+    float scores[19];  // the selection's search: the first of equal scores, in whole vectors and in the tail
+    for (unsigned n = 1; n <= 19; ++n)
+        for (unsigned seed = 0; seed < 200; ++seed) {
+            for (unsigned e = 0; e < n; ++e) scores[e] = seed ? (float)((seed * 7 + e * e * 5 + e) % 6) - 3 : -INFINITY;
+            unsigned best = 0;
+            for (unsigned e = 1; e < n; ++e) if (scores[e] > scores[best]) best = e;
+            assert(first_largest(scores, n) == best);
+        }
     struct moe_c bf16 = moe_fixture;
     bf16.bf16_router = true;
     static row_t input[TOKENS], block[TOKENS], single[TOKENS];
@@ -544,6 +552,15 @@ static void check_adaptive_timeline(void)
     policy.useful = 8, policy.pressure_hold = 2;
     expert_prefetch_rebase(&policy, EXPERT_PREFETCH_UNMEASURED);
     assert(policy.mode == EXPERT_PREFETCH_REDUCED && !policy.useful && policy.pressure_hold == 2);
+
+    // Predictions that never issue a read stop, and try again later; one read starts the count over.
+    policy = (struct expert_prefetch_policy){.mode = EXPERT_PREFETCH_REDUCED};
+    for (unsigned i = 1; i < 2 * EXPERT_PREFETCH_BARREN; ++i) expert_prefetch_issued(&policy, i == EXPERT_PREFETCH_BARREN);
+    assert(policy.mode == EXPERT_PREFETCH_REDUCED);
+    expert_prefetch_issued(&policy, false);
+    for (unsigned i = 0; i < EXPERT_PREFETCH_BARREN_SKIP; ++i)
+        assert(expert_prefetch_choose(&policy, false, false) == EXPERT_PREFETCH_OFF);
+    assert(expert_prefetch_choose(&policy, false, false) == EXPERT_PREFETCH_REDUCED);
 }
 
 static void check_adaptive_moe(void)
@@ -937,6 +954,12 @@ static void check_compact_slots(void)
     assert(victim_slot_for(&collection, true, true, 1) < 0 && victim_slot_for(&collection, true, true, 0) == 1);
     tier.used[0] = 0;
 
+    // A block pass that has not reached layer 1 keeps its expert over a more used one of layer 0; a token does not.
+    tier.score[1] = 5, tier.score[3] = 1, tier.ahead = 2;
+    assert(victim_slot_for(&collection, true, true, 0) == 0);
+    tier.ahead = 0;
+    assert(victim_slot_for(&collection, true, true, 0) == 1);
+
     // Reads land at the slot's offset, in a slot larger than the expert as well as in one of its size.
     for (unsigned s = 0; s < 2; ++s) {
         read_slot(s, &collection, extents[1], false, NULL);
@@ -1010,7 +1033,7 @@ int main(int argc, char **argv)
     expert_ready_first = 0;
     const size_t small = MODEL_EXPERT_FILE_BYTES / 4;
     assert(expert_slot_target(small, EXTENT, 0, "auto") == small);
-    assert(expert_slot_target(small*2, EXTENT, 0, "auto") == expert_slot_target(small*2, EXTENT, 0, NULL));
+    assert(expert_slot_target(small*3, EXTENT, 0, NULL) == small*3 && expert_slot_target(small*3, EXTENT, 0, "auto") == small*3);
     assert(expert_slot_target(small, EXTENT, 2, "auto") == 2*EXTENT);
     assert(expert_slot_target(small, EXTENT, 2, "1") == EXTENT);
     check_wait();

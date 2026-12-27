@@ -12,6 +12,20 @@ static struct {
     struct route *routes;
 } moe;
 
+// The index of the largest of n scores, the lower one on ties: the maximum four at a time, then its first place. The
+// scalar search it replaces waited for a reload of the best score at every step, 5.8 us for 8 of 256 experts against
+// 0.5 us, once per layer on the caller while the pool waits.
+static unsigned first_largest(const float *p, unsigned n)
+{
+    float32x4_t top = vdupq_n_f32(-INFINITY);
+    unsigned e = 0;
+    for (; e + 4 <= n; e += 4) top = vmaxnmq_f32(top, vld1q_f32(p + e));
+    float peak = vmaxnmvq_f32(top);
+    for (; e < n; ++e) peak = fmaxf(peak, p[e]);
+    for (e = 0; e < n; ++e) if (p[e] == peak) return e;
+    return 0;  // every score is NaN
+}
+
 // The route from one token's router logits p (overwritten): softmax over all experts or sigmoid scores (c->sigmoid),
 // the top_k largest (ties: the lower id), weights as the C model computes them (src/reference/tech_moe.c). Softmax:
 // libm's expf four at a time, the sum in double, renormalized when c->renormalize. Sigmoid: libm's expf, the top_k of
@@ -39,8 +53,7 @@ static void moe_select(const struct moe_c *c, unsigned layer, float *p, const fl
         for (unsigned e = 0; e < E; ++e) if (!expert_extent(experts, layer, e).bits) biased[e] = -INFINITY;  // pruned
 #endif
         for (unsigned k = 0; k < K; ++k) {
-            unsigned best = 0;
-            for (unsigned e = 1; e < E; ++e) if (biased[e] > biased[best]) best = e;
+            const unsigned best = first_largest(biased, E);
             r->expert[k] = best, biased[best] = -INFINITY;
             sum += r->weight[k] = p[best];
         }
@@ -57,8 +70,7 @@ static void moe_select(const struct moe_c *c, unsigned layer, float *p, const fl
     for (unsigned e = 0; e < E; ++e) if (!expert_extent(experts, layer, e).bits) p[e] = -1;  // pruned
 #endif
     for (unsigned k = 0; k < K; ++k) {  // the largest not yet taken (taken ones are set to -1)
-        unsigned best = 0;
-        for (unsigned e = 1; e < E; ++e) if (p[e] > p[best]) best = e;
+        const unsigned best = first_largest(p, E);
         r->expert[k] = best, sum += r->weight[k] = p[best], p[best] = -1;
     }
     for (unsigned k = 0; c->renormalize && k < K; ++k) r->weight[k] /= sum;
@@ -1209,6 +1221,7 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
                 break;
             }
 #endif
+    tier.ahead = T * K >= E ? expert_entry(experts, layer + 1, 0) : 0;  // enough tokens to use most of a layer
     if (expert_recent) recent_uses(experts, layer, routes, T, K);
     else count_uses(experts, layer, tokens, T);
     const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;

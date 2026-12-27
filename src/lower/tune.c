@@ -1002,9 +1002,8 @@ static struct expert_grid expert_candidates(size_t budget, double file, unsigned
     if (budget < EXPERT_BUDGET_STEP || budget >= file || !slot_bytes || !top) return grid;
     const size_t slots = budget / slot_bytes;
     if (slots / 4 < top || slots / 2 >= entries) return grid;
-    // The first value is the runtime's untuned default (native.c TUNE_EXPERT_SLOT_SHARE quarters of the budget).
-    const size_t share = budget / 4 * 3 / slot_bytes;
-    grid.slots[0] = (unsigned)(share > entries ? entries : share), grid.slots[1] = (unsigned)(slots / 2), grid.slots[2] = (unsigned)(slots / 4);
+    // The first value is the runtime's untuned default (native.c expert_slot_target).
+    grid.slots[0] = (unsigned)(slots > entries ? entries : slots), grid.slots[1] = (unsigned)(slots / 2), grid.slots[2] = (unsigned)(slots / 4);
     // No depth between: only MODEL_PREFETCH could set it, and that drops the filter the shipped binary runs (knob_setting).
     grid.prefetch[0] = top, grid.prefetch[1] = 0;
     return grid;

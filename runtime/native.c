@@ -181,9 +181,6 @@ static unsigned row_of(unsigned id) { return id; }
 #ifndef TUNE_GPU_TOKENS_SERVE
 #define TUNE_GPU_TOKENS_SERVE 48  // the same in serve, where the weights are already mapped for the GPU
 #endif
-#ifndef TUNE_EXPERT_SLOT_SHARE
-#define TUNE_EXPERT_SLOT_SHARE 3  // quarters of an untuned expert budget given to replaceable slots (the rest is the mapped prefix)
-#endif
 #ifndef TUNE_GPU_GROUPS
 #define TUNE_GPU_GROUPS 48  // fewest threadgroups for a 64-row Metal matmul tile, else 32 rows (metal.m, tile_for)
 #endif
@@ -2894,8 +2891,9 @@ static struct weight expert_matrix(const struct expert_collection *c, struct wei
 // and slots for on-demand pread with F_NOCACHE. MODEL_BUDGET accepts bytes or K, M or G suffixes (powers of 1,024).
 // Misses can be read in parallel. The kernels wait for the bytes they use to give identical output across budgets
 // with all selected experts enabled. MODEL_EXPERT_FILE overrides the file path.
-// MODEL_SLOTS overrides the slot count (in slots of the largest expert's size). Without tuning the slots take three quarters
-// of the budget (TUNE_EXPERT_SLOT_SHARE), with at least one token's experts when slots are needed. The slots take the
+// MODEL_SLOTS overrides the slot count (in slots of the largest expert's size). Without tuning the slots take the whole
+// budget, with at least one token's experts when slots are needed: bytes in slots miss 21% less than bytes in a prefix
+// fixed by calibration (docs/measurements/qwen4-expert-residency-m4.md). The slots take the
 // experts' real sizes (expert_slots_open; MODEL_EXPERT_COMPACT=0: all of the largest's), so the same bytes hold more
 // experts when sizes differ. Replacement uses decayed routing counts and recency, excluding slots held by the current
 // batch. MODEL_DECAY=0 selects LRU. The LRU scan took about 10 us at 6,000 slots on the measured full model.
@@ -3002,6 +3000,7 @@ static struct {
     long *owner;                               // per slot: its entry, -1: empty
     uint64_t *used, stamp;                     // per slot: stamp of the last batch that used it
     double score[MODEL_EXPERT_ENTRIES], gain, decay;  // per entry: uses, older ones fading by decay per token (MODEL_DECAY)
+    size_t ahead;                              // block pass: the first entry of the layers it has not reached, else 0 (slot_value)
     _Atomic uint32_t *ready;                   // per slot: 0 while a read into it is in flight
     bool *fetched;                             // per slot: prefetched and not used yet
     double calibration_hit;                    // share of the calibration's routing events in the prefix
@@ -3335,16 +3334,13 @@ static unsigned expert_classes_open(size_t class_bytes[EXPERT_CLASSES])
 
 // Compact slots for the experts outside a prefix of prefix_bytes. A uniform package keeps the fixed slots.
 static size_t expert_transfer_bytes(const struct expert_collection *, struct weight);
-// When fewer than a third of the packed experts fit, trial a fully replaceable
-// cache. A measured slot count takes precedence over this experimental split.
+// The whole budget (NULL or auto) unless a slot count was asked for or measured.
 static size_t expert_slot_target(size_t budget, size_t slot, unsigned tuned, const char *request)
 {
-    const bool automatic = request && !strcmp(request, "auto");
-    if (request && !automatic)
+    if (request && strcmp(request, "auto"))
         return slot * number(request, MODEL_EXPERT_ENTRIES, "MODEL_SLOTS: auto or 1 to every expert");
     if (tuned) return slot * tuned;
-    if (automatic && budget <= MODEL_EXPERT_FILE_BYTES / 3) return budget;
-    return budget / 4 * TUNE_EXPERT_SLOT_SHARE;
+    return budget;
 }
 
 static void expert_slots_open(size_t prefix_bytes)
@@ -3693,6 +3689,15 @@ static void expert_wait_record(_Atomic uint32_t *ready, struct demand_expert *de
 
 static void expert_wait(_Atomic uint32_t *ready) { expert_wait_record(ready, NULL); }
 
+// What replacing slot s costs, for the comparison below only. An expert of a layer the current block pass has not reached
+// (tier.ahead) outranks every expert behind it: the pass visits each layer once and uses most of its experts.
+static double slot_value(unsigned s)
+{
+    if (tier.owner[s] < 0) return -1;
+    const double score = tier.score[tier.owner[s]];
+    return tier.ahead && (size_t)tier.owner[s] >= tier.ahead ? 1e100 * (1 + score) : score;
+}
+
 // Slot replacement: the least frequently used slot the current batch does not hold,
 // the least recently used among equals; -1 when there is none. Frequency: uses per entry, a prompt's routing counts
 // included (the seed), older uses fading by MODEL_DECAY per token (default 0.95; 0: plain LRU). Replayed on 8,192
@@ -3710,17 +3715,17 @@ static int victim_slot_for(const struct expert_collection *c, bool ready_only, b
     for (unsigned i = 0; i < tier.active; ++i) {
         if (tier.used[i] == tier.stamp || (ready_only && !atomic_load_explicit(tier.ready + i, memory_order_relaxed))) continue;
         if (tier.slot_class && tier.slot_class[i] < class) continue;  // too small for the expert
-        const double a = tier.owner[i] < 0 ? -1 : tier.score[tier.owner[i]];
+        const double a = slot_value(i);
 #ifdef MODEL_EXPERT_SCHEDULE_V1
         if (expert_scheduler.visit) {
             const double cost = expert_slot_cost(c, i);
-            const double b = scheduled < 0 || tier.owner[scheduled] < 0 ? -1 : tier.score[tier.owner[scheduled]];
+            const double b = scheduled < 0 ? -1 : slot_value((unsigned)scheduled);
             if (scheduled < 0 || cost < minimum ||
                 (cost == minimum && (a < b || (a == b && tier.used[i] < tier.used[scheduled]))))
                 scheduled = (int)i, minimum = cost;
         }
 #endif
-        const double b = s < 0 || tier.owner[s] < 0 ? -1 : tier.score[tier.owner[s]];
+        const double b = s < 0 ? -1 : slot_value((unsigned)s);
         // equal scores: the least recently used; between empty slots the smaller one
         const bool smaller = s >= 0 && a < 0 && tier.slot_class && tier.slot_class[i] != tier.slot_class[s];
         if (s < 0 || a < b || (a == b && (smaller ? tier.slot_class[i] < tier.slot_class[s] : tier.used[i] < tier.used[s]))) s = (int)i;
@@ -3752,7 +3757,9 @@ static void count_uses(const struct expert_collection *c, unsigned layer, const 
         }
         tier.gain /= pow(tier.decay, T);
     }
-    for (unsigned e = 0; e < c->count; ++e) tier.score[expert_entry(c, layer, e)] += tokens[e] * tier.gain;
+    // The block's uses fade like decoded ones, spread evenly over its tokens (recent_uses has their real order).
+    const double fade = T > 1 && tier.decay < 1 ? (1 - pow(tier.decay, T)) / ((1 - tier.decay) * T) : 1;
+    for (unsigned e = 0; e < c->count; ++e) tier.score[expert_entry(c, layer, e)] += tokens[e] * tier.gain * fade;
 }
 
 // Slot s forgets its expert, which becomes a ghost (memory_adapt).
@@ -3873,6 +3880,26 @@ static void expert_borrow_end(void)
     expert_borrow.decode = false;
     expert_fit();
     expert_borrow.metrics.revoke_ms = milliseconds() - start;
+}
+
+// At open: the most used experts of the calibration (the file's first quarter of the budget) into slots, in the
+// background, so that the first prompt does not start cold.
+static void seed_slots(void)
+{
+    if (!tier.active || !tier.slots) return;
+    ++tier.stamp;
+    for (unsigned k = 0; k < MODEL_EXPERT_COLLECTIONS; ++k) {
+        const struct expert_collection *c = model_collections + k;
+        for (unsigned l = 0; l < c->layers; ++l)
+            for (unsigned e = 0; e < c->count; ++e) {
+                const struct weight w = expert_extent(c, l, e);
+                if (!w.bits || expert_resident(c, l, e) || !in_prefix_of(c, l, e, tier.budget / 4)) continue;
+                const int s = victim_slot_for(c, true, false, tier.entry_class[expert_entry(c, l, e)]);
+                if (s < 0 || tier.owner[s] >= 0) continue;
+                assign_slot((unsigned)s, c, l, e);
+                read_slot((unsigned)s, c, w, false, NULL);
+            }
+    }
 }
 
 // Where the experts list[0..n) of a collection's layer are, into where[], and their slots' ready words into pending[]
@@ -4035,6 +4062,7 @@ static void speculation_sample_busy(void)
 static void prefetch_experts(const struct expert_collection *c, unsigned layer, const unsigned *list, unsigned n)
 {
     const bool gated = adaptive_experts.enabled && !adaptive_experts.explicit_depth;
+    const unsigned long long issued = expert_stats.prefetches;
     unsigned inflight = 0;
     if (gated) {
         typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
@@ -4054,7 +4082,7 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
         const unsigned e = list[k];
         if (expert_resident(c, layer, e)) continue;
         const int s = victim_slot_for(c, true, false, tier.entry_class[expert_entry(c, layer, e)]);
-        if (s < 0) return;
+        if (s < 0) break;
         bool displaces = false;
         if (gated) {
             typeof(adaptive_experts.metrics) *m = &adaptive_experts.metrics;
@@ -4079,6 +4107,7 @@ static void prefetch_experts(const struct expert_collection *c, unsigned layer, 
         read_slot((unsigned)s, c, expert_extent(c, layer, e), false, NULL);
         ++expert_stats.prefetches;
     }
+    if (gated) expert_prefetch_issued(&adaptive_experts.policy, expert_stats.prefetches > issued);
 }
 
 // The dedicated route capture performs file I/O. Its timings must never enter calibration.
@@ -5640,26 +5669,117 @@ static void touch_weights(const struct phase *p, unsigned c)
     (void)sum;
 }
 
-static void keep_range(const unsigned char *begin, const unsigned char *end, const char *what)
+// The bytes from begin that are now locked (all of them under MODEL_LOCK=0, which does not try).
+static size_t keep_range(const unsigned char *begin, const unsigned char *end, const char *what)
 {
-    if (begin == end) return;
+    if (begin == end) return 0;
     touch_start = begin, touch_end = end;
     struct phase *p = next_phase();
     *p = (struct phase){.task = touch_weights, .first = {(unsigned)((end - begin + TOUCH_BYTES - 1) / TOUCH_BYTES)}};
     run_pool(p);
-    if (SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0")) return;
-    const uintptr_t page = 16384, start = (uintptr_t)begin & ~(page - 1);
-    if (mlock((const void *)start, (uintptr_t)end - start))
-        fprintf(stderr, "serve: could not lock the %s in memory (%s); idle, they may be paged out\n", what, strerror(errno));
+    if (SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0")) return (size_t)(end - begin);
+    // In chunks: one call past the system's wired limit locks nothing, and the compressor then takes the whole range.
+    const uintptr_t page = 16384, chunk = 64 << 20;
+    for (uintptr_t at = (uintptr_t)begin & ~(page - 1), stop = (uintptr_t)end; at < stop; at += chunk)
+        if (mlock((const void *)at, stop - at < chunk ? stop - at : chunk)) {
+            fprintf(stderr, "serve: could not lock %zu of %zu MiB of the %s in memory (%s); idle, they may be paged out\n",
+                    (size_t)(stop - at) >> 20, (size_t)(end - begin) >> 20, what, strerror(errno));
+            return at > (uintptr_t)begin ? at - (uintptr_t)begin : 0;
+        }
+    return (size_t)(end - begin);
 }
 
+#ifdef MODEL_EXPERTS
+// The image's static workspaces hold a whole block pass and are charged whole. After a prompt, what no pass so far has
+// touched is lent to the experts, until a longer block runs. rows: the tokens about to run; 0: the prompt is in.
+static void workspace_loan(unsigned rows)
+{
+    static unsigned longest;
+    static size_t lent;
+    if (!memory.bounded) return;
+    rows = rows < BLOCK ? rows : BLOCK;
+    if (rows > longest) {
+        longest = rows, memory.fixed += lent, lent = 0;
+        memory_fit();
+    }
+    if (rows || lent) return;
+    unsigned long bytes = 0;
+    uint8_t *data = getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__DATA", &bytes);
+    const size_t margin = 4 << 20, pages = bytes / 16384;  // margin: what decoding touches first
+    char *state = malloc(pages);
+    size_t idle = 0;
+    if (state && data && !mincore(data, pages * 16384, state))
+        for (size_t i = 0; i < pages; ++i) idle += !(state[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+    free(state);
+    if (idle * 16384 > margin) memory.fixed -= lent = idle * 16384 - margin;
+}
+
+// The embedding table is read one row per token. Its pages stay clean, unlocked and backed by the file, so the budget
+// charges LOOKUP_RESERVE of them and leaves the rest to the experts. A tied head reads every row: no table then.
+// ponytail: a prompt with more distinct token pages than the reserve passes it until the next request (16 KiB each);
+// charge the prompt's pages if that ever matters.
+#define LOOKUP_RESERVE ((size_t)16 << 20)
+static struct { unsigned char *base; size_t bytes; int fd; off_t offset; } lookup;
+
+static void lookup_open(void)
+{
+    if (!memory.bounded || embedding.offset == head.offset) return;
+    const uintptr_t page = 16384, begin = ((uintptr_t)weight_base(embedding) + page - 1) & ~(page - 1);
+    const uintptr_t end = ((uintptr_t)weight_base(embedding) + matrix_bytes(embedding.bits, MODEL_VOCAB, MODEL_WIDTH)) & ~(page - 1);
+    if (end < begin + 2 * LOOKUP_RESERVE) return;
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    unsigned long bytes;
+    const struct mach_header_64 *image = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const uint8_t *data = getsegmentdata(image, "__MODEL", &bytes);
+    const struct segment_command_64 *segment = (const struct segment_command_64 *)(image + 1);
+    for (unsigned i = 0; i < image->ncmds && (segment->cmd != LC_SEGMENT_64 || strcmp(segment->segname, "__MODEL")); ++i)
+        segment = (const struct segment_command_64 *)((const char *)segment + segment->cmdsize);
+    if (_NSGetExecutablePath(path, &size) || (lookup.fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return;
+    lookup.base = (unsigned char *)begin, lookup.bytes = end - begin;
+    lookup.offset = (off_t)segment->fileoff + (off_t)(begin - (uintptr_t)data);
+    memory.fixed -= lookup.bytes - LOOKUP_RESERVE;
+}
+
+// Metal wires the whole weight segment while it runs: charge the table again.
+static void lookup_close(void)
+{
+    if (!lookup.bytes) return;
+    memory.fixed += lookup.bytes - LOOKUP_RESERVE;
+    lookup.bytes = 0;
+}
+
+// Between requests: a fresh mapping of the same bytes, so that the rows of past tokens leave the process.
+static void lookup_trim(void)
+{
+    if (lookup.bytes)
+        check(mmap(lookup.base, lookup.bytes, PROT_READ, MAP_PRIVATE | MAP_FIXED, lookup.fd, lookup.offset) == lookup.base,
+              "could not map the embedding table again");
+}
+#endif
+
+#define LOCK_MARGIN ((size_t)256 << 20)
 static void keep_weights(void)
 {
-    keep_range(weight_start, weight_end, "weights");
 #ifdef MODEL_EXPERTS
+    const unsigned char *after = lookup.bytes ? lookup.base + lookup.bytes : weight_start;
+    if (lookup.bytes) keep_range(weight_start, lookup.base, "weights");
+    keep_range(after, weight_end, "weights");
     if (tier.prefix_bytes) keep_range(tier.prefix, tier.prefix + tier.prefix_bytes, "resident experts");
-    if (tier.active) keep_range(tier.slots, tier.slots + slot_at(tier.active), "expert slots");
+    if (tier.active) {
+        // Near the system's wired limit the slots that do not lock end in the compressor, where using one costs more than
+        // its SSD read while memory_pressure stays normal: drop them, and leave LOCK_MARGIN under the limit for what the
+        // system wires later. When little locks, something else is wrong: keep all.
+        const size_t locked = keep_range(tier.slots, tier.slots + slot_at(tier.active), "expert slots");
+        if (locked < slot_at(tier.active) && locked > slot_at(tier.active) / 2 + LOCK_MARGIN) {
+            const unsigned fit = expert_slots_fit(locked - LOCK_MARGIN, tier.active);
+            tier.count = fit < MOE_K ? MOE_K : fit;
+            fprintf(stderr, "serve: %u expert slots instead of %u: the rest of the budget is above what this Mac can lock\n", tier.count, tier.active);
+        }
+    }
     tier.locked = !(SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0"));
+#else
+    keep_range(weight_start, weight_end, "weights");
 #endif
 }
 
@@ -5779,6 +5899,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     check(count && limit && (bench ? limit < count : limit <= MODEL_CONTEXT - count), "invalid context");
     const unsigned prompt = bench ? limit : count;
 #ifdef MODEL_EXPERTS
+    lookup_trim();
     expert_ready_first = setting("EXPERT_READY", 0, 2);
     expert_coalesce_ns = setting("EXPERT_COALESCE_US", 0, 32) * 1000;
     check(!expert_coalesce_ns || expert_ready_first == 2, "MODEL_EXPERT_COALESCE_US requires MODEL_EXPERT_READY=2");
@@ -6029,7 +6150,13 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         if (boundary < prompt) prefill(model, ids + boundary, prompt - boundary, boundary);
     } else
 #endif
+#ifdef MODEL_EXPERTS
+    if (!replay && prompt > reused) workspace_loan(prompt - reused);
+#endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
+#ifdef MODEL_EXPERTS
+    workspace_loan(0);
+#endif
 #if GPU_PREFILL || MODEL_GPU_HYBRID
     metal = gpu_hybrid_take_metrics();
     if (metal_refusal) metal.failure = metal_refusal;
@@ -6965,6 +7092,9 @@ int main(int argc, char **argv)
     check(delta_direct_tokens, "MODEL_DELTANET_DIRECT_TOKENS: use at least one token");
 #endif
     memory_open();
+#ifdef MODEL_EXPERTS
+    lookup_open();
+#endif
     bool bench = !strcmp(argv[1], "bench");
     bool generate = !strcmp(argv[1], "generate");
     bool score = !strcmp(argv[1], "score");
@@ -7106,6 +7236,7 @@ int main(int argc, char **argv)
 #endif
     }
     open_expert_forecasts();
+    seed_slots();
 #endif
     const char *prefill_on = SETTING("PREFILL") ? SETTING("PREFILL") : "auto";
     check(!strcmp(prefill_on, "auto") || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon")
@@ -7219,6 +7350,9 @@ int main(int argc, char **argv)
         metal_request.available = hybrid_available;
         if (!reserved) metal_request.reason = hybrid_ops ? gpu_open_failure() : "unsupported-mask";
         memory_charge(reserved);
+#ifdef MODEL_EXPERTS
+        if (reserved) lookup_close();
+#endif
         if (!reserved)
             fputs(hybrid_ops ? "metal: hybrid prefill unavailable for this device or memory budget; using the CPU\n"
                              : "metal: no supported hybrid ops selected; using the CPU\n", stderr);
@@ -7256,6 +7390,9 @@ int main(int argc, char **argv)
         && open_gpu(&model, adaptive_auto)) {
         metal_request.available = 1;
         gpu_opened = true;
+#ifdef MODEL_EXPERTS
+        lookup_close();
+#endif
         if (!strcmp(prefill_on, "gpu")) gpu_threshold = 2;
         else if (!strcmp(prefill_on, "auto"))
             gpu_threshold = SETTING("GPU_TOKENS") ? number(SETTING("GPU_TOKENS"), MODEL_CONTEXT, "invalid MODEL_GPU_TOKENS")
