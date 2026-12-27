@@ -58,6 +58,12 @@ static bool end_tool(struct app *app, const char *wire, size_t size)
     return false;
 }
 
+// The preview of a confirmation has lines of its own: output can come before it, and the result comes after it.
+static bool end_line(struct wide *output)
+{
+    return !output->len || output->data[output->len - 1] == L'\n' || wide_append(output, L"\n", 1);
+}
+
 // CONFIRM "nonce\npreview": the running call waits for the user, with the preview as its output.
 static bool ask_confirmation(struct app *app, const char *wire, size_t size)
 {
@@ -72,8 +78,8 @@ static bool ask_confirmation(struct app *app, const char *wire, size_t size)
     if (!app_running_tool(app) && !start_tool(app, "action", 6)) return false;
     struct tool_call *call = app_running_tool(app);
     call->state = TOOL_WAITING;
-    if (call->output.len && !wide_append(&call->output, L"\n", 1)) return false;
-    if (!wide_append_utf8(&call->output, boundary + 1, size - nonce_size - 1)) return false;
+    if (!end_line(&call->output) || !wide_append_utf8(&call->output, boundary + 1, size - nonce_size - 1) ||
+        !end_line(&call->output)) return false;
     app->confirm = app->discard_input = app->follow = true;
     app->panel = app->editing = app->picker = app->help = app->status_open = false;
     app->status = L"Waiting for confirmation";
@@ -197,16 +203,20 @@ void session_stop(struct app *app)
 static void session_finish(struct app *app)
 {
     bool expected, failed;
-    if (!child_finish(&app->child, &expected, &failed)) return;
+    char why[CHILD_ERRORS + 1];
+    if (!child_finish(&app->child, &expected, &failed, why)) return;
     app_finish_tool(app, TOOL_FAILED);
     app_clear_confirmation(app);
     app->ready = app->busy = app->applying = false;
     app->assistant = SIZE_MAX;
     if (!expected) {
-        app_notice(app, failed ? L"Backend stopped with an error. Use /reset to open a new session."
-                               : L"Backend disconnected. Use /reset to open a new session.");
-        app->status = L"Disconnected";
+        const wchar_t *what = failed ? L"Backend stopped with an error. Use /reset to open a new session."
+                                     : L"Backend disconnected. Use /reset to open a new session.";
+        struct wide *notice = app_new_message(app, L"System");
+        if (notice && wide_append(notice, what, wcslen(what)) && *why && wide_append(notice, L"\n", 1))
+            (void)wide_append_utf8(notice, why, strlen(why));
     }
+    app->status = L"Disconnected";  // a session that is about to start says so itself
     app->redraw = true;
 }
 

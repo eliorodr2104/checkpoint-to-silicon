@@ -53,7 +53,8 @@ static void draw_heading(const struct tool_call *call, bool open, int row, int x
 static void draw_output(struct viewport *view, const struct tool_call *call)
 {
     const wchar_t *text = call->output.data;
-    const size_t length = call->output.len, limit = call->state == TOOL_WAITING ? SIZE_MAX : OUTPUT_ROWS;
+    const size_t length = call->output.len - (text[call->output.len - 1] == L'\n');  // the last line's end is no row
+    const size_t limit = call->state == TOOL_WAITING ? SIZE_MAX : OUTPUT_ROWS;
     const size_t total = wrap_rows(text, length, view->width), first = view->line;
     const size_t shown = total > limit ? limit - 1 : total;
     for (size_t from = 0; from < length && view->line - first < shown;) {

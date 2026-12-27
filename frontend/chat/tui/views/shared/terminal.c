@@ -22,6 +22,7 @@ void terminal_bind_keys(void)
         {"\033[1;3D", KEY_WORD_LEFT}, {"\033[1;3C", KEY_WORD_RIGHT},  // Alt-arrows: xterm, kitty, Ghostty, WezTerm, iTerm2
         {"\033[1;5D", KEY_WORD_LEFT}, {"\033[1;5C", KEY_WORD_RIGHT},  // Ctrl-arrows
         {"\033[1;9D", KEY_LINE_START}, {"\033[1;9C", KEY_LINE_END},   // Cmd-arrows when the terminal sends them
+        {"\033[200~", KEY_PASTE}, {"\033[201~", KEY_PASTE_END},
     };
     for (size_t i = 0; i < sizeof(bindings) / sizeof(*bindings); i++) (void)define_key(bindings[i].sequence, bindings[i].key);
 }
@@ -29,7 +30,9 @@ void terminal_bind_keys(void)
 // ---- kitty keyboard protocol --------------------------------------------------------------------------------
 
 static bool kitty_supported;
-static volatile sig_atomic_t kitty_on;
+static volatile sig_atomic_t kitty_on, paste_on;
+#define KITTY_OFF "\033[<u"
+#define PASTE_OFF "\033[?2004l"
 
 static long milliseconds(void)
 {
@@ -91,20 +94,24 @@ static void write_all(const char *text)
     }
 }
 
-// A fatal signal leaves curses' modes behind, as before, but gives the keyboard mode back first.
+// A fatal signal leaves curses' modes behind, as before, but gives the keyboard modes back first.
 static void on_fatal(int number)
 {
-    if (kitty_on) (void)!write(STDOUT_FILENO, "\033[<u", 4);
+    if (kitty_on) (void)!write(STDOUT_FILENO, KITTY_OFF, sizeof(KITTY_OFF) - 1);
+    if (paste_on) (void)!write(STDOUT_FILENO, PASTE_OFF, sizeof(PASTE_OFF) - 1);
     (void)signal(number, SIG_DFL);
     (void)raise(number);
 }
 
 void terminal_keyboard_on(void)
 {
-    if (!kitty_supported || kitty_on) return;
     (void)refresh();  // curses switches to the alternate screen on its first update: push on that screen's stack
-    write_all("\033[>1u");
-    kitty_on = 1;
+    write_all("\033[?2004h");
+    paste_on = 1;
+    if (kitty_supported) {
+        write_all("\033[>1u");
+        kitty_on = 1;
+    }
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define C2SI_SANITIZED 1
@@ -120,9 +127,9 @@ void terminal_keyboard_on(void)
 
 void terminal_keyboard_off(void)
 {
-    if (!kitty_on) return;
-    write_all("\033[<u");
-    kitty_on = 0;
+    if (kitty_on) write_all(KITTY_OFF);
+    if (paste_on) write_all(PASTE_OFF);
+    kitty_on = paste_on = 0;
 }
 
 bool terminal_cmd_keys(void)

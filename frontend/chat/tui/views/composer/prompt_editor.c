@@ -206,3 +206,11 @@ void prompt_editor_handle_key(struct app *app, wint_t key, bool special)
     const wchar_t value = (wchar_t)key;
     (void)insert(app, &value, 1);
 }
+
+void prompt_editor_paste(struct app *app, const wchar_t *text, size_t size)
+{
+    app->suggestion = 0;
+    app->dismiss_suggestions = false;
+    drop_selection(app);
+    if (!insert(app, text, size)) app_notice(app, L"The pasted text does not fit: a prompt holds 64 KiB.");
+}

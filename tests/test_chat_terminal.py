@@ -76,15 +76,24 @@ for raw in sys.stdin:
         time.sleep(20)
         send('TEXT', 'Must never reach the transcript')
     elif verb == 'SEND':
+        send('TOOL', 'write\\ttest')
         send('CONFIRM', 'nonce-123\\n--- a/test\\n+++ b/test\\n+hello')
     if verb in ('YES','NO'):
+        send('TOOLOUT', 'Wrote test (6 bytes).' if verb == 'YES' else 'Write declined.')
+        send('TOOLEND', 'ok' if verb == 'YES' else 'declined')
         send('TEXT', 'Saved' if verb == 'YES' else 'Declined')
         send('DONE')
 '''
 
 
 class ChatTerminal(unittest.TestCase):
-    def test_chat_controls_and_backend_lifecycle(self):
+    def test_chat_controls_and_backend_lifecycle_at_100_columns(self):
+        self.run_scenario(100)
+
+    def test_chat_controls_and_backend_lifecycle_on_a_wide_terminal(self):
+        self.run_scenario(180)
+
+    def run_scenario(self, columns):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-terminal-') as temp:
             root = Path(temp)
             backend = root / 'backend.py'
@@ -92,7 +101,7 @@ class ChatTerminal(unittest.TestCase):
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             try:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, columns, 0, 0))
                 proc = subprocess.Popen([UI, sys.executable, backend, root,
                                          'Alpha', 'first', root, 'Beta', 'second', root],
                                         stdin=slave, stdout=slave, stderr=slave,
@@ -128,14 +137,13 @@ class ChatTerminal(unittest.TestCase):
                     if select.select([master], [], [], .02)[0]:
                         screen.extend(os.read(master, 16384))
 
-            def resize(rows, columns):
-                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+            def resize(rows, width):
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, width, 0, 0))
                 os.kill(proc.pid, signal.SIGWINCH)
 
             try:
                 wait_for(lambda: b'Alpha' in screen)
                 wait_for(lambda: any(e[:2] == ['open','first'] for e in events()))
-                wait_for(lambda: b'tools' in screen.lower())
                 wait_for(lambda: b'palette' in screen)
                 os.write(master, b'/model\r')
                 wait_for(lambda: b'Beta' in screen)
@@ -157,36 +165,37 @@ class ChatTerminal(unittest.TestCase):
                 os.write(master, b'\r\x1bOB\r')
                 wait_for(lambda: ['SET', 'effort low'] in events())
                 screen.clear()
-                resize(30, 100)  # curses sends changed cells only, so force a full repaint before scraping
+                resize(30, columns)  # curses sends changed cells only, so force a full repaint before scraping
                 wait_for(lambda: b'RAM budget' in screen and b'Context window' in screen)
                 screen.clear()
                 os.write(master, b'\x1bOB\r')
                 wait_for(lambda: b'Budget in GiB' in screen)
                 os.write(master, b'4\r')
                 wait_for(lambda: ['SET','ram 4'] in events())
-                resize(30, 101)
+                resize(30, columns + 1)
                 wait_for(lambda: b'4 GiB' in screen)
                 screen.clear()
                 os.write(master, b'\x1bOB\r8192\r')
                 wait_for(lambda: ['SET','context 8192'] in events())
-                resize(30, 100)
+                resize(30, columns)
                 wait_for(lambda: b'8192 tokens' in screen)
                 escape()
                 wait_for(lambda: b'draft' in screen)
                 os.write(master, b'\x15/output 1024\r')
                 wait_for(lambda: ['SET', 'output 1024'] in events())
-                resize(30, 101)
+                resize(30, columns + 1)
                 wait_for(lambda: b'1024 tokens' in screen)
                 escape()
                 wait_for(lambda: b'Write a message' in screen)
-                for width, command, setting in ((103, b'/qsa on', 'qsa on'), (104, b'/kv disk5', 'kv disk5')):
+                for width, command, setting in ((columns + 3, b'/qsa on', 'qsa on'),
+                                                (columns + 4, b'/kv disk5', 'kv disk5')):
                     screen.clear()
                     os.write(master, command + b'\r')
                     wait_for(lambda: ['SET', setting] in events())
                     resize(30, width)
                     wait_for(lambda: b'edit' in screen)
                     escape()
-                    resize(30, 101)
+                    resize(30, columns + 1)
                     wait_for(lambda: b'Write a message' in screen)
                 screen.clear()
                 os.write(master, b'/exp')
@@ -205,7 +214,7 @@ class ChatTerminal(unittest.TestCase):
                 screen.clear()
                 os.write(master, b'\t\t')  # experiments, interface, then the model settings again
                 wait_for(lambda: b'Local model settings' in screen)
-                resize(30, 101)
+                resize(30, columns + 1)
                 escape()
                 wait_for(lambda: b'Write a message' in screen)
                 os.write(master, b'/ram 30\r')
@@ -237,7 +246,7 @@ class ChatTerminal(unittest.TestCase):
                 self.assertIn(b'Write a message', screen)
                 self.assertNotIn(b'internal', screen)
                 screen.clear()
-                resize(30, 100)
+                resize(30, columns)
                 wait_for(lambda: b'Separate response' in screen)
                 screen.clear()
                 os.write(master, b'/think\r')
@@ -250,12 +259,12 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Project folder' in screen)
                 # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
                 screen.clear()
-                resize(30, 100)
+                resize(30, columns)
                 wait_for(lambda: str(root.parent.parent).encode() in screen and b'File tools' in screen)
                 os.write(master, b'\x07')  # Ctrl-G closes help
                 wait_for(lambda: b'a message' in screen)
                 screen.clear()
-                resize(30, 101)
+                resize(30, columns + 1)
                 wait_for(lambda: b'128/512' in screen)
                 screen.clear()
                 os.write(master, 'caffè\r'.encode())
@@ -267,7 +276,7 @@ class ChatTerminal(unittest.TestCase):
                 screen.clear()
                 os.write(master, b'y\x07y')  # Approval in help and input queued at close are ignored.
                 wait_for(lambda: b'Navigation' not in screen[-200:])
-                resize(30, 100)  # repaint whole rows: the help covered only part of them
+                resize(30, columns)  # repaint whole rows: the help covered only part of them
                 wait_for(lambda: b'+hello' in screen)
                 self.assertFalse(any(e[0] == 'YES' for e in events()))
                 os.write(master, b'n')
@@ -281,7 +290,7 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: ['STOP', ''] in events() or sum(e[:2] == ['open','first'] for e in events()) == 2)
                 wait_for(lambda: sum(e[:2] == ['open','first'] for e in events()) == 2, timeout=10)
                 screen.clear()
-                resize(30, 101)
+                resize(30, columns + 1)
                 wait_for(lambda: b'Visible partial before cancellation' in screen and b'Request cancelled.' in screen)
                 self.assertNotIn(b'Must never reach the transcript', screen)
                 with self.assertRaises(ProcessLookupError):
@@ -292,7 +301,10 @@ class ChatTerminal(unittest.TestCase):
                 wait_for(lambda: b'Beta' in screen)
                 os.write(master, b'\x1bOB\r')  # xterm application-cursor Down, then Enter
                 wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
+                wait_for(lambda: b'Write a message' in screen or b'unsent draft' in screen)
+                resize(30, 240)  # the mode shows only beside the whole path, however long this checkout's is
                 wait_for(lambda: b'file tools' in screen)
+                resize(30, columns + 1)
                 self.assertNotIn(reasoning, screen)
                 # The draft survives the model switch, so remove it before the command and type it again after.
                 os.write(master, b'\x7f' * len('unsent draft'))

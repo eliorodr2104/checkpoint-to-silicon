@@ -121,9 +121,10 @@ void app_flush_settings(struct app *app)
 void app_answer_confirmation(struct app *app, bool yes)
 {
     if (!child_enqueue(&app->child, yes ? "YES" : "NO", app->nonce, strlen(app->nonce))) return;
+    // The call stays the running one either way: the backend still sends its result and its end.
     struct tool_call *call = app_running_tool(app);
     if (call && yes) call->state = TOOL_RUNNING;
-    else app_finish_tool(app, TOOL_DECLINED);
+    else if (call) tool_call_finish(call, TOOL_DECLINED, clock_ms());
     app_clear_confirmation(app);
     app->status = L"Waiting for backend";
 }

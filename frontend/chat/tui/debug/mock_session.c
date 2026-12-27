@@ -140,6 +140,9 @@ static bool ask_to_write(void)
     send_text("TOOL", "write\tnotes.md");
     send_text("CONFIRM", "mock-nonce\n--- a/notes.md\n+++ b/notes.md\n-teh\n+hello");
     while (!answer && !quit_requested && !pause_ms(10)) {}
+    // The result and the end follow the answer, a declined one too.
+    send_text("TOOLOUT", answer == 'Y' ? "Wrote notes.md (6 bytes)." : "Write declined.");
+    send_text("TOOLEND", answer == 'Y' ? "ok" : "declined");
     return !stop_requested;
 }
 

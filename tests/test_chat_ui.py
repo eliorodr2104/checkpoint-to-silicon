@@ -126,15 +126,16 @@ class Screen:
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
-    def __init__(self, test, rows=30, columns=100, path=None, env=None, kitty=False):
-        """kitty: answer the keyboard query as a terminal with the kitty keyboard protocol; otherwise as one without."""
+    def __init__(self, test, rows=30, columns=100, path=None, env=None, kitty=False, backend=(MOCK, 'mock')):
+        """kitty: answer the keyboard query as a terminal with the kitty keyboard protocol; otherwise as one without.
+        backend: the interpreter and the session script the interface starts."""
         self.test, self.screen, self.kitty, self.queried = test, bytearray(), kitty, False
         self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
         test.addCleanup(self.workspace.cleanup)
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
-        self.proc = subprocess.Popen([UI, MOCK, 'mock', self.workspace.name, 'Mock model', 'mock', 'mock'],
+        self.proc = subprocess.Popen([UI, *backend, self.workspace.name, 'Mock model', 'mock', 'mock'],
                                      stdin=slave, stdout=slave, stderr=slave,
                                      env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8',
                                           **({'PATH': path} if path else {}), **(env or {})})
@@ -292,18 +293,77 @@ class StoppingAReply(unittest.TestCase):
         chat.shows('You said: hello')
 
 
-class WorkspacePath(unittest.TestCase):
-    def test_header_shows_the_workspace_with_a_tilde_and_cuts_the_left_when_narrow(self):
+class DecliningAWrite(unittest.TestCase):
+    def test_a_declined_call_keeps_its_preview_and_the_session(self):
         chat = Chat(self)
         chat.ready()
+        chat.send('confirm\r')
+        chat.shows('Allow write?')
+        chat.send('n')
+        chat.shows('Declined')  # the reply goes on after the refusal
+        chat.idle()
+        self.assertRegex(chat.text(), r'▸ [^ ] write  notes\.md +declined\n')
+        chat.send('\x0f')  # Ctrl-O: the preview, then what the tool returned on a line of its own
+        chat.shows('Write declined.')
+        rows = chat.rows()
+        self.assertEqual(rows.index(' │   │ Write declined.'), rows.index(' │   │ +hello') + 1)
+        chat.send('hello\r')
+        chat.shows('You said: hello')
+        self.assertNotIn('backend response', chat.text())
+
+
+class StoppedBackend(unittest.TestCase):
+    def backend(self, script):
+        folder = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
+        self.addCleanup(folder.cleanup)
+        file = Path(folder.name) / 'session.sh'
+        file.write_text(script)
+        return Chat(self, backend=('/bin/sh', file))
+
+    def test_the_notice_says_why(self):
+        for script, reason in (('echo Traceback >&2; echo "ModuleNotFoundError: No module named x" >&2; exit 1',
+                                'ModuleNotFoundError: No module named x'), ('kill -9 $$', 'Killed: 9'),
+                               ('exec >&-; sleep .3; echo late >&2; exit 1', 'late')):  # its output ends first
+            with self.subTest(script=script):
+                chat = self.backend(script)
+                chat.shows('Backend stopped with an error. Use /reset to open a new session.')
+                self.assertIn(f' │ {reason}', chat.rows())
+                self.assertNotIn('Traceback', chat.text())
+                self.assertIn('Disconnected', chat.status_line())
+
+    def test_a_protocol_error_says_what_to_do(self):
+        chat = self.backend('echo nonsense; sleep 5')
+        chat.shows('Invalid or incomplete backend response. Use /reset to open a new session.')
+        chat.wait(lambda: 'Disconnected' in chat.status_line())
+
+
+class WorkspacePath(unittest.TestCase):
+    MODE = ' · file tools (mock)'
+
+    def header(self, columns, **options):
+        chat = Chat(self, columns=columns, **options)
+        chat.ready()
         folder = Path(chat.workspace.name).resolve()
-        chat.shows(f'~/{folder.relative_to(Path.home())}' if folder.is_relative_to(Path.home()) else str(folder))
-        narrow = Chat(self, columns=60)
-        narrow.ready()
-        narrow.shows('…')
-        header = narrow.rows()[0]
-        self.assertIn(Path(narrow.workspace.name).name, header)  # the end of the path survives
-        self.assertNotIn('~/', header)  # the start does not
+        path = f'~/{folder.relative_to(Path.home())}' if folder.is_relative_to(Path.home()) else str(folder)
+        return chat.rows()[0], path
+
+    def test_the_mode_never_takes_the_place_of_a_part_of_the_path(self):
+        path = len(self.header(200)[1])  # every test workspace has a name of the same length
+        first, last = len(' C2Si  '), 1  # the path's column, and the last column, which stays free
+        for columns in (first + path + last, first + path + len(self.MODE) + last - 1):
+            with self.subTest(columns=columns):
+                row, shown = self.header(columns)
+                self.assertEqual(row, f' C2Si  {shown}')
+        for columns in (first + path + len(self.MODE) + last, 200):
+            with self.subTest(columns=columns):
+                row, shown = self.header(columns)
+                self.assertEqual(row, f' C2Si  {shown}{self.MODE}')
+
+    def test_a_path_wider_than_the_screen_keeps_its_end(self):
+        row, shown = self.header(60)
+        self.assertTrue(row.startswith(' C2Si  …'), row)
+        self.assertTrue(shown.endswith(row[len(' C2Si  …'):]), row)
+        self.assertEqual(len(row), 59)
 
 
 class GrowingComposer(unittest.TestCase):
@@ -866,6 +926,80 @@ class PiCommands(unittest.TestCase):
         chat.wait(lambda: re.search(r'Extract text and tables from PDF files +/skill:pdf-tools', chat.text()))
         chat.send('\r')
         chat.wait(lambda: '│ › /skill:pdf-tools ' in chat.text())
+
+
+class Paste(unittest.TestCase):
+    """Terminals frame pasted text (bracketed paste), so it is text and none of its characters acts as a key."""
+
+    def paste(self, chat, text):
+        data = b'\x1b[200~' + text.encode() + b'\x1b[201~'
+        end = time.monotonic() + 20
+        while data and time.monotonic() < end:  # the terminal's queue is small: write as the interface reads
+            if select.select([], [chat.master], [], .05)[1]:
+                data = data[os.write(chat.master, data[:256]):]
+            chat.pump(0)
+        self.assertFalse(data, 'the interface stopped reading')
+
+    def prompt(self, chat):
+        """The text rows of the composer."""
+        return [row[5:-1].rstrip() for row in chat.rows()[chat.box() + 1:-1]]
+
+    def test_line_ends_stay_in_the_prompt_and_enter_sends_it_whole(self):
+        chat = Chat(self)
+        chat.ready()
+        self.paste(chat, 'first line\rsecond\r\nthird')
+        chat.wait(lambda: self.prompt(chat) == ['first line', 'second', 'third'])
+        self.assertNotIn('╭ You', chat.text())
+        chat.send(' and more\r')
+        chat.shows('You said')
+        chat.idle()
+        self.assertEqual(chat.text().count('╭ You'), 1)
+        self.assertIn(' │ third and more', chat.rows())
+
+    def test_controls_and_escape_sequences_are_dropped_and_tabs_become_spaces(self):
+        chat = Chat(self)
+        chat.ready()
+        self.paste(chat, 'if x:\r\treturn\x07 \x1b[31mred\x1b[0m caffè 中')
+        chat.wait(lambda: self.prompt(chat) == ['if x:', '    return red caffè 中'])
+
+    def test_it_never_answers_a_question(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('confirm\r')
+        chat.shows('Allow write?')
+        self.paste(chat, 'yes\r')
+        chat.pump(.3)
+        self.assertIn('Allow write?', chat.text())
+        chat.send('n')
+        chat.shows('Declined')
+
+    def test_a_popup_takes_it_as_typing(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('\x10')
+        chat.shows('Commands and keys')
+        self.paste(chat, 'thm\r')
+        chat.wait(lambda: re.search(r'› thm ', chat.text()) and re.search(r'› Theme: terminal', chat.text()))
+
+    def test_a_paste_longer_than_a_prompt_is_refused_whole(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('draft')
+        self.paste(chat, 'x' * 70000)
+        chat.shows('The pasted text does not fit')
+        self.assertEqual(self.prompt(chat), ['draft'])
+
+    def test_the_mode_is_on_only_while_the_interface_runs(self):
+        chat = Chat(self)
+        chat.ready()
+        screen = bytes(chat.screen)
+        self.assertLess(screen.index(b'\x1b[?1049h'), screen.index(b'\x1b[?2004h'))
+        chat.mark()
+        chat.send('\x04')
+        chat.wait(lambda: chat.proc.poll() is not None)
+        chat.pump(.2)
+        screen = bytes(chat.screen)
+        self.assertLess(screen.index(b'\x1b[?2004l'), screen.index(b'\x1b[?1049l'))
 
 
 class ArrowKeys(unittest.TestCase):

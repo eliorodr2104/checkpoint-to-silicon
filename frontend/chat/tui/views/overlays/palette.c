@@ -8,6 +8,7 @@
 #include "app/app.h"
 #include "app/session.h"
 #include "model/command.h"
+#include "views/composer/prompt_editor.h"
 #include "views/shared/draw.h"
 #include "views/shared/menu_list.h"
 #include "views/shared/popup.h"
@@ -148,15 +149,7 @@ static void run_entry(struct app *app, size_t entry)
     switch ((enum action)(entry - COMMAND_COUNT)) {
     case ACT_STOP: session_stop_turn(app); break;
     case ACT_SELECT: app->prompt_selected = app->prompt.len > 0; break;
-    case ACT_NEWLINE: {
-        wchar_t *p = array_grow(app->prompt.data, &app->prompt.cap, app->prompt.len + 2, sizeof(*p));
-        if (!p) break;
-        app->prompt.data = p;
-        wmemmove(p + app->cursor + 1, p + app->cursor, app->prompt.len - app->cursor);
-        p[app->cursor++] = L'\n';
-        p[++app->prompt.len] = L'\0';
-        break;
-    }
+    case ACT_NEWLINE: prompt_editor_paste(app, L"\n", 1); break;
     default: app->follow = true; break;
     }
 }

@@ -67,7 +67,7 @@ static int poll_timeout(const struct app *app)
 {
     const struct child *child = &app->child;
     int timeout = session_timeout(app);
-    if (child->closing || child->exited) {
+    if (child->closing || child->exited || (child->pid > 0 && child->output < 0)) {
         const int64_t delay = child->deadline - clock_ms();
         const int closing = delay < 0 ? 0 : (int)delay;
         if (timeout < 0 || closing < timeout) timeout = closing;
@@ -102,21 +102,13 @@ void app_run(struct app *app)
         if (count < 0) { if (errno != EINTR) app->quit = true; continue; }
         if (app->busy) app->redraw = true;
         if (fds[1].revents) service_signals(app);
-        if (fds[2].revents) {
-            if (!session_read(app)) {
-                app_notice(app, L"Invalid or incomplete backend response.");
-                session_stop(app);
-            } else if (child->output < 0 && !child->exited && !child->closing) {
-                session_tick(app);
-                if (child->pid > 0 && !child->exited) {
-                    app_notice(app, L"Backend output closed. Use /reset to open a new session.");
-                    session_stop(app);
-                }
-            }
+        if (fds[2].revents && !session_read(app)) {
+            app_notice(app, L"Invalid or incomplete backend response. Use /reset to open a new session.");
+            session_stop(app);
         }
         if (fds[3].revents) child_drain_errors(child);
         if (fds[4].revents && !child_flush(child)) {
-            app_notice(app, L"Backend input closed.");
+            app_notice(app, L"Backend input closed. Use /reset to open a new session.");
             session_stop(app);
         }
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) app->quit = true;

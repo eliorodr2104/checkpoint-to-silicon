@@ -2,10 +2,13 @@
 #include "app/input.h"
 
 #include <curses.h>
+#include <stdlib.h>
+#include <wctype.h>
 
 #include "app/app.h"
 #include "app/session.h"
 #include "views/chat/chat_view.h"
+#include "views/composer/prompt_editor.h"
 #include "views/overlays/help_view.h"
 #include "views/overlays/palette.h"
 #include "views/overlays/settings_sheet.h"
@@ -77,13 +80,48 @@ static bool read_key(wint_t *key, bool *special)
     return true;
 }
 
+enum { PASTE_GAP_MS = 200 };
+
+// Reads a pasted block up to its end mark: line ends start new lines, tabs become spaces, other controls and escape
+// sequences are dropped. It is read whole here, so a question or a popup cannot come up halfway through it. A
+// terminal silent for PASTE_GAP_MS has lost the end mark.
+static bool read_paste(struct wide *text)
+{
+    bool ok = true, special, after_return = false;
+    timeout(PASTE_GAP_MS);
+    for (wint_t key; read_key(&key, &special) && !(special && key == KEY_PASTE_END);) {
+        const wchar_t c = (wchar_t)(key & ~(wint_t)(KEY_META | KEY_SUPER));
+        const bool line = !special && (c == L'\r' || (c == L'\n' && !after_return));
+        after_return = !special && c == L'\r';
+        if (special || text->len > MAX_PROMPT) continue;  // too long already: only look for the end
+        if (line) ok &= wide_append(text, L"\n", 1);
+        else if (c == L'\t') ok &= wide_append(text, L"    ", 4);
+        else if (iswprint((wint_t)c) && !(c >= 127 && c <= 159)) ok &= wide_append(text, &c, 1);
+    }
+    nodelay(stdscr, TRUE);
+    return ok;
+}
+
+// Pasted text goes into the prompt. A popup takes it as typing, on one line. It never answers a question.
+static void paste(struct app *app)
+{
+    struct wide text = {0};
+    app->redraw = true;
+    if (!read_paste(&text)) app->status = L"Out of memory";
+    else if (app->panel || app->palette || app->help || app->status_open || app->picker) {
+        for (size_t i = 0; i < text.len; i++) if (text.data[i] != L'\n') app_handle_key(app, (wint_t)text.data[i], false);
+    } else if (!app->confirm && text.len) prompt_editor_paste(app, text.data, text.len);
+    free(text.data);
+}
+
 unsigned app_read_keys(struct app *app, unsigned limit)
 {
     wint_t key;
     bool special;
     unsigned handled = 0;
     while (handled < limit && !app->quit && !app->discard_input && read_key(&key, &special)) {
-        app_handle_key(app, key, special);
+        if (special && key == KEY_PASTE) paste(app);
+        else app_handle_key(app, key, special);
         handled++;
     }
     return handled;

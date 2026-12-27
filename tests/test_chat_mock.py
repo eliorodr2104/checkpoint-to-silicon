@@ -52,7 +52,7 @@ class MockSession(unittest.TestCase):
         out = converse(frame('SEND', 'tools'), frame('YES', 'mock-nonce'))
         calls = [t.split('\t')[0] for v, t in out if v == 'TOOL']
         self.assertEqual(calls, ['ls', 'read', 'edit', 'write'])
-        self.assertEqual([t for v, t in out if v == 'TOOLEND'], ['ok', 'error'])
+        self.assertEqual([t for v, t in out if v == 'TOOLEND'], ['ok', 'error', 'declined'])  # unanswered: declined
         self.assertIn('line 30 of src/main.c', ''.join(t for v, t in out if v == 'TOOLOUT'))
         self.assertEqual([v for v, _ in out][-3:], ['TEXT', 'STATS', 'DONE'])
 

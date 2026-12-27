@@ -13,6 +13,8 @@ enum {
     KEY_WORD_RIGHT,
     KEY_LINE_START,               // Cmd with the arrows, where the terminal sends it
     KEY_LINE_END,
+    KEY_PASTE,                    // the marks around a pasted block (bracketed paste)
+    KEY_PASTE_END,
 };
 // Alt-x arrives as Escape then x. The input layer reports it as x with this bit set.
 #define KEY_META (1 << 24)
@@ -26,8 +28,9 @@ void terminal_bind_keys(void);
 // terminal_query_keyboard() asks the terminal before curses starts (CSI ? u, then a device-attributes request that
 // every terminal answers) and returns whether it supports the protocol. C2SI_KITTY_KEYS=0 skips it.
 bool terminal_query_keyboard(void);
-// Push the "disambiguate" mode on the alternate screen once curses has switched to it, and pop it before endwin().
-// A crash pops it too; terminals keep one stack per screen, so the shell's own screen is never touched.
+// Turn on bracketed paste and, where it is supported, push the protocol's "disambiguate" mode, once curses has switched
+// to the alternate screen, and undo both before endwin(). A crash undoes them too; terminals keep one stack of modes
+// per screen, so the shell's own screen is never touched.
 void terminal_keyboard_on(void);
 void terminal_keyboard_off(void);
 // True while the protocol is on: Cmd-P and Cmd-A can arrive, so hints name them.

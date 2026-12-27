@@ -67,8 +67,10 @@ bool child_read(struct child *child, bool (*on_frame)(void *context, char *line,
         if (got < 0 && errno == EINTR) continue;
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
         if (got <= 0) {
+            // The end of the process follows, and says why. child_tick ends one that stays.
             close_fd(&child->output);
-            return got == 0 && (child->closing || buffer->len == 0);
+            if (!child->closing) child->deadline = clock_ms() + 1000;
+            return got == 0;
         }
         total += (size_t)got;
         if (child->closing) continue;
@@ -93,12 +95,21 @@ bool child_read(struct child *child, bool (*on_frame)(void *context, char *line,
     return true;
 }
 
+static void keep_error(struct child *child, const char *text, size_t size)
+{
+    if (size > CHILD_ERRORS) text += size - CHILD_ERRORS, size = CHILD_ERRORS;
+    const size_t kept = child->errors_len > CHILD_ERRORS - size ? CHILD_ERRORS - size : child->errors_len;
+    memmove(child->errors, child->errors + child->errors_len - kept, kept);
+    memcpy(child->errors + kept, text, size);
+    child->errors_len = kept + size;
+}
+
 void child_drain_errors(struct child *child)
 {
     char block[8192];
     for (size_t total = 0; child->error >= 0 && total < IO_BATCH;) {
         const ssize_t got = read(child->error, block, sizeof(block));
-        if (got > 0) total += (size_t)got, child->errors = true;
+        if (got > 0) total += (size_t)got, keep_error(child, block, (size_t)got);
         else if (got < 0 && errno == EINTR) continue;
         else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         else close_fd(&child->error);
@@ -112,6 +123,7 @@ bool child_spawn(struct child *child, char *const argv[])
     if (opened) opened = nonblocking(pipes[0][1]) && nonblocking(pipes[1][0]) && nonblocking(pipes[2][0]);
     const pid_t pid = opened ? fork() : -1;
     if (pid == 0) {
+        // Only here, not in the parent too: of two calls at the same moment, macOS can fail either with EPERM.
         if (setpgid(0, 0) < 0) _exit(126);
         if (dup2(pipes[0][0], STDIN_FILENO) < 0 || dup2(pipes[1][1], STDOUT_FILENO) < 0 ||
             dup2(pipes[2][1], STDERR_FILENO) < 0) _exit(126);
@@ -125,7 +137,6 @@ bool child_spawn(struct child *child, char *const argv[])
         (void)write(STDERR_FILENO, error, sizeof(error) - 1);
         _exit(127);
     }
-    if (pid > 0) (void)setpgid(pid, pid);
     close_fd(&pipes[0][0]);
     close_fd(&pipes[1][1]);
     close_fd(&pipes[2][1]);
@@ -148,13 +159,12 @@ bool child_tick(struct child *child)
             /* The unreaped leader still pins the group ID. Clean up any backend descendants first. */
             (void)kill(-child->pid, SIGKILL);
             child->exited = true;
-            child->status = info.si_status ? CLD_KILLED : info.si_code;
             child->deadline = now + 1000;
             close_fd(&child->input);
         }
     }
     if (child->exited) return child->closing || child->output < 0 || now >= child->deadline;
-    if (child->closing && now >= child->deadline) {
+    if ((child->closing || child->output < 0) && now >= child->deadline) {
         (void)kill(-child->pid, child->term_sent ? SIGKILL : SIGTERM);
         child->term_sent = true;
         child->deadline = now + 500;
@@ -162,17 +172,30 @@ bool child_tick(struct child *child)
     return false;
 }
 
-bool child_finish(struct child *child, bool *expected, bool *failed)
+static void last_error(const struct child *child, char *why)
 {
-    *expected = child->closing;
-    *failed = child->status != CLD_EXITED || child->errors;
+    size_t end = child->errors_len;
+    while (end && strchr(" \r\n", child->errors[end - 1])) end--;
+    size_t start = end;
+    while (start && child->errors[start - 1] != '\n') start--;
+    memcpy(why, child->errors + start, end - start);
+    why[end - start] = '\0';
+}
+
+bool child_finish(struct child *child, bool *expected, bool *failed, char why[CHILD_ERRORS + 1])
+{
+    child_drain_errors(child);
     close_fd(&child->input);
     close_fd(&child->output);
     close_fd(&child->error);
-    int status;
+    int status = 0;
     pid_t reaped;
     do { reaped = waitpid(child->pid, &status, WNOHANG); } while (reaped < 0 && errno == EINTR);
     if (!reaped) return false;
+    *expected = child->closing;
+    *failed = status || child->errors_len;
+    last_error(child, why);
+    if (!*why && WIFSIGNALED(status)) (void)strlcpy(why, strsignal(WTERMSIG(status)), CHILD_ERRORS + 1);
     free(child->read.data);
     free(child->send.data);
     *child = CHILD_NONE;
