@@ -3,11 +3,21 @@
 #include "hyper.c"
 
 #if SME_PREFILL
-// MODEL_SME_HYPER (on by default, =0 for NEON): a pass of SME_TOKENS tokens or more does the read's three BF16 products (down and inject on one input,
-// then up) as FP32 outer products on SME, the weights widened exactly, instead of NEON dot products. The sums come in
-// another order than NEON's, so other last bits: on by default where there is SME.
+// MODEL_SME_HYPER (on by default, =0 for NEON) enables FP32 outer products for BF16 and compact hyper prefill.
+// Down and inject share the input transpose. Compact keeps group32 activation rounding, but SME accumulates
+// individual products in FP32 where NEON rescales integer group sums.
 static bool sme_hyper;
 #endif
+
+static bool hyper_uses_sme(unsigned T)
+{
+#if SME_PREFILL
+    return sme_hyper && use_sme && T >= sme_tokens;
+#else
+    (void)T;
+    return false;
+#endif
+}
 
 // The elementwise passes are per token, so token ranges of them in the pool give the bits of one pass (span_run).
 #define HYPER_SPAN_TOKENS 16
@@ -163,30 +173,12 @@ static void hyper_read_product(const struct hyper_p *p, const struct hyper_w *w,
     struct hyper_pass pass = {.p = p, .weight = vector_f32(w->norm), .a = H + (size_t)first * channels, .y = Hn};
     span_run(hyper_norm_span, &pass, T, HYPER_SPAN_TOKENS);
     kscope_set(K_HYPER, KBITS_BF16);
-#if SME_PREFILL
-    const bool sme = sme_hyper && use_sme && T >= sme_tokens;  // decode (T = 1) and shorter passes keep the NEON path and MODEL_HYPER_FUSE
-#else
-    const bool sme = false;
-#endif
+    const bool sme = hyper_uses_sme(T);
 #if MODEL_MIXED_HYPER
     if (packed) {
         kscope_set(K_HYPER, packed->db);
 #if MODEL_COMPACT_HYPER
-        if (inject && T == 1) {
-            // Down and injection see the same normalized row. Pack it once per decode read.
-            int8_t input[MIX_CHANNELS];
-            float scales[MIX_CHANNELS / 32];
-            g32_pack(Hn, MIX_CHANNELS / 32, input, scales);
-            g32_packed_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, input, scales, down, 1);
-            kscope_set(K_HYPER, 8);
-            g32_packed_product(w->inject, 8, p->streams, MIX_CHANNELS, input, scales, inject, 1);
-        } else {
-            g32_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T);
-            if (inject) {
-                kscope_set(K_HYPER, 8);
-                g32_product(w->inject, 8, p->streams, MIX_CHANNELS, Hn, inject, T);
-            }
-        }
+        g32_hyper_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T, sme, w->inject, p->streams, inject);
 #else
         g32_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T);
         const struct bf16_job job = {bf16_rows(w->inject), Hn, inject, p->streams};
@@ -212,7 +204,11 @@ static void hyper_read_product(const struct hyper_p *p, const struct hyper_w *w,
 #if MODEL_MIXED_HYPER
     if (packed) {
         kscope_set(K_HYPER, packed->ub);
+#if MODEL_COMPACT_HYPER
+        g32_hyper_product(packed->up, packed->ub, MIX_CHANNELS, MIX_RANK, down, mix, T, sme, 0, 0, NULL);
+#else
         g32_product(packed->up, packed->ub, MIX_CHANNELS, MIX_RANK, down, mix, T);
+#endif
     } else
 #endif
     if (hyper_fuse_applies(p, T, sme)) {

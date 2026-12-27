@@ -82,14 +82,19 @@ static void g32_rows(void *context, unsigned first, unsigned end)
         g32_kernel(p, first, end, p->tokens, p->bits);
 }
 
+static inline float g32_scale(const float *v)
+{
+    float32x4_t peak = vdupq_n_f32(0);
+    for (unsigned j = 0; j < 32; j += 4)
+        peak = vmaxq_f32(peak, vabsq_f32(vld1q_f32(v + j)));
+    return fmaxf(vmaxvq_f32(peak) / 127, 1e-30f);
+}
+
 static void g32_pack(const float *x, unsigned groups, int8_t *input, float *scale)
 {
     for (unsigned i = 0; i < groups; ++i) {
         const float *v = x + i * 32;
-        float32x4_t peak = vdupq_n_f32(0);
-        for (unsigned j = 0; j < 32; j += 4)
-            peak = vmaxq_f32(peak, vabsq_f32(vld1q_f32(v + j)));
-        scale[i] = fmaxf(vmaxvq_f32(peak) / 127, 1e-30f);
+        scale[i] = g32_scale(v);
         const float inv = 1 / scale[i];
         for (unsigned j = 0; j < 32; j += 8) {
             int16x4_t a = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + j), inv)));

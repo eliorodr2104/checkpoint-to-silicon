@@ -84,7 +84,8 @@ struct bf16_job { const uint16_t *weight; const float *input; float *output; uns
 static struct {
     unsigned first[BF16_JOBS + 1], cols, T;
     struct bf16_job job[BF16_JOBS];
-    const float *xt;
+    float *xt;
+    unsigned g32_bits[BF16_JOBS];  // 0 for BF16, otherwise one width per compact projection
 } bf;
 
 static void bf16_task(const struct phase *p, unsigned u)
@@ -198,7 +199,7 @@ static inline void transpose4(float32x4_t a[4])
 static void bf16_transpose_task(const struct phase *p, unsigned tile)
 {
     (void)p;
-    float *out = (float *)bf.xt + (size_t)tile * bf.cols * 32;
+    float *out = bf.xt + (size_t)tile * bf.cols * 32;
     const float *x = bf.job[0].input;
     for (unsigned r = 0; r < 32; r += 4) {
         const unsigned t = 32 * tile + r;
@@ -243,6 +244,14 @@ static void bf16_panel(float *panel, const uint16_t *w, unsigned cols, unsigned 
         for (unsigned c = 0; c < cols; ++c) vst1q_f32(panel + (size_t)c * 32 + i, vdupq_n_f32(0));
 }
 
+#if MODEL_COMPACT_HYPER
+static void g32_panel(float *panel, const struct bf16_job *m, unsigned r0, unsigned rows, unsigned bits);
+// Even a single 32-token tile can keep the pool busy quantizing a wide input.
+enum { G32_TRANSPOSE_COLS = 256 };
+static unsigned g32_chunks(void) { return (bf.cols + G32_TRANSPOSE_COLS - 1) / G32_TRANSPOSE_COLS; }
+static void g32_transpose_task(const struct phase *p, unsigned unit);
+#endif
+
 // One 32-row panel: widened and transposed once (rows past the matrix zero), then every token tile.
 static void bf16_sme_task(const struct phase *p, unsigned u)
 {
@@ -259,10 +268,46 @@ static void bf16_sme_task(const struct phase *p, unsigned u)
         check(panel != NULL, "bf16 allocation failed");
         capacity = cols;
     }
-    bf16_panel(panel, m->weight + (size_t)r0 * cols, cols, n);
+#if MODEL_COMPACT_HYPER
+    if (bf.g32_bits[k]) g32_panel(panel, m, r0, n, bf.g32_bits[k]);
+    else
+#endif
+        bf16_panel(panel, m->weight + (size_t)r0 * cols, cols, n);
     for (unsigned t0 = 0; t0 < bf.T; t0 += 32)
         sme_tile_store(panel, bf.xt + (size_t)(t0 / 32) * cols * 32, cols, m->output + (size_t)t0 * m->rows + r0, m->rows, n,
                        bf.T - t0 < 32 ? bf.T - t0 : 32);
+}
+
+static void panel_multiply(unsigned count, const struct bf16_job *jobs, unsigned cols, unsigned T, const unsigned *bits)
+{
+    static float *xt;
+    static size_t capacity;
+    const size_t floats = (size_t)(T + 31) / 32 * 32 * cols;
+    if (floats > capacity) {
+        free(xt);
+        xt = aligned_alloc(128, floats * sizeof(float));
+        check(xt != NULL, "bf16 allocation failed");
+        capacity = floats;
+    }
+    double bytes = 0, elements = 0;
+    bf.cols = cols, bf.T = T, bf.first[0] = 0, bf.xt = xt;
+    for (unsigned k = 0; k < count; ++k) {
+        bf.job[k] = jobs[k];
+        bf.g32_bits[k] = bits ? bits[k] : 0;
+        const double weights = (double)jobs[k].rows * cols;
+        elements += weights;
+        bytes += bits ? weights / 32 * (2 + 4 * bits[k]) : weights * sizeof(uint16_t);
+        bf.first[k + 1] = bf.first[k] + (jobs[k].rows + 31) / 32;
+    }
+#if MODEL_COMPACT_HYPER
+    if (bits) tasks(g32_transpose_task, ((T + 31) / 32) * g32_chunks());
+    else
+#endif
+        tasks(bf16_transpose_task, (T + 31) / 32);
+    struct phase *p = next_phase();  // tasks(bf16_sme_task, ...) with the weight bytes and multiply-adds
+    *p = (struct phase){.task = bf16_sme_task, .first = {bf.first[count]}, .task_bytes = bytes,
+                        .flops = 2.0 * elements * T};
+    run_pool(p);
 }
 #endif
 
@@ -300,27 +345,7 @@ static void bf16_multiply(unsigned count, const size_t *offset, const unsigned *
     for (unsigned k = 0; k < count; ++k) jobs[k] = (struct bf16_job){bf16_rows(offset[k]), x, y[k], rows[k]};
 #if SME_PREFILL
     if (use_sme && T >= sme_tokens) {
-        static float *xt;
-        static size_t capacity;
-        const size_t floats = (size_t)(T + 31) / 32 * 32 * cols;
-        if (floats > capacity) {
-            free(xt);
-            xt = aligned_alloc(128, floats * sizeof(float));
-            check(xt != NULL, "bf16 allocation failed");
-            capacity = floats;
-        }
-        bf.cols = cols, bf.T = T, bf.first[0] = 0, bf.xt = xt;
-        for (unsigned k = 0; k < count; ++k) {
-            bf.job[k] = jobs[k];
-            bf.first[k + 1] = bf.first[k] + (rows[k] + 31) / 32;
-        }
-        tasks(bf16_transpose_task, (T + 31) / 32);
-        double elements = 0;
-        for (unsigned k = 0; k < count; ++k) elements += (double)rows[k] * cols;
-        struct phase *p = next_phase();  // tasks(bf16_sme_task, ...) with the weight bytes and multiply-adds
-        *p = (struct phase){.task = bf16_sme_task, .first = {bf.first[count]}, .task_bytes = elements * sizeof(uint16_t),
-                            .flops = 2.0 * elements * T};
-        run_pool(p);
+        panel_multiply(count, jobs, cols, T, NULL);
         return;
     }
 #endif
