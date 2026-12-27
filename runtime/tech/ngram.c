@@ -1,6 +1,6 @@
 // Hashed n-gram embedding run-time kernels and row service (ngram.h).
 // Read rows with pread and F_NOCACHE on the global queue, as for streamed experts. Duplicate rows within a
-// prompt are read once. The service does not keep a persistent row cache.
+// prompt are read once. ngram_cache_open adds a bounded cache of the rows read from one published table.
 #include "ngram.h"
 #include "ngram_compact.h"
 
@@ -32,6 +32,35 @@ static void ngram_hash_rows(const struct ngram_hash_p *h, uint32_t *context, con
         for (unsigned i = h->order - 2; i > 0; --i) context[i] = id == h->eos ? h->eos : context[i - 1];
         context[0] = id;
     }
+}
+
+// Rows of one authenticated table kept across reads, as ngram_fetch_rows returns them: n-grams that come back, and the
+// positions a rejected draft fetches again, skip the SSD, the SHA-256 and the decoding. Direct mapped, NGRAM_CACHE_BYTES of
+// rows at most. A row enters only after its block's digest matched, so a hit gives the bytes of a read. The table's one
+// batch in flight (its buffers) also serializes the cache. A caller opts in: without it every fetch authenticates again.
+#define NGRAM_CACHE_BYTES ((size_t)4 << 20)
+static struct ngram_cache {
+    const struct ngram_table *table;
+    unsigned shift;                          // 64 - log2(slots)
+    size_t row_bytes, bytes;
+    uint64_t *tag, hits;                     // tag: row + 1, 0 empty
+    unsigned char *rows;
+} ngram_cache;
+
+static size_t ngram_cache_slot(uint64_t row) { return (size_t)((row * UINT64_C(0x9e3779b97f4a7c15)) >> ngram_cache.shift); }
+
+static size_t ngram_cache_open(const struct ngram_table *t)  // the bytes it holds, 0: no cache
+{
+    if (ngram_cache.table || !t->digests) return 0;
+    const size_t row = t->format == NGRAM_PLE_BF16 ? t->row_bytes : (size_t)t->row_bytes * 2;  // BF16, or decoded FP32
+    unsigned bits = 0;
+    while (bits < 20 && (row + sizeof(uint64_t)) << (bits + 1) <= NGRAM_CACHE_BYTES) ++bits;
+    if (!bits) return 0;
+    const size_t slots = (size_t)1 << bits, bytes = slots * (row + sizeof(uint64_t));
+    uint64_t *tag = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (tag == MAP_FAILED) return 0;
+    ngram_cache = (struct ngram_cache){t, 64 - bits, row, bytes, tag, 0, (unsigned char *)(tag + slots)};
+    return bytes;
 }
 
 static bool ngram_open_parts_batched(struct ngram_table *t, const struct ngram_part *parts, unsigned count,
@@ -170,6 +199,10 @@ static void ngram_close(struct ngram_table *t)
         dispatch_release(t->group);
 #endif
     }
+    if (ngram_cache.table == t) {
+        munmap(ngram_cache.tag, ngram_cache.bytes);
+        memset(&ngram_cache, 0, sizeof(ngram_cache));
+    }
     if (t->blocks) munmap(t->blocks, (size_t)t->round * t->align);
     for (unsigned i = 0; i < t->extent_count; ++i)
         if (t->extents[i].owns_fd) close(t->extents[i].fd);
@@ -195,12 +228,19 @@ static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsign
     const unsigned width = t->row_bytes / sizeof(uint16_t);
     const size_t out_bytes = compact ? (size_t)width * sizeof(float) : t->row_bytes;
     if ((size_t)n > SIZE_MAX / out_bytes) return false;
+    const bool cached = ngram_cache.table == t;
     for (unsigned r0 = 0; r0 < n;) {
-        const unsigned m = n - r0 < t->round ? n - r0 : t->round;
+        const unsigned batch = n - r0 < t->round ? n - r0 : t->round;
         struct ngram_entry *e = t->entries;
-        for (unsigned i = 0; i < m; ++i) {
-            if (rows[r0 + i] >= t->rows) return false;
-            e[i] = (struct ngram_entry){.row = rows[r0 + i], .index = r0 + i};
+        unsigned m = 0;
+        for (unsigned i = 0; i < batch; ++i) {
+            const uint64_t row = rows[r0 + i];
+            if (row >= t->rows) return false;
+            const size_t slot = cached ? ngram_cache_slot(row) : 0;
+            if (cached && ngram_cache.tag[slot] == row + 1) {
+                memcpy((unsigned char *)out + (size_t)(r0 + i) * out_bytes, ngram_cache.rows + slot * out_bytes, out_bytes);
+                ++ngram_cache.hits;
+            } else e[m++] = (struct ngram_entry){.row = row, .index = r0 + i};
         }
         qsort(e, m, sizeof(*e), entry_order);
         unsigned blocks = 0, extent_index = 0;
@@ -269,8 +309,13 @@ static bool ngram_fetch_rows(struct ngram_table *t, const uint64_t *rows, unsign
             if (compact) {
                 if (!ngram_unpack_row(source, e[i].format, width, (float *)dest)) return false;
             } else memcpy(dest, source, out_bytes);
+            if (cached) {
+                const size_t slot = ngram_cache_slot(e[i].row);
+                ngram_cache.tag[slot] = e[i].row + 1;
+                memcpy(ngram_cache.rows + slot * out_bytes, dest, out_bytes);
+            }
         }
-        r0 += m;
+        r0 += batch;
     }
     t->stats.rows += n, t->stats.ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6;
     return true;
