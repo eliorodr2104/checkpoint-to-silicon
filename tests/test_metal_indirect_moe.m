@@ -6,6 +6,9 @@
 //     tests/test_metal_indirect_moe.m -framework Metal -framework Foundation
 //     -Wl,-sectcreate,__TEXT,__metallib,build/metal_ops.metallib -o build/test_metal_indirect_moe
 //   build/test_metal_indirect_moe [bench [pool MiB]]
+// The runtime's own visits (MODEL_GPU_BATCH) on a linked model, greedy tokens with and without them, equal for plain SwiGLU:
+//   MODELC_METAL_HYBRID=1 build/test_moe_native data/models/tiny-qwen3moe tests/fixtures/tiny-qwen3moe-bits.json 2
+//   build/test_metal_indirect_moe runtime build/moe.XXXXXX/bin build/moe.XXXXXX/ids
 #define main decode_batch_main
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type"
@@ -360,6 +363,69 @@ static void refuses(void)
 
 // known: the routes given in advance, one command, as no model can. indirect: one command routed on the GPU. waits: the CPU
 // routes each layer after waiting for the one before. polls: the same, spinning on a shared event instead of sleeping.
+// The runtime's shared expert: up to 8 rows take the batch kernels once they are open, longer calls stay on the tiled ones.
+static void shared_expert(void)
+{
+    enum { D = 256, H = 128, ROWS = 12 };
+    static const unsigned size[4][2] = {{H, D}, {H, D}, {D, H}, {1, D}};
+    size_t at[4], end = 0;
+    const uint16_t *w[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        at[i] = end, w[i] = (const uint16_t *)(void *)(pool + end), end += size[i][0] * size[i][1] * sizeof(uint16_t);
+        fill_bf16((uint16_t *)(void *)(pool + at[i]), size[i][0], size[i][1]);
+    }
+    W = D, F = H;
+    static float x[ROWS * D], expected[ROWS * D], down[ROWS * D];
+    float logit[ROWS], factor[ROWS];
+    for (unsigned i = 0; i < ROWS * D; ++i) x[i] = uniform() - .5f;
+    cpu_ffn(w, H, ROWS, x, expected), cpu_bf16(w[3], x, 1, D, ROWS, logit);
+    const struct gpu_hybrid_config config = {.weights = pool, .weight_bytes = end, .budget = 64 << 20, .width = D, .capacity = ROWS, .shared_hidden = H};
+    const struct gpu_batch_config batch = {D, H, ROUTES, 0, 0, signs[0], signs[1]};
+    assert(gpu_hybrid_open(&config));
+    for (unsigned open = 0; open < 2; ++open) {
+        if (open) assert(gpu_batch_open(&batch, 64 << 20));
+        for (unsigned T = 1; T <= ROWS; ++T)
+            for (unsigned gated = 0; gated < 2; ++gated) {
+                const bool taken = gpu_shared_begin(x, T, H, at[0], at[1], at[2], gated ? at[3] : SIZE_MAX), exact = open && T <= BLOCK;
+                assert(taken == (open || T > 1));
+                if (!taken) continue;
+                assert(gpu_shared_join(down, factor));
+                const double error = compare(down, expected, (size_t)T * D).rel;
+                assert(exact ? !memcmp(down, expected, (size_t)T * D * sizeof(float)) : error < 1e-4);
+                for (unsigned t = 0; gated && t < T; ++t) {
+                    const float want = 1 / (1 + expf(-logit[t]));
+                    assert(exact ? factor[t] == want : fabsf(factor[t] - want) < 1e-5f);
+                }
+            }
+    }
+    printf("\nShared expert: 1 to 8 rows equal the CPU's bit for bit on the batch kernels, 9 to 12 rows within 1e-4 on the tiled ones\n");
+}
+
+static void runtime(const char *binary, const char *ids)
+{
+    enum { TEXT = 1 << 20 };
+    char *text[2];
+    unsigned visits = 0;
+    setenv("MODEL_PREFILL", "neon", 1);
+    for (unsigned on = 0; on < 2; ++on) {
+        char command[2048];
+        assert(snprintf(command, sizeof(command), "MODEL_GPU_BATCH=%u '%s' generate 200 < '%s'", on, binary, ids) < (int)sizeof(command));
+        FILE *run = popen(command, "r");
+        assert(run && (text[on] = calloc(1, TEXT)));
+        fread(text[on], 1, TEXT - 1, run);
+        assert(!pclose(run));
+        char *metrics = strstr(text[on], "METRICS");
+        assert(metrics);
+        const char *count = strstr(metrics, "\"gpu_batch_visits\":");
+        assert(!on == !count);
+        if (on) visits = (unsigned)atoi(strchr(count, ':') + 1);
+        *metrics = 0;
+    }
+    assert(visits && *text[0] && !strcmp(text[0], text[1]));
+    printf("MODEL_GPU_BATCH: %u visits on Metal, 200 greedy tokens equal the CPU's\n", visits);
+    free(text[0]), free(text[1]);
+}
+
 enum arm { KNOWN, INDIRECT, WAITS, POLLS, ARMS };
 struct cost { double wall, gpu, router; };  // microseconds per step
 static struct cost step(enum arm arm, unsigned layers, unsigned T, const struct metal_route_choice *known)
@@ -467,6 +533,7 @@ static void bench_empty(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "runtime")) return runtime(argv[2], argv[3]), 0;
     const bool benchmark = argc > 1 && !strcmp(argv[1], "bench");
     @autoreleasepool {
         pool_bytes = (size_t)(benchmark ? argc > 2 ? atoi(argv[2]) : 768 : 512) << 20;
@@ -489,7 +556,7 @@ int main(int argc, char **argv)
             single("small", 128, 192, small), single("Qwen4", 2048, 512, qwen4), single("Inkling", 2304, 1152, inkling);
             chained("Qwen4", 2048, 512, qwen4, 8), chained("Qwen4", 2048, 512, qwen4, CHAIN);
             chained("Inkling", 2304, 1152, inkling, 8), chained("Inkling", 2304, 1152, inkling, CHAIN);
-            missing(), refuses();
+            missing(), refuses(), shared_expert();
             return 0;
         }
         printf("Medians of %d interleaved steps, ms per step. known: routes given in advance, one command. indirect: one command routed on the\n"

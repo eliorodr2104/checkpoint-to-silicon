@@ -201,6 +201,8 @@ size_t gpu_batch_open(const struct gpu_batch_config *c, size_t budget)
     }
 }
 
+void gpu_batch_softcap(float gate_cap, float up_cap) { batch_config.gate_cap = gate_cap, batch_config.up_cap = up_cap; }
+
 // A contiguous readable range. Unlike borrow() it may cross VM entries: the kernel splits a large anonymous arena.
 static bool batch_readable(uintptr_t base, size_t length)
 {

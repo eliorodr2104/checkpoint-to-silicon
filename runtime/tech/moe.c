@@ -1052,6 +1052,49 @@ static void expert_quant(float *x, unsigned T, bool residual)
     kscope = outer;
 }
 
+#if MODEL_GPU_HYBRID
+// MODEL_GPU_BATCH: the whole visit in one Metal command, once its reads have landed. A plain SwiGLU gives the CPU's bits, a
+// softcapped one its values up to int8 roundings. False, with out untouched, leaves the visit to the CPU: an expert kept as
+// a table, MX4 or 5 to 8 bits, a visit SME would share, memory pressure, or a range Metal cannot map.
+static bool expert_batch(const struct moe_c *c, const unsigned *used, const struct weight *where, _Atomic uint32_t *const *pending,
+                         unsigned count, unsigned T, const float *x, float *out)
+{
+    if (!gpu_batch.visit || T > METAL_BATCH_TOKENS || metal_pressure() || demand_trace.visit || (fp8_inputs && c->round_inputs)) return false;
+#if SME_PREFILL
+    if (use_sme && T >= sme_tokens) return false;
+#endif
+    struct gpu_batch_expert visit[METAL_BATCH_TOKENS * MOE_K];
+    for (unsigned i = 0; i < count; ++i) {
+        struct weight part[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            part[j] = expert_matrix(c->experts, where[i], j);
+            if (part[j].bits < 2 || part[j].bits > 4) return false;
+        }
+        visit[i] = (struct gpu_batch_expert){weight_base(part[0]), weight_base(part[1]), weight_base(part[2]),
+                                             part[0].bits, part[1].bits, part[2].bits, 0, NULL, NULL};
+        visit[i].tokens = route_rows(used[i], &visit[i].token, &visit[i].weight);
+    }
+    if (!gpu_batch.bound) {
+        gpu_batch.bound = (!tier.prefix_bytes || gpu_batch.bind(tier.prefix, tier.prefix_bytes))
+                          && (!tier.active || gpu_batch.bind(tier.slots, slot_at(tier.active)));
+        if (!gpu_batch.bound) {
+            gpu_batch.bind(NULL, 0), gpu_batch.visit = NULL;
+            fputs("metal: the experts in memory do not fit a Metal buffer; batched expert visits use the CPU\n", stderr);
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        shared_ahead(pending[i]);
+        df_ahead(pending[i]);
+        expert_wait(pending[i]);
+    }
+    gpu_batch.softcap(c->gate_cap, c->up_cap);
+    if (!gpu_batch.visit(visit, count, T, x, out)) return false;
+    ++gpu_batch.visits;
+    return true;
+}
+#endif
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing). x: the router's
@@ -1198,6 +1241,9 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
             if (!i) {
                 // Preparing activations uses fixed storage and can run while the first expert reads are in flight.
                 if (!scheduled && T == 1 && batch.spare_slots) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0], batch.spare_slots);
+#if MODEL_GPU_HYBRID
+                if (loaded == count && expert_batch(c, used, where, pending, count, T, xe[0], out[0])) break;
+#endif
                 const uint64_t mark = detail_start();
                 expert_quant(xe[0], T, residual);
                 detail_end(DETAIL_QUANT, mark);
@@ -1352,7 +1398,8 @@ static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, 
     shared_job.state = SHARED_NONE;
     shared_prepare(c, w, x, T);
 #if MODEL_GPU_HYBRID
-    if (hybrid_prefill && (hybrid_ops & HYBRID_SHARED) && T > 1
+    const bool batched = gpu_batch.visit && T <= METAL_BATCH_TOKENS && !metal_pressure();  // MODEL_GPU_BATCH: decode too
+    if ((batched || (hybrid_prefill && T > 1)) && (hybrid_ops & HYBRID_SHARED)
         && gpu_shared_begin(x[0], T, c->shared_hidden, w->gate, w->up, w->down, w->mix))
         shared_job.state = SHARED_GPU;
 #endif

@@ -86,6 +86,8 @@ struct gpu_batch_config {
 };
 // Returns the charged workspace bytes, or zero. Weights must use the centered correction without a residual plane.
 size_t gpu_batch_open(const struct gpu_batch_config *config, size_t budget);
+// The activation of the next visits, as gate_cap and up_cap above, for a model whose MoE ops differ.
+void gpu_batch_softcap(float gate_cap, float up_cap);
 // Lets visits read experts inside this live mapping, without a copy. Metal keeps all pages of a bound range resident while
 // a command uses it, so bind charged slots and the pinned prefix, never a reservation. Null drops every range: do that
 // before unmapping or remapping part of one.
