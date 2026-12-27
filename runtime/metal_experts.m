@@ -201,6 +201,8 @@ size_t gpu_batch_open(const struct gpu_batch_config *c, size_t budget)
     }
 }
 
+void gpu_batch_softcap(float gate_cap, float up_cap) { batch_config.gate_cap = gate_cap, batch_config.up_cap = up_cap; }
+
 // A contiguous readable range. Unlike borrow() it may cross VM entries: the kernel splits a large anonymous arena.
 static bool batch_readable(uintptr_t base, size_t length)
 {
@@ -256,9 +258,7 @@ static struct metal_loop_view batch_view(const unsigned char *p, size_t size)
 
 static size_t batch_expert_bytes(unsigned rows, unsigned cols, unsigned bits)
 {
-    if (bits < 2 || bits > 4 || !rows || !cols || cols % 64) return 0;
-    const size_t groups = cols / 64;
-    return (size_t)rows * groups * (2 + 8 * bits);
+    return bits < 2 || bits > 4 || !rows || !cols || cols % 64 ? 0 : expert_matrix_size(rows, cols, bits);
 }
 
 bool gpu_batch_experts(const struct gpu_batch_expert *experts, unsigned count, unsigned tokens, const float *x, float *out)

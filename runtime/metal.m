@@ -311,7 +311,7 @@ static id<MTLComputePipelineState> shared_activate;
 static unsigned shared_limit;
 static struct metal_pass shared_pass;
 static unsigned shared_tokens;
-static size_t shared_mix;
+static size_t shared_mix, shared_down;  // shared_down: 0, or after the mixing logits when the batch kernels ran
 static bool shared_gated;
 static id<MTLBuffer> hyper_rows;
 static id<MTLComputePipelineState> hyper_norm, hyper_mid, hyper_mix;
@@ -576,21 +576,43 @@ static void encode_short(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> sta
     project(encoder, weights, delta + weight, staging, input, output, args);
 }
 
+// Up to METAL_BATCH_TOKENS rows on the batch kernels, to the CPU's bits: the join applies the mixing gate's sigmoid there.
+static bool encode_shared_batch(id<MTLComputeCommandEncoder> encoder, unsigned T, unsigned F, size_t gate, size_t up, size_t down,
+                                size_t mix, size_t hidden)
+{
+    const struct metal_batch_args one = {1, hybrid_width, T, {0, 1, 2, 3, 4, 5, 6, 7}};
+    const struct metal_batch_ffn ffn = {hybrid_width, F, T, {weights, delta + gate}, {weights, delta + up}, {weights, delta + down},
+                                        {shared_rows, 0}, {shared_rows, shared_down}, {shared_rows, hidden}};
+    return (mix == SIZE_MAX || metal_batch_bf16(encoder, &batch_kernels, (struct metal_loop_view){weights, delta + mix},
+                                                ffn.input, (struct metal_loop_view){shared_rows, shared_mix}, &one))
+        && metal_batch_ffn(encoder, &batch_kernels, &ffn);
+}
+
 bool gpu_shared_begin(const float *input, unsigned T, unsigned F, size_t gate, size_t up, size_t down, size_t mix)
 {
     ++hybrid_metrics.rejected[M_SHARED];
     const unsigned W = hybrid_width;
     const bool gated = mix != SIZE_MAX;
-    if (hybrid_failed || !shared_rows || T < 2 || T > hybrid_capacity || !F || F > shared_limit || F > UINT32_MAX / T
+    if (hybrid_failed || !shared_rows || T < (batch_stage ? 1 : 2) || T > hybrid_capacity || !F || F > shared_limit || F > UINT32_MAX / T
         || !bf16_fits(gate, F, W) || !bf16_fits(up, F, W) || !bf16_fits(down, W, F)
         || (gated && !bf16_fits(mix, 1, W))) return false;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = metal_pass_begin(&shared_pass, queue);
         if (!enc) return false;
         const size_t g = (size_t)T * W * sizeof(float), u = g + (size_t)T * F * sizeof(float);
-        shared_mix = u + (u - g), shared_gated = gated, shared_tokens = T;
+        shared_mix = u + (u - g), shared_down = 0, shared_gated = gated, shared_tokens = T;
         memcpy(shared_rows.contents, input, g);
         hybrid_metrics.activation_stage += g;
+        const size_t rows = shared_mix + (T + 3) / 4 * 16;  // the batch kernels take whole float4 rows
+        if (batch_stage && T <= METAL_BATCH_TOKENS && W % 8 == 0 && F % 8 == 0 && rows + g <= shared_rows.length) {
+            shared_down = rows;
+            if (!encode_shared_batch(enc, T, F, gate, up, down, mix, g)) {
+                metal_pass_cancel(&shared_pass);
+                return false;
+            }
+            metal_pass_submit(&shared_pass);
+            return true;
+        }
         encode_tiled(enc, shared_rows, gate, 0, g, W, F, T);
         encode_tiled(enc, shared_rows, up, 0, u, W, F, T);
         if (gated) encode_short(enc, shared_rows, mix, 0, shared_mix, W, 1, T);
@@ -614,8 +636,9 @@ bool gpu_shared_join(float *down, float *factors)
 {
     @autoreleasepool {
         if (!shared_pass.command || !metal_pass_join(&shared_pass, M_SHARED, shared_gated ? 5 : 4)) return false;
-        memcpy(down, shared_rows.contents, (size_t)shared_tokens * hybrid_width * sizeof(float));
+        memcpy(down, (unsigned char *)shared_rows.contents + shared_down, (size_t)shared_tokens * hybrid_width * sizeof(float));
         if (shared_gated) memcpy(factors, (unsigned char *)shared_rows.contents + shared_mix, shared_tokens * sizeof(float));
+        for (unsigned t = 0; shared_down && shared_gated && t < shared_tokens; ++t) factors[t] = 1 / (1 + expf(-factors[t]));
         return true;
     }
 }

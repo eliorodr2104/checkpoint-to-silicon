@@ -248,6 +248,15 @@ static bool hybrid_available, hybrid_prefill, hybrid_verifying;
 static unsigned hybrid_ops;
 static unsigned hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches;
 static unsigned hybrid_expert_batches, hybrid_attention_full_batches, hybrid_attention_ring_batches, hybrid_attention_fallbacks;
+// MODEL_GPU_BATCH=1: the routed experts of 1 to 8 rows in one Metal command, read in place (tech/moe.c expert_batch). main
+// sets the calls when it opens, null otherwise. bound: the prefix and the active slots are mapped for the GPU (expert_unbind).
+static struct {
+    bool (*visit)(const struct gpu_batch_expert *experts, unsigned count, unsigned tokens, const float *x, float *out);
+    bool (*bind)(const void *bytes, size_t length);
+    void (*softcap)(float gate_cap, float up_cap);
+    bool bound;
+    unsigned visits;
+} gpu_batch;
 #endif
 #define QUANT_GROUP 64
 #define MAX_2(a, b) ((a) > (b) ? (a) : (b))
@@ -3764,6 +3773,17 @@ static void assign_slot(unsigned s, const struct expert_collection *c, unsigned 
     adaptive_experts.displaced[tier.owner[s]] = false;
 }
 
+// Before a range the GPU reads is remapped or unmapped. The next Metal visit binds what is left (expert_batch).
+// ponytail: drops the unchanged prefix too, whose pages Metal wires again (about 12 ms per GiB on an M4). Bind and drop
+// the slots on their own if a growing KV shrinks them often.
+static void expert_unbind(void)
+{
+#if MODEL_GPU_HYBRID
+    if (gpu_batch.bound) gpu_batch.bind(NULL, 0);
+    gpu_batch.bound = false;
+#endif
+}
+
 // The active slots for the budget and the pressure now (see memory above), at the start of a batch, when no kernel uses
 // a slot. Dropped slots wait for their reads, give their experts up as ghosts and their pages back.
 // The prefix only shrinks when even the slot floor no longer fits; its remaining extents stay in place.
@@ -3781,6 +3801,7 @@ static void expert_fit(void)
         if (tier.prefix_bytes > room - floor) {
             const size_t prefix = (room - floor) / 16384 * 16384, bytes = tier.prefix_bytes - prefix;
             const unsigned char *tail = tier.prefix + prefix;
+            expert_unbind();
             if (tier.locked) munlock(tail, bytes);
             msync((void *)tail, bytes, MS_INVALIDATE);
             check(!munmap((void *)tail, bytes), "expert prefix release failed");
@@ -3797,6 +3818,7 @@ static void expert_fit(void)
     want = want < MOE_K ? MOE_K : want;
     want = want < limit ? want : limit;
     if (want == tier.active) return;
+    expert_unbind();
     const bool shrink = want < tier.active;
 #ifdef MODEL_EXPERT_SCHEDULE_V1
     if (shrink) expert_scheduler_flush(false);
@@ -5963,6 +5985,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #if MODEL_GPU_HYBRID
     hybrid_residual_batches = hybrid_message_batches = hybrid_bf16_batches = hybrid_conv_batches = 0;
     hybrid_expert_batches = hybrid_attention_full_batches = hybrid_attention_ring_batches = hybrid_attention_fallbacks = 0;
+    gpu_batch.visits = 0;
     hybrid_prefill = hybrid_available && !metal_pressure();
 #endif
 #if GPU_PREFILL
@@ -6512,6 +6535,7 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
            "\"hybrid_attention_fallbacks\":%u,\"hybrid_metal_commands\":%u,\"hybrid_metal_ms\":%.6f",
            hybrid_residual_batches, hybrid_message_batches, hybrid_bf16_batches, hybrid_conv_batches, hybrid_expert_batches,
            hybrid_attention_full_batches, hybrid_attention_ring_batches, hybrid_attention_fallbacks, metal.commands, metal.device_ms);
+    if (gpu_batch.visit) printf(",\"gpu_batch_visits\":%u", gpu_batch.visits);
 #endif
     // Process memory accounting: resident (the mapped core and prefix included) plus
     // compressed. Assumption (XNU): a task's compressed ledger keeps counting its pages while their compressor segments
@@ -6716,6 +6740,7 @@ int main(int argc, char **argv)
              "In hybrid mode MODEL_METAL_BF16_TILED=1 tiles bit 4. MODEL_METAL_SHARED=1 submits the shared expert before routing.\n"
              "MODEL_METAL_HYPER=1 runs complete hyper reads. Both branches use tiled FP32 products independently of bit 4.\n"
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
+             "MODEL_GPU_BATCH=1 (experimental, default 0): the routed experts of 1 to 8 rows, decode included, in one Metal command.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
              "Exact MoE decode adapts expert read-ahead to the available expert bytes, pressure and completed reads by default.\n"
@@ -7197,6 +7222,26 @@ int main(int argc, char **argv)
 #else
         fputs("metal: this schedule has no hybrid prefill path; using the CPU\n", stderr);
 #endif
+    }
+    if (setting("GPU_BATCH", 0, 1)) {
+        size_t reserved = 0;
+#if MODEL_GPU_HYBRID && defined(MODEL_EXPERTS)
+        struct gpu_batch_config batch = {.width = MODEL_EXPERT_WIDTH, .hidden = model_collections[0].hidden, .routes = MOE_K};
+        unsigned block[2];
+        rotation_of(batch.width, block, &batch.width_signs), rotation_of(batch.hidden, block + 1, &batch.hidden_signs);
+        const size_t room = memory.bounded ? memory_room() : SIZE_MAX;
+        const size_t floor = !memory.bounded ? 0 : tier.count ? (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES : tier.prefix_bytes;
+        // The kernels take gated experts, the centered correction alone and the default rotation blocks.
+        if (MODEL_EXPERT_MATRICES == 3 && MODEL_EXPERT_COLLECTIONS == 1 && CENTERED_CORRECTION && !(RESIDUAL_INPUTS & (INPUT_GATE_UP | INPUT_DOWN))
+            && block[0] == (batch.width % 128 ? 64 : 128) && block[1] == (batch.hidden % 128 ? 64 : 128)
+            && room > floor && !(tier.skip > 0)) {
+            memory_watch_pressure();
+            reserved = gpu_batch_open(&batch, room - floor);
+        }
+        if (reserved) gpu_batch.visit = gpu_batch_experts, gpu_batch.bind = gpu_batch_bind, gpu_batch.softcap = gpu_batch_softcap;
+        memory_charge(reserved);
+#endif
+        if (!reserved) fputs("metal: batched expert visits unavailable for this schedule, device or memory budget; using the CPU\n", stderr);
     }
     (void)on_cpu;
 #if GPU_PREFILL

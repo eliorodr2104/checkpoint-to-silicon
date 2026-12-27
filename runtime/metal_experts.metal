@@ -91,10 +91,8 @@ static inline float4 batch_codes(ushort4 code) { return float4(as_type<half4>(us
 // A group's dot is at most 64 * 15 * 127, so its FP32 sum is the exact integer in any order. The epilogue then walks the
 // groups in order, with the bits of expert_project_tokens and of the CPU tile.
 template <uint Bits, uint Tokens>
-kernel void affine_batch(device const uchar *weights [[buffer(0)]], device const half4 *q [[buffer(1)]],
-                         device const metal_expert_stats *stats [[buffer(2)]], device float *out [[buffer(3)]],
-                         constant metal_batch_args &a [[buffer(4)]], threadgroup float *sums [[threadgroup(0)]],
-                         uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+static inline void affine_batch_tile(device const uchar *weights, device const half4 *q, device const metal_expert_stats *stats,
+                                     device float *out, metal_batch_args a, threadgroup float *sums, uint tile, uint lane)
 {
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
@@ -149,6 +147,15 @@ kernel void affine_batch(device const uchar *weights [[buffer(0)]], device const
         out[ulong(t) * a.rows + Rows * tile + row] = acc;
     }
 }
+
+template <uint Bits, uint Tokens>
+kernel void affine_batch(device const uchar *weights [[buffer(0)]], device const half4 *q [[buffer(1)]],
+                         device const metal_expert_stats *stats [[buffer(2)]], device float *out [[buffer(3)]],
+                         constant metal_batch_args &a [[buffer(4)]], threadgroup float *sums [[threadgroup(0)]],
+                         uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+    affine_batch_tile<Bits, Tokens>(weights, q, stats, out, a, sums, tile, lane);
+}
 #define AFFINE_BATCH(B, T) template [[host_name("affine_batch" #B "_" #T)]] kernel void affine_batch<B, T>( \
     device const uchar *, device const half4 *, device const metal_expert_stats *, device float *, \
     constant metal_batch_args &, threadgroup float *, uint, uint);
@@ -156,6 +163,25 @@ kernel void affine_batch(device const uchar *weights [[buffer(0)]], device const
 AFFINE_BATCHES(2)
 AFFINE_BATCHES(3)
 AFFINE_BATCHES(4)
+
+// The same product for the jobs batch_route wrote: a threadgroup per tile and job of one bucket.
+template <uint Bits, uint Tokens>
+kernel void affine_route(device const metal_route_expert *table [[buffer(0)]], device const half4 *q [[buffer(1)]],
+                         device const metal_expert_stats *stats [[buffer(2)]], device float *out [[buffer(3)]],
+                         device const metal_route_job *jobs [[buffer(4)]], threadgroup float *sums [[threadgroup(0)]],
+                         uint2 at [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+    const metal_route_job job = jobs[at.y];
+    affine_batch_tile<Bits, Tokens>(table[job.expert].part[job.part], q, stats, out + ulong(job.out) * job.a.rows, job.a, sums,
+                                    at.x, lane);
+}
+#define AFFINE_ROUTE(B, T) template [[host_name("affine_route" #B "_" #T)]] kernel void affine_route<B, T>( \
+    device const metal_route_expert *, device const half4 *, device const metal_expert_stats *, device float *, \
+    device const metal_route_job *, threadgroup float *, uint2, uint);
+#define AFFINE_ROUTES(B) AFFINE_ROUTE(B, 1) AFFINE_ROUTE(B, 2) AFFINE_ROUTE(B, 3) AFFINE_ROUTE(B, 4) AFFINE_ROUTE(B, 8)
+AFFINE_ROUTES(2)
+AFFINE_ROUTES(3)
+AFFINE_ROUTES(4)
 
 // runtime exp_neon, operation by operation: the CPU's bits.
 static inline float4 batch_exp(float4 x)
@@ -235,10 +261,121 @@ kernel void expert_mix_f32(device const float4 *down [[buffer(0)]], device float
 {
 #pragma clang fp contract(off)
     const uint width = a.width / 4;
+    if (p.x >= width) return;  // an indirect dispatch comes in whole threadgroups
     float4 sum = 0;
     for (uint k = 0; k < a.count[p.y]; ++k) {
         const metal_route route = a.route[p.y][k];
         sum += down[ulong(route.row) * width + p.x] * route.weight;
     }
     out[ulong(p.y) * width + p.x] = sum;
+}
+
+// runtime moe_select, then route_lists_build, for the rows of one visit: one threadgroup with a SIMD group per row. Selection
+// compares the logits less their peak, so it takes the CPU's experts with the CPU's ties (the lower id); only two logits whose
+// exponentials round to one float could differ. The weights are FP32 sums of Metal's exp, a few units in the last place off.
+// Every (expert, row) route then finds its place in the ascending expert order by counting the routes before it, and an
+// expert's first route writes its three jobs. An expert outside memory, a width without a dispatch or a row without top_k
+// finite scores halts the chain: this visit and every later one dispatch nothing, and `halted` keeps this layer + 1.
+kernel void batch_route(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                        device const metal_route_expert *table [[buffer(2)]], device metal_route_plan &plan [[buffer(3)]],
+                        device metal_route_job *jobs [[buffer(4)]], device metal_route_choice &choice [[buffer(5)]],
+                        device uint &halted [[buffer(6)]], constant metal_route_args &a [[buffer(7)]],
+                        uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
+                        uint token [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+    constexpr uint PerLane = METAL_ROUTE_EXPERTS / 32;
+    threadgroup uint expert[METAL_BATCH_TOKENS * METAL_BATCH_ROUTES];
+    threadgroup float weight[METAL_BATCH_TOKENS * METAL_BATCH_ROUTES];
+    threadgroup atomic_uint used[METAL_ROUTE_BUCKETS], stop;
+    const uint E = a.experts, K = a.top_k, R = a.tokens * K;
+    const bool before = halted != 0;
+    if (tid < METAL_ROUTE_BUCKETS) atomic_store_explicit(used + tid, 0, memory_order_relaxed);
+    if (!tid) atomic_store_explicit(&stop, before, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!before && token < a.tokens) {
+        device const float *row = logits + token * E;
+        float key[PerLane], score[PerLane], peak = -INFINITY, total = 0, sum = 0;
+        for (uint i = 0, e = lane; i < PerLane; ++i, e += 32) key[i] = e < E ? row[e] : -INFINITY, peak = max(peak, key[i]);
+        peak = simd_max(peak);
+        for (uint i = 0, e = lane; i < PerLane; ++i, e += 32) {
+            if (e >= E) continue;
+            if (a.sigmoid) score[i] = 1 / (1 + precise::exp(-key[i])), key[i] = score[i] + bias[e];
+            else key[i] -= peak, score[i] = precise::exp(key[i]);
+            total += score[i];
+        }
+        total = simd_sum(total);
+        bool finite = total < INFINITY;  // false for a NaN too
+        if (a.sigmoid) total = 1;
+        float taken[METAL_BATCH_ROUTES];
+        for (uint k = 0; finite && k < K; ++k) {
+            uint best = 0;
+            for (uint i = 1; i < PerLane; ++i) best = key[i] > key[best] ? i : best;
+            const float mine = key[best], top = simd_max(mine);
+            const uint e = simd_min(mine == top ? lane + 32 * best : UINT_MAX);
+            finite = top > -INFINITY && top < INFINITY;
+            const bool owner = e == lane + 32 * best;
+            taken[k] = simd_max(owner ? score[best] : 0.0f) / total;
+            sum += taken[k];
+            if (owner) key[best] = -INFINITY;
+            if (!lane) expert[token * K + k] = e;
+        }
+        if (!finite) atomic_store_explicit(&stop, 1, memory_order_relaxed);
+        if (lane < K)
+            weight[token * K + lane] = a.sigmoid ? taken[lane] / (sum + 1e-20f) * a.scale : a.renormalize ? taken[lane] / sum : taken[lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool routed = !atomic_load_explicit(&stop, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // every thread has read `stop` before a missing expert sets it
+    for (uint i = tid; routed && i < R; i += threads) {
+        const uint e = expert[i], t = i / K;
+        uint first = 0, rank = 0, earlier = 0;
+        metal_batch_args rows = {0, 0, 0, {0}};
+        for (uint j = 0; j < R; ++j) {
+            const uint other = expert[j], u = j / K;
+            first += other < e;
+            rank += u == t && other < e;
+            if (other != e) continue;
+            earlier += u < t;
+            rows.row[rows.tokens++] = u;  // once per row: a row's experts are distinct
+        }
+        choice.expert[t][i % K] = e, choice.weight[t][i % K] = weight[i];
+        plan.mix.route[t][rank] = {first + earlier, weight[i]};
+        if (earlier) continue;
+        const metal_route_expert x = table[e];
+        const uint slot = rows.tokens > 4 ? 4 : rows.tokens - 1;
+        for (uint part = 0; part < 3; ++part) {
+            const uint bits = x.bits[part];
+            if (!x.part[part] || bits < 2 || bits > 4 || !(a.widths >> bits & 1)) {
+                atomic_store_explicit(&stop, 1, memory_order_relaxed);
+                break;
+            }
+            const bool down = part == 2;
+            const uint bucket = ((down ? 3 : 0) + bits - 2) * METAL_ROUTE_SLOTS + slot;
+            const uint at = atomic_fetch_add_explicit(used + bucket, 1, memory_order_relaxed);
+            metal_route_job job = {e, part, part == 1 ? R + first : first, rows};
+            job.a.rows = down ? a.width : a.hidden, job.a.cols = down ? a.hidden : a.width;
+            for (uint j = 0; down && j < rows.tokens; ++j) job.a.row[j] = first + j;  // down reads the routed rows
+            jobs[bucket * 2 * R + at] = job;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool go = !atomic_load_explicit(&stop, memory_order_relaxed);
+    for (uint b = tid; b <= METAL_ROUTE_BUCKETS; b += threads) {
+        uint x = (a.width / 4 + 31) / 32, y = a.tokens;  // the mix
+        if (b < METAL_ROUTE_BUCKETS) {
+            const uint rows = 4 * METAL_BATCH_TILES(b % METAL_ROUTE_SLOTS + 1);
+            x = (b < METAL_ROUTE_BUCKETS / 2 ? a.hidden : a.width) / rows, y = atomic_load_explicit(used + b, memory_order_relaxed);
+        }
+        plan.groups[b][0] = go && y ? x : 0, plan.groups[b][1] = go ? y : 0, plan.groups[b][2] = go && y;
+    }
+    if (tid < a.tokens) plan.mix.count[tid] = K;
+    if (!tid) {
+        plan.mix.width = a.width;
+        if (!go && !before) halted = a.layer + 1;
+    }
 }

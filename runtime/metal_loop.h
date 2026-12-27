@@ -67,3 +67,24 @@ struct metal_batch_layer {  // routed affine experts, added in the order given
 };
 size_t metal_batch_experts_scratch(unsigned width, unsigned hidden, unsigned tokens, unsigned routed_rows);
 bool metal_batch_experts(id<MTLComputeCommandEncoder> encoder, const struct metal_batch_kernels *kernels, const struct metal_batch_layer *layer);
+
+// The same visit with its router, selection and expert list on the GPU, so consecutive layers need no wait: a BF16 router
+// [experts][width] over the input rows, the runtime's softmax or sigmoid + bias top_k (without pruned experts), and one
+// indirect dispatch per kernel size and width in `widths` (a mask of 1 << bits; the table has no other width).
+// table: struct metal_route_expert [experts]. The caller makes the buffers its addresses point into resident (useResource)
+// and keeps every expert in place until the command completes. choice: struct metal_route_choice, what the layer chose.
+// halted: one unsigned for the chain, zero before the first layer. A layer that chose an expert outside the table's memory,
+// or whose scores are not finite, sets it to layer + 1 (its choice is valid only in the first case). That layer and the later
+// ones then leave their output alone, so the caller can finish from there; its own dispatches between layers must not
+// overwrite the halted layer's input either.
+struct metal_route_kernels { id<MTLComputePipelineState> affine[3][5], route; };
+bool metal_route_open(struct metal_route_kernels *kernels, id<MTLComputePipelineState> (^load)(NSString *name));
+struct metal_batch_routed {
+    unsigned width, hidden, tokens, experts, top_k, layer, widths;
+    bool sigmoid, renormalize;
+    float scale, gate_cap, up_cap;  // scale: sigmoid only
+    struct metal_loop_view router, bias, table, input, output, width_signs, hidden_signs, scratch, choice, halted;
+};
+size_t metal_batch_routed_scratch(unsigned width, unsigned hidden, unsigned tokens, unsigned experts, unsigned top_k);
+bool metal_batch_routed(id<MTLComputeCommandEncoder> encoder, const struct metal_batch_kernels *kernels,
+                        const struct metal_route_kernels *routing, const struct metal_batch_routed *layer);
