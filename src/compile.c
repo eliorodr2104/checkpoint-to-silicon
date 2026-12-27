@@ -131,6 +131,29 @@ void moe_setup_open(struct moe_setup *x, const struct model *m, const char *corp
             x->calibration.count * x->calibration.length, x->options.weighting, x->options.prior, x->refit ? "on" : "off");
 }
 
+// MODELC_MOE_SENS_ROWS=N: the sensitivity alone on N of every MODELC_MOE_ROWS rows, evenly spaced within each domain
+// (a boosted domain keeps its factor); the fit keeps all rows. Returns the calibration itself when nothing is cut.
+static struct rows sensitivity_rows(const struct moe_setup *x, uint8_t **language)
+{
+    const struct rows all = x->calibration;
+    const size_t cap = knob("MODELC_MOE_SENS_ROWS", 0), base = knob("MODELC_MOE_ROWS", MOE_ROWS);
+    *language = x->language;
+    if (!cap || cap >= base) return all;
+    uint32_t *ids = checked_malloc(all.count * all.length * sizeof(uint32_t));
+    *language = checked_malloc(all.count);
+    size_t count = 0;
+    for (size_t first = 0, end = 0; first < all.count; first = end) {
+        while (end < all.count && x->language[end] == x->language[first]) ++end;
+        const size_t n = end - first, keep = (n * cap + base - 1) / base;
+        for (size_t i = 0; i < keep; ++i, ++count) {
+            memcpy(ids + count * all.length, all.ids + (first + i * n / keep) * all.length, all.length * sizeof(uint32_t));
+            (*language)[count] = x->language[first];
+        }
+    }
+    fprintf(stderr, "experts: sensitivity on %zu of %zu calibration rows\n", count, all.count);
+    return (struct rows){ids, count, all.length};
+}
+
 void moe_setup_measure(struct moe_setup *x, const char *file, const char (*checkpoint)[65], const struct reference *r,
                        struct sensitivity *s)
 {
@@ -151,12 +174,30 @@ void moe_setup_measure(struct moe_setup *x, const char *file, const char (*check
     const char *anchor = getenv("MODELC_MOE_ANCHOR");
     check(!anchor || !strcmp(anchor, "0") || !strcmp(anchor, "4"), "MODELC_MOE_ANCHOR: expected 0 or 4");
     const bool anchor4 = anchor && anchor[0] == '4';
-    const bool target_needed = x->refit || (!r->inkling && m->composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1);
-    x->targets_bytes = moe_sensitivity_cached(file, checkpoint, r, x->calibration, x->heldout, x->options.weighting,
-                                               x->options.prior, anchor4, x->domain_errors ? x->language : NULL,
+    uint8_t *language;
+    const struct rows rows = sensitivity_rows(x, &language);
+    const bool cut = rows.ids != x->calibration.ids;
+    check(!cut || !x->refit, "MODELC_MOE_SENS_ROWS: the router refit needs targets of every row; set MODELC_MOE_REFIT=0");
+    const bool target_needed = x->refit || (!cut && !r->inkling && m->composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1);
+    // An approximate table has its own cache file: its key does not say how it was measured, and a full one stays.
+    char *fast = NULL;
+    const bool single = !r->inkling && knob("MODELC_MOE_SINGLE_WIDTH", 0);
+    if (file && (single || cut)) {
+        const char *share = getenv("MODELC_MOE_SINGLE_SAMPLE"), *least = getenv("MODELC_MOE_SINGLE_MIN");
+        if (!share || !*share) share = "0.1";
+        if (!least || !*least) least = "8";
+        const size_t size = strlen(file) + strlen(share) + strlen(least) + 64;
+        fast = checked_malloc(size);
+        snprintf(fast, size, "%s.fast-%s-%s-rows%u", file, single ? share : "full", single ? least : "0",
+                 cut ? knob("MODELC_MOE_SENS_ROWS", 0) : 0);
+        file = fast;
+    }
+    x->targets_bytes = moe_sensitivity_cached(file, checkpoint, r, rows, x->heldout, x->options.weighting,
+                                               x->options.prior, anchor4, x->domain_errors ? language : NULL,
                                                x->recover_domains, x->require_pooled, s,
                                                target_needed ? &x->targets : NULL);
-    free(boosted), free(hash);
+    if (cut) free((uint32_t *)rows.ids), free(language);
+    free(fast), free(boosted), free(hash);
     const double prefix = getenv("MODELC_MOE_PREFIX") ? atof(getenv("MODELC_MOE_PREFIX")) : 3.0 * (1 << 30);
     s->moe->streamed = (unsigned)fmin(r->model->experts, prefix / (r->model->layers * moe_unit_bytes(r->model, matrix_count(r->model), 3)));
     if (x->refit && x->targets) {

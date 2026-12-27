@@ -298,6 +298,8 @@ struct experts_job {
     const struct rotation *rotation;
     double *errors;            // measure: per expert and width, and the codes kept per width (or NULL)
     uint8_t *const *kept;
+    const bool *estimated;     // measure, single width: per expert, outside the sample (NULL: all measured)
+    unsigned estimate;         // the widths those leave to estimate_widths
     unsigned layer, measured;  // measured: the widths measured at this layer (bit b: width b)
     const float *logits;       // measure: the FP router's logits (N x experts), the pruned width's fall-through: per
     const uint32_t *fall;      // token the expert that replaces any one of its experts, and its output (N x width)
@@ -732,8 +734,9 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     const size_t W = model_expert_width(m), F = m->expert_hidden, E = m->experts, K = m->experts_per_token;
     const unsigned e = (unsigned)item, gated = !j->clamp;  // 1: a gate before up (SwiGLU)
     const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
+    const unsigned measured = j->estimated && j->estimated[e] ? j->measured & ~j->estimate : j->measured;
     // No routed tokens means zero replay error, but held-out probes still need their codes.
-    unsigned fit = j->measured & ~(1u << WIDTH_PRUNED);
+    unsigned fit = measured & ~(1u << WIDTH_PRUNED);
     if (!n)
         for (unsigned i = 0; i < EXPERT_WIDTHS; ++i)
             if (!j->kept[i]) fit &= ~(1u << (EXPERT_MIN_BITS + i));
@@ -752,12 +755,12 @@ static void measure_widths(void *context, unsigned worker, size_t item)
         prepare_moment(w->hd, F, &pd);
     }
     const unsigned affine = (1u << EXPERT_PAIR_MIN | 1u << 3 | 1u << EXPERT_PAIR_MAX);
-    const bool pairs = j->pair_errors && (j->measured & affine) == affine;
-    const bool ternary_pairs = pairs && (j->measured >> EXPERT_PAIR_TERNARY & 1);
+    const bool pairs = j->pair_errors && (measured & affine) == affine;
+    const bool ternary_pairs = pairs && (measured >> EXPERT_PAIR_TERNARY & 1);
     for (unsigned b = EXPERT_MIN_BITS; b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b) {
         const size_t at_error = ((size_t)j->layer * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS;
         double *language = j->by_language ? j->by_language + at_error * CORPUS_LANGUAGES : NULL;
-        if (!(j->measured >> b & 1)) {
+        if (!(measured >> b & 1)) {
             j->errors[at_error] = NAN;
             for (int k = 0; language && k < CORPUS_LANGUAGES; ++k) language[k] = NAN;
             continue;
@@ -807,6 +810,82 @@ static void measure_widths(void *context, unsigned worker, size_t item)
         for (int k = 0; measured && language && k < CORPUS_LANGUAGES; ++k) language[k] /= j->N;
     }
     quant_prepared_free(&p), quant_prepared_free(&pd);
+}
+
+// ---- Single width (MODELC_MOE_SINGLE_WIDTH=1) ----
+// Every expert at 3 bits; 2 and 4 bits (and the pairs, which need them) on a sample, the rest estimated as their 3-bit
+// error times the sample's median ratio. Qwen4, 10,240 experts: 2 bits 3.88x (p10-p90 3.76-4.08), 4 bits 0.247x.
+
+struct routed_count { size_t tokens; uint32_t expert; };
+static int by_tokens(const void *a, const void *b)
+{
+    const struct routed_count *x = a, *y = b;
+    if (x->tokens != y->tokens) return x->tokens < y->tokens ? -1 : 1;
+    return x->expert < y->expert ? -1 : 1;
+}
+
+// The experts to estimate (out, per expert): all but max(ceil(fraction E), least) of them, evenly spaced in the order of
+// their routed tokens (the rarest and the hottest among them). Experts under QUANT_GROUP tokens are always measured (their
+// ratios differ, and unused ones cost little). Returns how many are estimated: 0 when the sample would be all the others.
+static size_t estimated_experts(const uint32_t *chosen, size_t routes, size_t E, double fraction, size_t least, bool *out)
+{
+    struct routed_count *order = checked_malloc(E * sizeof(*order));
+    for (size_t e = 0; e < E; ++e) order[e] = (struct routed_count){0, (uint32_t)e}, out[e] = false;
+    for (size_t i = 0; i < routes; ++i) ++order[chosen[i]].tokens;
+    qsort(order, E, sizeof(*order), by_tokens);
+    size_t first = 0, sample = (size_t)ceil(fraction * (double)E);
+    while (first < E && order[first].tokens < QUANT_GROUP) ++first;
+    const size_t live = E - first;
+    if (sample < least) sample = least;
+    if (sample < 2) sample = 2;
+    const size_t estimated = live > sample ? live - sample : 0;
+    for (size_t i = first; estimated && i < E; ++i) out[order[i].expert] = true;
+    for (size_t i = 0; estimated && i < sample; ++i) out[order[first + i * (live - 1) / (sample - 1)].expert] = false;
+    free(order);
+    return estimated;
+}
+
+static int by_value(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// Fills the estimated experts' skipped widths and pairs, also by language, and reports the sample's ratios.
+static void estimate_widths(const struct experts_job *j, size_t count)
+{
+    const size_t E = j->m->experts, first = (size_t)j->layer * E;
+    double *ratio = checked_malloc(E * sizeof(double));
+    fprintf(stderr, "experts: layer %u single width: %zu of %zu experts at 3 bits only; sample ratios to 3 bits", j->layer, count, E);
+    for (unsigned column = 0; column < EXPERT_WIDTHS + EXPERT_PAIRS; ++column) {
+        const bool pair = column >= EXPERT_WIDTHS;
+        if (pair ? !j->pair_errors : !(j->estimate >> (column + EXPERT_MIN_BITS) & 1)) continue;
+        const size_t stride = pair ? EXPERT_PAIRS : EXPERT_WIDTHS, at = pair ? column - EXPERT_WIDTHS : column;
+        double *errors = pair ? j->pair_errors : j->errors, *language = pair ? j->pair_language : j->by_language;
+        size_t n = 0;
+        for (size_t e = 0; e < E; ++e) {
+            const double base = j->errors[(first + e) * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS];
+            const double value = errors[(first + e) * stride + at];
+            if (!j->estimated[e] && base > 0 && isfinite(value)) ratio[n++] = value / base;
+        }
+        if (!n) {  // a pair the sample does not measure either (ternary not offered) stays unmeasured
+            check(pair, "experts: layer %u: no sample ratio at %u bits", j->layer, column + EXPERT_MIN_BITS);
+            continue;
+        }
+        qsort(ratio, n, sizeof(double), by_value);
+        const double median = (ratio[(n - 1) / 2] + ratio[n / 2]) / 2;
+        if (!pair) fprintf(stderr, ", %u bits %.3f (p10 %.3f, p90 %.3f, %zu experts)", column + EXPERT_MIN_BITS, median,
+                           ratio[n / 10], ratio[n - 1 - n / 10], n);
+        for (size_t e = 0; e < E; ++e) {
+            if (!j->estimated[e]) continue;
+            const size_t base = (first + e) * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS, to = (first + e) * stride + at;
+            errors[to] = median * j->errors[base];
+            for (int g = 0; language && g < CORPUS_LANGUAGES; ++g)
+                language[to * CORPUS_LANGUAGES + g] = median * j->by_language[base * CORPUS_LANGUAGES + g];
+        }
+    }
+    fputc('\n', stderr);
+    free(ratio);
 }
 
 // ---- Expert merge analysis ----
@@ -996,6 +1075,12 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     float *out = spill ? scratch_map_reclaimable(input_bytes) : checked_malloc(input_bytes);
     const unsigned all = (1u << (EXPERT_MIN_BITS + EXPERT_WIDTHS)) - (1u << EXPERT_MIN_BITS);
     const unsigned wanted = o->widths ? o->widths & all : all;
+    const char *single = getenv("MODELC_MOE_SINGLE_WIDTH"), *share = getenv("MODELC_MOE_SINGLE_SAMPLE");
+    const char *fewest = getenv("MODELC_MOE_SINGLE_MIN");
+    const bool single_width = single && atoi(single);
+    const double sample = share && *share ? atof(share) : 0.1;
+    const size_t least = fewest && *fewest ? (size_t)atoi(fewest) : 8;
+    check(!single_width || (sample > 0 && sample <= 1), "MODELC_MOE_SINGLE_SAMPLE: expected a fraction in (0, 1]");
     check(!domains || domains->language || !(domains->counts || domains->errors || domains->pair_errors),
           "experts: errors by domain need the rows' domains");
     unsigned pending = 0, finished = 0;  // layers left to measure and measured here, for the progress line
@@ -1127,7 +1212,16 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
                 scratch_drop(out);
                 scratch_drop(fall_out);
             }
+            // Widths whose codes are kept (the probes') are measured on every expert.
+            const unsigned estimate = single_width && measured >> 3 & 1
+                                          ? measured & (1u << 2 | 1u << 4) & ~(keep ? keep[l] : 0) : 0;
+            bool *estimated = estimate ? checked_malloc(E * sizeof(bool)) : NULL;
+            const size_t skipped = estimate ? estimated_experts(chosen, N * K, E, sample, least, estimated) : 0;
+            if (skipped) job.estimated = estimated, job.estimate = estimate;
             ordered_for(E, workers, &job, measure_widths, NULL);
+            if (skipped) estimate_widths(&job, skipped);
+            else if (estimate) fprintf(stderr, "experts: layer %u single width: too few experts to sample, all measured\n", l);
+            free(estimated);
             if (resume) resume->save(resume->context, l, codes);
         }
         if (merges && keep && keep[l] & MERGE_ANALYSIS) job.merges = merges, measure_merges(&job, workers);
