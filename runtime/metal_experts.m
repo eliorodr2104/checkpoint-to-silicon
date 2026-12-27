@@ -256,9 +256,7 @@ static struct metal_loop_view batch_view(const unsigned char *p, size_t size)
 
 static size_t batch_expert_bytes(unsigned rows, unsigned cols, unsigned bits)
 {
-    if (bits < 2 || bits > 4 || !rows || !cols || cols % 64) return 0;
-    const size_t groups = cols / 64;
-    return (size_t)rows * groups * (2 + 8 * bits);
+    return bits < 2 || bits > 4 || !rows || !cols || cols % 64 ? 0 : expert_matrix_size(rows, cols, bits);
 }
 
 bool gpu_batch_experts(const struct gpu_batch_expert *experts, unsigned count, unsigned tokens, const float *x, float *out)

@@ -18,6 +18,33 @@ struct metal_mix_args {
     struct metal_route route[METAL_BATCH_TOKENS][METAL_BATCH_ROUTES];
 };
 
+// A visit routed on the GPU (metal_batch_routed). The table has one entry per expert of the layer; a part's address is a
+// pointer into a buffer the caller's encoder uses, null for an expert outside memory.
+enum { METAL_ROUTE_EXPERTS = 256, METAL_ROUTE_SLOTS = 5, METAL_ROUTE_BUCKETS = 2 * 3 * METAL_ROUTE_SLOTS };
+struct metal_route_expert {
+#ifdef __METAL_VERSION__
+    device const uchar *part[3];  // gate, up, down
+#else
+    unsigned long long part[3];
+#endif
+    unsigned bits[3];
+};
+struct metal_route_args {
+    unsigned experts, top_k, tokens, width, hidden, layer, widths, sigmoid, renormalize;  // widths: a mask of 1 << bits
+    float scale;
+};
+struct metal_route_choice {  // most weight first, [token][rank]
+    unsigned expert[METAL_BATCH_TOKENS][METAL_BATCH_ROUTES];
+    float weight[METAL_BATCH_TOKENS][METAL_BATCH_ROUTES];
+};
+struct metal_route_job { unsigned expert, part, out; struct metal_batch_args a; };  // one matrix; out: its first output row
+// Private to the visit: the mix, then the threadgroup counts of one indirect dispatch per bucket (gate and up or down, bits,
+// kernel size) and of the mix, all zero once the chain has halted.
+struct metal_route_plan {
+    struct metal_mix_args mix;
+    unsigned groups[METAL_ROUTE_BUCKETS + 1][3];
+};
+
 #ifndef __METAL_VERSION__
 #include <stdbool.h>
 #include <stddef.h>
