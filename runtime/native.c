@@ -6812,7 +6812,8 @@ int main(int argc, char **argv)
         printf("\"workspace_plan_available\":%s,\"kv_spill_available\":%s,\"kv_spill_default_hot_bytes\":%zu,",
                MODEL_HAS_WORKSPACE_PLAN ? "true" : "false", KV_SPILL_AVAILABLE ? "true" : "false", KV_SPILL_DEFAULT_HOT);
 #if KV_SPILL_AVAILABLE
-        printf("\"kv_spill_format\":%u,", KV_COMPACT);
+        printf("\"kv_spill_format\":%u,\"compact_kv_fixed_bytes\":%zu,\"compact_kv_group_bytes\":%zu,\"compact_kv_group_tokens\":%u,",
+               KV_COMPACT, COMPACT_RING, COMPACT_GROUP, (unsigned)KIVI_GROUP);
 #endif
 #if MODEL_DFLASH
         printf("\"dflash\":true,");

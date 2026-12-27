@@ -39,35 +39,40 @@ def _config_json(folder, binary):
     return None
 
 
-def compact_kv_bytes(folder, binary, info, context):
-    """Estimate compact KV5 RAM bytes for `context` from model metadata, or None if unknown."""
-    if type(context) is not int or context <= 0:
-        return None
+def _legacy_compact_kv_bytes(folder, binary, info, context):
+    """Fallback compact KV5 estimate from config.json for binaries compiled before runtime info exposed KV layout."""
     config = _config_json(folder, binary)
     if not config:
         return None
     text = config if 'hidden_size' in config else config.get('text_config', config)
     if not isinstance(text, dict):
         return None
-    kv_heads = text.get('num_key_value_heads') or text.get('num_attention_heads')
+    heads = text.get('num_attention_heads')
+    kv_heads = text.get('num_key_value_heads') or heads
     head_dim = text.get('head_dim')
-    if head_dim is None:
-        hidden, heads = text.get('hidden_size'), text.get('num_attention_heads')
-        if type(hidden) is int and type(heads) is int and heads > 0 and hidden % heads == 0:
-            head_dim = hidden // heads
+    if head_dim is None and type(text.get('hidden_size')) is int and type(heads) is int and heads > 0 and text['hidden_size'] % heads == 0:
+        head_dim = text['hidden_size'] // heads
     layer_types = text.get('layer_types')
-    if isinstance(layer_types, list) and layer_types:
-        kv_layers = sum(1 for kind in layer_types if kind in ('full_attention', 'hybrid'))
-    else:
-        kv_layers = info.get('layers') or text.get('num_hidden_layers')
-    if (type(kv_heads) is not int or kv_heads <= 0
-            or type(head_dim) is not int or head_dim <= 0
-            or type(kv_layers) is not int or kv_layers <= 0):
+    kv_layers = (sum(1 for kind in layer_types if kind in ('full_attention', 'hybrid'))
+                 if isinstance(layer_types, list) and layer_types else (info.get('layers') or text.get('num_hidden_layers')))
+    if not all(type(v) is int and v > 0 for v in (kv_heads, head_dim, kv_layers)):
         return None
     groups = (context + 127) // 128
-    compact_block = 128 * (2 * head_dim) + (head_dim + 128) * 4
-    ring = kv_layers * 2 * 128 * kv_heads * head_dim * 2
-    return ring + groups * kv_layers * kv_heads * compact_block
+    return kv_layers * kv_heads * (2 * 128 * head_dim * 2 + groups * (128 * 2 * head_dim + (head_dim + 128) * 4))
+
+
+def compact_kv_bytes(folder, binary, info, context):
+    """Return compact KV5 RAM bytes for `context` from runtime info, falling back to config metadata for old binaries."""
+    if type(context) is not int or context <= 0 or not isinstance(info, dict):
+        return None
+    fixed = info.get('compact_kv_fixed_bytes')
+    group = info.get('compact_kv_group_bytes')
+    group_tokens = info.get('compact_kv_group_tokens', 128)
+    if (type(fixed) is int and fixed >= 0
+            and type(group) is int and group > 0
+            and type(group_tokens) is int and group_tokens > 0):
+        return fixed + ((context + group_tokens - 1) // group_tokens) * group
+    return _legacy_compact_kv_bytes(folder, binary, info, context)
 
 
 def _exceeds_memory_budget(folder, binary, info, env, context):

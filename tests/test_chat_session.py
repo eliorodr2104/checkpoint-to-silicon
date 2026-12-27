@@ -17,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from frontend.chat import session
+from frontend.chat import experiments, session
 from frontend.chat.run import Engine
 from frontend.chat.template import encode_tool_messages
 from frontend.chat.workspace_tools import WorkspaceTools
@@ -683,6 +683,76 @@ class SessionTest(unittest.TestCase):
                          .environment()['MODEL_KV_SPILL'], '/d')
         optout = session.DecoderSettings(binary, self.folder, info, {'C2SI_CHAT_NO_KV_SPILL': '1'})
         self.assertIn('disk5', optout.modes['kv'][1])
+
+    def test_compact_kv_bytes_prefers_runtime_info_with_legacy_fallback(self):
+        binary = self.folder / 'bin'
+        base_info = {
+            'kv': 5, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
+            'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
+            'forward_lookup_disk5_available': True, 'dspark': True,
+            'context_limit': 262144, 'weights_bytes': int(2.5 * session.GIB),
+            'expert_file_bytes': 10 * session.GIB,
+        }
+        # Runtime metadata works without config.json for arbitrary user-selected contexts.
+        fixed = 10 * 2 * 128 * 2 * 256 * 2
+        group = 10 * 2 * (128 * 2 * 256 + (256 + 128) * 4)
+        runtime_info = dict(base_info, compact_kv_fixed_bytes=fixed, compact_kv_group_bytes=group,
+                            compact_kv_group_tokens=128)
+        for bad_ctx in (None, 0, -1, True, '128'):
+            self.assertIsNone(experiments.compact_kv_bytes(self.folder, binary, runtime_info, bad_ctx))
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, runtime_info, 1), fixed + group)
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, runtime_info, 128), fixed + group)
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, runtime_info, 129), fixed + 2 * group)
+        custom_group_info = dict(runtime_info, compact_kv_group_tokens=64)
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, custom_group_info, 65), fixed + 2 * group)
+
+        # Runtime metadata takes precedence over any stale/conflicting config.json on disk.
+        (self.folder / 'config.json').write_text(json.dumps({
+            'hidden_size': 128, 'num_attention_heads': 2, 'num_key_value_heads': 1, 'num_hidden_layers': 1,
+        }))
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, runtime_info, 32768), fixed + 256 * group)
+        self.assertEqual(session.DecoderSettings(binary, self.folder, runtime_info, {'MODEL_MEMORY': '3G'}).modes['kv'][0], 'disk5')
+        self.assertEqual(session.DecoderSettings(binary, self.folder, runtime_info, {'MODEL_MEMORY': '8G'},
+                                                 context=32768).modes['kv'][0], 'kv5')
+
+        # Qwen4 disk5 + SME remains intact under runtime KV metadata.
+        qwen4_sme = dict(runtime_info, sme=True, sme_tokens=32, disk5_turn_reuse=True,
+                         disk5_aligned_replay=True, disk5_auto_prefix=True, expert_projection_version=2)
+        spilled_sme = session.DecoderSettings(binary, self.folder, qwen4_sme, {'MODEL_MEMORY': '3G'})
+        self.assertEqual(spilled_sme.modes['kv'][0], 'disk5')
+        self.assertNotIn('MODEL_PREFILL', spilled_sme.environment())
+        lookup_env = spilled_sme.environment(spilled_sme.select('draft', 'lookup2'))
+        self.assertEqual((lookup_env['MODEL_PREFILL'], lookup_env['MODEL_SME_DECODE']), ('cpu', '0'))
+
+        # External DSpark KV0 remains intact alongside runtime KV metadata.
+        draft = self.folder / 'dspark'
+        draft.mkdir()
+        for name in ('config.json', 'mtp.safetensors', 'model.safetensors'):
+            (draft / name).write_bytes(b'fixture')
+        dspark_ram = session.DecoderSettings(binary, self.folder, runtime_info,
+                                             {'MODEL_MEMORY': '8G', 'MODEL_DRAFT': '2', 'MODEL_MTP_DIR': '/d'},
+                                             context=32768).environment()
+        self.assertEqual((dspark_ram['MODEL_KV'], dspark_ram['MODEL_MTP_DIR']), ('0', '/d'))
+        dspark_select = session.DecoderSettings(binary, self.folder, runtime_info, {'MODEL_MEMORY': '8G'}, context=32768)
+        dspark_select.modes = dspark_select.select('kv', 'kv0')
+        dspark_select.modes = dspark_select.select('draft', 'dspark2')
+        self.assertEqual(dspark_select.environment()['MODEL_MTP_DIR'], str(draft.resolve()))
+        self.assertRaisesRegex(ValueError, 'DSpark needs KV0', dspark_select.environment,
+                               dspark_select.select('kv', 'disk5'))
+
+        # Legacy binaries without compact_kv_* fields fall back to config.json and return None when missing.
+        (self.folder / 'config.json').unlink()
+        self.assertIsNone(experiments.compact_kv_bytes(self.folder, binary, base_info, 32768))
+        (self.folder / 'config.json').write_text(json.dumps({
+            'model_type': 'qwen4_moe',
+            'text_config': {
+                'num_attention_heads': 16, 'num_key_value_heads': 2, 'head_dim': 256,
+                'layer_types': ['linear_attention'] * 3 + ['full_attention'],
+            },
+        }))
+        expected_1_layer = 1 * 2 * (2 * 128 * 256 * 2 + 256 * (128 * 2 * 256 + (256 + 128) * 4))
+        self.assertEqual(experiments.compact_kv_bytes(self.folder, binary, base_info, 32768), expected_1_layer)
+        self.assertEqual(session.DecoderSettings(binary, self.folder, base_info, {'MODEL_MEMORY': '3G'}).modes['kv'][0], 'disk5')
 
     def test_thread_count_comes_from_the_env_or_a_sidecar_file_only(self):
         info = {'kv': 0, 'kv_formats': 1}
