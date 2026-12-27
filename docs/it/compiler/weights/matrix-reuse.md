@@ -18,7 +18,7 @@ Il piano di esecuzione può anche riusare un input o una sua copia trasformata f
 
 ## Che differenza c’è fra prendere in prestito una matrice e codificare il suo residuo?
 
-`sensitivity_measure` prova alcune alternative sulle matrici dense compatibili. La condivisione semplice prova la matrice del layer precedente con lo stesso ruolo e misura l’errore pesato in uscita sugli input del layer corrente. Il costo stimato in KL per byte liberato si può confrontare con quello di un cambio di larghezza ordinario. Nel report il rapporto si chiama `shared_vs_bits`. [Prova di condivisione](../../../../src/analysis/sensitivity.c#L151) · [Report delle sostituzioni](../../../../src/compile.c#L367)
+`sensitivity_measure` prova alcune alternative sulle matrici dense compatibili. La condivisione semplice prova la matrice del layer precedente con lo stesso ruolo e misura l’errore pesato in uscita sugli input del layer corrente. Il costo stimato in KL per byte liberato si può confrontare con quello di un cambio di larghezza ordinario. Con `MODELC_SENSITIVITY_REPORT=1` il report contiene il rapporto come `shared_vs_bits`. [Prova di condivisione](../../../../src/analysis/sensitivity.c#L151) · [Report delle sostituzioni](../../../../src/compile.c#L367)
 
 La codifica delta usa una base e un residuo. In `delta_ratio`, la base `B` è la matrice del layer precedente con lo stesso ruolo, già decodificata dal riferimento quantizzato a 4 bit. Per ogni riga sceglie un coefficiente `a` ai minimi quadrati pesati e lo arrotonda a FP16. Quantizza `W − aB` alla larghezza di riferimento e misura `aB + Q₄(W − aB)`. [Ricostruzione delta](../../../../src/analysis/sensitivity.c#L190)
 

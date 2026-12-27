@@ -153,7 +153,7 @@ for k in dense moe looped; do
         MODEL_YARN=1 score $k > /dev/null
         grep -q "MODEL_YARN: this model has no dynamic YaRN" "$dir/$k/err" || fail "$k: MODEL_YARN silently ignored"
         ! MODEL_SCORE_VARIANTS=dense "$b" score < "$dir/$k/spans" > /dev/null 2> "$dir/$k/err" \
-            && grep -q "MODEL_SCORE_VARIANTS: not for" "$dir/$k/err" || fail "$k: score variants not refused"
+            && grep -q "MODEL_SCORE_VARIANTS: this model" "$dir/$k/err" || fail "$k: score variants not refused"
     fi
     echo "features: $k ok (kv_formats $formats, KV_FORMAT $kv, gpu $(info $k gpu), yarn from $(info $k yarn_original))"
 done

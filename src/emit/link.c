@@ -355,12 +355,12 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
         char *experts = checked_malloc(strlen(weights) + sizeof(".experts")), *copy = checked_malloc(strlen(output) + sizeof(".experts"));
         strcat(strcpy(experts, weights), ".experts"), strcat(strcpy(copy, output), ".experts");
         if (!access(experts, F_OK)) {
-            char *dir = path_sibling(copy, ".experts-link.XXXXXX");
-            check(mkdtemp(dir), "link: cannot stage %s: %s", copy, strerror(errno));
-            char *staging = path_join(dir, "experts");
-            int failed = clonefile(experts, staging, 0) || rename(staging, copy);
-            int error = errno;
-            unlink(staging), rmdir(dir);
+            char *dir = path_sibling(copy, ".experts-link.XXXXXX"), *staging = NULL;
+            int failed = !mkdtemp(dir);
+            if (!failed) staging = path_join(dir, "experts"), failed = clonefile(experts, staging, 0) || rename(staging, copy);
+            const int error = errno;
+            if (failed) unlink(output);  // the new binary would take the old experts: same size, other weights
+            if (staging) unlink(staging), rmdir(dir);
             free(staging), free(dir);
             check(!failed, "cannot publish %s to %s: %s", experts, copy, strerror(error));
         } else {

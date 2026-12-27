@@ -18,7 +18,7 @@ El plan de ejecución también puede reutilizar una entrada o una copia transfor
 
 ## ¿Qué diferencia hay entre reutilizar una matriz y codificar su residuo?
 
-`sensitivity_measure` prueba alternativas para matrices densas compatibles. La prueba de reutilización directa toma la matriz de la capa anterior que cumple la misma función y mide el error ponderado en la salida con las entradas de la capa actual. Así compara el costo estimado en KL por byte liberado con el de cambiar la precisión. El informe llama a esa relación `shared_vs_bits`. [Prueba de reutilización](../../../../src/analysis/sensitivity.c#L151) · [Informe de reemplazos](../../../../src/compile.c#L367)
+`sensitivity_measure` prueba alternativas para matrices densas compatibles. La prueba de reutilización directa toma la matriz de la capa anterior que cumple la misma función y mide el error ponderado en la salida con las entradas de la capa actual. Así compara el costo estimado en KL por byte liberado con el de cambiar la precisión. Con `MODELC_SENSITIVITY_REPORT=1` el informe incluye esa relación como `shared_vs_bits`. [Prueba de reutilización](../../../../src/analysis/sensitivity.c#L151) · [Informe de reemplazos](../../../../src/compile.c#L367)
 
 La prueba delta usa una base y un residuo. En `delta_ratio`, la base `B` es la matriz de la capa anterior para la misma función, ya decodificada a partir de la referencia cuantizada de 4 bits. Para cada fila, calcula un coeficiente `a` por mínimos cuadrados ponderados y lo redondea a FP16. Después cuantiza `W − aB` con la precisión de referencia y mide `aB + Q₄(W − aB)`. [Reconstrucción delta](../../../../src/analysis/sensitivity.c#L190)
 

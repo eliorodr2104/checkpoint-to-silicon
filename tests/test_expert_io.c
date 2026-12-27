@@ -969,6 +969,10 @@ static void check_compact_slots(void)
 int main(int argc, char **argv)
 {
     assert(argc == 2 && !setenv("MODEL_THREADS", "2", 1) && !setenv("MODEL_PREFETCH_HISTORY", "1", 1));
+    assert(last_rows(8, false, false, true) == 0);
+    tier.skip = 0.1f;  // decode spares the cold experts the prompt left in RAM: the last MoE op keeps every row
+    assert(last_rows(8, false, false, true) == 8 && last_rows(8, false, false, false) == 0);
+    tier.skip = 0;
     tier.prefetch = 1;
     tier.prefix = packed;
     pack_fixture();

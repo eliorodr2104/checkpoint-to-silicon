@@ -979,6 +979,16 @@ void emit_readout(FILE *out, const struct readout_order *words, bool tied)
 
 bool lower_general_kind(const struct composition *c) { return c->residual.kind != RESIDUAL_SUM || c->loop.passes; }
 
+void lower_check(const struct model *m)
+{
+    lower_general_check(m->composition);
+    if (lower_general_kind(m->composition)) return;
+    check(!model_find(m, ROLE_O_BIAS, 0, -1), "lower: output-projection biases are not in the runtime yet");
+    check(m->head_dim % 64 == 0, "lower: the runtime needs a head dimension that is a multiple of 64 (%u)", m->head_dim);
+    check(m->stop_count, "lower: no end-of-sequence token in the model's configuration");
+    check_driver(m->composition);
+}
+
 static size_t lower_payload(const struct quantized_model *q, const char *schedule_path, const char *weights_path,
                            const bool *keep, struct file_hash **ple_hash, const struct ple_bundle *published)
 {
@@ -1009,11 +1019,8 @@ static size_t lower_payload(const struct quantized_model *q, const char *schedul
         free(words.ids);
         return bytes;
     }
+    lower_check(m);
     const size_t W = m->width, Q = (size_t)m->heads * m->head_dim, KV = (size_t)m->kv_heads * m->head_dim;
-    check(!model_find(m, ROLE_O_BIAS, 0, -1), "lower: output-projection biases are not in the runtime yet");
-    check(m->head_dim % 64 == 0, "lower: the runtime needs a head dimension that is a multiple of 64 (%u)", m->head_dim);
-    check(m->stop_count, "lower: no end-of-sequence token in the model's configuration");
-    check_driver(m->composition);
     // MoE: every layer sparse (write_experts checks it), so the runtime's MODEL_HIDDEN is the experts' width.
     const unsigned hidden = m->experts ? m->expert_hidden : m->hidden;
     const struct driver_kernel_plan kernels = plan_driver_kernels(W, Q, hidden, RMS_WEIGHTS_F16);

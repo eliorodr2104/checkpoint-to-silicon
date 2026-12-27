@@ -44,11 +44,12 @@ static int fake_score(void)
 static size_t gate_rows(struct gate *g, const struct panels *p, const char *binary, const char *deltas, const char *percent)
 {
     assert(!setenv("TEST_DELTAS", deltas, 1));
-    if (percent) assert(!setenv("MODELC_GATE_PAIRED", percent, 1));
+    const double limit = percent ? log1p(atof(percent) / 100) : 0;
+    if (percent) assert(!setenv("MODELC_GATE_PAIRED", "1", 1));
     else assert(!unsetenv("MODELC_GATE_PAIRED"));
     g->decode_rows = 0;
-    gate_native(g, p, binary, "eval-tune.rows", GATE_PREFILL, true);
-    gate_native(g, p, binary, "eval-tune.rows", GATE_DECODE, true);
+    gate_native(g, p, binary, "eval-tune.rows", GATE_PREFILL, true, limit);
+    gate_native(g, p, binary, "eval-tune.rows", GATE_DECODE, true, limit);
     return g->decode_rows;
 }
 

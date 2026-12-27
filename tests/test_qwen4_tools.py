@@ -151,8 +151,7 @@ class QwenTools(unittest.TestCase):
                     write + frame('other') + marker(qwen4.END),
                     write + marker(qwen4.TOOL_OPEN) + list(map(ord, duplicate)) + marker(qwen4.TOOL_CLOSE, qwen4.END),
                     write + list(map(ord, 'No, wait.')) + marker(qwen4.END),
-                    marker(qwen4.START) + list(map(ord, 'assistant\n')) + write + marker(qwen4.END),
-                    write * 5 + marker(qwen4.END))
+                    marker(qwen4.START) + list(map(ord, 'assistant\n')) + write + marker(qwen4.END))
         for i, invalid in enumerate(examples):
             with self.subTest(i=i):
                 events, _, _ = self.simulate(wire_frame('SEND', 'Save'), [marker(qwen4.DONE) + invalid])

@@ -624,6 +624,9 @@ class SessionTest(unittest.TestCase):
             current = session.DecoderSettings(binary, self.folder, automatic,
                                               dict(override, C2SI_CHAT_KV_SPILL=tempfile.gettempdir()))
             self.assertEqual(current.environment().get('MODEL_ALIGNED_PREFIX'), expected)
+        # A forward-only decoder resumes a chat only from disk5, so it starts there even when the context fits in RAM.
+        chat = session.DecoderSettings(binary, self.folder, dict(automatic, context_limit=32768), {'MODEL_MEMORY': '8G'})
+        self.assertEqual(chat.modes['kv'][0], 'disk5')
         current = session.DecoderSettings(binary, self.folder, automatic, {'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()})
         self.assertEqual(current.environment()['MODEL_EXPERT_READY'], '1')
         self.assertEqual(current.environment()['MODEL_DRAFT'], '0')
@@ -662,6 +665,9 @@ class SessionTest(unittest.TestCase):
                                            {'MODEL_DRAFT': '2', 'MODEL_MTP_DIR': '/d',
                                             'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()})
         self.assertRaisesRegex(ValueError, 'require RAM KV', external.environment)
+        for request in ({}, {'C2SI_CHAT_NO_KV_SPILL': '1'}):  # the external head verifies against KV0 only
+            ram = session.DecoderSettings(binary, self.folder, info, dict(request, MODEL_DRAFT='2', MODEL_MTP_DIR='/d')).environment()
+            self.assertEqual((ram['MODEL_KV'], ram['MODEL_MTP_DIR']), ('0', '/d'))
         # Opt-out, explicit shell choices and decoders without kv5 or spill keep the RAM format.
         for name, env_in, changed in (
                 ('opt-out', {'C2SI_CHAT_NO_KV_SPILL': '1', 'C2SI_CHAT_KV_SPILL': '/x'}, {}),

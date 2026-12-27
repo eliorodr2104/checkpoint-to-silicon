@@ -592,7 +592,7 @@ static void key_hex(const unsigned char key[CC_SHA256_DIGEST_LENGTH], char *path
 // An entry is a file of records: codes, then in a segment's the state after it (part 1). It is written to a temporary
 // name, synced and renamed, so a reader sees it whole or not at all. Each part's checksum is in an extended attribute of
 // the file: renames keep it, and the carry can be cut off (MODELC_CACHE_CARRY=last) without touching it. A copy without
-// it (cp without -p) is a miss.
+// it (rsync -a, cp -X, Python's shutil) is a miss.
 struct entry_sums { uint64_t bytes[2]; unsigned char hash[2][CC_SHA256_DIGEST_LENGTH]; };
 struct entry {
     FILE *file;
@@ -943,7 +943,7 @@ static void skip_state(struct calibration *x, struct entry *e, const struct segm
         matrices += state[STATE_BLOCKS] + state[STATE_PREVIOUS] + state[STATE_HAS_PRE];
     }
     const size_t tokens = carry_product(x->rows.count, x->rows.length, e);
-    const size_t streams = x->c->residual.kind == RESIDUAL_HYPER ? x->c->residual.streams : 1;
+    const size_t streams = x->c->residual.streams ? x->c->residual.streams : 1;
     const size_t width = carry_product(x->m->width, streams, e);
     const size_t bytes = carry_product(carry_product(tokens, width, e), sizeof(float), e);
     const size_t extent = carry_product(matrices, bytes, e);

@@ -36,7 +36,8 @@ void emit_moe(FILE *out, const char *name, const struct moe_p *moe, bool bf16_ro
 // its weight table, the run list and forward.h's block functions; returns the payload size.
 // Whether a composition lowers through the general driver (block residuals or a loop).
 bool lower_general_kind(const struct composition *composition);
-// What lower_general refuses about the composition, before any quantization spends its time.
+// What the runtime cannot run, before any quantization spends its time (lower_general_check: the general driver's part).
+void lower_check(const struct model *model);
 void lower_general_check(const struct composition *composition);
 // Bytes lower_general stores outside the matrix list and the expert file (product matrices as stored, every other
 // tensor widened to F32, each appended aligned): the budget's fixed part.

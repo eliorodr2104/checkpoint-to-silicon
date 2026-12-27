@@ -143,7 +143,8 @@ void gate_binding_json(FILE *out, const struct model *source, const char *binary
                        const char *readout_mask);
 void checkpoint_index_hash(const struct model *model, char digest[65]);
 // side: GATE_PREFILL or GATE_DECODE. grouped requires a runtime with MODELC_SCORE_GROUP_ROWS.
-void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped);
+void gate_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side, bool grouped,
+                 double limit);
 void gate_sample_native(struct gate *gate, const struct panels *panels, const char *binary, const char *work, int side);
 double gate_sample_gap(const struct gate *gate, int language, int side);
 // "gate_sample" as a JSON member. Limits are nats per token after any focus weighting.

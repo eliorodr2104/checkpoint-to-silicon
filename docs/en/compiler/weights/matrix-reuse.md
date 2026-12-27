@@ -18,7 +18,7 @@ Scheduling can also reuse an input or its transformed copy across projections. G
 
 ## What is the difference between borrowing a matrix and coding its delta?
 
-`sensitivity_measure` tries alternatives on eligible dense matrices. The plain sharing probe uses the preceding layer's matrix in the same role and measures the weighted output error on the current layer's inputs. The estimated KL cost per byte freed can then be compared with the cost of changing an ordinary width. The compiler records that result as `shared_vs_bits`. [Sharing probe](../../../../src/analysis/sensitivity.c#L151) · [Replacement report](../../../../src/compile.c#L367)
+`sensitivity_measure` tries alternatives on eligible dense matrices. The plain sharing probe uses the preceding layer's matrix in the same role and measures the weighted output error on the current layer's inputs. The estimated KL cost per byte freed can then be compared with the cost of changing an ordinary width. With `MODELC_SENSITIVITY_REPORT=1` the compiler records that result as `shared_vs_bits`. [Sharing probe](../../../../src/analysis/sensitivity.c#L151) · [Replacement report](../../../../src/compile.c#L367)
 
 The delta probe uses a base and a residual. In `delta_ratio` the base `B` is the previous same-role matrix already decoded from its quantized 4-bit anchor. For each row, choose a scalar `a` by weighted least squares and round it to FP16. Quantize the remaining matrix `W − aB` at the anchor width, then measure the reconstruction `aB + Q₄(W − aB)`. [Delta reconstruction](../../../../src/analysis/sensitivity.c#L190)
 

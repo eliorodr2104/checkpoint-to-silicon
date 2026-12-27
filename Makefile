@@ -264,7 +264,25 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+# These include the source they check: the runtime, lower.c, metal.m (with the tiny archive).
+build/test_tech_parity build/test_runtime_audit: build/test_%: tests/test_%.c runtime/native.c $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+build/test_gpu_rule: tests/test_gpu_rule.c src/lower/lower.c $(OBJECTS) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(filter-out build/obj/lower/lower.o,$(OBJECTS)) $(LDLIBS) -o $@
+build/test_metal_runtime: tests/test_metal_runtime.m runtime/metal.m build/dense.metallib
+	$(CC) -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc $< -framework Metal -framework Foundation -Wl,-sectcreate,__TEXT,__metallib,build/dense.metallib -o $@
+
+test-audit: build/modelc build/test_eval_tune build/test_moe_rows build/test_score_from build/test_gpu_rule build/test_tech_parity build/test_runtime_audit build/test_metal_runtime
+	build/test_eval_tune
+	build/test_moe_rows
+	build/test_gpu_rule
+	build/test_tech_parity
+	build/test_runtime_audit build
+	build/test_metal_runtime
+	$(with_model) build/test_score_from "$(TINY_MOE)"
+	$(with_model) --check "$(TINY)"; s=$$?; if [ $$s -eq 0 ]; then python3 -B tests/check_cache_carry.py build/modelc "$(TINY)" tests/fixtures/tiny-qwen2-bits.json; elif [ $$s -ne 77 ]; then exit $$s; fi
+
+test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -327,7 +345,7 @@ build:
 	mkdir -p build
 
 clean:
-	@test ! -d build || find build -mindepth 1 -maxdepth 1 ! -name cache ! -name .certify-keys -exec rm -rf {} +
+	@test ! -d build || find build -mindepth 1 -maxdepth 1 ! -name cache ! -name 'certif*' ! -name final-test -exec rm -rf {} +
 
 # Tiny dense archive. DENSE_BASE may point at a pre-refactor archive for byte comparisons.
 METAL_CC = $(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal)

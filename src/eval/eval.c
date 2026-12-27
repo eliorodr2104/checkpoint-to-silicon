@@ -1268,23 +1268,20 @@ static void gate_native_mode(struct gate *g, const struct panels *p, const char 
 // Decode rows, one token at a time and hours on a large model:
 //   default                                       all DECODE_ROWS. What the detached gate and the certificate require.
 //   MODELC_GATE_PARITY=1                          2 rows if bit-exact with prefill (never on SME, which rounds apart), else all.
-//   MODELC_GATE_PARITY=1 MODELC_GATE_PAIRED=PCT   4, 8 or all rows, by decode_settled. PCT is the run's own --quality:
-//                                                 this function is not told it, and the caller still applies its limit.
+//   MODELC_GATE_PARITY=1 MODELC_GATE_PAIRED=1     4, 8 or all rows, by decode_settled inside limit, the caller's own.
 // Fewer rows are opt-in: the statistics assume a trained model whose rows behave alike, while the fixtures' random
 // weights give differences that say nothing about one, and the report's "rows" states what was measured. Both
 // shortcuts need PARITY=1, which the detached gate refuses.
-void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped)
+void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped,
+                 double limit)
 {
     const char *mode = getenv("MODELC_GATE_PARITY"), *setting = getenv("MODELC_GATE_PAIRED");
     bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
     double paired = 0;
-    if (side == GATE_DECODE && setting) {
-        char *end;
-        const double percent = strtod(setting, &end);
-        check(end != setting && !*end && percent > 0 && percent <= 100,
-              "MODELC_GATE_PAIRED: the gate's limit in percent (the --quality of this run), not \"%s\"", setting);
+    if (side == GATE_DECODE && setting && strcmp(setting, "0")) {
+        check(!strcmp(setting, "1"), "MODELC_GATE_PAIRED: expected 0 or 1, not \"%s\"", setting);
         // Expert skipping makes a row's score depend on the rows before it, so a part does not stand for the whole.
-        if (sample && score_groups_independent()) paired = log1p(percent / 100);
+        if (sample && score_groups_independent()) paired = limit;
         else fprintf(stderr, "gate: MODELC_GATE_PAIRED needs MODELC_GATE_PARITY=1 and no expert skipping; scoring all %u decode rows "
                              "per panel\n", DECODE_ROWS), sample = false;
     }

@@ -169,13 +169,17 @@ class DecoderSettings:
                       and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1')
         exceeds_ram = ('MODEL_KV' not in env and not no_spill
                        and _exceeds_memory_budget(folder, binary, info, env, context))
+        # An external draft head verifies against KV0 only (mtp.c); MODEL_DRAFT=0 turns it off.
+        external = env.get('MODEL_DRAFT') != '0' and bool(env.get('MODEL_MTP_DIR') or env.get('QWEN_MTP_DIR'))
+        # A forward-only decoder (disk5_turn_reuse) resumes a chat only from a disk5 checkpoint: in RAM every turn starts over.
+        resume = self.turn_reuse and 'MODEL_KV' not in env and not no_spill and not external
         # Prefer RAM KV5 while context fits in memory; use disk5 only when exceeding budget or explicitly requested.
-        use_disk = spill and (bool(self.spill_dir) or dflash_env or exceeds_ram)
+        use_disk = spill and (bool(self.spill_dir) or dflash_env or exceeds_ram or resume)
         if type(mask) is int and mask > 0:
             formats = tuple(f'kv{i}' for i in range(6) if mask & (1 << i))
             configured = env.get('MODEL_KV')
-            preferred = (5 if (spill or info.get('kv') == 5) and 'kv5' in formats
-                         else 0 if f"kv{info.get('kv', 0)}" not in formats and 'kv0' in formats
+            preferred = (5 if (spill or info.get('kv') == 5) and 'kv5' in formats and not external
+                         else 0 if (external or f"kv{info.get('kv', 0)}" not in formats) and 'kv0' in formats
                          else info.get('kv', 0))
             current = ('disk5' if use_disk and ('kv5' in formats or self.spill_dir)
                        else f'kv{configured if configured is not None else preferred}')

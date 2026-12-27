@@ -4463,7 +4463,7 @@ static __attribute__((unused)) unsigned last_rows(unsigned T, bool read, bool al
     (void)moe;
     if (T == 1 || (read && all)) return T;
 #ifdef MODEL_EXPERTS
-    if (moe && (bench_routes || demand_trace.file)) return T;
+    if (moe && (bench_routes || demand_trace.file || tier.skip > 0)) return T;  // MODEL_SKIP keeps the experts the prompt loaded
 #endif
 #if MODEL_HYPER_STREAMS
     if (hyper_after_write) return T;  // the draft keeps the final streams of every row
@@ -5092,6 +5092,15 @@ static bool split_layers(struct compiled_model *model, const unsigned *ids, unsi
     const double cpu = milliseconds() - start - split_wait_ms, gpu = gpu_end(x[0], g);
     temporary_workspace_free(x, (size_t)g * sizeof(*x));
     if (split_failed || !(gpu >= 0)) {
+        // The CPU starts over at position: the open group's keys, whose ring rows later groups may have taken, are in the shadow.
+        const unsigned g = position / KIVI_GROUP, open = position % KIVI_GROUP;
+        for (unsigned l = 0; l < MODEL_LAYERS && compact && open; ++l) {
+            const struct kv_layer from = kv_layer(shadow, shadow_context, KV_FP16, l);
+            const struct kv_layer to = kv_layer(model->work->cache, model->context, KV_COMPACT, l);
+            memcpy((kv_t *)to.keys + (size_t)(g % 2) * KIVI_GROUP * MODEL_KV,
+                   (const kv_t *)from.keys + (size_t)g * KIVI_GROUP * MODEL_KV, (size_t)open * MODEL_KV * sizeof(kv_t));
+            to.ring[g % 2] = g;
+        }
         if (compact) shadow_valid = 0, shadow_close();
         return false;
     }

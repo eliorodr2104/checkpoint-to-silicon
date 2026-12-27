@@ -674,9 +674,9 @@ static void test_gate_batches(const char *binary, const char *work, const char *
     unsetenv("MODELC_TEST_MISMATCH");
     unsetenv("MODEL_SKIP");
     unsetenv("QWEN_SKIP");
-    gate_native(&baseline, &p, binary, work, GATE_PREFILL, false);
+    gate_native(&baseline, &p, binary, work, GATE_PREFILL, false, 0);
     check_calls(calls, SERVED, GATE_ROWS, 0, false, false);
-    gate_native(&grouped, &p, binary, work, GATE_PREFILL, true);
+    gate_native(&grouped, &p, binary, work, GATE_PREFILL, true, 0);
     check_calls(calls, SERVED, GATE_ROWS, 0, true, false);
     assert(!memcmp(&grouped, &baseline, sizeof(grouped)));
 
@@ -684,15 +684,15 @@ static void test_gate_batches(const char *binary, const char *work, const char *
         if (test == 1) setenv("MODELC_TEST_MISMATCH", "401", 1);
         if (test == 2) unsetenv("MODELC_GATE_PARITY");
         const unsigned rows = test == 2 ? DECODE_ROWS : 2, extra = test == 1 ? DECODE_ROWS - rows : 0;
-        gate_native(&baseline, &p, binary, work, GATE_DECODE, false);
+        gate_native(&baseline, &p, binary, work, GATE_DECODE, false, 0);
         check_calls(calls, SERVED, rows, extra, false, true);
-        gate_native(&grouped, &p, binary, work, GATE_DECODE, true);
+        gate_native(&grouped, &p, binary, work, GATE_DECODE, true, 0);
         check_calls(calls, SERVED, rows, extra, true, true);
         assert(grouped.decode_rows == rows + extra && !memcmp(&grouped, &baseline, sizeof(grouped)));
     }
     assert(grouped.nll[4][1][GATE_DECODE] == 402 && grouped.nll[4][DECODE_ROWS - 1][GATE_DECODE] == 400 + DECODE_ROWS - 1);
     setenv("QWEN_SKIP", "0.1", 1);
-    gate_native(&grouped, &p, binary, work, GATE_DECODE, true);
+    gate_native(&grouped, &p, binary, work, GATE_DECODE, true, 0);
     check_calls(calls, SERVED, DECODE_ROWS, 0, false, true);
     unsetenv("QWEN_SKIP");
 

@@ -569,20 +569,25 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     fputs(",\n \"sensitivity_kl\": {", out);
     for (size_t i = 0; i < s->count; ++i) {
         fprintf(out, "%s\n  \"%s\": {", i ? "," : "", s->labels[i]);
-        for (unsigned b = QUANT_MIN_BITS; b <= QUANT_MAX_BITS; ++b)
-            fprintf(out, "%s\"%u\": %.9g", b > QUANT_MIN_BITS ? ", " : "", b, s->kl[i * QUANT_WIDTHS + b - QUANT_MIN_BITS]);
+        for (unsigned b = QUANT_MIN_BITS; b <= QUANT_MAX_BITS; ++b) {
+            fprintf(out, "%s\"%u\": ", b > QUANT_MIN_BITS ? ", " : "", b);
+            report_number(out, s->kl[i * QUANT_WIDTHS + b - QUANT_MIN_BITS], 9);
+        }
         fputc('}', out);
     }
     if (table_offered()) {  // MODELC_TABLE=1: what the table widths save at the same predicted KL
         double with_tables, compact = compact_bytes_at(s, widths, &with_tables);
         fprintf(out, "},\n \"table_format\": {\"matrix_bytes\": %.0f, \"compact_bytes_same_kl\": %.0f, \"table_kl\": {", with_tables, compact);
-        for (size_t i = 0; i < s->count; ++i)
-            fprintf(out, "%s\"%s\": [%.6g, %.6g]", i ? ", " : "", s->labels[i], s->table[i * TABLE_WIDTHS], s->table[i * TABLE_WIDTHS + 1]);
+        for (size_t i = 0; i < s->count; ++i) {
+            fprintf(out, "%s\"%s\": [", i ? ", " : "", s->labels[i]);
+            report_number(out, s->table[i * TABLE_WIDTHS], 6), fputs(", ", out), report_number(out, s->table[i * TABLE_WIDTHS + 1], 6);
+            fputc(']', out);
+        }
         fputc('}', out);
     }
     fputs("},\n \"heldout_error_ratio\": {", out);  // held-out over calibration output error, at the anchor width
     for (size_t i = 0, first = 1; i < s->count; ++i)
-        if (!isnan(s->heldout[i])) fprintf(out, "%s\"%s\": %.3g", first ? "" : ", ", s->labels[i], s->heldout[i]), first = 0;
+        if (isfinite(s->heldout[i])) fprintf(out, "%s\"%s\": %.3g", first ? "" : ", ", s->labels[i], s->heldout[i]), first = 0;
     if (!measured_structure(m, s)) {
         fputc('}', out);
         return;
@@ -721,7 +726,7 @@ static int gate_evaluate(const struct compile_options *o, const char *binary, st
     const double limit = log1p(o->quality / 100);
     bool passed = true;
     for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
-        gate_native(gate, &run->panels, binary, scratch, side, false);
+        gate_native(gate, &run->panels, binary, scratch, side, false, limit);
         double gaps[LANGUAGES] = {0}, error;
         for (int lang = 0; lang < LANGUAGES; ++lang) {
             double weight = quality_weight(served, o->focus, lang);
@@ -1127,11 +1132,10 @@ static void check_destination(const char *path)
 {
     check(*path, "compile: empty destination");
     char *parent = path_sibling(path, ".");
-    check(!access(parent, W_OK | X_OK), "compile: cannot write %s: %s", path, strerror(errno));
     struct stat st;
-    if (!stat(path, &st))
+    if (!stat(path, &st))  // a device such as /dev/null too
         check(!S_ISDIR(st.st_mode) && !access(path, W_OK), "compile: cannot write %s", path);
-    else check(errno == ENOENT, "compile: cannot inspect %s: %s", path, strerror(errno));
+    else check(errno == ENOENT && !access(parent, W_OK | X_OK), "compile: cannot write %s: %s", path, strerror(errno));
     free(parent);
 }
 
@@ -1153,7 +1157,7 @@ int compile_model(const struct compile_options *o)
     model_open(&m, o->model);
     model_cut(&m);
     compile_options_check(&m, o);
-    lower_general_check(m.composition);
+    lower_check(&m);
     check(m.composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1 || m.context >= PANEL_LENGTH,
           "compile: the %u-position scope cannot score %u-token panels; use lower with explicit widths", m.context, PANEL_LENGTH);
     check(!o->domain_alloc || (m.experts && !o->bits), "--domain-alloc on: requires MoE width allocation without --bits");
@@ -1164,18 +1168,14 @@ int compile_model(const struct compile_options *o)
         projected_experts |= (widths[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
     if (projected_experts)
         fputs("compile: mixed expert projections run on NEON or SME, not Metal; their sensitivity is unmeasured\n", stderr);
-    if (!lower_general_kind(m.composition)) {
-        check(!model_find(&m, ROLE_O_BIAS, 0, -1), "compile: output-projection biases are unsupported");
-        check(m.head_dim % 64 == 0, "compile: head dimension must be a multiple of 64 (%u)", m.head_dim);
-        check(m.stop_count, "compile: no end-of-sequence token in the model configuration");
-    }
     struct target target;
     stage = seconds();
     target_load(&target, o->target);
     stage_time("target profile", &stage);
     fprintf(stderr, "compile: target %s, -mcpu=%s (%s)\n", target.name, target.cpu, target.source);
     if (o->keep_build)
-        check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
+        check(!mkdir(o->keep_build, 0700) || (errno == EEXIST && !rmdir(o->keep_build) && !mkdir(o->keep_build, 0700)),
+              "compile: cannot create --keep-build directory %s: %s",
               o->keep_build, strerror(errno));
     const size_t report_length = strlen(o->output) + sizeof(".json");
     char *report_path = checked_malloc(report_length);
@@ -1542,7 +1542,7 @@ int compile_model(const struct compile_options *o)
         for (int lang = 0; lang < LANGUAGES; ++lang) worst[lang] = -INFINITY;
         for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
             stage = seconds();
-            gate_native(gate, &panels, o->output, scratch, side, true);
+            gate_native(gate, &panels, o->output, scratch, side, true, limit);
             stage_time(side == GATE_PREFILL ? "native gate prefill" : "native gate decode", &stage);
             double gaps[LANGUAGES], errors[LANGUAGES];
             for (int lang = 0; lang < LANGUAGES; ++lang) {
