@@ -543,23 +543,31 @@ double moe_fixed_bytes(const struct model *m)
 }
 
 // Allocation options per unit: the widths 0-4, then (with the pair table) the twelve mixed pairs (six affine, six with a
-// ternary matrix), then (MXFP4 experts) the source kept as it is, WIDTH_MX4.
+// ternary matrix), then (MXFP4 experts) the source kept as it is, WIDTH_MX4, then (embedding_wide) the embedding at 6
+// and at 8 bits.
 enum { MOE_OPTIONS = EXPERT_WIDTHS + EXPERT_PAIRS };
 static unsigned option_count(const struct moe_sensitivity *t)
 {
-    return (t->pairs ? MOE_OPTIONS : EXPERT_WIDTHS) + t->mx4;
+    return (t->pairs ? MOE_OPTIONS : EXPERT_WIDTHS) + t->mx4 + 2 * t->embedding_wide;
+}
+
+// The first of the two wide embedding options (6 bits, then 8), UINT_MAX without them.
+static unsigned wide_option(const struct moe_sensitivity *t)
+{
+    return t->embedding_wide ? option_count(t) - 2 : UINT_MAX;
 }
 
 // The MX4 option's index, UINT_MAX without it.
 static unsigned mx4_option(const struct moe_sensitivity *t)
 {
-    return t->mx4 ? option_count(t) - 1 : UINT_MAX;
+    return t->mx4 ? option_count(t) - 1 - 2 * t->embedding_wide : UINT_MAX;
 }
 
 // A width of a plan (a number, or a projection descriptor) as an option index; UINT_MAX for one outside the table.
 static unsigned option_of(const struct moe_sensitivity *t, unsigned width)
 {
     if (width == WIDTH_MX4) return mx4_option(t);
+    if (width == 6 || width == 8) return t->embedding_wide ? wide_option(t) + (width == 8) : UINT_MAX;
     if (!(width & EXPERT_PROJECTION_FORMAT_V1)) return width < EXPERT_MIN_BITS + EXPERT_WIDTHS ? width - EXPERT_MIN_BITS : UINT_MAX;
     const unsigned gate = expert_gate_width(width), down = expert_down_width(width);
     const bool known = gate >= EXPERT_PAIR_TERNARY && gate <= EXPERT_PAIR_MAX && down >= EXPERT_PAIR_TERNARY && down <= EXPERT_PAIR_MAX
@@ -569,6 +577,7 @@ static unsigned option_of(const struct moe_sensitivity *t, unsigned width)
 
 static unsigned width_of(const struct moe_sensitivity *t, unsigned option)
 {
+    if (option >= wide_option(t)) return option == wide_option(t) ? 6 : 8;
     return option == mx4_option(t) ? WIDTH_MX4 : option < EXPERT_WIDTHS ? option + EXPERT_MIN_BITS
            : expert_projection_v1(expert_pair_gate(option - EXPERT_WIDTHS), expert_pair_down(option - EXPERT_WIDTHS));
 }
@@ -593,9 +602,64 @@ bool moe_mx4_source(const struct model *m)
 // The option index of each unit's width; false when a unit's width is not in the table (a plan this table cannot cost).
 static bool options_of(const struct sensitivity *s, const unsigned *widths, unsigned *option)
 {
-    for (size_t u = 0; u < s->count; ++u)
-        if ((option[u] = option_of(s->moe, widths[u])) >= option_count(s->moe)) return false;
+    const size_t embedding = matrix_count(s->moe->model) - 1;
+    for (size_t u = 0; u < s->count; ++u) {
+        option[u] = option_of(s->moe, widths[u]);
+        if (option[u] >= option_count(s->moe) || (option[u] >= wide_option(s->moe) && u != embedding)) return false;
+    }
     return true;
+}
+
+// The KL of expert e (layer x experts + expert) at output error x, or the share of it that part of the error carries (a
+// domain's). A line through the origin and the layer's 3-bit probe; with the 4-bit probes (fit_slopes), segments on
+// either side of the expert's 3-bit error, so a layer at 4, 3 or 2 bits sums to the fitted curve at that width.
+static double expert_kl(const struct moe_sensitivity *t, size_t e, double x, double part)
+{
+    const size_t l = e / t->experts;
+    const double linear = t->kappa[l] * part;
+    if (!t->slope) return linear;
+    const double three = t->errors[e * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS];
+    if (!(x > 0) || !(three > 0)) return linear;
+    return linear * ((three + t->slope[2 * l + (x > three)] * (x - three)) / x);
+}
+
+// The anchors around layer l: the first one's index, and l's position between the two in [0, 1] (0 with one anchor).
+static unsigned anchor_span(const struct moe_sensitivity *t, unsigned l, double *at)
+{
+    unsigned a = 0;
+    while (a + 2 < t->anchor_count && l > t->anchors[a + 1]) ++a;
+    const double f = t->anchor_count < 2 ? 0 : (double)((int)l - (int)t->anchors[a]) / (t->anchors[a + 1] - t->anchors[a]);
+    *at = fmin(fmax(f, 0), 1);
+    return a;
+}
+
+// A layer's KL saturates with its summed error S: KL = a S^p, p from the anchor's 3- and 4-bit probes and linear in the
+// layer between anchors. Per layer the chords of that curve from 3 to 4 bits (measured) and from 3 to 2 (extrapolated),
+// over kappa. p outside (0, 1) is noise or no saturation: 1, the line through the origin.
+// ponytail: p is floored at 0.25 so a noisy probe cannot make 2 bits free (3 to 2 bits gave 0.31 on Qwen4's layer 13,
+// 0.63 on Inkling's 8); measure 2 bits on every anchor if the extrapolation is not enough.
+static void fit_slopes(struct moe_sensitivity *t)
+{
+    double *sum = calloc(t->layers, 3 * sizeof(double)), power[MOE_ANCHORS];  // per layer at 2, 3 and 4 bits
+    check(sum != NULL, "out of memory");
+    for (size_t e = 0; e < (size_t)t->layers * t->experts; ++e)
+        for (unsigned b = 2; b <= 4; ++b) sum[e / t->experts * 3 + b - 2] += t->errors[e * EXPERT_WIDTHS + b - EXPERT_MIN_BITS];
+    for (unsigned a = 0; a < t->anchor_count; ++a) {
+        const unsigned l = t->anchors[a];
+        const double *S = sum + 3 * (size_t)l, p = log(t->kappa[l] * S[1] / t->anchor_kl4[a]) / log(S[1] / S[2]);
+        power[a] = p > 0 && p < 1 ? fmax(p, 0.25) : 1;
+    }
+    t->slope = t->kappa + t->layers;
+    for (unsigned l = 0; l < t->layers; ++l) {
+        double f;
+        const unsigned a = anchor_span(t, l, &f);
+        const double p = t->anchor_count < 2 ? power[0] : power[a] + f * (power[a + 1] - power[a]);
+        for (unsigned side = 0; side < 2; ++side) {
+            const double ratio = sum[3 * (size_t)l + (side ? 0 : 2)] / sum[3 * (size_t)l + 1], slope = (1 - pow(ratio, p)) / (1 - ratio);
+            t->slope[2 * l + side] = slope > 0 && slope <= 1 ? slope : 1;  // also a width without errors
+        }
+    }
+    free(sum);
 }
 
 // Per unit its options (widths 0-4, then the pairs): cost (KL) and bytes, INFINITY where a unit has no such option. Experts take 2-4,
@@ -619,19 +683,21 @@ static void unit_options(const struct sensitivity *s, double *cost, double *byte
                 if (o == WIDTH_PRUNED - EXPERT_MIN_BITS) c = n = 0;
             } else if (o == mx4_option(t)) {  // the source's own values: no error
                 if (u >= C) c = 0, n = moe_unit_bytes(m, u, WIDTH_MX4);
+            } else if (o >= wide_option(t)) {
+                if (u == C - 1) c = t->embedding_wide_kl[o - wide_option(t)], n = moe_unit_bytes(m, u, width_of(t, o));
             } else if (u >= C && o >= EXPERT_WIDTHS) {  // a pair needs its error, and with domains attached its domain errors
-                const size_t l = (u - C) / t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
+                const size_t pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
                 const struct moe_domains *d = t->domains;
                 const bool measured = !d || (d->pair_values && d->pair_evidence[pair] & PAIR_OFFERED);
                 const bool low_ok = !expert_pair_ternary(o - EXPERT_WIDTHS) || (offered >> WIDTH_TERNARY & 1 && rank[u - C] >= t->streamed);
-                c = t->kappa[l] * t->pairs[pair], n = moe_unit_bytes(m, u, width_of(t, o));
+                c = expert_kl(t, u - C, t->pairs[pair], t->pairs[pair]), n = moe_unit_bytes(m, u, width_of(t, o));
                 if (!measured || !low_ok || isnan(c)) c = n = INFINITY;
             } else if (u >= C) {
-                const size_t l = (u - C) / t->experts;
+                const double error = t->errors[(u - C) * EXPERT_WIDTHS + o];
                 // a layer keeps its top-k most used experts unpruned, so every token still finds k experts to route to
                 const bool low_ok = b >= 2 || (offered >> b & 1 && (b == WIDTH_PRUNED ? rank[u - C] >= m->experts_per_token
                                                                                         : rank[u - C] >= t->streamed));
-                c = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + o], n = moe_unit_bytes(m, u, b);
+                c = expert_kl(t, u - C, error, error), n = moe_unit_bytes(m, u, b);
                 if (!low_ok || isnan(c)) c = n = INFINITY;
             } else if (o >= EXPERT_WIDTHS) {
                 // the head, the embedding and the attention matrices have no mixed pair
@@ -681,9 +747,12 @@ static double domain_cost(const struct sensitivity *s, const double *cost, size_
     const double value = cost[u * stride + o];
     if (u < C || !isfinite(value) || o == mx4_option(t)) return value;
     const size_t index = g * (s->count - C) + u - C;
-    if (o >= EXPERT_WIDTHS) return t->kappa[(u - C) / t->experts] * t->domains->pair_values[index * EXPERT_PAIRS + o - EXPERT_WIDTHS];
+    if (o >= EXPERT_WIDTHS) {
+        const unsigned pair = o - EXPERT_WIDTHS;
+        return expert_kl(t, u - C, t->pairs[(u - C) * EXPERT_PAIRS + pair], t->domains->pair_values[index * EXPERT_PAIRS + pair]);
+    }
     if (!t->domains->per_width) return value * t->domains->values[index];
-    return t->kappa[(u - C) / t->experts] * t->domains->values[index * EXPERT_WIDTHS + o];
+    return expert_kl(t, u - C, t->errors[(u - C) * EXPERT_WIDTHS + o], t->domains->values[index * EXPERT_WIDTHS + o]);
 }
 
 // The summed domain cost of each domain for a choice (an option per unit), and the worst of them.
@@ -788,10 +857,10 @@ void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned 
         if (!(widths[u] & EXPERT_PROJECTION_FORMAT_V1) || o >= MOE_OPTIONS) continue;
         const bool ternary_ok = t->offered >> WIDTH_TERNARY & 1 && rank[u - C] >= t->streamed;
         const size_t l = (u - C) / t->experts, e = (u - C) % t->experts, pair = (u - C) * EXPERT_PAIRS + o - EXPERT_WIDTHS;
-        const double bytes = moe_unit_bytes(m, u, widths[u]), error = t->kappa[l] * t->pairs[pair];
+        const double bytes = moe_unit_bytes(m, u, widths[u]), error = expert_kl(t, u - C, t->pairs[pair], t->pairs[pair]);
         int equal_error = -1, equal_bytes = -1;
         for (unsigned w = ternary_ok ? WIDTH_TERNARY : EXPERT_PAIR_MIN; w <= EXPERT_PAIR_MAX; ++w) {
-            const double scalar_error = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + w - EXPERT_MIN_BITS];
+            const double x = t->errors[(u - C) * EXPERT_WIDTHS + w - EXPERT_MIN_BITS], scalar_error = expert_kl(t, u - C, x, x);
             const double scalar_bytes = moe_unit_bytes(m, u, w);
             if (scalar_error <= error && (equal_error < 0 || scalar_bytes < moe_unit_bytes(m, u, (unsigned)equal_error))) equal_error = (int)w;
             if (scalar_bytes <= bytes) equal_bytes = (int)w;  // widths ascend, so the last one fitting is the widest
@@ -804,7 +873,7 @@ void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned 
                     moe_unit_bytes(m, u, (unsigned)equal_error), moe_unit_bytes(m, u, (unsigned)equal_error) - bytes);
         else fputs("\"scalar_at_equal_error\": null, ", out);
         if (equal_bytes >= 0) {
-            const double scalar_error = t->kappa[l] * t->errors[(u - C) * EXPERT_WIDTHS + equal_bytes - EXPERT_MIN_BITS];
+            const double x = t->errors[(u - C) * EXPERT_WIDTHS + equal_bytes - EXPERT_MIN_BITS], scalar_error = expert_kl(t, u - C, x, x);
             fprintf(out, "\"scalar_at_equal_bytes\": {\"width\": %d, \"error\": %.6g, \"error_ratio\": %.6g}", equal_bytes, scalar_error,
                     scalar_error > 0 ? error / scalar_error : 0.0);
         } else fputs("\"scalar_at_equal_bytes\": null", out);
@@ -815,7 +884,7 @@ void moe_projection_json(FILE *out, const struct sensitivity *s, const unsigned 
             for (unsigned g = 1; g < LANGUAGES; ++g)
                 if (v[g * units * EXPERT_PAIRS] > v[worst * units * EXPERT_PAIRS]) worst = g;
             fprintf(out, ", \"worst_domain\": {\"name\": \"%s\", \"error\": %.6g}", language_names[worst],
-                    t->kappa[l] * v[worst * units * EXPERT_PAIRS]);
+                    expert_kl(t, u - C, t->pairs[pair], v[worst * units * EXPERT_PAIRS]));
         }
         fputc('}', out);
     }
@@ -836,6 +905,9 @@ void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
                 t->probe[i].measured, isnan(t->probe[i].predicted) ? -1 : t->probe[i].predicted);
     fputc(']', out);
     if (t->anchor4) fputs(", \"anchor_bits\": 4", out);
+    if (t->embedding_wide) fprintf(out, ", \"embedding_wide_kl\": [%.6g, %.6g]", t->embedding_wide_kl[0], t->embedding_wide_kl[1]);
+    for (unsigned a = 0; t->slope && a < t->anchor_count; ++a)
+        fprintf(out, "%s%.6g%s", a ? ", " : ", \"anchor_kl4\": [", t->anchor_kl4[a], a + 1 < t->anchor_count ? "" : "]");
     if (t->domains) {
         const struct moe_domains *d = t->domains;
         const size_t options = s->count * option_count(t);
@@ -955,7 +1027,7 @@ static void moe_allocate_table(const struct model *m, struct sensitivity *s)
         for (size_t i = 0; i < L * E * EXPERT_PAIRS; ++i) t->pairs[i] = NAN;
     }
     t->uses = calloc(L * E, sizeof(uint32_t));
-    t->residual = checked_malloc(L * sizeof(double)), t->kappa = checked_malloc(L * sizeof(double));
+    t->residual = checked_malloc(L * sizeof(double)), t->kappa = checked_malloc(3 * L * sizeof(double));  // then slope's
     check(t->uses != NULL, "out of memory");
     for (size_t u = 0; u < s->count; ++u) {
         if (u < C) {
@@ -1073,7 +1145,7 @@ static bool low_widths_measured(const struct moe_sensitivity *t)
 
 static unsigned moe_probe_widths(const struct moe_sensitivity *t, unsigned *widths)
 {
-    for (unsigned a = 0; a < t->anchor_count; ++a) widths[t->anchors[a]] |= 1u << 3;
+    for (unsigned a = 0; a < t->anchor_count; ++a) widths[t->anchors[a]] |= 1u << 3 | (t->probe4 ? 1u << 4 : 0);
     const unsigned check_layer = t->check_layer;
     widths[check_layer] |= 1u << 2 | 1u << WIDTH_TERNARY;
     return check_layer;
@@ -1285,7 +1357,8 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         if (partial) partial_teacher(partial, top, logp, top_count, false);
         fprintf(stderr, "experts: reference pass done (%.0f s)\n", seconds() - phase);
     }
-    // The experts; anchors keep their 3-bit codes, the second anchor its 2-bit codes too (the probes).
+    // The experts; anchors keep their 3-bit codes (and 4-bit ones for probe4), the second anchor its 2-bit codes too (the
+    // probes).
     unsigned *keep = calloc(L, sizeof(unsigned));
     uint8_t **kept = calloc(L * EXPERT_WIDTHS, sizeof(uint8_t *));
     check(keep && kept, "out of memory");
@@ -1313,7 +1386,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     for (size_t i = 0; i < C; ++i) bits[i] = 4;
     double anchor_kappa[MOE_ANCHORS];
     struct stream prefix = probe_prefix(m, held, check_layer);
-    for (unsigned a = 0; a < t->anchor_count; ++a) {  // every expert of the anchor layer at 3 bits
+    for (unsigned a = 0; a < t->anchor_count; ++a) {  // every expert of the anchor layer at 3 bits (then at 4: probe4)
         const unsigned l = t->anchors[a];
         const struct op *op;
         const size_t slot = calibrate_collection(m->composition, l, &op);
@@ -1327,14 +1400,20 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         snprintf(t->probe[t->probes].what, 48, "layer %u, all experts at 3 bits", l);
         t->probe[t->probes].measured = kl, t->probe[t->probes++].predicted = NAN;
         fprintf(stderr, "experts: layer %u at 3 bits: KL %.6f nat, summed error %.4g, factor %.4g\n", l, kl, sum, anchor_kappa[a]);
+        if (!t->probe4) continue;
+        packed[slot] = kept[l * EXPERT_WIDTHS + 4 - EXPERT_MIN_BITS], bits[slot] = 4;
+        t->anchor_kl4[a] = moe_probe_from(m, packed, bits, NULL, held, top, logp, check_layer, l >= check_layer ? &prefix : NULL);
+        if (spill) scratch_drop(packed[slot]);
+        packed[slot] = NULL;
+        fprintf(stderr, "experts: layer %u at 4 bits: KL %.6f nat\n", l, t->anchor_kl4[a]);
     }
     for (unsigned l = 0; l < L; ++l) {  // log-linear between anchors
-        unsigned a = 0;
-        while (a + 2 < t->anchor_count && l > t->anchors[a + 1]) ++a;
-        const double f = t->anchor_count < 2 ? 0 : (double)((int)l - (int)t->anchors[a]) / (t->anchors[a + 1] - t->anchors[a]);
+        double f;
+        const unsigned a = anchor_span(t, l, &f);
         const double k0 = fmax(anchor_kappa[a], 1e-12), k1 = t->anchor_count < 2 ? k0 : fmax(anchor_kappa[a + 1], 1e-12);
-        t->kappa[l] = exp(log(k0) + fmin(fmax(f, 0), 1) * (log(k1) - log(k0)));
+        t->kappa[l] = exp(log(k0) + f * (log(k1) - log(k0)));
     }
+    if (t->probe4) fit_slopes(t);
     // The proxy's check on one layer: all at 2 bits, and the coldest and hottest quarter at 2 bits, the rest at 3
     // (per-expert widths, as the allocator will choose them); then the coldest quarter pruned, and ternary.
     {
@@ -1361,7 +1440,8 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
                 const unsigned b = expert_bits[l * E + e];
                 const size_t bytes = expert_bytes(m, b);
                 if (bytes) memcpy(mixed + at, kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] + e * bytes, bytes), at += bytes;
-                predicted += t->kappa[l] * t->errors[(l * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS];
+                const double error = t->errors[(l * E + e) * EXPERT_WIDTHS + b - EXPERT_MIN_BITS];
+                predicted += expert_kl(t, l * E + e, error, error);
             }
             if (spill)
                 for (unsigned b = WIDTH_TERNARY; b <= 4; ++b) scratch_drop(kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS]);
@@ -1375,12 +1455,13 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         }
         free(order);
     }
-    // The head (against its input moment) and the embedding (to nearest) at 3 and 4 bits.
+    // The head (against its input moment) and the embedding (to nearest) at 3 and 4 bits; with embedding_wide the
+    // embedding at 6 and 8 too (a token reads one row of it, so its width costs bytes but no decode bandwidth).
     const struct tensor *head_tensor = m->composition->matrices[0].binding->tensor;  // the tied head: the embedding
     const struct tensor *embedding = m->tied_embeddings ? head_tensor : m->composition->matrices[C - 1].binding->tensor;
     for (int which = 0; which < 2; ++which) {
         if (prefix.fd >= 0 && (which || m->tied_embeddings)) stream_close(&prefix);
-        for (unsigned b = 3; b <= 4; ++b) {
+        for (unsigned b = 3; b <= (which && t->embedding_wide ? 8 : 4); b += b < 4 ? 1 : 2) {
             const size_t i = which ? C - 1 : 0;
             check(which ? !m->tied_embeddings : true, "experts: tied embeddings are not measured apart");
             uint8_t *codes = checked_malloc(pack_bytes(m->vocab, W, b));
@@ -1389,7 +1470,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
             const double kl = moe_probe_from(m, packed, bits, NULL, held, top, logp, check_layer, &prefix);
             packed[i] = NULL, bits[i] = 4;
             free(codes);
-            (which ? t->embedding_kl : t->head_kl)[b - 3] = kl;
+            *(b > 4 ? t->embedding_wide_kl + (b == 8) : (which ? t->embedding_kl : t->head_kl) + b - 3) = kl;
             fprintf(stderr, "experts: %s at %u bits: KL %.6f nat\n", which ? "embedding" : "head", b, kl);
         }
     }
@@ -1463,7 +1544,15 @@ static void moe_save(const char *file, const char *key, const struct moe_sensiti
     if (t->anchor4) fputs(" \"anchor_bits\": 4,", out);
     fputs("\n \"head_kl\": [", out);
     put(out, t->head_kl[0]), fputs(", ", out), put(out, t->head_kl[1]), fputs("], \"embedding_kl\": [", out);
-    put(out, t->embedding_kl[0]), fputs(", ", out), put(out, t->embedding_kl[1]), fputs("],\n \"probes\": [", out);
+    put(out, t->embedding_kl[0]), fputs(", ", out), put(out, t->embedding_kl[1]), fputs("],", out);
+    // Keys of their own, so tables with and without them load in either direction under the same MOE_VERSION.
+    if (t->embedding_wide) {
+        fputs(" \"embedding_wide_kl\": [", out), put(out, t->embedding_wide_kl[0]);
+        fputs(", ", out), put(out, t->embedding_wide_kl[1]), fputs("],", out);
+    }
+    for (unsigned a = 0; t->probe4 && a < t->anchor_count; ++a)
+        fputs(a ? ", " : " \"anchor_kl4\": [", out), put(out, t->anchor_kl4[a]), fputs(a + 1 < t->anchor_count ? "" : "],", out);
+    fputs("\n \"probes\": [", out);
     for (int i = 0; i < t->probes; ++i) {
         fprintf(out, "%s{\"what\": \"%s\", \"measured\": ", i ? ", " : "", t->probe[i].what), put(out, t->probe[i].measured);
         fputs(", \"predicted\": ", out), put(out, t->probe[i].predicted), fputc('}', out);
@@ -1503,13 +1592,17 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
     // A table written without the pair table cannot serve a run that wants it: it is measured again.
     const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
     const struct json *head = json_get(root, "head_kl"), *embedding = json_get(root, "embedding_kl");
+    const struct json *wide = json_get(root, "embedding_wide_kl"), *kl4 = json_get(root, "anchor_kl4");
     bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
                  && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0)
                  && layers && layers->type == JSON_ARRAY && layers->count == t->layers
                  && (!t->pairs || (layers->count && json_get(layers->items, "pairs")))
                  && probes && probes->type == JSON_ARRAY && probes->count <= MOE_PROBES
                  && head && head->type == JSON_ARRAY && head->count == 2
-                 && embedding && embedding->type == JSON_ARRAY && embedding->count == 2;
+                 && embedding && embedding->type == JSON_ARRAY && embedding->count == 2
+                 // asked for probes a table does not hold, it is measured again
+                 && (!t->embedding_wide || (wide && wide->type == JSON_ARRAY && wide->count == 2))
+                 && (!t->probe4 || (kl4 && kl4->type == JSON_ARRAY && kl4->count == t->anchor_count));
     if (fresh) {
         for (int k = 0; k < 2; ++k)
             t->head_kl[k] = get(head->items + k), t->embedding_kl[k] = get(embedding->items + k);
@@ -1531,8 +1624,12 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
             for (unsigned i = 0; t->pairs && i < t->experts * EXPERT_PAIRS; ++i) t->pairs[(size_t)l * t->experts * EXPERT_PAIRS + i] = get(pairs->items + i);
         }
         fresh = low_widths_measured(t);
-        if (fresh) fprintf(stderr, "sensitivity: read from %s\n", file);
-        else {  // measured again: its uses recounted, its probes run again
+        if (fresh) {
+            fprintf(stderr, "sensitivity: read from %s\n", file);
+            for (int k = 0; t->embedding_wide && k < 2; ++k) t->embedding_wide_kl[k] = get(wide->items + k);
+            for (unsigned a = 0; t->probe4 && a < t->anchor_count; ++a) t->anchor_kl4[a] = get(kl4->items + a);
+            if (t->probe4) fit_slopes(t);
+        } else {  // measured again: its uses recounted, its probes run again
             memset(t->uses, 0, (size_t)t->layers * t->experts * sizeof(*t->uses));
             t->probes = 0;
         }
@@ -1796,6 +1893,9 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
     const char *low = getenv("MODELC_MOE_LOW");
     s->moe->offered = low && *low ? (unsigned)atoi(low) : 0;
     s->moe->mx4 = moe_mx4_source(m);
+    const char *probe4 = getenv("MODELC_MOE_PROBE4"), *wide = getenv("MODELC_EMBED_WIDE");
+    s->moe->probe4 = probe4 && atoi(probe4) && !s->moe->mx4;  // MXFP4 experts are not measured at 4 bits (routed_widths)
+    s->moe->embedding_wide = wide && atoi(wide);
     s->moe->anchor4 = anchor4;
     s->moe->weighting = weighting, s->moe->prior = prior;
     const size_t applications = r->inkling ? m->composition->run_count : m->layers;

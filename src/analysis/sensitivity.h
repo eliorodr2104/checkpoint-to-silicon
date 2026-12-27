@@ -61,6 +61,16 @@ struct moe_sensitivity {
     double *residual;  // layers: mean square of the layer's output per token
     double *kappa;     // layers
     double head_kl[2], embedding_kl[2];  // at 3 and 4 bits
+    // MODELC_EMBED_WIDE=1: the embedding measured and offered at 6 and 8 bits too. The quantizer clips at 8: a group's
+    // zero is an int8 in half steps (header_round), at most 63.5 steps, and a signed range needs 128 of them. So 8 bits
+    // measures about as bad as 3 and 6 wins on KL and bytes, until the header holds a wider zero.
+    bool embedding_wide;
+    double embedding_wide_kl[2];
+    // MODELC_MOE_PROBE4=1: the anchors' KL with every expert at 4 bits too, and from both probes the slopes of a layer's
+    // KL against its error below and above the 3-bit point, over kappa (layers x 2, behind kappa in its allocation).
+    // slope NULL: one line through the origin.
+    bool probe4;
+    double anchor_kl4[MOE_ANCHORS], *slope;
     // Of the n layers with experts (all L in most models) the 0th, 1st, n/12th, n/3rd, 2n/3rd and last (distinct, in
     // order); the check layer is the n/3rd.
     unsigned anchors[MOE_ANCHORS], anchor_count, check_layer;
