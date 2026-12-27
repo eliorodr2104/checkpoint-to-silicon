@@ -377,17 +377,55 @@ static void scaled_clip(const struct attention_p *p, float *x, size_t T, size_t 
         }
 }
 
+// The heads of one row of the clipped attention: each with scores of its own, writing its own columns of mixed, so
+// the split over threads does not change a bit. q, key, value, sink and mixed start at the row.
+struct clipped_job {
+    const struct attention_p *p;
+    const float *q, *key, *value, *sink, *bias;
+    float *mixed;
+    size_t L;
+};
+
+static void clipped_heads(const void *context, size_t begin, size_t end)
+{
+    const struct clipped_job *j = context;
+    const struct attention_p *p = j->p;
+    const size_t H = p->heads, KV = p->kv_heads, D = p->head_dim, X = p->extent, L = j->L;
+    const size_t group = H / KV;
+    const float scale = (float)(1 / sqrt((double)D));
+    float *scores = buffer(L * L);
+    for (size_t h = begin; h < end; ++h) {
+        const float *qa = j->q + h * D, *ka = j->key + (h / group) * D;
+        const float *va = j->value + (h / group) * D, *sk = j->sink;
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)L, (int)L, (int)D, scale, qa, (int)(H * D), ka,
+                    (int)(KV * D), 0, scores, (int)L);
+        for (size_t t = 0; t < L; ++t) {  // causal, within the window if any; one sink logit with value 0
+            float *row = scores + t * L, peak = sk[t * H + h];
+            const size_t first = !p->window || t < p->window ? 0 : t - p->window + 1;
+            for (size_t s = first; s <= t; ++s) {
+                if (t - s < X) row[s] += j->bias[(t * H + h) * X + (t - s)];
+                peak = fmaxf(peak, row[s]);
+            }
+            float total = expf(sk[t * H + h] - peak);
+            expf_rows(row + first, t + 1 - first, peak);
+            for (size_t s = first; s <= t; ++s) total += row[s];
+            for (size_t s = 0; s < L; ++s) row[s] = s >= first && s <= t ? row[s] / total : 0;
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)L, (int)D, (int)L, 1, scores, (int)L, va,
+                    (int)(KV * D), 0, j->mixed + h * D, (int)(H * D));
+    }
+    free(scores);
+}
+
 // The clipped attention on normed inputs (T x W each, rows of L): out T x W.
 static void attention_clipped(const struct attention_p *p, const struct matrix *w, const float *qh, const float *kh,
                               const float *vh, size_t T, size_t L, float *out, const struct interpret_taps *taps,
                               bool reuse_workspace)
 {
     const size_t H = p->heads, KV = p->kv_heads, D = p->head_dim, R = p->d_rel, X = p->extent;
-    const size_t group = H / KV;
     float *q = buffer(T * H * D), *key = buffer(T * KV * D), *value = buffer(T * KV * D), *rel = buffer(T * H * R);
     float *bias = buffer(L * H * X), *sink = buffer(T * H), *gate = reuse_workspace ? q : buffer(T * H * D);
     float *mixed = buffer(T * H * D);
-    float *scores = buffer(L * L);
     tech_linear(qh, T, A(Q), NULL, q);
     scaled_clip(p, q, T, L, D, A(Q_SCALE)->data, p->qk_clip);
     tech_linear(kh, T, A(K), NULL, key);
@@ -405,32 +443,13 @@ static void attention_clipped(const struct attention_p *p, const struct matrix *
     scaled_clip(p, rel, T, L, R, A(RELATIVE_SCALE)->data, p->relative_clip);
     tech_linear(qh, T, A(SINK), NULL, sink);
     if (!reuse_workspace) tech_linear(qh, T, A(GATE), NULL, gate);
-    const float scale = (float)(1 / sqrt((double)D));
     for (size_t r0 = 0; r0 < T; r0 += L) {  // row by row: each its own sequence
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)(L * H), (int)X, (int)R, 1, rel + r0 * H * R, (int)R,
                     A(RELATIVE_PROJ)->data, (int)X, 0, bias, (int)X);
-        for (size_t h = 0; h < H; ++h) {
-            const float *qa = q + r0 * H * D + h * D, *ka = key + r0 * KV * D + (h / group) * D;
-            const float *va = value + r0 * KV * D + (h / group) * D, *sk = sink + r0 * H;
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)L, (int)L, (int)D, scale, qa, (int)(H * D), ka,
-                        (int)(KV * D), 0, scores, (int)L);
-            for (size_t t = 0; t < L; ++t) {  // causal, within the window if any; one sink logit with value 0
-                float *row = scores + t * L, peak = sk[t * H + h];
-                const size_t first = !p->window || t < p->window ? 0 : t - p->window + 1;
-                for (size_t s = first; s <= t; ++s) {
-                    if (t - s < X) row[s] += bias[(t * H + h) * X + (t - s)];
-                    peak = fmaxf(peak, row[s]);
-                }
-                float total = expf(sk[t * H + h] - peak);
-                expf_rows(row + first, t + 1 - first, peak);
-                for (size_t s = first; s <= t; ++s) total += row[s];
-                for (size_t s = 0; s < L; ++s) row[s] = s >= first && s <= t ? row[s] / total : 0;
-            }
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)L, (int)D, (int)L, 1, scores, (int)L, va,
-                        (int)(KV * D), 0, mixed + r0 * H * D + h * D, (int)(H * D));
-        }
+        parallel_for(H, 1, &(struct clipped_job){p, q + r0 * H * D, key + r0 * KV * D, value + r0 * KV * D, sink + r0 * H,
+                                                 bias, mixed + r0 * H * D, L}, clipped_heads);
     }
-    free(key), free(value), free(rel), free(bias), free(sink), free(scores);
+    free(key), free(value), free(rel), free(bias), free(sink);
     // Q is dead after the last row's scores. The gate uses the same shape and can overwrite it.
     if (reuse_workspace) tech_linear(qh, T, A(GATE), NULL, gate);
     for (size_t i = 0; i < T * H * D; ++i) mixed[i] *= sigmoid(gate[i]);  // gated output projection

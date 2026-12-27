@@ -243,34 +243,51 @@ const struct op *bound_text_moe_op(const struct bound_text_layer *layer)
     return NULL;
 }
 
-void bound_text_moe(const struct bound_text_layer *layer, const float *x, size_t tokens, unsigned length, float *out,
-                    const struct interpret_taps *taps)
+// z: the MoE's second input (rows as x), NULL when it has none.
+static void moe_rows(const struct bound_text_layer *layer, const float *x, const float *z, size_t tokens, unsigned length,
+                     float *out, const struct interpret_taps *taps)
 {
     const struct composition *c = layer->reference->model->composition;
     const struct op *o = bound_text_moe_op(layer);
     check(o, "reference: layer %u has no MoE", layer->application->layer + 1);
     const struct layer_weights weights = {.slot = layer->slot, .expert = bound_expert, .context = layer,
-                                          .widths = layer->widths};
+                                          .widths = layer->widths, .routed_input = z};
     const bool nvfp4 = op_binding(c, o, layer->application->layer, SLOT_EXPERT_GATE_UP)->source == SRC_NVFP4;
     tech_moe_rows(&o->p.moe, layer->slot + o->first, &weights, false, nvfp4, x, tokens, length, out, taps);
 }
 
-struct moe_input { float *out; size_t length, width; bool seen; };
+void bound_text_moe(const struct bound_text_layer *layer, const float *x, size_t tokens, unsigned length, float *out,
+                    const struct interpret_taps *taps)
+{
+    moe_rows(layer, x, NULL, tokens, length, out, taps);
+}
+
+struct moe_input { float *out, *routed; size_t length, width; bool seen; };
 
 static void moe_input_tap(void *context, int slot, const float *x, size_t tokens, size_t columns)
 {
-    if (slot != TAP_MLP) return;
     struct moe_input *tap = context;
+    if (slot == TAP_ROUTED && tap->routed) {
+        check(tokens == tap->length && columns == tap->width, "reference: bad bound MoE input shape");
+        memcpy(tap->routed, x, tokens * columns * sizeof(float));
+    }
+    if (slot != TAP_MLP) return;
     check(!tap->seen && tokens == tap->length && columns == tap->width, "reference: bad bound MoE input shape");
     memcpy(tap->out, x, tokens * columns * sizeof(float));
     tap->seen = true;
 }
 
-void bound_text_moe_input(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x)
+static void moe_inputs(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x,
+                       float *z)
 {
-    struct moe_input tap = {x, tokens, layer->reference->model->composition->width, false};
+    struct moe_input tap = {x, z, tokens, layer->reference->model->composition->width, false};
     apply_row(layer, ids, tokens, row, &(struct interpret_taps){.tap = moe_input_tap, .context = &tap}, true, NULL);
     check(tap.seen, "reference: missing bound MoE input");
+}
+
+void bound_text_moe_input(const struct bound_text_layer *layer, const uint32_t *ids, unsigned tokens, float *row, float *x)
+{
+    moe_inputs(layer, ids, tokens, row, x, NULL);
 }
 
 struct routed_inputs { float *x, *z; size_t length, width, latent; unsigned seen; };
@@ -384,8 +401,8 @@ static void count_bound_route(void *context, const uint32_t *chosen, size_t toke
     }
 }
 
-struct stream bound_text_sweep(const struct reference *r, struct rows rows, size_t stride,
-                                const uint8_t *groups, uint64_t *counts)
+static struct stream sweep(const struct reference *r, struct rows rows, size_t stride, unsigned from,
+                           const struct stream *prefix, const uint8_t *groups, uint64_t *counts)
 {
     const struct composition *c = r->model->composition;
     check(rows.count && rows.length && rows.length <= c->context && stride >= rows.length && !!groups == !!counts,
@@ -394,7 +411,8 @@ struct stream bound_text_sweep(const struct reference *r, struct rows rows, size
     struct stream stream = stream_open((size_t)T * W * c->residual.streams * sizeof(float));
     float *carry = checked_malloc(stream.row_bytes), *hidden = checked_malloc((size_t)T * W * sizeof(float));
     for (size_t j = 0; j < rows.count; ++j) {
-        bound_text_embed(r, rows.ids + j * stride, T, carry, hidden);
+        if (prefix) stream_read(prefix, j, 1, carry);
+        else bound_text_embed(r, rows.ids + j * stride, T, carry, hidden);
         stream_write(&stream, j, 1, carry);
     }
     free(hidden);
@@ -403,26 +421,28 @@ struct stream bound_text_sweep(const struct reference *r, struct rows rows, size
     struct interpret_taps taps = {.route = count_bound_route, .context = &route};
     // Rows of a layer with a MoE go in batches: their MoE inputs, then the MoE of all at once, then the rows again.
     const size_t batch = rows.count < bound_moe_rows(T) ? rows.count : bound_moe_rows(T);
-    float *x = NULL, *y = NULL;
-    struct layer_sweep sweep = {.layers=c->run_count, .rows=rows.count, .batch=batch};
+    float *x = NULL, *y = NULL, *z = NULL;  // z: the second input of a MoE that reads one
+    struct layer_sweep sweep = {.layers=c->run_count, .rows=rows.count, .batch=batch, .layer=from};
     struct bound_text_layer *layer = NULL;
-    bool rows_moe = false;
+    bool rows_moe = false, routed = false;
     while (sweep_next(&sweep)) {
         const size_t a = sweep.layer, j = sweep.first, n = sweep.count;
         if (!j) {
             layer = bound_text_layer_open(r, c->run + a);
             route.layer = c->run[a].layer;
             const struct op *moe = bound_text_moe_op(layer);
-            rows_moe = batch > 1 && moe && !moe->in[1];  // a MoE reading a second input runs within its layer
+            rows_moe = batch > 1 && moe;
+            routed = rows_moe && moe->in[1];
             if (rows_moe && !x) x = checked_malloc(batch * T * W * sizeof(float)), y = checked_malloc(batch * T * W * sizeof(float));
+            if (routed && !z) z = checked_malloc(batch * T * W * sizeof(float));
         }
         if (rows_moe) {
             route.first = j;
             for (size_t i = 0; i < n; ++i) {
                 stream_read(&stream, j + i, 1, carry);
-                bound_text_moe_input(layer, rows.ids + (j + i) * stride, T, carry, x + i * T * W);
+                moe_inputs(layer, rows.ids + (j + i) * stride, T, carry, x + i * T * W, routed ? z + i * T * W : NULL);
             }
-            bound_text_moe(layer, x, n * T, T, y, counts ? &taps : NULL);
+            moe_rows(layer, x, routed ? z : NULL, n * T, T, y, counts ? &taps : NULL);
         }
         for (size_t i = 0; i < n; ++i) {
             route.first = j + i;
@@ -440,8 +460,20 @@ struct stream bound_text_sweep(const struct reference *r, struct rows rows, size
                 quantized_release(r->code_owner, i);
         }
     }
-    free(carry), free(x), free(y);
+    free(carry), free(x), free(y), free(z);
     return stream;
+}
+
+struct stream bound_text_sweep(const struct reference *r, struct rows rows, size_t stride,
+                                const uint8_t *groups, uint64_t *counts)
+{
+    return sweep(r, rows, stride, 0, NULL, groups, counts);
+}
+
+struct stream bound_text_sweep_from(const struct reference *r, struct rows rows, size_t stride, unsigned from,
+                                    const struct stream *prefix)
+{
+    return sweep(r, rows, stride, from, prefix, NULL, NULL);
 }
 
 void bound_text_forward(const struct model *m, const uint32_t *ids, unsigned tokens, float *merged, FILE *trace)
