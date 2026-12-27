@@ -132,6 +132,11 @@ void rotate_hessian(const struct rotation *r, double *h)
 
 enum { CHOLESKY_TILE = 256, CHOLESKY_LANES = 4 };
 
+// The tiled factorization (from n = 512), off unless MODELC_TILED_CHOLESKY=1. Its factors are within
+// 1.3e-10 of LAPACK's (of the largest entry; Qwen2.5-0.5B at 4 bits: the same payload to the byte). Faster from n = 3072,
+// slower alone at 1536, no faster on that model. Off because a variant also has its own saved sensitivity tables
+// (*.tilechol: those measured with LAPACK would be measured again), keeps the head from running beside the layers and
+// makes the expert loops serial: those come apart first.
 const char *quant_factor_variant(void)
 {
     const char *mode = getenv("MODELC_TILED_CHOLESKY");
