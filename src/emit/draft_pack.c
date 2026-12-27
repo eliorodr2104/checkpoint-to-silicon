@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "../common/util.h"
+#include "../frontend/dspark.h"
 #include "../ir/model.h"
 #include "../quant/quant.h"
 #include "../reference/reference.h"
@@ -196,9 +197,105 @@ static void add_experts(struct pack *p, const char *prefix, const struct tensor 
     free(w);
 }
 
+// One group of a packed DSpark row (dspark.h). Clipping the range trades the outliers' error for a finer step: of 16 ranges
+// around the centre, the one with the least squared error under the rounded FP16 header.
+static void dspark_group(const float *x, uint8_t *out)
+{
+    float lo = x[0], hi = x[0];
+    for (int i = 0; i < DSPARK_GROUP; ++i) {
+        check(isfinite(x[i]), "draft-pack: non-finite value");
+        lo = fminf(lo, x[i]), hi = fmaxf(hi, x[i]);
+    }
+    const float centre = (lo + hi) / 2, radius = (hi - lo) / 2;
+    float least = INFINITY;
+    uint8_t best[DSPARK_GROUP] = {0};
+    uint16_t head[2] = {half_bits(centre), 0};
+    for (int k = 0; k < 16; ++k) {
+        const float r = radius * (1 - k / 40.0f);
+        const float offset = (float)(_Float16)(centre - r), scale = (float)(_Float16)fmaxf(2 * r / 15, 0x1p-24f);
+        check(isfinite(offset) && isfinite(scale), "draft-pack: unrepresentable group");
+        float error = 0;
+        uint8_t code[DSPARK_GROUP];
+        for (int i = 0; i < DSPARK_GROUP; ++i) {
+            const float q = fminf(15, fmaxf(0, nearbyintf((x[i] - offset) / scale))), miss = x[i] - (offset + q * scale);
+            code[i] = (uint8_t)q, error += miss * miss;
+        }
+        if (error < least) {
+            least = error, head[0] = half_bits(offset), head[1] = half_bits(scale);
+            memcpy(best, code, sizeof(best));
+        }
+    }
+    memcpy(out, head, sizeof(head));
+    for (int j = 0; j < DSPARK_GROUP / 2; ++j) out[4 + j] = (uint8_t)(best[j] | best[j + DSPARK_GROUP / 2] << 4);
+}
+
+struct dspark_rows { const struct tensor *t; uint8_t *out; };
+static void dspark_rows(const void *context, size_t begin, size_t end)
+{
+    const struct dspark_rows *p = context;
+    const size_t cols = p->t->shape[1], groups = cols / DSPARK_GROUP;
+    float x[DSPARK_GROUP];
+    for (size_t g = begin * groups; g < end * groups; ++g) {
+        reference_widen(p->t, g * DSPARK_GROUP, DSPARK_GROUP, x);
+        dspark_group(x, p->out + g * DSPARK_GROUP_BYTES);
+    }
+}
+
+static void dspark_pack(const char *directory, const char *output)
+{
+    struct dspark_checkpoint d;
+    dspark_checkpoint_open(&d, directory, NULL);
+    check(!d.packed, "draft-pack: the DSpark sidecar is already packed");
+    const struct model *m = d.storage;
+    size_t room = 16, n = 0, at = 0;
+    for (size_t i = 0; i < m->tensor_count; ++i) room += strlen(m->tensors[i].name) + 160;
+    char *header = checked_malloc(room);
+    for (size_t i = 0; i < m->tensor_count; ++i) {
+        const struct tensor *t = m->tensors + i;
+        const bool packed = dspark_packable(t->name);
+        check(!packed || t->shape[1] % DSPARK_GROUP == 0, "draft-pack: %s: columns are not a multiple of %d", t->name, DSPARK_GROUP);
+        const size_t cols = t->rank < 2 ? 0 : packed ? t->shape[1] / DSPARK_GROUP * DSPARK_GROUP_BYTES : t->shape[1];
+        const size_t bytes = packed ? t->shape[0] * cols : t->bytes;
+        n += (size_t)snprintf(header + n, room - n, "%s\"%s%s\":{\"dtype\":\"%s\",\"shape\":[%zu", i ? "," : "{", t->name,
+                              packed ? DSPARK_PACKED : "", packed ? "U8" : "BF16", (size_t)t->shape[0]);
+        if (cols) n += (size_t)snprintf(header + n, room - n, ",%zu", cols);
+        n += (size_t)snprintf(header + n, room - n, "],\"data_offsets\":[%zu,%zu]}", at, at + bytes);
+        at += bytes;
+    }
+    n += (size_t)snprintf(header + n, room - n, "}");
+    while (n % 8) header[n++] = ' ';
+    const uint64_t length = n;
+    FILE *f = fopen(output, "wbx");
+    check(f, "draft-pack: cannot create %s (it must not exist)", output);
+    check(fwrite(&length, sizeof(length), 1, f) == 1 && fwrite(header, 1, n, f) == n, "draft-pack: write failed");
+    for (size_t i = 0; i < m->tensor_count; ++i) {
+        const struct tensor *t = m->tensors + i;
+        if (!dspark_packable(t->name)) {
+            check(fwrite(t->data, 1, t->bytes, f) == t->bytes, "draft-pack: write failed");
+            continue;
+        }
+        const size_t bytes = t->shape[0] * (t->shape[1] / DSPARK_GROUP) * DSPARK_GROUP_BYTES;
+        const struct dspark_rows job = {t, checked_malloc(bytes)};
+        parallel_for(t->shape[0], 64, &job, dspark_rows);
+        check(fwrite(job.out, 1, bytes, f) == bytes, "draft-pack: write failed");
+        free(job.out);
+    }
+    check(fclose(f) == 0, "draft-pack: cannot close %s", output);
+    fprintf(stderr, "draft-pack: DSpark sidecar, %zu tensors, %zu to %zu bytes\n", m->tensor_count, d.sidecar_bytes, 8 + n + at);
+    free(header);
+    dspark_checkpoint_close(&d);
+}
+
 void draft_pack(const char *directory, const char *output, unsigned bits)
 {
     check(bits == 4 || bits == 8, "draft-pack: expert bits must be 4 or 8");
+    struct dspark_checkpoint drafter;
+    if (dspark_config_open(&drafter, directory)) {
+        dspark_checkpoint_close(&drafter);
+        check(bits == 4, "draft-pack: DSpark sidecars pack at 4 bits");
+        dspark_pack(directory, output);
+        return;
+    }
     struct model m;
     model_open(&m, directory);
     const struct composition *c = m.composition;

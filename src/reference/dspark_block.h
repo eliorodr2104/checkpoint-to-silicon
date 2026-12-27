@@ -1,10 +1,19 @@
-// Standalone DSpark dense reference. The checkpoint loader owns the BF16 weight arrays.
+// DSpark's dense draft on the CPU. The checkpoint loader owns the weight arrays, BF16 or packed (dspark.h).
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 struct dspark_checkpoint;
+
+// Rows [first, first + rows) of a BF16 or packed matrix as FP32.
+void dspark_widen(bool packed, const uint16_t *weights, size_t cols, size_t first, size_t rows, float *out);
+// out[t][r] = weights[r] . input[t] for BF16 inputs [tokens][cols] and outputs [tokens][rows]. Tiles of rows are widened and
+// multiplied in FP32 on dispatch workers (MODELC_THREADS); the result does not depend on their number.
+void dspark_linear(bool packed, const uint16_t *weights, const uint16_t *input, size_t tokens, size_t rows, size_t cols,
+                   uint16_t *out);
+size_t dspark_linear_workspace(size_t tokens, size_t rows, size_t cols);
 
 struct dspark_context_kv {
     const uint16_t *keys, *values;  // [count][kv_heads][head_dim], a contiguous committed suffix ending at the anchor

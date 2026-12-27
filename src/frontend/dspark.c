@@ -97,8 +97,26 @@ static const struct tensor *tensor_at(const struct model *m, const char *name)
     return NULL;
 }
 
-static void bind(const struct model *storage, const char *name, const struct dspark_binding *b)
+bool dspark_packable(const char *name)
 {
+    const char *const ends[] = {"proj.weight", "proj_ctx.weight", "markov_w1.weight"};
+    const size_t n = strlen(name);
+    for (size_t i = 0; i < sizeof(ends) / sizeof(*ends); ++i)
+        if (n >= strlen(ends[i]) && !strcmp(name + n - strlen(ends[i]), ends[i])) return true;
+    return false;
+}
+
+static void bind(const struct model *storage, const char *name, const struct dspark_binding *b, bool packed)
+{
+    if (packed && dspark_packable(name)) {
+        char stored[112];
+        snprintf(stored, sizeof(stored), "%s" DSPARK_PACKED, name);
+        const struct tensor *t = tensor_at(storage, stored);
+        check(t && t->dtype == DTYPE_U8 && t->rank == 2 && t->shape[0] == b->rows && b->cols % DSPARK_GROUP == 0 &&
+                  t->shape[1] == b->cols / DSPARK_GROUP * DSPARK_GROUP_BYTES, "DSpark tensor %s: missing or wrong packed shape", stored);
+        *b->into = (const uint16_t *)t->data;
+        return;
+    }
     const struct tensor *t = tensor_at(storage, name);
     check(t && t->dtype == DTYPE_BF16 && t->rank == (b->cols ? 2u : 1u) && t->shape[0] == b->rows &&
               (!b->cols || t->shape[1] == b->cols), "DSpark tensor %s: missing or wrong BF16 shape", name);
@@ -114,7 +132,7 @@ static void validate_layout(const struct model *storage)
     size_t bytes = 0;
     for (size_t i = 0; i < storage->tensor_count; ++i) {
         const struct tensor *a = storage->tensors + i;
-        check(!((uintptr_t)a->data % sizeof(uint16_t)), "DSpark tensor %s: unaligned BF16 data", a->name);
+        check(!((uintptr_t)a->data % sizeof(uint16_t)), "DSpark tensor %s: unaligned data", a->name);
         check(a->bytes <= payload - bytes, "DSpark: overlapping tensors or invalid payload size");
         bytes += (size_t)a->bytes;
         for (size_t j = 0; j < i; ++j) {
@@ -143,8 +161,9 @@ void dspark_checkpoint_open(struct dspark_checkpoint *d, const char *directory, 
         {"markov_head.rnn_proj.weight", 3 * R, 2 * (W + R), &d->projection}, {"markov_head.rnn_proj.bias", 3 * R, 0, &d->projection_bias},
         {"markov_head.hidden_out.weight", W, R, &d->hidden_out}, {"markov_head.hidden_out.bias", W, 0, &d->hidden_out_bias},
     };
+    d->packed = tensor_at(d->storage, "markov_head.rnn_proj.weight" DSPARK_PACKED) != NULL;
     size_t expected = sizeof(global) / sizeof(*global);
-    for (size_t i = 0; i < expected; ++i) bind(d->storage, global[i].name, global + i);
+    for (size_t i = 0; i < expected; ++i) bind(d->storage, global[i].name, global + i, d->packed);
     for (unsigned l = 0; l < d->layers; ++l) {
         struct dspark_layer *layer = d->layer + l;
         layer->fuse = d->fuse + (size_t)l * d->taps;
@@ -162,7 +181,7 @@ void dspark_checkpoint_open(struct dspark_checkpoint *d, const char *directory, 
         for (size_t i = 0; i < count; ++i) {
             char name[96];
             snprintf(name, sizeof(name), "layers.%u.%s", l, weights[i].name);
-            bind(d->storage, name, weights + i);
+            bind(d->storage, name, weights + i, d->packed);
         }
     }
     check(d->storage->tensor_count == expected, "DSpark: expected %zu tensors, got %zu", expected, d->storage->tensor_count);
