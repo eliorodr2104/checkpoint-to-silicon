@@ -36,7 +36,7 @@ static enum expert_prefetch_basis expert_prefetch_basis(const struct expert_pref
 
 static void expert_prefetch_rebase(struct expert_prefetch_policy *policy, enum expert_prefetch_basis basis)
 {
-    policy->mode = basis == EXPERT_PREFETCH_UNMEASURED ? EXPERT_PREFETCH_REDUCED : EXPERT_PREFETCH_FULL;
+    policy->mode = basis == EXPERT_PREFETCH_EXPLICIT ? EXPERT_PREFETCH_FULL : EXPERT_PREFETCH_REDUCED;
     policy->useful = policy->waste = policy->probe_after = 0;
 }
 

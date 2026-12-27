@@ -1105,8 +1105,8 @@ static void hybrid_package(const struct compile_options *o)
     char *dir = path_sibling(o->output, ".package-XXXXXX");
     check(mkdtemp(dir), "compile: cannot create package staging directory");
     pending_package = dir;
-    temp_dir_remove_on_signal(dir);
     check(!atexit(discard_package), "compile: cannot register package cleanup");
+    temp_dir_remove_on_signal(dir);
     for (size_t i = 7; i < sizeof(package_files)/sizeof(*package_files); ++i) {
         char *src = path_join(o->model, package_files[i]), *dst = path_join(dir, package_files[i]);
         if (file_exists(src)) check(!copyfile(src, dst, NULL, COPYFILE_DATA|COPYFILE_EXCL), "cannot copy %s", src);

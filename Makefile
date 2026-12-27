@@ -272,13 +272,14 @@ build/test_gpu_rule: tests/test_gpu_rule.c src/lower/lower.c $(OBJECTS) $(HEADER
 build/test_metal_runtime: tests/test_metal_runtime.m runtime/metal.m build/dense.metallib
 	$(CC) -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc $< -framework Metal -framework Foundation -Wl,-sectcreate,__TEXT,__metallib,build/dense.metallib -o $@
 
-test-audit: build/modelc build/test_eval_tune build/test_moe_rows build/test_score_from build/test_gpu_rule build/test_tech_parity build/test_runtime_audit build/test_metal_runtime
+test-audit: build/modelc build/test_eval_tune build/test_moe_rows build/test_score_from build/test_gpu_rule build/test_tech_parity build/test_runtime_audit build/test_metal_runtime build/test_attention_scratch
 	build/test_eval_tune
 	build/test_moe_rows
 	build/test_gpu_rule
 	build/test_tech_parity
 	build/test_runtime_audit build
 	build/test_metal_runtime
+	build/test_attention_scratch
 	$(with_model) build/test_score_from "$(TINY_MOE)"
 	$(with_model) --check "$(TINY)"; s=$$?; if [ $$s -eq 0 ]; then python3 -B tests/check_cache_carry.py build/modelc "$(TINY)" tests/fixtures/tiny-qwen2-bits.json; elif [ $$s -ne 77 ]; then exit $$s; fi
 

@@ -674,15 +674,15 @@ static size_t parse_memory_gib(const char *text)
     return (size_t)bytes;
 }
 
-// The range of a percentage: --reduction [0, 100), 0 for unset; --quality any positive increase of the perplexity.
+// The range of a percentage: --reduction and --stop [0, 100), 0 for unset; --quality any positive increase of the perplexity.
 static double parse_percent(const char *option, const char *text)
 {
-    const bool reduction = !strcmp(option, "--reduction");
+    const bool bounded = !strcmp(option, "--reduction") || !strcmp(option, "--stop");
     char *end;
     errno = 0;
     const double v = strtod(text, &end);
-    check(!errno && end != text && !*end && isfinite(v) && (reduction ? v >= 0 && v < 100 : v > 0),
-          "%s expects %s, got \"%s\"", option, reduction ? "a percentage from 0 to below 100" : "a positive percentage", text);
+    check(!errno && end != text && !*end && isfinite(v) && (bounded ? v >= 0 && v < 100 : v > 0),
+          "%s expects %s, got \"%s\"", option, bounded ? "a percentage from 0 to below 100" : "a positive percentage", text);
     return v;
 }
 
@@ -1059,7 +1059,7 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--report")) o.report = argv[i + 1];
             else if (!strcmp(argv[i], "--sensitivity")) o.sensitivity = argv[i + 1];
             else if (!strcmp(argv[i], "--prefer")) o.prefer = argv[i + 1];
-            else if (!strcmp(argv[i], "--stop")) o.stop = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--stop")) o.stop = parse_percent("--stop", argv[i + 1]);
             else if (!strcmp(argv[i], "--languages")) o.languages = languages_parse(argv[i + 1]);
             else if (!strcmp(argv[i], "--cache")) calibrate_cache = argv[i + 1];
             else if (!strcmp(argv[i], "--cache-only")) {

@@ -115,10 +115,10 @@ void link_mapped_text(const char *output, const char *schedule, size_t length, c
     check(!file_exists(output), "link: output exists: %s", output);
     mapped_dir = path_sibling(output, ".mapped-XXXXXX");
     check(mkdtemp(mapped_dir), "link: cannot stage mapped binary: %s", strerror(errno));
-    temp_dir_remove_on_signal(mapped_dir);
     mapped_header = path_join(mapped_dir, "mapped_schedule.h");
     mapped_binary = path_join(mapped_dir, "decoder");
     check(!atexit(mapped_cleanup), "link: cannot register cleanup");
+    temp_dir_remove_on_signal(mapped_dir);
     write_file(mapped_header, schedule, length);
     struct runtime runtime;
     runtime_build(&runtime, mapped_header, "native");

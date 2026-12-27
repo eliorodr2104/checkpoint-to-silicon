@@ -614,7 +614,7 @@ static void check_budget_prefetch(void)
     memory.kv = EXTENT;        // one fewer slot fits after KV growth
     moe_block(&moe_fixture, &router, &next, 0, 0, input, 1, unmeasured, hidden, up, 0);
     assert(tier.active == 1 && adaptive_experts.effective_bytes == 2 * EXTENT);
-    assert(adaptive_experts.metrics.unmeasured == 1 && adaptive_experts.metrics.mode[EXPERT_PREFETCH_REDUCED] == 1);
+    assert(adaptive_experts.metrics.unmeasured == 1 && adaptive_experts.metrics.mode[EXPERT_PREFETCH_REDUCED] == 2);
     assert(!memcmp(measured, unmeasured, sizeof(measured)) && tier.slot_of[1] >= 0);
     expert_wait(tier.ready + tier.slot_of[1]);
     memory.bounded = false;

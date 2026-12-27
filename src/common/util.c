@@ -348,7 +348,9 @@ static void stop_requested(int number)
 {
     const int saved = errno;
     const char byte = (char)number;
-    if (getpid() != temp_dirs_owner || write(stop_pipe[1], &byte, 1) != 1) signal(number, SIG_DFL), raise(number);
+    if (getpid() != temp_dirs_owner) { signal(number, SIG_DFL); raise(number); errno = saved; return; }
+    const ssize_t wrote = write(stop_pipe[1], &byte, 1);
+    if (wrote != 1 && !(wrote < 0 && errno == EAGAIN)) signal(number, SIG_DFL), raise(number);
     errno = saved;
 }
 
@@ -358,9 +360,11 @@ static void stop_requested(int number)
 static void *stop_thread(void *unused)
 {
     (void)unused;
-    char number;
+    char number = 0;
     ssize_t got;
-    do got = read(stop_pipe[0], &number, 1); while (got < 0 && errno == EINTR);
+    do {
+        got = read(stop_pipe[0], &number, 1);
+    } while ((got < 0 && errno == EINTR) || (got == 1 && number != SIGINT && number != SIGTERM));
     if (got != 1) return NULL;
     char *argv[5 + TEMP_DIRS + 1] = {
         "/bin/sh", "-c",  // the last exit: bash checks for its own SIGINT only before another command
@@ -377,12 +381,28 @@ static void *stop_thread(void *unused)
     return NULL;
 }
 
+static int move_pipe_fd_above_stdio(int fd)
+{
+    if (fd > STDERR_FILENO) {
+        check(!fcntl(fd, F_SETFD, FD_CLOEXEC), "cannot configure signal pipe");
+        return fd;
+    }
+    const int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    check(moved > STDERR_FILENO, "cannot move signal pipe above stdio");
+    close(fd);
+    return moved;
+}
+
 void temp_dir_remove_on_signal(const char *path)
 {
     if (!temp_dirs_owner) {
         temp_dirs_owner = getpid();
         pthread_t thread;
-        check(!pipe(stop_pipe) && !fcntl(stop_pipe[0], F_SETFD, FD_CLOEXEC) && !fcntl(stop_pipe[1], F_SETFD, FD_CLOEXEC)
+        check(!pipe(stop_pipe), "cannot watch for signals");
+        stop_pipe[0] = move_pipe_fd_above_stdio(stop_pipe[0]);
+        stop_pipe[1] = move_pipe_fd_above_stdio(stop_pipe[1]);
+        const int flags = fcntl(stop_pipe[1], F_GETFL);
+        check(flags >= 0 && !fcntl(stop_pipe[1], F_SETFL, flags | O_NONBLOCK)
               && !pthread_create(&thread, NULL, stop_thread, NULL) && !pthread_detach(thread), "cannot watch for signals");
         struct sigaction action = {.sa_handler = stop_requested, .sa_flags = SA_RESTART}, old;
         sigemptyset(&action.sa_mask);

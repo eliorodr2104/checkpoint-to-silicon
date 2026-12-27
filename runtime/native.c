@@ -7052,8 +7052,8 @@ int main(int argc, char **argv)
     open_experts(&model, borrow && (bench || generate || serve) && (!serve || (lock && !strcmp(lock, "0"))));
     if (borrow && !expert_borrow.capacity)
         fputs("MODEL_EXPERT_BORROW: requires a total memory cap, streamed experts, MODEL_SKIP=0 and unlocked decode; ignored\n", stderr);
-    // Speculative reads pass the value filter unless a depth was asked for: MODEL_PREFETCH reads all it predicts, and
-    // MODEL_ADAPTIVE_PLAN=0 the default depth too. Only ADAPTIVE_PLAN=1 filters under an explicit depth.
+    // Speculative reads pass the value filter when adaptive plan is on and no explicit depth was asked for:
+    // MODEL_PREFETCH disables the per-read value filter, and MODEL_ADAPTIVE_PLAN=0 disables the adaptive policy.
     const bool plan_asked = SETTING("ADAPTIVE_PLAN") != NULL;
     if (setting("ADAPTIVE_PLAN", 1, 1) && (bench || generate || serve)) {
         if (tier.skip == 0)
