@@ -343,18 +343,48 @@ class SessionTest(unittest.TestCase):
         model.write_text('{"model_type":"qwen2"}')
         files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
         info = SimpleNamespace(stdout=json.dumps({'vocab_size': spec.vocab, 'stop_ids': spec.stop_ids, 'context_limit': 512}))
-        for initial in ({}, {'MODEL_MEMORY': '640M'}):
-            with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
-                  patch.dict(session.os.environ, initial, clear=True),
-                  patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
-                  patch.object(session.subprocess, 'run', return_value=info) as inspect):
-                chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
-            self.assertEqual(chat.engine.options, [])
-            self.assertEqual(chat.context, 512)
-            self.assertEqual(chat.tools, set())
-            expected = initial.get('MODEL_MEMORY', '3G')
-            self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], expected)
-            self.assertEqual(inspect.call_args.kwargs['env']['MODEL_MEMORY'], expected)
+        for initial, host_gib, expected in (
+                ({}, 16, '8G'), ({}, 8, '4G'), ({}, 0, '3G'),
+                ({'MODEL_MEMORY': '640M'}, 16, '640M'), ({'QWEN_MEMORY': '5G'}, 16, '5G')):
+            with self.subTest(initial=initial, host_gib=host_gib):
+                with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+                      patch.dict(session.os.environ, initial, clear=True),
+                      patch.object(session, 'physical_memory_gib', return_value=host_gib),
+                      patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
+                      patch.object(session.subprocess, 'run', return_value=info)):
+                    chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
+                self.assertEqual(chat.engine.options, [])
+                self.assertEqual(chat.context, 512)
+                self.assertEqual(chat.tools, set())
+                self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], expected)
+
+    def test_default_memory_covers_dense_weights_plus_margin_and_scales_with_ram(self):
+        self.assertEqual(session.default_memory_setting({}, 16), '8G')
+        self.assertEqual(session.default_memory_setting({}, 32), '16G')
+        self.assertEqual(session.default_memory_setting({}, 0), '3G')
+        # Dense model exceeding 3 GiB must not default to 3G (would exit 75 in memory_open).
+        dense_4g = {'weights_bytes': int(3.5 * session.GIB)}
+        self.assertEqual(session.default_memory_setting(dense_4g, 8), '5G')
+        self.assertEqual(session.default_memory_setting(dense_4g, 0), '5G')
+        self.assertEqual(session.default_memory_setting(dense_4g, 16), '8G')
+        dense_9g = {'weights_bytes': int(9.2 * session.GIB)}
+        self.assertEqual(session.default_memory_setting(dense_9g, 16), '11G')
+        # Never exceed physical RAM when host RAM is known.
+        self.assertEqual(session.default_memory_setting({'weights_bytes': 16 * session.GIB}, 16), '16G')
+
+        spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
+        files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
+        files['config.json'].write_text('{"model_type":"qwen2"}')
+        info = SimpleNamespace(stdout=json.dumps({'vocab_size': spec.vocab, 'stop_ids': spec.stop_ids,
+                                                  'context_limit': 512, 'weights_bytes': int(3.5 * session.GIB)}))
+        with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+              patch.dict(session.os.environ, {}, clear=True),
+              patch.object(session, 'physical_memory_gib', return_value=8),
+              patch.object(session, 'chat_assets', return_value=(files, False, None, spec)),
+              patch.object(session.subprocess, 'run', return_value=info)):
+            chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
+        self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], '5G')
+        self.assertEqual(chat.ram, 5 * session.GIB)
 
     def test_disk_context_uses_the_selected_decoders_capability(self):
         spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
@@ -511,6 +541,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(decoder.modes['draft'][0], 'off')
         self.assertEqual(decoder.environment()['MODEL_HEAD_GREEDY'], '1')
         self.assertNotIn('MODEL_DFLASH_ROWS', decoder.environment())
+        decoder.modes = decoder.select('kv', 'disk5')
         decoder.modes = decoder.select('draft', 'dflash2')
         env = decoder.environment()
         self.assertEqual((env['MODEL_KV'], env['MODEL_REUSE'], env['MODEL_ALIGNED_PREFIX']), ('5', 'aligned', 'auto'))
@@ -535,41 +566,80 @@ class SessionTest(unittest.TestCase):
         decoder = session.DecoderSettings(binary, self.folder, info, shell | dict(MODEL_REUSE='0'))
         self.assertEqual(decoder.environment()['MODEL_REUSE'], '0')
 
-    def test_disk5_is_the_default_where_the_decoder_supports_it(self):
+    def test_kv5_in_ram_is_default_while_context_fits_and_avoids_forced_neon(self):
         info = {'kv': 5, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
                 'forward_lookup_available': True, 'forward_lookup_kv_formats': 33,
                 'forward_lookup_disk5_available': True, 'dspark': True}
         binary = self.folder / 'bin'
-        decoder = session.DecoderSettings(binary, self.folder, info, {})
-        self.assertEqual(decoder.modes['kv'], ('disk5', ('kv0', 'kv4', 'kv5', 'disk5')))
+        # Default prefers RAM KV5 when context fits, keeping prefix reuse and lookup drafts active without forcing NEON.
+        decoder = session.DecoderSettings(binary, self.folder, info, {'MODEL_MEMORY': '8G'})
+        self.assertEqual(decoder.modes['kv'], ('kv5', ('kv0', 'kv4', 'kv5', 'disk5')))
         env = decoder.environment()
-        self.assertEqual((env['MODEL_KV'], env['MODEL_REUSE'], env['MODEL_KV_SPILL']),
-                         ('5', '0', tempfile.gettempdir()))
+        self.assertEqual(env['MODEL_KV'], '5')
+        self.assertNotIn('MODEL_KV_SPILL', env)
+        self.assertNotIn('MODEL_PREFILL', env)
+        self.assertNotIn('MODEL_REUSE', env)
         self.assertNotIn('MODEL_THREADS', env)
-        # The default draft mode stays valid and a draft that needs RAM KV still reports the hint.
         self.assertEqual(decoder.modes['draft'][0], 'off')
-        capable = dict(info, disk5_turn_reuse=True, disk5_aligned_replay=True)
-        self.assertNotIn('MODEL_ALIGNED_PREFIX', session.DecoderSettings(binary, self.folder, capable, {}).environment())
+
+        # When context exceeds the RAM budget, spill to disk5 automatically unless opted out.
+        qwen4_cfg = {
+            'model_type': 'qwen4_moe',
+            'text_config': {
+                'num_attention_heads': 16, 'num_key_value_heads': 2, 'head_dim': 256,
+                'layer_types': ['linear_attention'] * 3 + ['full_attention'],
+            },
+        }
+        (self.folder / 'config.json').write_text(json.dumps(qwen4_cfg))
+        large_info = dict(info, layers=40, context_limit=262144,
+                          weights_bytes=int(2.5 * session.GIB), expert_file_bytes=10 * session.GIB)
+        # 10 full-attention layers * ~2.56 GiB > (3G - 2.5G - 1.25G) -> disk5.
+        spilled = session.DecoderSettings(binary, self.folder, large_info, {'MODEL_MEMORY': '3G'})
+        self.assertEqual(spilled.modes['kv'][0], 'disk5')
+        # On 8G budget, 32K context (~346 MiB) fits comfortably in RAM KV5.
+        ram_fit = session.DecoderSettings(binary, self.folder, dict(large_info, context_limit=32768), {'MODEL_MEMORY': '8G'})
+        self.assertEqual(ram_fit.modes['kv'][0], 'kv5')
+        # Explicit opt-out or MODEL_KV stays in RAM even when exceeding budget.
+        self.assertEqual(session.DecoderSettings(binary, self.folder, large_info,
+                                                 {'MODEL_MEMORY': '3G', 'C2SI_CHAT_NO_KV_SPILL': '1'}).modes['kv'][0], 'kv5')
+
+        # Selecting disk5 explicitly preserves SME (does not force MODEL_PREFILL=neon).
+        capable = dict(info, disk5_turn_reuse=True, disk5_aligned_replay=True, sme=True, sme_tokens=32)
+        disk_only = session.DecoderSettings(binary, self.folder, capable, {'C2SI_CHAT_KV_SPILL': str(self.folder)})
+        self.assertEqual(disk_only.modes['kv'][0], 'disk5')
+        self.assertNotIn('MODEL_PREFILL', disk_only.environment())
+        # With SME available, forward lookup uses MODEL_PREFILL=cpu + MODEL_SME_DECODE=0 instead of forcing NEON.
+        sme_lookup = disk_only.environment(disk_only.select('draft', 'lookup2'))
+        self.assertEqual((sme_lookup['MODEL_PREFILL'], sme_lookup['MODEL_SME_DECODE']), ('cpu', '0'))
+        # Explicit shell MODEL_PREFILL=neon is still honored.
+        neon_override = session.DecoderSettings(binary, self.folder, capable, {'MODEL_PREFILL': 'neon'})
+        self.assertEqual(neon_override.environment(neon_override.select('draft', 'lookup2'))['MODEL_PREFILL'], 'neon')
+
+        self.assertNotIn('MODEL_ALIGNED_PREFIX', session.DecoderSettings(
+            binary, self.folder, capable, {'C2SI_CHAT_KV_SPILL': str(self.folder)}).environment())
         automatic = dict(capable, disk5_auto_prefix=True, expert_projection_version=2)
         for override, expected in (({}, 'auto'), ({'MODEL_ALIGNED_PREFIX': '0'}, '0'),
                                    ({'MODEL_ALIGNED_PREFIX': '128'}, '128'), ({'MODEL_REUSE': '0'}, None),
                                    ({'MODEL_REUSE': 'turn'}, None)):
-            current = session.DecoderSettings(binary, self.folder, automatic, override)
+            current = session.DecoderSettings(binary, self.folder, automatic,
+                                              dict(override, C2SI_CHAT_KV_SPILL=tempfile.gettempdir()))
             self.assertEqual(current.environment().get('MODEL_ALIGNED_PREFIX'), expected)
-        current = session.DecoderSettings(binary, self.folder, automatic, {})
+        current = session.DecoderSettings(binary, self.folder, automatic, {'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()})
         self.assertEqual(current.environment()['MODEL_EXPERT_READY'], '1')
         self.assertEqual(current.environment()['MODEL_DRAFT'], '0')
         self.assertNotIn('MODEL_EXPERT_READY', current.environment(current.select('kv', 'kv0')))
-        optout = session.DecoderSettings(binary, self.folder, automatic, {'MODEL_EXPERT_READY': '0'})
+        optout = session.DecoderSettings(binary, self.folder, automatic,
+                                         {'C2SI_CHAT_KV_SPILL': tempfile.gettempdir(), 'MODEL_EXPERT_READY': '0'})
         self.assertEqual(optout.environment()['MODEL_EXPERT_READY'], '0')
         self.assertNotIn('MODEL_ALIGNED_PREFIX', current.environment(current.select('draft', 'lookup2')))
         self.assertNotIn('MODEL_ALIGNED_PREFIX', current.environment(current.select('kv', 'kv0')))
         for override, expected in (({}, 'aligned'), ({'MODEL_REUSE': '0'}, '0'), ({'QWEN_REUSE': '0'}, '0')):
-            current = session.DecoderSettings(binary, self.folder, capable, override)
+            current = session.DecoderSettings(binary, self.folder, capable,
+                                              dict(override, C2SI_CHAT_KV_SPILL=tempfile.gettempdir()))
             self.assertEqual(current.environment()['MODEL_REUSE'], expected)
             self.assertEqual(current.environment()['MODEL_KV'], '5')
         for mode in ('turn', 'aligned'):
-            request = {'MODEL_REUSE': mode}
+            request = {'MODEL_REUSE': mode, 'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()}
             old = session.DecoderSettings(binary, self.folder, info, request)
             self.assertEqual(old.environment()['MODEL_REUSE'], '0')
             current = session.DecoderSettings(binary, self.folder, dict(info, disk5_turn_reuse=True), request)
@@ -582,12 +652,15 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_KV_SPILL', decoder.environment())
         self.assertRaisesRegex(ValueError, 'cannot use kv4. Choose kv0, kv5, disk5',
                                decoder.environment, decoder.select('draft', 'lookup2'))
-        legacy = session.DecoderSettings(binary, self.folder, info | {'kv_formats': 0}, {})
+        legacy = session.DecoderSettings(binary, self.folder, info | {'kv_formats': 0},
+                                         {'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()})
         self.assertEqual(legacy.modes['kv'], ('disk5', ()))
         explicit = session.DecoderSettings(binary, self.folder, info, {'MODEL_DRAFT': '2'}).environment()
-        self.assertEqual((explicit['MODEL_KV'], explicit['MODEL_DRAFT'], explicit['MODEL_KV_SPILL']),
-                         ('5', '2', tempfile.gettempdir()))
-        external = session.DecoderSettings(binary, self.folder, info, {'MODEL_DRAFT': '2', 'MODEL_MTP_DIR': '/d'})
+        self.assertEqual((explicit['MODEL_KV'], explicit['MODEL_DRAFT']), ('5', '2'))
+        self.assertNotIn('MODEL_KV_SPILL', explicit)
+        external = session.DecoderSettings(binary, self.folder, info,
+                                           {'MODEL_DRAFT': '2', 'MODEL_MTP_DIR': '/d',
+                                            'C2SI_CHAT_KV_SPILL': tempfile.gettempdir()})
         self.assertRaisesRegex(ValueError, 'require RAM KV', external.environment)
         # Opt-out, explicit shell choices and decoders without kv5 or spill keep the RAM format.
         for name, env_in, changed in (
@@ -627,7 +700,8 @@ class SessionTest(unittest.TestCase):
         binary = self.folder / 'bin'
         (self.folder / 'bin.chat-no-prefetch').write_text('3G\n')
         def settings(**extra):
-            return session.DecoderSettings(binary, self.folder, info, dict(MODEL_MEMORY='3G', **extra))
+            return session.DecoderSettings(binary, self.folder, info,
+                                           dict(MODEL_MEMORY='3G', C2SI_CHAT_KV_SPILL=str(self.folder), **extra))
         decoder = settings()
         self.assertEqual(decoder.environment()['MODEL_PREFETCH'], '0')
         self.assertEqual(settings(MODEL_PREFETCH='4').environment()['MODEL_PREFETCH'], '4')
@@ -635,6 +709,23 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn('MODEL_PREFETCH', decoder.environment(decoder.select('kv', 'kv0')))
         self.assertNotIn('MODEL_PREFETCH', decoder.environment(decoder.select('draft', 'lookup2')))
         self.assertEqual(decoder.environment(decoder.select('scheduler', 'on'))['MODEL_PREFETCH'], '1')
+
+    def test_qwen4_encode_caches_identical_segments_and_invalidates_on_file_change(self):
+        from frontend.chat import qwen4
+        qwen4._encode_cache.clear()
+        tok = self.folder / 'tokenizer.json'
+        tok.write_text('v1')
+        segments = [qwen4.Segment('<|im_start|>user\n', True), qwen4.Segment('hi', False)]
+        with patch.object(qwen4, '_encode_segments', side_effect=[[10, 20], [10, 21]]) as raw:
+            first = qwen4.encode(tok, segments)
+            first.append(999)
+            second = qwen4.encode(tok, segments)
+            self.assertEqual(second, [10, 20])
+            self.assertEqual(raw.call_count, 1)
+            tok.write_text('v1-updated')
+            third = qwen4.encode(tok, segments)
+            self.assertEqual(third, [10, 21])
+            self.assertEqual(raw.call_count, 2)
 
     def test_lookup_lists_compatible_cache_formats_and_preserves_yarn_context(self):
         info = {'kv': 4, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,

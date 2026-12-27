@@ -1,10 +1,34 @@
 """Qwen4 chat and function frames for the native tokenizer."""
 
 import json
+from pathlib import Path
 import re
-from collections import deque
+from collections import OrderedDict, deque
 
-from tools.tokenizer_cli import Segment, encode
+from tools.tokenizer_cli import Segment, encode as _encode_segments
+
+_ENCODE_CACHE_MAX = 32
+_encode_cache = OrderedDict()
+
+
+def encode(tokenizer_json, segments):
+    """Encode Qwen4 segments via the compiler CLI, caching identical segment sequences."""
+    batch = tuple(segments)
+    try:
+        path = Path(tokenizer_json).resolve()
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size, batch)
+    except OSError:
+        key = None
+    if key is not None and key in _encode_cache:
+        _encode_cache.move_to_end(key)
+        return list(_encode_cache[key])
+    ids = _encode_segments(tokenizer_json, batch)
+    if key is not None:
+        _encode_cache[key] = tuple(ids)
+        if len(_encode_cache) > _ENCODE_CACHE_MAX:
+            _encode_cache.popitem(last=False)
+    return ids
 
 PROFILE = 'qwen4-text-v1'
 EFFORTS = ('off', 'low', 'high', 'xhigh')
