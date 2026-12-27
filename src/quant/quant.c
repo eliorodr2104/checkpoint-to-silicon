@@ -328,10 +328,12 @@ static void units_range(const void *context, size_t begin, size_t end)
             if (!(units[r] > 0)) units[r] = 0x1p-24f;
             continue;
         }
+        const unsigned levels = (1u << bits) - 1;
         for (size_t g = 0; g < n; g += QUANT_GROUP) {
             float lo = w[r * n + g], hi = lo;
             for (size_t j = 1; j < QUANT_GROUP; ++j) lo = fminf(lo, w[r * n + g + j]), hi = fmaxf(hi, w[r * n + g + j]);
-            top = fmaxf(top, hi - lo);
+            const float span = levels > 63 ? fmaxf(hi - lo, fabsf(lo) * levels / 63.5f) : hi - lo;
+            top = fmaxf(top, span);
         }
         // the widest group's step at code 255, with room for the error GPTQ feeds forward; FP16, as stored
         units[r] = (float)(_Float16)(1.1f * top / ((1u << bits) - 1) / 255);

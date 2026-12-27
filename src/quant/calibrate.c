@@ -525,7 +525,7 @@ static float *quantize_one(const struct matrix *w, const struct tensor *source, 
 
 // ---- The cache (calibrate_cache): chain keys and entries ----
 
-static const char quantizer_version[] = "modelc calibration 2";  // change it when any quantizer's arithmetic changes
+static const char quantizer_version[] = "modelc calibration 3";  // change it when any quantizer's arithmetic changes
 
 static void hash_bytes(CC_SHA256_CTX *h, const void *data, size_t size)
 {
