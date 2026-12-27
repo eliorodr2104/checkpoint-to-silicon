@@ -3837,7 +3837,11 @@ static void expert_fit(void)
     if (shrink && tier.locked) munlock(at, bytes);  // wired pages (serve) are not released otherwise
     if (shrink) release_pages(at, bytes);
     else if (!memory.bounded) madvise(at, bytes, MADV_FREE_REUSE);
-    if (!shrink && tier.locked) mlock(at, bytes);
+    if (!shrink && tier.locked && mlock(at, bytes)) {
+        // Above the wired limit: stop growing slots instead of running unlocked slots in the compressor.
+        tier.count = tier.active < MOE_K ? MOE_K : tier.active;
+        return;
+    }
     if (expert_borrow.capacity && shrink && tier.active > tier.count) {
         const unsigned removed = tier.active - (want > tier.count ? want : tier.count);
         expert_borrow.metrics.revoked += removed;
@@ -3900,6 +3904,7 @@ static void seed_slots(void)
                 read_slot((unsigned)s, c, w, false, NULL);
             }
     }
+    memset(&expert_stats, 0, sizeof(expert_stats));
 }
 
 // Where the experts list[0..n) of a collection's layer are, into where[], and their slots' ready words into pending[]
@@ -4466,8 +4471,15 @@ static unsigned restart_position(unsigned position, unsigned format, unsigned ma
     return position;
 }
 static void draft_block(unsigned position, unsigned T);  // tech/draft.c
+#ifdef MODEL_EXPERTS
+static void lookup_trim(void);
+#endif
 static void state_wrote(unsigned position, unsigned T)
 {
+#ifdef MODEL_EXPERTS
+    static unsigned rows;  // embedding rows read since the last trim (covers multi-row score too)
+    if ((rows += T) > BLOCK) lookup_trim(), rows = T;
+#endif
     draft_block(position, T);
 #if MODEL_DFLASH
     df_block(position);
@@ -5702,7 +5714,8 @@ static void workspace_loan(unsigned rows)
         longest = rows, memory.fixed += lent, lent = 0;
         memory_fit();
     }
-    if (rows || lent) return;
+    if (rows) return;
+    memory.fixed += lent, lent = 0;
     unsigned long bytes = 0;
     uint8_t *data = getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__DATA", &bytes);
     const size_t margin = 4 << 20, pages = bytes / 16384;  // margin: what decoding touches first
@@ -5775,6 +5788,13 @@ static void keep_weights(void)
             const unsigned fit = expert_slots_fit(locked - LOCK_MARGIN, tier.active);
             tier.count = fit < MOE_K ? MOE_K : fit;
             fprintf(stderr, "serve: %u expert slots instead of %u: the rest of the budget is above what this Mac can lock\n", tier.count, tier.active);
+            if (tier.count < tier.active) {
+                const size_t from = slot_at(tier.count), to = slot_at(tier.active);
+                for (unsigned s = tier.count; s < tier.active; ++s) evict_slot(s);
+                if (from < locked) munlock(tier.slots + from, locked - from);
+                release_pages(tier.slots + from, to - from);
+                tier.active = tier.count;
+            }
         }
     }
     tier.locked = !(SETTING("LOCK") && !strcmp(SETTING("LOCK"), "0"));
@@ -6121,6 +6141,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
 #endif
     (void)gpu_hybrid_take_metrics();
 #endif
+#ifdef MODEL_EXPERTS
+    if (!replay && prompt > reused) workspace_loan(prompt - reused);
+#endif
 #if FORWARD_LOOKUP_AVAILABLE
     // Keep block shapes identical to a cold prefill in aligned mode.
     const unsigned boundary = aligned && prompt > BLOCK ? (prompt - 1) / BLOCK * BLOCK : prompt;
@@ -6149,9 +6172,6 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         if (!turn_transfer(model, &turn_cache, boundary, false, half_turn)) turn_drop(&turn_cache);
         if (boundary < prompt) prefill(model, ids + boundary, prompt - boundary, boundary);
     } else
-#endif
-#ifdef MODEL_EXPERTS
-    if (!replay && prompt > reused) workspace_loan(prompt - reused);
 #endif
     if (!replay) prefill(model, ids + reused, prompt - reused, reused);
 #ifdef MODEL_EXPERTS
@@ -6217,6 +6237,9 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
         const size_t bytes = step > 1 ? sizeof(float) * step * MODEL_READOUT : 0;
         float *rows = temporary_workspace(bytes);
         check(step == 1 || rows, "bench allocation failed");
+#ifdef MODEL_EXPERTS
+        workspace_loan(step);
+#endif
         for (unsigned i = prompt, T; i < count; i += T, ++steps) {
 #ifdef MODEL_EXPERTS
             if (demand_trace.file) demand_trace.decode = true, demand_trace.position = i;
@@ -6834,8 +6857,7 @@ int main(int argc, char **argv)
              "serve faults the weights in with all threads at start and locks them in memory (MODEL_LOCK=0: no lock).\n"
              "MODEL_VERBOSE prints the prompt reuse limit for models with rings at serve startup.\n"
              "MoE: experts in BINARY.experts (MODEL_EXPERT_FILE); MODEL_BUDGET=BYTES|NK|NM|NG keeps that much of them in\n"
-             "memory (the most used ones mapped, MODEL_SLOTS slots for the rest, read from the SSD on a miss).\n"
-             "MODEL_SLOTS=auto trials replaceable slots at low expert budgets, preserving tuned splits.\n"
+             "memory, in slots read from the SSD on a miss. MODEL_SLOTS=N keeps N slots and maps the most used experts in the rest.\n"
              "MODEL_MEMORY=N|NK|NM|NG (bare N: GiB) budgets total process memory: core, workspace, rings, KV and experts.\n"
              "MoE default: available memory less 1 GiB, unless MODEL_BUDGET is set alone. Expert caches shrink to make room.\n"
              "MODEL_EXPERT_BORROW=1: lend unused runtime budget to streamed expert slots during exact decode.\n"
@@ -7318,8 +7340,10 @@ int main(int argc, char **argv)
 #endif
 #ifdef MODEL_EXPERTS
         if (memory.bounded) {
+            const size_t lookup_full = lookup.bytes ? lookup.bytes - LOOKUP_RESERVE : 0;
             const size_t floor = tier.count ? (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES : tier.prefix_bytes;
-            budget = budget > floor ? budget - floor : 0;
+            const size_t need = floor + lookup_full;
+            budget = budget > need ? budget - need : 0;
             const size_t prefill = kv_resident_bytes(&model, MODEL_CONTEXT < 4096 ? MODEL_CONTEXT : 4096);
             expert_headroom = prefill > memory.kv ? prefill - memory.kv : 0;
         }

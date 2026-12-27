@@ -17,6 +17,7 @@ static struct {
 // 0.5 us, once per layer on the caller while the pool waits.
 static unsigned first_largest(const float *p, unsigned n)
 {
+    if (n && isnan(p[0])) return 0;  // match scalar loop: leading NaN keeps index 0
     float32x4_t top = vdupq_n_f32(-INFINITY);
     unsigned e = 0;
     for (; e + 4 <= n; e += 4) top = vmaxnmq_f32(top, vld1q_f32(p + e));
@@ -1221,7 +1222,7 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
                 break;
             }
 #endif
-    tier.ahead = T * K >= E ? expert_entry(experts, layer + 1, 0) : 0;  // enough tokens to use most of a layer
+    tier.ahead = tier.decay > 0 && T * K >= E ? expert_entry(experts, layer + 1, 0) : 0;  // enough tokens to use most of a layer
     if (expert_recent) recent_uses(experts, layer, routes, T, K);
     else count_uses(experts, layer, tokens, T);
     const bool residual = (RESIDUAL_INPUTS & INPUT_GATE_UP) != 0;
