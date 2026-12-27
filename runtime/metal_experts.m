@@ -167,3 +167,112 @@ bool gpu_hybrid_expert_project(const struct gpu_expert_input *input, const struc
 {
     return gpu_hybrid_expert_groups(input, matrix, count, 1);
 }
+
+enum { BATCH_REGIONS = 8 };
+static struct metal_batch_kernels batch_kernels;
+static struct gpu_batch_config batch_config;
+static id<MTLBuffer> batch_stage, batch_scratch, batch_region[BATCH_REGIONS];
+
+size_t gpu_batch_open(const struct gpu_batch_config *c, size_t budget)
+{
+    const size_t scratch = c->routes > METAL_BATCH_ROUTES ? 0
+                         : metal_batch_experts_scratch(c->width, c->hidden, METAL_BATCH_TOKENS, METAL_BATCH_TOKENS * c->routes);
+    if (!scratch || hybrid_failed || !c->width_signs || !c->hidden_signs || !(c->gate_cap >= 0 && c->up_cap >= 0)
+        || (c->gate_cap > 0) != (c->up_cap > 0)) return 0;
+    @autoreleasepool {
+        id<MTLLibrary> library = open_library();
+        if (!library) return 0;
+        // Shared stage: input, output, then the signs.
+        const size_t rows = (size_t)2 * METAL_BATCH_TOKENS * c->width * sizeof(float);
+        struct metal_workspace plan = {vm_page_size, device.maxBufferLength, budget, 0, false};
+        size_t stage_bytes, scratch_bytes;
+        struct metal_batch_kernels kernels = {0};
+        if (!metal_reserve(&plan, 1, rows + c->width + c->hidden, &stage_bytes) || !metal_reserve(&plan, 1, scratch, &scratch_bytes)
+            || !metal_batch_open(&kernels, ^(NSString *name) { return pipeline(library, name); })) return 0;
+        id<MTLBuffer> staging = [device newBufferWithLength:stage_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> workspace = private_buffer(scratch_bytes);
+        if (!queue) queue = [device newCommandQueue];
+        if (!staging || !workspace || !queue) return 0;
+        memcpy((unsigned char *)staging.contents + rows, c->width_signs, c->width);
+        memcpy((unsigned char *)staging.contents + rows + c->width, c->hidden_signs, c->hidden);
+        batch_kernels = kernels, batch_stage = staging, batch_scratch = workspace, batch_config = *c;
+        return plan.used;
+    }
+}
+
+// A contiguous readable range. Unlike borrow() it may cross VM entries: the kernel splits a large anonymous arena.
+static bool batch_readable(uintptr_t base, size_t length)
+{
+    for (mach_vm_address_t next = base; next < base + length;) {
+        mach_vm_address_t region = next;
+        mach_vm_size_t extent = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        const kern_return_t result = mach_vm_region(mach_task_self(), &region, &extent, VM_REGION_BASIC_INFO_64,
+                                                     (vm_region_info_t)&info, &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (result != KERN_SUCCESS || region > next || !(info.protection & VM_PROT_READ)) return false;
+        next = region + extent;
+    }
+    return true;
+}
+
+bool gpu_batch_bind(const void *bytes, size_t length)
+{
+    if (!bytes) {
+        for (unsigned i = 0; i < BATCH_REGIONS; ++i) batch_region[i] = nil;
+        return true;
+    }
+    const uintptr_t base = (uintptr_t)bytes & ~(uintptr_t)(vm_page_size - 1), offset = (uintptr_t)bytes - base;
+    size_t rounded;
+    if (!batch_stage || !length || length > SIZE_MAX - offset || !metal_round(length + offset, vm_page_size, &rounded)
+        || rounded > device.maxBufferLength || rounded > UINTPTR_MAX - base || !batch_readable(base, rounded)) return false;
+    for (unsigned i = 0; i < BATCH_REGIONS; ++i)
+        if (!batch_region[i])
+            return (batch_region[i] = [device newBufferWithBytesNoCopy:(void *)base length:rounded
+                                                               options:MTLResourceStorageModeShared deallocator:nil]) != nil;
+    return false;
+}
+
+static struct metal_loop_view batch_view(const unsigned char *p)
+{
+    for (unsigned i = 0; i < BATCH_REGIONS && batch_region[i]; ++i) {
+        const uintptr_t offset = (uintptr_t)p - (uintptr_t)batch_region[i].contents;
+        if (offset < batch_region[i].length) return (struct metal_loop_view){batch_region[i], offset};
+    }
+    return (struct metal_loop_view){nil, 0};
+}
+
+bool gpu_batch_experts(const struct gpu_batch_expert *experts, unsigned count, unsigned tokens, const float *x, float *out)
+{
+    ++hybrid_metrics.rejected[M_EXPERT];
+    const struct gpu_batch_config *c = &batch_config;
+    if (hybrid_failed || !batch_stage || !tokens || tokens > METAL_BATCH_TOKENS || !count || count > tokens * c->routes) return false;
+    @autoreleasepool {
+        struct metal_batch_expert list[METAL_BATCH_TOKENS * METAL_BATCH_ROUTES];
+        unsigned routed = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const struct gpu_batch_expert *r = experts + i;
+            list[i] = (struct metal_batch_expert){batch_view(r->gate), batch_view(r->up), batch_view(r->down), r};
+            routed += r->tokens;
+        }
+        const size_t plane = (size_t)METAL_BATCH_TOKENS * c->width * sizeof(float), row = (size_t)tokens * c->width * sizeof(float);
+        const struct metal_batch_layer layer = {
+            c->width, c->hidden, tokens, count, c->gate_cap, c->up_cap, {batch_stage, 0}, {batch_stage, plane},
+            {batch_stage, 2 * plane}, {batch_stage, 2 * plane + c->width}, {batch_scratch, 0}, list};
+        memcpy(batch_stage.contents, x, row);
+        struct metal_pass pass = {0};
+        id<MTLComputeCommandEncoder> encoder = metal_pass_begin(&pass, queue);
+        if (!encoder) return false;
+        if (!metal_batch_experts(encoder, &batch_kernels, &layer)) {
+            metal_pass_cancel(&pass);
+            return false;
+        }
+        if (!hybrid_finish(&pass, M_EXPERT, 3 * count + 3)) return false;
+        hybrid_metrics.activation_stage += row;
+        hybrid_metrics.expert_rows += routed;
+        memcpy(out, (unsigned char *)batch_stage.contents + plane, row);
+        return true;
+    }
+}
