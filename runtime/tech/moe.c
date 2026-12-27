@@ -1397,7 +1397,7 @@ static void moe_shared_arm(const struct moe_c *c, const struct shared_moe_w *w, 
 #endif
     shared_job.state = SHARED_NONE;
     shared_prepare(c, w, x, T);
-#if MODEL_GPU_HYBRID
+#if MODEL_GPU_HYBRID && !MODEL_COMPACT_SHARED
     const bool batched = gpu_batch.visit && T <= METAL_BATCH_TOKENS && !metal_pressure();  // MODEL_GPU_BATCH: decode too
     if ((batched || (hybrid_prefill && T > 1)) && (hybrid_ops & HYBRID_SHARED)
         && gpu_shared_begin(x[0], T, c->shared_hidden, w->gate, w->up, w->down, w->mix))
@@ -1415,6 +1415,11 @@ static void shared_compute(void)
     const bool gated = w->mix != SIZE_MAX;
     const struct kscope outer = kscope_set(K_SHARED_GATE_UP, KBITS_BF16);
     const bool sme = shared_on_sme(T);
+#if MODEL_COMPACT_SHARED  // link-staged MODELC_SHARED_COMPACT=1: gate, up and down in signed Q8 groups of 32
+    kscope_set(K_SHARED_GATE_UP, 8);
+    g32_product(w->gate, 8, F, MODEL_WIDTH, x[0], gate, T), g32_product(w->up, 8, F, MODEL_WIDTH, x[0], up, T);
+    if (gated) bf16_neon(1, &(struct bf16_job){bf16_rows(w->mix), x[0], mix, 1}, MODEL_WIDTH, T);
+#else
     if (sme) {
         const size_t offsets[3] = {w->gate, w->up, w->mix};
         const unsigned rows[3] = {F, F, 1};
@@ -1425,8 +1430,14 @@ static void shared_compute(void)
         if (gated) jobs[2] = (struct bf16_job){bf16_rows(w->mix), x[0], mix, 1};
         bf16_neon(gated ? 3 : 2, jobs, MODEL_WIDTH, T);
     }
+#endif
     for (size_t j = 0; j < (size_t)T * F; j += 4)
         vst1q_f32(gate + j, silu_up(vld1q_f32(gate + j), vld1q_f32(up + j)));
+#if MODEL_COMPACT_SHARED
+    (void)sme;
+    kscope_set(K_SHARED_DOWN, 8);
+    g32_product(w->down, 8, MODEL_WIDTH, F, gate, down, T);
+#else
     kscope_set(K_SHARED_DOWN, KBITS_BF16);
     if (sme) {
         const unsigned rows = MODEL_WIDTH;
@@ -1436,6 +1447,7 @@ static void shared_compute(void)
         const struct bf16_job project = {bf16_rows(w->down), gate, down, MODEL_WIDTH};
         bf16_neon(1, &project, F, T);
     }
+#endif
     kscope = outer;
     shared_job.state = SHARED_DONE;
 }
