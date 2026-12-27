@@ -68,13 +68,9 @@ static void message_blend(const float *h, const float *message, const float *for
                           unsigned rows)
 {
     for (unsigned i = 0; i < rows; i += 4) {
-        float f[4], g[4];
-        for (unsigned j = 0; j < 4; ++j) {
-            f[j] = tanhf(forget[i + j]);
-            g[j] = tanhf(gain[i + j]);
-        }
-        const float32x4_t stay = vmulq_f32(vsubq_f32(vdupq_n_f32(1), vld1q_f32(f)), vld1q_f32(h + i));
-        const float32x4_t add = vmulq_f32(vld1q_f32(g), vld1q_f32(message + i));
+        const float32x4_t f = tanhf_libm(vld1q_f32(forget + i)), g = tanhf_libm(vld1q_f32(gain + i));
+        const float32x4_t stay = vmulq_f32(vsubq_f32(vdupq_n_f32(1), f), vld1q_f32(h + i));
+        const float32x4_t add = vmulq_f32(g, vld1q_f32(message + i));
         vst1q_f32(out + i, vaddq_f32(stay, add));
     }
 }

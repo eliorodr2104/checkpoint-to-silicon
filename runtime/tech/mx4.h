@@ -2,7 +2,10 @@
 // column in the low nibble), then rows x cols / 32 E8M0 block scales. Products read float inputs, unrotated (rounded to
 // E4M3 blocks by the MoE when the experts declare it), as the packed reference does (its unpack_matrix gives the same
 // values). NEON only: the SME expert path multiplies int8 panels of rotated inputs against affine codes, which an E2M1
-// matrix would need its own kernel for.
+// matrix would need its own kernel for. What that takes: the BF16 path's shape (FP32 FMOPA, bf16_multiply), with 32 rows
+// decoded here into a panel instead of widened from BF16; a call in moe_experts, where expert_sme now excludes MX4, on the
+// float inputs (rounded, not rotated); and an accepted change of last bits, since an outer product adds one column at a
+// time where mx4_rows sums four lanes, so the packed reference's agreement has to be measured again on a real model.
 #pragma once
 #include <arm_neon.h>
 #include <math.h>
@@ -25,6 +28,19 @@ static inline void mx4_decode(const uint8_t *pairs, float *out)
     }
 }
 
+// n dot products of one widened row, side by side: each is a chain of dependent fmas, so one alone waits on its latency.
+static inline __attribute__((always_inline)) void mx4_dots(const float *w, const float *const *x, unsigned n, unsigned cols,
+                                                           float *y, size_t ystride)
+{
+    float32x4_t sum[8];
+    for (unsigned t = 0; t < n; ++t) sum[t] = vdupq_n_f32(0);
+    for (unsigned c = 0; c < cols; c += 4) {
+        const float32x4_t v = vld1q_f32(w + c);
+        for (unsigned t = 0; t < n; ++t) sum[t] = vfmaq_f32(sum[t], v, vld1q_f32(x[t] + c));
+    }
+    for (unsigned t = 0; t < n; ++t) y[t * ystride] = vaddvq_f32(sum[t]);
+}
+
 // y[t * ystride + r] = row r . x[t] for rows [begin, end) and n inputs of cols floats each. Each row is widened once
 // for all the inputs; a product sums four lanes in column order, then the lanes.
 static void mx4_rows(const uint8_t *base, unsigned rows, unsigned cols, const float *const *x, unsigned n, float *y,
@@ -39,10 +55,8 @@ static void mx4_rows(const uint8_t *base, unsigned rows, unsigned cols, const fl
             const float scale = ldexpf(1, (int)scales[at / 32] - 127);
             for (unsigned i = c; i < c + 32; i += 4) vst1q_f32(w + i, vmulq_n_f32(vld1q_f32(w + i), scale));
         }
-        for (unsigned t = 0; t < n; ++t) {
-            float32x4_t sum = vdupq_n_f32(0);
-            for (unsigned c = 0; c < cols; c += 4) sum = vfmaq_f32(sum, vld1q_f32(w + c), vld1q_f32(x[t] + c));
-            y[t * ystride + r] = vaddvq_f32(sum);
-        }
+        unsigned t = 0;
+        for (; t + 8 <= n; t += 8) mx4_dots(w, x + t, 8, cols, y + t * ystride + r, ystride);
+        for (; t < n; ++t) mx4_dots(w, x + t, 1, cols, y + t * ystride + r, ystride);
     }
 }
