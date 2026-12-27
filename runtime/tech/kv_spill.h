@@ -1,5 +1,5 @@
 // Explicit storage for the existing compact KV group records. The private payload is capped by the hot arena
-// plus one staging record. The decoder owns the separate FP16 key ring.
+// (the charge keeps one staging record more as a reserve; records move directly between the file and their slots). The decoder owns the separate FP16 key ring.
 // Backing files are never mapped. F_NOCACHE asks Darwin to avoid retaining their data in the shared file cache.
 #pragma once
 
@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,18 +33,19 @@ struct kv_spill_lease {
 struct kv_spill_slot {
     size_t page;
     unsigned newer, older, pins;
-    bool dirty, writing;
+    bool dirty, writing, busy;  // busy: a thread moves its record to or from the file without the lock; others wait
 };
+#define KV_SPILL_NO_PAGE SIZE_MAX  // a slot whose load failed
 
 struct kv_spill {
     int fd;  // backing file is opened on the first write to cold storage and immediately unlinked
     char directory[PATH_MAX];
-    unsigned states, pages_per_state, slots, occupied, newest, oldest, leases;
+    unsigned states, pages_per_state, slots, occupied, newest, oldest, leases, moving;  // moving: busy slots
     size_t record_bytes, page_size, map_pages, metadata, arena_bytes, staging_offset;
     unsigned char *arena;
     unsigned *ends, *index; // last committed token per state, and page -> hot slot
     struct kv_spill_slot *hot; // slots 1..slots; zero is absent
-    bool staging_live, spilled;
+    bool staging_live, spilled;  // staging_live: the staging record is charged (a reserve: records move in their slots)
     pthread_mutex_t lock;
     pthread_cond_t available;
     struct kv_spill_stats stats;
@@ -201,18 +203,16 @@ static inline uint64_t kv_spill_now(void)
     return (uint64_t)time.tv_sec * UINT64_C(1000000000) + (unsigned long)time.tv_nsec;
 }
 
-static inline bool kv_spill_transfer(struct kv_spill *s, size_t page, void *tile, bool write)
+// The whole record at `page` of an open backing file. Uses nothing of the store that changes while it is open, so it
+// runs without the lock; kv_spill_count adds its time to the stats.
+static inline bool kv_spill_io(int fd, size_t record_bytes, size_t page, void *tile, bool write, uint64_t *ticks)
 {
-    if (write ? !kv_spill_backing(s) : s->fd < 0) {
-        if (!write) errno = EIO;
-        return false;
-    }
     unsigned char *p = tile;
     const uint64_t start = kv_spill_now();
-    for (size_t done = 0; done < s->record_bytes;) {
-        const off_t off = (off_t)(page * s->record_bytes + done);
-        const size_t rest = s->record_bytes - done;
-        const ssize_t n = write ? pwrite(s->fd, p + done, rest, off) : pread(s->fd, p + done, rest, off);
+    for (size_t done = 0; done < record_bytes;) {
+        const off_t off = (off_t)(page * record_bytes + done);
+        const size_t rest = record_bytes - done;
+        const ssize_t n = write ? pwrite(fd, p + done, rest, off) : pread(fd, p + done, rest, off);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -220,9 +220,26 @@ static inline bool kv_spill_transfer(struct kv_spill *s, size_t page, void *tile
         if (!n) return kv_spill_error(EIO);
         done += (size_t)n;
     }
-    const uint64_t elapsed = kv_spill_now() - start;
-    if (write) ++s->stats.write_ops, s->stats.write_bytes += s->record_bytes, s->stats.write_ticks += elapsed;
-    else ++s->stats.read_ops, s->stats.read_bytes += s->record_bytes, s->stats.read_ticks += elapsed;
+    *ticks = kv_spill_now() - start;
+    return true;
+}
+
+static inline void kv_spill_count(struct kv_spill *s, bool write, uint64_t ticks)
+{
+    if (write) ++s->stats.write_ops, s->stats.write_bytes += s->record_bytes, s->stats.write_ticks += ticks;
+    else ++s->stats.read_ops, s->stats.read_bytes += s->record_bytes, s->stats.read_ticks += ticks;
+}
+
+// For a store with a single user (the turn checkpoints).
+static inline bool kv_spill_transfer(struct kv_spill *s, size_t page, void *tile, bool write)
+{
+    if (write ? !kv_spill_backing(s) : s->fd < 0) {
+        if (!write) errno = EIO;
+        return false;
+    }
+    uint64_t ticks;
+    if (!kv_spill_io(s->fd, s->record_bytes, page, tile, write, &ticks)) return false;
+    kv_spill_count(s, write, ticks);
     return true;
 }
 
@@ -248,14 +265,16 @@ static inline void kv_spill_touch(struct kv_spill *s, unsigned slot)
     s->newest = slot;
 }
 
-// Called with the lock held. Keep the victim usable until both I/O operations have succeeded.
+// Called with the lock held, and returns with it. The file is read and written without it: the victim's slot is busy and
+// already indexed for the new page, so other threads use the other records, miss in parallel, and wait only for these two
+// pages. A failed write leaves the victim as it was; after a failed read the victim is on disk and its slot empty.
 // Waiters cannot hold another lease; the caller releases its previous record before requesting a new one.
 static inline unsigned kv_spill_get(struct kv_spill *s, size_t page, bool fresh, bool writing)
 {
     unsigned slot;
     for (;;) {
         slot = s->index[page];
-        if (slot && !s->hot[slot].writing && (!writing || !s->hot[slot].pins)) {
+        if (slot && !s->hot[slot].busy && !s->hot[slot].writing && (!writing || !s->hot[slot].pins)) {
             if (fresh) memset(kv_spill_slot_bytes(s, slot), 0, s->record_bytes);
             kv_spill_remove(s, slot);
             kv_spill_touch(s, slot);
@@ -265,9 +284,13 @@ static inline unsigned kv_spill_get(struct kv_spill *s, size_t page, bool fresh,
             if (s->occupied < s->slots) {
                 if (!fresh) return errno = EIO, 0;  // a cold page implies a full hot arena
                 slot = ++s->occupied;
-                break;
+                memset(kv_spill_slot_bytes(s, slot), 0, s->record_bytes);
+                s->hot[slot] = (struct kv_spill_slot){.page = page};
+                s->index[page] = slot;
+                kv_spill_touch(s, slot);
+                return slot;
             }
-            for (slot = s->oldest; slot && s->hot[slot].pins; slot = s->hot[slot].newer) {}
+            for (slot = s->oldest; slot && (s->hot[slot].pins || s->hot[slot].busy); slot = s->hot[slot].newer) {}
             if (slot) break;
         }
         const int error = pthread_cond_wait(&s->available, &s->lock);
@@ -275,27 +298,45 @@ static inline unsigned kv_spill_get(struct kv_spill *s, size_t page, bool fresh,
     }
 
     struct kv_spill_slot *victim = &s->hot[slot];
-    const bool replacing = s->index[victim->page] == slot;
-    unsigned char *staging = s->arena + s->staging_offset;
+    const size_t old = victim->page;
+    const bool dirty = victim->dirty;
     unsigned char *data = kv_spill_slot_bytes(s, slot);
-    if (!fresh && (!s->staging_live || !kv_spill_transfer(s, page, staging, false))) {
-        if (!s->staging_live) errno = EIO;
-        return 0;
+    if (dirty && !kv_spill_backing(s)) return 0;
+    if (!fresh && s->fd < 0) return errno = EIO, 0;
+    bool written = !dirty, loaded = fresh;
+    if (dirty || !fresh) {
+        const int fd = s->fd;
+        uint64_t write_ticks = 0, read_ticks = 0;
+        int error = 0;
+        victim->busy = true, s->index[page] = slot, ++s->moving;
+        pthread_mutex_unlock(&s->lock);
+        // Checked before the write, which would extend a truncated file and leave the page to read as a hole of zeros.
+        struct stat status;
+        if (!fresh && (fstat(fd, &status) || (uint64_t)status.st_size < ((uint64_t)page + 1) * s->record_bytes))
+            written = false, error = EIO;
+        else if (dirty) written = kv_spill_io(fd, s->record_bytes, old, data, true, &write_ticks);
+        if (written && !fresh) loaded = kv_spill_io(fd, s->record_bytes, page, data, false, &read_ticks);
+        if (!error && (!written || !loaded)) error = errno;
+        pthread_mutex_lock(&s->lock);
+        victim->busy = false, --s->moving;
+        if (dirty && written) kv_spill_count(s, true, write_ticks);
+        if (written && !fresh && loaded) kv_spill_count(s, false, read_ticks);
+        pthread_cond_broadcast(&s->available);
+        if (!written) return s->index[page] = 0, errno = error, 0;
+        errno = error;
     }
-    if (replacing) {
-        if (victim->dirty && !kv_spill_transfer(s, victim->page, data, true)) return 0;
-        if (!s->staging_live) memset(staging, 0, s->record_bytes), s->staging_live = true;
-        s->index[victim->page] = 0;
-        kv_spill_remove(s, slot);
+    if (old != KV_SPILL_NO_PAGE) {
+        s->index[old] = 0;
+        s->staging_live = true;
         if (!s->spilled) s->spilled = true;  // the first eviction can occur only during store
         ++s->stats.evictions;
     }
-    if (fresh) memset(data, 0, s->record_bytes);
-    else memcpy(data, staging, s->record_bytes);
-    *victim = (struct kv_spill_slot){.page = page};
-    s->index[page] = slot;
+    kv_spill_remove(s, slot);
+    *victim = (struct kv_spill_slot){.page = loaded ? page : KV_SPILL_NO_PAGE};
+    s->index[page] = loaded ? slot : 0;
     kv_spill_touch(s, slot);
-    return slot;
+    if (fresh) memset(data, 0, s->record_bytes);
+    return loaded ? slot : 0;
 }
 
 // Published open groups can be written again as their remaining INT8 values and scales are produced.
@@ -372,7 +413,7 @@ static inline bool kv_spill_keep(struct kv_spill *s, unsigned groups)
 {
     if (!s->arena || !groups) return kv_spill_error(EINVAL);
     pthread_mutex_lock(&s->lock);
-    int error = s->leases ? EBUSY : 0;
+    int error = s->leases || s->moving ? EBUSY : 0;
     for (unsigned i = 0; !error && i < s->states; ++i)
         if (s->ends[i] < groups) error = EINVAL;
     if (!error) {
@@ -390,7 +431,7 @@ static inline bool kv_spill_reset(struct kv_spill *s)
 {
     if (!s->arena) return kv_spill_error(EINVAL);
     pthread_mutex_lock(&s->lock);
-    if (s->leases) {
+    if (s->leases || s->moving) {
         pthread_mutex_unlock(&s->lock);
         return kv_spill_error(EBUSY);
     }

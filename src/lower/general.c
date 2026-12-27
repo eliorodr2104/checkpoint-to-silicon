@@ -668,6 +668,31 @@ static void emit_block_program(FILE *f, const struct composition *c, const struc
     fputs("};\n", f);
 }
 
+// The op from which a block's last visit needs only the rows that are read (last_rows): a carry read past its last op
+// with a state, before a feed-forward op. -1: none. live: the row buffers of earlier ops that it still reads (bits).
+// ponytail: carries of streams only. A block residual's sources have no row offset, and Inkling's block ends in a
+// convolution, whose state needs the MoE's rows.
+static int last_visit_tail(const struct composition *c, const struct block *k, bool *moe, unsigned *live)
+{
+    const enum tech read = c->residual.kind == RESIDUAL_HYPER ? TECH_HYPER_READ : TECH_STREAM_READ;
+    if (c->residual.kind != RESIDUAL_HYPER && c->residual.kind != RESIDUAL_STREAMS) return -1;
+    unsigned at = 0, made = 1;
+    for (unsigned i = 0; i < k->count; ++i) {
+        const enum tech t = k->ops[i].tech;
+        if (t == TECH_ATTENTION || t == TECH_DELTANET || t == TECH_CONV || t == TECH_NGRAM) at = i + 1;
+    }
+    while (at < k->count && k->ops[at].tech != read) ++at;
+    bool feed = *moe = false;
+    *live = 0;
+    for (unsigned i = at; i < k->count; ++i) {
+        const struct op *o = k->ops + i;
+        for (unsigned j = 0; j < 3; ++j) *live |= 1u << o->in[j] & ~made;
+        for (unsigned j = 0; j < 3; ++j) made |= 1u << o->out[j];
+        *moe |= o->tech == TECH_MOE, feed |= o->tech == TECH_MOE || o->tech == TECH_FFN;
+    }
+    return feed && (!*live || read == TECH_STREAM_READ) ? (int)at : -1;
+}
+
 static void emit_block(FILE *f, const struct composition *c, const struct block *k, const char *norm,
                        const uint8_t *calls, const struct row_step *steps, unsigned slots, unsigned baseline)
 {
@@ -704,7 +729,20 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
                    "    for (unsigned j = 0; j < %u; ++j) scratch[j] = take();\n", baseline, slots, slots);
     unsigned plan_in = 0;
     size_t ring = 0;
+    bool moe;
+    unsigned live;
+    const int tail = c->blocks[c->run[c->run_count - 1].block].name == k->name ? last_visit_tail(c, k, &moe, &live) : -1;
     for (unsigned i = 0; i < k->count; i += calls[i]) {
+        if ((int)i == tail) {
+            fprintf(f, "    if (last_visit.here && last_visit.rows < T) {  // every state is written\n"
+                       "        if (!last_visit.rows) %s;\n"
+                       "        last_visit.cut = T - last_visit.rows, T = last_visit.rows;\n"
+                       "        s->%s += (size_t)last_visit.cut * %u * MODEL_WIDTH;\n",
+                    hyper ? "return" : "goto done", hyper ? "hyper" : "streams", c->residual.streams);
+            for (unsigned j = 1; j < BUFFERS; ++j)
+                if (live >> j & 1) fprintf(f, "        memmove(b[%u], b[%u] + last_visit.cut, T * sizeof(row_t));\n", j, j);
+            fputs("    }\n", f);
+        }
         const struct op *o = k->ops + i;
         const struct row_step *step = slots ? steps + i : NULL;
         const bool triplet = calls[i] == 3;
@@ -801,6 +839,7 @@ static void emit_block(FILE *f, const struct composition *c, const struct block 
         ring += ring_channels(o), plan_in += general_plan_entries(o);
     }
     if (!hyper) {
+        if (tail >= 0) fputs("done:\n", f);
         fputs("    s->h = b[0];\n", f);
         if (slots)
             fprintf(f, "    for (unsigned j = 0; j < %u; ++j) give(scratch[j]);\n", slots);
@@ -1459,7 +1498,13 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         fprintf(f, ", %.9ef, T, s.h);\n", c->prologue[1].p.norm.eps);
     }
     fputs(hyper || streams ? "    const bool capture = false;\n" : "    const bool capture = mtp_capture_active();\n", f);
+    bool moe;
+    unsigned live;
+    const bool tail = last_visit_tail(c, c->blocks + c->run[c->run_count - 1].block, &moe, &live) >= 0;
+    if (tail)
+        fprintf(f, "    last_visit = (typeof(last_visit)){.rows = last_rows(T, logits || score, all, %s)};\n", moe ? "true" : "false");
     fputs("    for (unsigned a = 0; a < MODEL_RUN; ++a) {\n        const struct run_entry *r = model_run + a;\n", f);
+    if (tail) fputs("        last_visit.here = a + 1 == MODEL_RUN;\n", f);
     if (!hyper && !streams)
         fputs("        carry_control(&s, r->control, T);\n"
               "#if MODEL_DSPARK\n        if (capture) mtp_capture_visit(a, s.h, T);\n#endif\n", f);
@@ -1482,7 +1527,9 @@ size_t lower_general(const struct quantized_model *q, const char *schedule_path,
         fprintf(f, "            block_%s(&s, r, model, T, position); break;\n", name);
     }
     free(planned_blocks);
-    fputs("        }\n    }\n    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"
+    fputs("        }\n    }\n", f);
+    if (tail) fputs("    T -= last_visit.cut;\n", f);
+    fputs("    if (logits || capture || score) {\n        const unsigned read_first = all ? 0 : T - 1;\n"
           "        const unsigned first = capture ? 0 : read_first;\n", f);
     if (hyper) {
         fputs("        row_t *x = (row_t *)hyper_rows_storage(1, 0, T - first);\n"

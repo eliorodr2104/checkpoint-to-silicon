@@ -656,6 +656,10 @@ static struct scratch attention_page_scratch;  // optional, rebuildable from pos
 static struct scratch attention_superpage_scratch;  // secondary bounds can be dropped before the leaf summaries
 #endif
 
+#define FORWARD_COPY_MAX ((size_t)128 << 20)
+static struct scratch forward_copy;  // tech/forward_lookup.h: the state copy and logits of a verification, idle between two
+static bool forward_copy_busy;
+
 static void *scratch_get(struct scratch *s, size_t bytes, size_t total)
 {
     if (!s->base) {
@@ -863,10 +867,18 @@ static void compact_store_row(const struct kv_layer *l, unsigned position, int8_
     }
 }
 
+#if GPU_PREFILL
+static unsigned shadow_valid;  // the GPU shadow (shadow_open) holds the compact codes of every layer below this position
+#endif
+
 static void compact_store(const struct kv_layer *l, unsigned layer, unsigned position, unsigned T, const float *keys,
                           const float *values)
 {
     check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
+#if GPU_PREFILL
+    const unsigned group = position / KIVI_GROUP * KIVI_GROUP;  // a group packed again gets new key scales
+    if (shadow_valid > group) shadow_valid = group;
+#endif
     for (unsigned t = 0; t < T; ++t) {
         const unsigned q = position + t;
         const size_t at = (size_t)t * MODEL_KV;
@@ -1292,7 +1304,7 @@ static void quant_rows(struct weight weight, unsigned rows, const struct activat
 // ends when every unit is done. Each slice is one word, tag << 44 | front << 22 | back, claimed by CAS; the tag is
 // the phase's generation (20 bits), so a claim by a thread still holding an older generation fails. Phase data
 // alternates between two slots and a slot is rewritten only after the phase that used it two generations ago ended.
-// Idle threads prefetch the head of their slice of the next phase (p->ahead) into L2, spin briefly, then sleep on
+// Idle threads prefetch the head of their slice of the next phase (hints) into L2, spin briefly, then sleep on
 // the ticket word. Speeds: each thread's share of the units it ran, averaged over the matrix phases.
 // The settings below are measured on the 0.5B decode (M4, 8 threads) and can be overridden as MODEL_<NAME>.
 #define POOL_MAX 64
@@ -1363,13 +1375,43 @@ struct phase {
     struct best { float value; unsigned row; } *best;  // readout of up to TILE_TOKENS tokens: unit c keeps the
                                                        // maximum logit of token t and its row at best[c * tokens + t]
     bool sme_split;                    // an SME phase (fused_unit): split by sme_shares
-    struct ahead ahead;                // the next pool phase, count 0: none
-    unsigned ahead_rows[POOL_MAX + 1];  // thread w prefetches rows [ahead_rows[w], ahead_rows[w + 1]) of it
     double task_bytes;  // task phases: the weight bytes they read, for MODEL_PROFILE
     double flops;       // task phases: the multiply-adds (2 per) they do, for MODEL_PROFILE=kernels
 };
 static struct phase phases[2];
 static _Atomic uint64_t ticket;
+// Each phase slot's announcement of the pool phase after it, for the threads that have run out of units: they read it
+// while main may already be writing a later phase. Hence outside struct phase, in atomic words, and hint_read keeps a copy
+// only if the ticket has not moved since (a slot is rewritten only once the ticket is past the phase that used it).
+struct hint { struct ahead ahead; unsigned rows[POOL_MAX + 1]; };  // thread w prefetches rows [rows[w], rows[w + 1])
+enum { HINT_WORDS = (sizeof(struct hint) + 3) / 4 };
+static struct { _Alignas(128) _Atomic bool live; _Atomic uint32_t word[HINT_WORDS]; } hints[2];
+
+static void hint_write(unsigned slot, const struct hint *h)  // NULL: nothing announced
+{
+    if (!h) {
+        if (atomic_load_explicit(&hints[slot].live, memory_order_relaxed)) atomic_store_explicit(&hints[slot].live, false, memory_order_relaxed);
+        return;
+    }
+    uint32_t word[HINT_WORDS] = {0};
+    memcpy(word, h, sizeof(*h));
+    atomic_thread_fence(memory_order_release);  // after the ticket of the phase in between, for hint_read's check
+    for (unsigned i = 0; i < HINT_WORDS; ++i) atomic_store_explicit(&hints[slot].word[i], word[i], memory_order_relaxed);
+    atomic_store_explicit(&hints[slot].live, true, memory_order_relaxed);
+}
+
+// The announcement of the phase `seen`; false: none, or the ticket moved on while it was read.
+static bool hint_read(uint64_t seen, struct hint *h)
+{
+    const unsigned slot = (seen >> 32) & 1;
+    if (!atomic_load_explicit(&hints[slot].live, memory_order_relaxed)) return false;
+    uint32_t word[HINT_WORDS];
+    for (unsigned i = 0; i < HINT_WORDS; ++i) word[i] = atomic_load_explicit(&hints[slot].word[i], memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&ticket, memory_order_relaxed) != seen) return false;
+    memcpy(h, word, sizeof(*h));
+    return true;
+}
 static _Atomic unsigned completed, sleepers;
 static unsigned workers;
 static __thread unsigned pool_index;  // 0 on main, the worker's index in the pool otherwise
@@ -1382,7 +1424,8 @@ static struct { _Alignas(128) _Atomic uint64_t word; } slices[POOL_MAX], ran[POO
 static float shares[POOL_MAX], sme_shares[POOL_MAX];
 // MODEL_PROFILE=kernels|detail: phase_timed is set for the passes whose pool phases are timed (decoded tokens, and with
 // kernel_profile the multi-token ones); the threads that ran units then add their busy time to busy[]. See kernel_add.
-static bool kernel_profile, phase_timed;
+static bool kernel_profile;
+static _Atomic bool phase_timed;  // a worker with no unit to run may read it as main sets it for the next pass
 static struct { _Alignas(128) uint64_t ticks; } busy[POOL_MAX];
 #define SLICE_TAG 44
 #define SLICE_FRONT 22
@@ -1462,11 +1505,14 @@ static void run_phase(uint64_t seen, unsigned me)
 
 // prfm over the head of thread me's slice of the next phase, at most its share of prefetch_bytes; stops early when a
 // new phase starts. Rows of a matrix are stride bytes apart in tiles of 4, so rows [a, b) are bytes [a, b) * stride.
-static void prefetch_ahead(const struct phase *p, unsigned me, uint64_t seen)
+static void prefetch_ahead(unsigned me, uint64_t seen)
 {
-    const struct ahead *a = &p->ahead;
-    unsigned r0 = p->ahead_rows[me], r1 = p->ahead_rows[me + 1];
-    size_t budget = (size_t)((double)prefetch_bytes * (r1 - r0) / p->ahead_rows[workers + 1]);
+    struct hint hint;
+    if (!hint_read(seen, &hint)) return;
+    const struct ahead *a = &hint.ahead;
+    const unsigned r0 = hint.rows[me], r1 = hint.rows[me + 1];
+    if (r0 >= r1) return;
+    size_t budget = (size_t)((double)prefetch_bytes * (r1 - r0) / hint.rows[workers + 1]);
     for (unsigned k = 0, base = 0; k < a->count && budget; base += a->gated ? 0 : a->rows[k], ++k) {
         const unsigned lo = r0 > base ? r0 - base : 0, hi = r1 - base < a->rows[k] ? r1 - base : a->rows[k];
         if (r1 <= base || lo >= hi) continue;
@@ -1524,8 +1570,7 @@ static void *pool_worker(void *index)
     for (;;) {
         uint64_t v = atomic_load(&ticket);
         run_phase(v, me);
-        const struct phase *p = phases + ((v >> 32) & 1);
-        if (p->ahead.count && prefetch_bytes) prefetch_ahead(p, me, v);
+        if (prefetch_bytes) prefetch_ahead(me, v);
         if (wfet_spin_ticks) {
             wait_wfet(v);
             continue;
@@ -1592,7 +1637,7 @@ static struct phase *next_phase(void)
     struct phase *p = phases + (((uint32_t)(atomic_load(&ticket) >> 32) + 1) & 1);
     p->task = NULL;
     p->sme_split = false;
-    p->ahead.count = 0;
+    hint_write((unsigned)(p - phases), NULL);
     p->task_bytes = p->flops = 0;
     return p;
 }
@@ -1642,7 +1687,7 @@ enum kclass {
 };
 enum { KBITS_BF16 = 31, KBITS_SLOTS = 32 };  // layout slot: 0 unknown, weight.bits (table format: WEIGHT_TABLE | bits), BF16
 struct kscope { enum kclass class; unsigned bits; };
-static struct kscope kscope;
+static _Thread_local struct kscope kscope;  // a task may name its own work (kernel_add reads the caller's)
 static struct kernel_total { uint64_t calls, wall, busy; double bytes, flops; } kernel_decode[K_CLASSES][KBITS_SLOTS],
     kernel_prefill[K_CLASSES][KBITS_SLOTS];
 static uint64_t kernel_prefill_ticks, kernel_prefill_tokens;
@@ -1897,14 +1942,14 @@ static void profile_report(void)
 // The pool phase after the next one to start, set by block_step: idle threads prefetch it.
 static struct ahead upcoming;
 
-static void announce(struct phase *p)
+static void announce(const struct phase *p)
 {
-    p->ahead = upcoming;
+    struct hint h = {.ahead = upcoming};
     upcoming.count = 0;
     unsigned total = 0;
-    for (unsigned k = 0; k < p->ahead.count; ++k) total += p->ahead.gated && k ? 0 : p->ahead.rows[k];
-    if (total) split(shares, total, 4, p->ahead_rows);
-    else p->ahead.count = 0;
+    for (unsigned k = 0; k < h.ahead.count; ++k) total += h.ahead.gated && k ? 0 : h.ahead.rows[k];
+    if (total) split(shares, total, 4, h.rows);
+    hint_write((unsigned)(p - phases), total ? &h : NULL);
 }
 
 static void run_pool(const struct phase *p)
@@ -2593,6 +2638,33 @@ static bool compact_available(void)
 }
 #endif
 
+// A block's rows prepared in the pool: a row reads and writes only its own planes, so the bits are quant_prepare's. A row
+// takes about 1 us per 1,000 columns; below PREPARE_POOL values (and always for one token) it stays on the caller.
+#define PREPARE_POOL 8192
+struct quant_prepare_job { struct activations *in; const float *x; };
+
+static void quant_prepare_span(void *context, unsigned first, unsigned last)
+{
+    const struct quant_prepare_job *job = context;
+    const unsigned cols = job->in->cols;
+    for (unsigned t = first; t < last; ++t) prepare_span(job->in, job->x + (size_t)t * cols, t, 0, cols);
+}
+
+static bool quant_prepare_pools(unsigned cols, unsigned tokens)
+{
+    return workers && tokens > 1 && (size_t)tokens * cols >= PREPARE_POOL;
+}
+
+static void quant_prepare_pool(struct activations *in, const float *x, unsigned cols, unsigned tokens, bool residual)
+{
+    check(cols % QUANT_GROUP == 0 && cols <= MAX_COLS && tokens <= BLOCK, "invalid quantized input");
+    in->cols = cols, in->tokens = tokens, in->residual = residual;
+    struct quant_prepare_job job = {in, x};
+    const struct kscope outer = kscope_set(K_OTHER, 0);
+    span_run(quant_prepare_span, &job, tokens, 2);
+    kscope = outer;
+}
+
 static void quant_multiply_run(unsigned count, const struct weight *weight, float *const *y, const unsigned *rows,
                                const float *x, unsigned cols, unsigned tokens, bool gated, enum input kind)
 {
@@ -2638,7 +2710,12 @@ static void quant_multiply_run(unsigned count, const struct weight *weight, floa
     struct activations *input = in + (p - phases);
     if (x != prepared_x || input != prepared || input->cols != cols || input->tokens != tokens) {
         const uint64_t at = detail_start();
-        quant_prepare(input, x, cols, tokens, (RESIDUAL_INPUTS & kind) != 0);
+        const bool residual = (RESIDUAL_INPUTS & kind) != 0;
+        if (quant_prepare_pools(cols, tokens)) {  // a phase of its own: the products' phase takes the other slot and input
+            input = in + (1 - (p - phases));
+            quant_prepare_pool(input, x, cols, tokens, residual);
+            p = next_phase();
+        } else quant_prepare(input, x, cols, tokens, residual);
         detail_end(DETAIL_QUANT, at);
     }
     prepared = NULL, prepared_x = NULL;
@@ -4026,6 +4103,12 @@ static void memory_fit(void)
     if (attention_page_scratch.used && memory.fixed + memory.scratch + memory.kv + memory.kv_warm > memory.total)
         scratch_release(&attention_page_scratch);
 #endif
+    size_t kept = 0;
+#ifdef MODEL_EXPERTS
+    kept = tier.prefix_bytes + (tier.count ? (size_t)MOE_K * MODEL_EXPERT_SLOT_BYTES : 0);
+#endif
+    if (forward_copy.used && !forward_copy_busy
+        && memory.fixed + memory.scratch + memory.kv + memory.kv_warm + kept > memory.total) scratch_release(&forward_copy);
     memory_room();
 #ifdef MODEL_EXPERTS
     if (tier.prefix || tier.slots) expert_fit();
@@ -4039,9 +4122,12 @@ static double split_wait_ms;
 // Compact: Metal reads and writes FP16 keys and values, so a GPU pass runs on a transient FP16 cache, the shadow
 // (shadow_open: the earlier positions dequantized into it); the CPU then packs the pass's positions [shadow_from,
 // shadow_from + shadow_tokens) of each layer into the compact cache, after the pass or, in a split pass, as the CPU's
-// part reaches the layer. The shadow costs FP16's memory for the pass's context while it runs.
+// part reaches the layer. The shadow costs FP16's memory for the pass's context while it runs. Without a memory budget it
+// stays mapped for the next pass, which then dequantizes only the groups closed since (shadow_valid); in between its
+// pages are volatile: out of the footprint, and the system's to take, after which the next pass starts from nothing.
 static void *shadow;
 static unsigned shadow_context, shadow_from, shadow_tokens;
+static const void *shadow_of;  // the compact cache it copies
 
 static void shadow_pack(struct compiled_model *model, unsigned layer)
 {
@@ -4277,6 +4363,7 @@ static void rope_rotate(const struct compiled_model *model, unsigned positions, 
     memcpy(model->work->frequency, to, sizeof(from));
     rope_gain = to_gain, rope_scale = scale;
 #if GPU_PREFILL
+    shadow_valid = 0;
     if (gpu_opened) gpu_rope(model->work->frequency, rope_gain);
 #endif
 #else
@@ -4366,6 +4453,38 @@ static inline __attribute__((unused)) bool workspace_plan_selected(void)
     return use_workspace_plan;
 #endif
 }
+// How many rows of a T-token pass, its last ones, the last visit computes after its state is written (feed-forward op,
+// final read, readout): 0 when nothing reads them. Two, not one: a one-token pass is decode, with its own paths; and
+// where the T rows would run on the SME unit enough rows to stay there, so the logits keep their bits. An expert's unit
+// follows its token count, which fewer rows change, so an SME pass keeps every row of a MoE op.
+static __attribute__((unused)) unsigned last_rows(unsigned T, bool read, bool all, bool moe)
+{
+    (void)moe;
+    if (T == 1 || (read && all)) return T;
+#ifdef MODEL_EXPERTS
+    if (moe && (bench_routes || demand_trace.file)) return T;
+#endif
+#if MODEL_HYPER_STREAMS
+    if (hyper_after_write) return T;  // the draft keeps the final streams of every row
+#endif
+#if MODEL_DFLASH
+    if (df.active) return T;
+#endif
+#if MODEL_GPU_HYBRID
+    if (read && hybrid_prefill) return T;
+#endif
+    if (!read) return 0;
+    unsigned rows = 2;
+#if SME_PREFILL
+    if (use_sme && T >= sme_tokens) {
+        if (moe || sme_outliers) return T;
+        if (sme_tokens > rows) rows = sme_tokens;
+    }
+#endif
+    return rows < T ? rows : T;
+}
+// The general driver's: whether the block function runs the last visit, the rows it keeps, and those it dropped.
+static __attribute__((unused)) struct { bool here; unsigned rows, cut; } last_visit;
 #include "forward.h"  // lower's driver: block_step for the model's composition, the Metal layer table
 #ifndef MODEL_HAS_WORKSPACE_PLAN
 #define MODEL_HAS_WORKSPACE_PLAN 0
@@ -4766,42 +4885,76 @@ static size_t shadow_bytes(unsigned end)
     return (size_t)MODEL_LAYERS * 2 * page_bytes((size_t)end * MODEL_KV * sizeof(kv_t));
 }
 
-static void *shadow_open(struct compiled_model *model, unsigned position, unsigned T)
+struct shadow_job { struct compiled_model *model; unsigned first, rows, closed; };
+
+// Items: `rows` positions from `first` of layer 0, then of layer 1, ...
+static void shadow_span(void *context, unsigned from_item, unsigned to_item)
 {
-    shadow_context = (position + T + 8191) / 8192 * 8192, shadow_from = position, shadow_tokens = T;
-    shadow = mmap(NULL, cache_bytes(shadow_context, KV_FP16), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
-                  VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0);
-    if (shadow == MAP_FAILED) { shadow = NULL; metal_refusal = "allocation"; return NULL; }
-    memory_charge(shadow_bytes(position + T));
-    const unsigned closed = position / KIVI_GROUP * KIVI_GROUP;
-    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer) {
-        check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
-        const struct kv_layer from = kv_layer(model->work->cache, model->context, KV_COMPACT, layer);
+    const struct shadow_job *job = context;
+    for (unsigned i = from_item; i < to_item; ++i) {
+        const unsigned layer = i / job->rows, n = job->first + i % job->rows;
+        const struct kv_layer from = kv_layer(job->model->work->cache, job->model->context, KV_COMPACT, layer);
         const struct kv_layer to = kv_layer(shadow, shadow_context, KV_FP16, layer);
-        for (unsigned n = 0; n < position; ++n) {
-            float key[MODEL_KV], value[MODEL_KV];
-            for (unsigned c = 0; c < MODEL_KV; ++c) {
-                const unsigned h = c / MODEL_HEAD_WIDTH, j = c % MODEL_HEAD_WIDTH;
-                const int8_t *block = compact_block(&from, n / KIVI_GROUP, h), *row = block + n % KIVI_GROUP * COMPACT_ROW;
-                key[c] = n < closed ? row[j] * compact_key_scales(block)[j]
-                                    : ((const kv_t *)from.keys)[(size_t)(n % (2 * KIVI_GROUP)) * MODEL_KV + c];
-                value[c] = row[MODEL_HEAD_WIDTH + j] * compact_value_scales(block)[n % KIVI_GROUP];
-            }
-            rotate_kv(value, MODEL_KV_HEADS, true);
-            for (unsigned c = 0; c < MODEL_KV; c += 4) {
-                vst1_f16((kv_t *)to.keys + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(key + c)));
-                vst1_f16((kv_t *)to.values + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(value + c)));
-            }
+        float key[MODEL_KV], value[MODEL_KV];
+        for (unsigned c = 0; c < MODEL_KV; ++c) {
+            const unsigned h = c / MODEL_HEAD_WIDTH, j = c % MODEL_HEAD_WIDTH;
+            const int8_t *block = compact_block(&from, n / KIVI_GROUP, h), *row = block + n % KIVI_GROUP * COMPACT_ROW;
+            key[c] = n < job->closed ? row[j] * compact_key_scales(block)[j]
+                                     : ((const kv_t *)from.keys)[(size_t)(n % (2 * KIVI_GROUP)) * MODEL_KV + c];
+            value[c] = row[MODEL_HEAD_WIDTH + j] * compact_value_scales(block)[n % KIVI_GROUP];
+        }
+        rotate_kv(value, MODEL_KV_HEADS, true);
+        for (unsigned c = 0; c < MODEL_KV; c += 4) {
+            vst1_f16((kv_t *)to.keys + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(key + c)));
+            vst1_f16((kv_t *)to.values + (size_t)n * MODEL_KV + c, vcvt_f16_f32(vld1q_f32(value + c)));
         }
     }
+}
+
+static void shadow_drop(void)
+{
+    check(!munmap(shadow, cache_bytes(shadow_context, KV_FP16)), "KV: could not release the GPU shadow");
+    shadow = NULL;
+}
+
+// The pages of a kept shadow, volatile between passes and not during one. False: this mapping cannot (over 4 GB).
+static bool shadow_purgeable(bool idle, bool *emptied)
+{
+    int state = idle ? VM_PURGABLE_VOLATILE : VM_PURGABLE_NONVOLATILE;
+    if (vm_purgable_control(mach_task_self(), (vm_address_t)shadow, VM_PURGABLE_SET_STATE, &state) != KERN_SUCCESS) return false;
+    if (emptied) *emptied = (state & VM_PURGABLE_STATE_MASK) == VM_PURGABLE_EMPTY;
+    return true;
+}
+
+static void *shadow_open(struct compiled_model *model, unsigned position, unsigned T)
+{
+    bool emptied = false;
+    // ponytail: past its 8,192-position stride the shadow is mapped and filled again, once per 8,192 positions.
+    if (shadow && (position + T > shadow_context || shadow_of != model->work->cache || !shadow_purgeable(false, &emptied))) shadow_drop();
+    if (!shadow || emptied) shadow_valid = 0;
+    if (!shadow) {
+        shadow_context = (position + T + 8191) / 8192 * 8192, shadow_of = model->work->cache;
+        const size_t bytes = cache_bytes(shadow_context, KV_FP16);
+        const int tag = VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1);
+        shadow = memory.bounded ? MAP_FAILED : mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, tag | VM_FLAGS_PURGABLE, 0);
+        if (shadow == MAP_FAILED) shadow = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, tag, 0);
+        if (shadow == MAP_FAILED) { shadow = NULL; metal_refusal = "allocation"; return NULL; }
+    }
+    shadow_from = position, shadow_tokens = T;
+    memory_charge(shadow_bytes(position + T));
+    for (unsigned layer = 0; layer < MODEL_LAYERS; ++layer)
+        check(compact_resumable(position, layer), "KV: a pass cannot start inside a group the ring no longer holds");
+    const unsigned closed = position / KIVI_GROUP * KIVI_GROUP, first = shadow_valid < closed ? shadow_valid : closed;
+    struct shadow_job job = {model, first, position - first, closed};
+    if (job.rows) span_run(shadow_span, &job, MODEL_LAYERS * job.rows, 64);
+    shadow_valid = closed;  // the open group's keys come from the ring, and the pass writes its rows as the GPU has them
     return shadow;
 }
 
 static void shadow_close(void)
 {
-    check(!munmap(shadow, cache_bytes(shadow_context, KV_FP16)), "KV: could not release the GPU shadow");
     memory_uncharge(shadow_bytes(shadow_from + shadow_tokens));
-    shadow = NULL;
+    if (memory.bounded || metal_pressure() || !shadow_purgeable(true, NULL)) shadow_drop();
 }
 
 // The GPU's view of a pass ending at position end: each layer's FP16 keys and values (KIVI's FP16 part has FP16's
@@ -6551,8 +6704,8 @@ int main(int argc, char **argv)
              "Attention and convolution state, expert dispatch and decode stay on the CPU.\n"
              "MODEL_PREFER=eco|speed: auto's unit by prompt length, least energy or fastest, as measured at compile time.\n"
              "MODEL_ADAPTIVE_PLAN=1: for measured auto prefill, use CPU when Metal scratch will not fit or under memory pressure.\n"
-             "For exact MoE decode, adapt expert read-ahead to the available expert bytes, pressure and completed reads.\n"
-             "An explicit MODEL_PREFETCH sets the adaptive depth ceiling.\n"
+             "Exact MoE decode adapts expert read-ahead to the available expert bytes, pressure and completed reads by default.\n"
+             "An explicit MODEL_PREFETCH is a fixed depth (the ceiling with MODEL_ADAPTIVE_PLAN=1). MODEL_ADAPTIVE_PLAN=0: no filter.\n"
              "MODEL_EXPERT_SCHEDULER=1: deadline-based expert read-ahead during exact one-token decode on supported schedules.\n"
              "MODEL_DECODE=cpu|gpu (cpu: ~230 tok/s; gpu: ~140 tok/s, ~22% less energy).\n"
              "MODEL_REUSE_WORKSPACE=0 uses the row pool without planning when info's workspace_plan_available is true.\n"
@@ -6859,6 +7012,8 @@ int main(int argc, char **argv)
     kv_open(&model);  // after kivi_from: KIVI's layout depends on it
 #if MODEL_PLE_FORMAT
     ple_open();
+    // Cached rows would leave less for the expert tier under a tight cap: only where they are a small part of what is left.
+    if (!memory.bounded || memory_room() / 64 >= NGRAM_CACHE_BYTES) memory_charge(ngram_cache_open(&ple_table));
     ple_prefetch.measure = SETTING("PLE_PREFETCH") && (bench || generate || serve);
     if (setting("PLE_PREFETCH", 0, 1) && ple_prefetch.measure) {
         unsigned order[MODEL_PLE_LAYERS], count = 0;
@@ -6882,9 +7037,13 @@ int main(int argc, char **argv)
     open_experts(&model, borrow && (bench || generate || serve) && (!serve || (lock && !strcmp(lock, "0"))));
     if (borrow && !expert_borrow.capacity)
         fputs("MODEL_EXPERT_BORROW: requires a total memory cap, streamed experts, MODEL_SKIP=0 and unlocked decode; ignored\n", stderr);
-    if (setting("ADAPTIVE_PLAN", 0, 1) && (bench || generate || serve)) {
-        if (tier.skip != 0) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
-        else adaptive_experts.enabled = tier.count && (!adaptive_experts.explicit_depth || tier.prefetch);
+    // Speculative reads pass the value filter unless a depth was asked for: MODEL_PREFETCH reads all it predicts, and
+    // MODEL_ADAPTIVE_PLAN=0 the default depth too. Only ADAPTIVE_PLAN=1 filters under an explicit depth.
+    const bool plan_asked = SETTING("ADAPTIVE_PLAN") != NULL;
+    if (setting("ADAPTIVE_PLAN", 1, 1) && (bench || generate || serve)) {
+        if (tier.skip == 0)
+            adaptive_experts.enabled = tier.count && (adaptive_experts.explicit_depth ? plan_asked && tier.prefetch : plan_asked || tier.prefetch);
+        else if (plan_asked) fputs("adaptive expert prefetch: requires MODEL_SKIP=0; using the configured prefetch\n", stderr);
     }
     if (setting("EXPERT_SCHEDULER", 0, 1)) {
 #ifdef MODEL_EXPERT_SCHEDULE_V1

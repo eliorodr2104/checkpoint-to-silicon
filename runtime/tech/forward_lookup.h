@@ -123,16 +123,17 @@ static size_t forward_lookup_growth(unsigned end, unsigned T)
     bytes += page_bytes((size_t)T * 2 * MODEL_Q * sizeof(float))
            + page_bytes(T * chunks * MODEL_KV_HEADS * sizeof(struct partial));
 #if MODEL_QSA
-    size_t ranks = 0;
+    size_t ranks = 0, scores = 0;
     for (unsigned i = 0; i < MODEL_KV_LAYERS; ++i) {
         const struct qsa_state *s = qsa_states + i;
         if (!s->index) continue;
         const size_t groups = end / s->index->group, limit = s->index->budget / s->index->group;
         bytes += page_bytes(groups * s->index->dim * sizeof(float)) - page_bytes(qsa_key_bytes(s));
         if (groups > limit && limit > ranks) ranks = limit;
+        if (groups > limit && qsa_pools(s->index, end, T) && groups > scores) scores = groups;
     }
     bytes += page_bytes((size_t)T * MODEL_QSA_MAX_ROWS * sizeof(float))
-           + page_bytes((size_t)T * 8 * MODEL_KV_HEADS * sizeof(struct partial));
+           + page_bytes((size_t)T * 8 * MODEL_KV_HEADS * sizeof(struct partial)) + page_bytes(T * scores * sizeof(float));
     if (ranks)
         bytes += page_bytes(T * ranks * sizeof(struct qsa_rank))
                + page_bytes((size_t)T * ((end + QSA_MASK_BITS - 1) / QSA_MASK_BITS) * sizeof(uint16_t));
@@ -216,16 +217,32 @@ static void forward_lookup_tail(unsigned char *copy, unsigned position, bool res
 #endif
 }
 
+struct forward_lookup_deltas { unsigned char *at[MODEL_DELTANET_STATES]; bool restore; };
+
+static void forward_lookup_delta_span(void *context, unsigned first, unsigned last)
+{
+    const struct forward_lookup_deltas *c = context;
+    for (unsigned i = first; i < last; ++i) {
+        unsigned char *copy = c->at[i];
+        forward_lookup_copy(&copy, delta_state[i].storage, delta_state[i].bytes, c->restore);
+    }
+}
+
+// The DeltaNet states are most of the bytes, and separate: the pool copies them from FORWARD_LOOKUP_POOL bytes on.
+#define FORWARD_LOOKUP_POOL ((size_t)1 << 20)
 static void forward_lookup_state(unsigned char *copy, unsigned position, bool restore, unsigned kept)
 {
+    struct forward_lookup_deltas deltas = {.restore = restore};
+    const unsigned char *const base = copy;
     for (unsigned i = 0; i < MODEL_DELTANET_STATES; ++i) {
         struct delta_state *s = delta_state + i;
 #if VERIFY_FORK
         if (!restore && verify_fork.active) verify_fork.delta[i] = copy;
 #endif
-        forward_lookup_copy(&copy, s->storage, s->bytes, restore);
+        deltas.at[i] = copy, copy += s->bytes;
         if (restore) s->end = position;
     }
+    span_run(forward_lookup_delta_span, &deltas, MODEL_DELTANET_STATES, (size_t)(copy - base) >= FORWARD_LOOKUP_POOL ? 2 : UINT_MAX);
     forward_lookup_tail(copy, position, restore, kept);
 }
 
@@ -233,10 +250,11 @@ static bool forward_lookup_fits(const struct compiled_model *model, unsigned pos
 {
     const unsigned end = position + T;
     const unsigned pressure = atomic_load_explicit(&memory.level, memory_order_relaxed);
-    if (bytes > (128u << 20) || (pressure & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) ||
+    if (bytes > FORWARD_COPY_MAX || (pressure & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) ||
         (memory.simulate_at && kv_round_end(model, end) >= memory.simulate_at))
         return false;
-    const size_t room = memory_room();
+    const size_t held = page_bytes(forward_copy.used), room = memory_room() + held;  // held: charged, and used again
+    if (bytes < held) bytes = held;
     size_t growth = 0;
     if (kv_spill_enabled) {
         // All positional states have stored the prefix. A new group may also touch the first staging page.
@@ -300,17 +318,14 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
     const bool repair = extra && forward_lookup_fits(model, position, T, page_bytes(logit_offset + logit_bytes + extra));
     const size_t bytes = page_bytes(logit_offset + logit_bytes + (repair ? extra : 0));
     if (!state_bytes || !forward_lookup_fits(model, position, T, bytes)) {
+        if (forward_copy.used) scratch_release(&forward_copy);
         ++stats->declined;
         return false;
     }
-    memory_charge(bytes);
-    unsigned char *copy = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
-                               VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1), 0);
-    if (copy == MAP_FAILED) {
-        memory_uncharge(bytes);
-        ++stats->declined;
-        return false;
-    }
+    // Kept from trial to trial: mapping it anew cost more than the copy (a zero-filled fault per page). memory_fit takes it
+    // back between trials before an expert would lose its place, and a new context releases it with the other scratch.
+    unsigned char *copy = scratch_workspace(&forward_copy, bytes, FORWARD_COPY_MAX);
+    forward_copy_busy = true;
     ++stats->trials;
     if (model->format == KV_COMPACT && position % KIVI_GROUP + T > KIVI_GROUP) ++stats->compact_crossings;
 #if VERIFY_FORK
@@ -394,8 +409,7 @@ static bool forward_lookup_trial(struct compiled_model *model, unsigned *ids, un
     }
     if (repair) trial_rows(NULL, T);
     argmax.logits = NULL;  // the readout's cached maxima refer to the temporary logits
-    check(!munmap(copy, bytes), "draft: could not release verification workspace");
-    memory_uncharge(bytes);
+    forward_copy_busy = false;
     if (replay) {
         ++stats->replays;
         if (alternate) {

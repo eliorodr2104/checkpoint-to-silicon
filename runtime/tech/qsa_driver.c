@@ -80,21 +80,63 @@ static struct {
     float eps;
     uint16_t *mask;
     struct qsa_rank *work;
+    float *scores;       // few tokens over many groups: [token][groups], scored by the pool (qsa_score_span)
+    const float *query;  // and the row being selected
+    unsigned groups, tokens;
 } qsa_batch;
+
+static void qsa_rotate_row(unsigned t)
+{
+    const struct qsa_c *index = qsa_batch.index;
+    const unsigned position = qsa_batch.position + t;
+    if (!qsa_batch.weights && (position + 1) / index->group > index->budget / index->group)
+        for (unsigned h = 0; h < index->heads; ++h)
+            qsa_normalize_rotate(qsa_batch.qk + (size_t)t * qsa_batch.rows + (size_t)h * index->dim, index->dim,
+                                 qsa_batch.q_norm, qsa_batch.eps, position);
+}
+
+// The scores of groups [first, last) for every token, summed as qsa_select_groups does; NaN if one dot is not finite.
+static void qsa_score_span(void *context, unsigned first, unsigned last)
+{
+    (void)context;
+    const struct qsa_c *index = qsa_batch.index;
+    for (unsigned g = first; g < last; ++g)
+        for (unsigned t = 0; t < qsa_batch.tokens; ++t) {
+            if (g >= (qsa_batch.position + t + 1) / index->group) continue;  // not complete at this token
+            const float *query = qsa_batch.qk + (size_t)t * qsa_batch.rows;
+            const float *weights = qsa_batch.weights ? qsa_batch.weights + (size_t)t * index->heads : NULL;
+            float score = 0;
+            for (unsigned h = 0; h < index->heads; ++h) {
+                const float s = dot_f32(query + (size_t)h * index->dim, qsa_batch.keys + (size_t)g * index->dim, index->dim);
+                if (!isfinite(s)) { score = NAN; break; }
+                score += weights ? weights[h] * fmaxf(s, 0) : fmaxf(s, 0);
+            }
+            qsa_batch.scores[(size_t)t * qsa_batch.groups + g] = score;
+        }
+}
+
+// qsa_select_groups' dot over ready scores: two heads weighted 1 and -1, as it clips each dot at 0 and a weighted score
+// can be negative (max(s, 0) - max(-s, 0) is s).
+static float qsa_scored(const float *query, const float *key, unsigned dim)
+{
+    const float s = qsa_batch.query[(size_t)(key - qsa_batch.keys) / dim];
+    return query == qsa_batch.query ? s : -s;
+}
 
 static void qsa_select_row(const struct phase *p, unsigned t)
 {
     (void)p;
+    static const float split[] = {1, -1};
     const struct qsa_c *index = qsa_batch.index;
     const unsigned position = qsa_batch.position + t;
-    float *query = qsa_batch.qk + (size_t)t * qsa_batch.rows;
+    const bool scored = qsa_batch.scores != NULL;
+    const float *query = qsa_batch.qk + (size_t)t * qsa_batch.rows;
     const float *weights = qsa_batch.weights ? qsa_batch.weights + (size_t)t * index->heads : NULL;
-    if (!weights && (position + 1) / index->group > index->budget / index->group)
-        for (unsigned h = 0; h < index->heads; ++h)
-            qsa_normalize_rotate(query + (size_t)h * index->dim, index->dim, qsa_batch.q_norm, qsa_batch.eps, position);
-    check(qsa_select_groups(query, weights, qsa_batch.keys, index->heads, index->dim, index->group, index->budget,
+    if (scored) query = qsa_batch.query = qsa_batch.scores + (size_t)t * qsa_batch.groups, weights = split;
+    else qsa_rotate_row(t);
+    check(qsa_select_groups(query, weights, qsa_batch.keys, scored ? 2 : index->heads, index->dim, index->group, index->budget,
                             position + 1, qsa_batch.work + (size_t)t * (index->budget / index->group),
-                            qsa_batch.mask + (size_t)t * qsa_batch.stride, dot_f32), "QSA: nonfinite index score");
+                            qsa_batch.mask + (size_t)t * qsa_batch.stride, scored ? qsa_scored : dot_f32), "QSA: nonfinite index score");
 }
 
 // An operand of `bytes` at `at` inside the core payload, aligned to `align`.
@@ -103,10 +145,17 @@ static bool qsa_operand(size_t at, size_t bytes, size_t align)
     return at <= OPERAND_BYTES && bytes <= OPERAND_BYTES - at && !(at % align);
 }
 
+// A decode step or a draft (under SPREAD_TOKENS, which per_token keeps on main) scores its groups on the pool from this many values.
+#define QSA_POOL ((size_t)1 << 19)
+static bool qsa_pools(const struct qsa_c *index, unsigned end, unsigned T)
+{
+    return workers && T < SPREAD_TOKENS && (size_t)T * (end / index->group) * index->heads * index->dim >= QSA_POOL;
+}
+
 static void qsa_prepare(struct phase *options, const struct qsa_c *index, const float *input, float eps,
                         unsigned state, unsigned position, unsigned T)
 {
-    static struct scratch projection_scratch, mask_scratch, rank_scratch;
+    static struct scratch projection_scratch, mask_scratch, rank_scratch, score_scratch;
     check(state < MODEL_KV_LAYERS && position <= MODEL_CONTEXT && T && T <= BLOCK && T <= MODEL_CONTEXT - position,
           "QSA: invalid state or context");
     const bool weighted = index->q.bits != 0;
@@ -193,8 +242,13 @@ static void qsa_prepare(struct phase *options, const struct qsa_c *index, const 
                                               (size_t)BLOCK * MODEL_CONTEXT * sizeof(*work));
     qsa_batch = (typeof(qsa_batch)){.index = index, .keys = saved->keys, .q_norm = vector_f32(index->q_norm), .weights = weights,
                                    .qk = queries, .position = position, .rows = query_rows, .stride = stride, .eps = eps,
-                                   .mask = mask, .work = work};
+                                   .mask = mask, .work = work, .groups = (unsigned)groups, .tokens = T};
     kscope_set(K_INDEXER, 0);
+    if (qsa_pools(index, end, T)) {
+        qsa_batch.scores = scratch_workspace(&score_scratch, T * groups * sizeof(float), (size_t)SPREAD_TOKENS * MODEL_CONTEXT * sizeof(float));
+        for (unsigned t = 0; t < T; ++t) qsa_rotate_row(t);
+        span_run(qsa_score_span, NULL, (unsigned)groups, 2);
+    }
     per_token(qsa_select_row, T);
     kscope = outer;
     options->qsa_mask = mask;

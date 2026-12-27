@@ -519,7 +519,12 @@ static void check_driver(const struct composition *c)
 // The Metal capability rule: prefill.metal and metal.m's layer loop are kernels for one combination, per layer RMS
 // norm, attention (64- or 128-dimension heads, heads x head = width, q/k/v biases, no q/k norms), write, RMS norm,
 // SwiGLU FFN, write, all layers of one block kind, the layer matrices at 2-6 or 8 bits. Each technology declares what
-// its kernel takes; NULL when every op of the composition has one, else the first that does not.
+// its kernel takes; NULL when every op of the composition has one, else the first that does not. The last two rules are
+// gpu_open's 32-bit weight offsets and `prepare`'s threadgroup scratch (prefill.metal: LARGEST halves and 32 floats in
+// 32 KB): without them the binary announces a GPU path that gpu_open refuses.
+enum { METAL_LARGEST = (32768 - 128) / 2 };
+static size_t payload_bytes;  // the standard driver's weights, set before the rule is read; the general driver never passes it
+
 static const char *metal_lacks(const struct composition *c, const unsigned *bits, size_t count)
 {
     static char reason[160];
@@ -540,6 +545,12 @@ static const char *metal_lacks(const struct composition *c, const unsigned *bits
             return "attention: q/k norms";
     if ((a->head_dim != 64 && a->head_dim != 128) || a->heads * a->head_dim != c->width)
         return "attention: heads other than 64 or 128 dimensions, or heads x head other than the width";
+    const unsigned hidden = k->ops[4].p.ffn.hidden, largest = hidden > c->width ? hidden : c->width;
+    if (largest > METAL_LARGEST) {
+        snprintf(reason, sizeof(reason), "a width or FFN of %u values, over the kernels' %u", largest, (unsigned)METAL_LARGEST);
+        return reason;
+    }
+    if (payload_bytes > UINT32_MAX) return "weights over 4 GiB";
     for (size_t i = 0; i < c->matrix_count && i < count; ++i)
         if (c->matrices[i].layer >= 0 && (bits[i] > 8 || !((1u << bits[i]) & 0x17c))) {
             if (bits[i] & QUANT_TABLE)  // prefill.metal has no table kernel: the CPU runs the binary (NEON, SME)
@@ -835,6 +846,16 @@ static void write_forward(const struct composition *c, const char *path, bool gp
             c_name(field, sizeof(field), o->label, NULL);
             c_name(name, sizeof(name), k->name, o->label);
             plan_index(index, sizeof(index), per, first, at);
+            const enum tech feed = o->tech == TECH_NORM && i + 1 < k->count ? k->ops[i + 1].tech : TECH_NORM;
+            if (end == c->run_count && i && i + 3 == k->count && (feed == TECH_FFN || feed == TECH_MOE))
+                fprintf(f, "        if (layer == %u) {  // every state is written: only the rows the readout needs go on\n"
+                           "            const unsigned rows = last_rows(T, logits != NULL, all, %s);\n"
+                           "            if (!rows) return;\n"
+                           "            if (rows < T) {\n"
+                           "                memmove(x, x + T - rows, rows * sizeof(*x));\n"
+                           "                memmove(residual, residual + T - rows, rows * sizeof(*residual));\n"
+                           "                T = rows;\n            }\n        }\n",
+                        first + end - a - 1, feed == TECH_MOE ? "true" : "false");
             if (o->tech == TECH_NORM) {  // the first norm of the run's first layer has no write before it (pending)
                 char add[32] = "true";
                 if (!pending) snprintf(add, sizeof(add), i ? "false" : "layer > %u", first);
@@ -1088,6 +1109,7 @@ static size_t lower_payload(const struct quantized_model *q, const char *schedul
             q->bits[0]);
     fprintf(out, "static const size_t output_norm = %zu;\n", norm);
     unsigned tags = write_tables(out, q, at, word, q->bits[0], words.padded) | neon_dispatch_tag(embedding_bits);
+    payload_bytes = p.position;
     const char *lacks = metal_lacks(m->composition, q->bits, q->count);
     emit_gpu_rule(out, m->composition, q->bits, q->count);
     char *forward = path_sibling(schedule_path, "forward.h");
