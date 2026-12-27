@@ -417,6 +417,21 @@ static void clipped_heads(const void *context, size_t begin, size_t end)
     free(scores);
 }
 
+// Heads side by side each hold L x L scores: at most SCORE_BYTES of them at once, fewer if the budget has less room
+// (besides `fixed` bytes still to be written), and one head at a time when only one fits.
+// ponytail: a fixed ceiling per call; rows run side by side by a caller each take up to it.
+#define SCORE_BYTES ((size_t)1 << 30)
+
+static size_t clipped_workers(size_t L, size_t heads, size_t fixed)
+{
+    check(L && L <= SIZE_MAX / sizeof(float) / L, "reference: attention scores of %zu tokens overflow", L);
+    const size_t each = L * L * sizeof(float);
+    size_t workers = SCORE_BYTES / each;
+    if (workers > heads) workers = heads;
+    if (!workers) return 1;
+    return memory_budget ? memory_workers(fixed, each, (unsigned)workers) : workers;
+}
+
 // The clipped attention on normed inputs (T x W each, rows of L): out T x W.
 static void attention_clipped(const struct attention_p *p, const struct matrix *w, const float *qh, const float *kh,
                               const float *vh, size_t T, size_t L, float *out, const struct interpret_taps *taps,
@@ -443,11 +458,13 @@ static void attention_clipped(const struct attention_p *p, const struct matrix *
     scaled_clip(p, rel, T, L, R, A(RELATIVE_SCALE)->data, p->relative_clip);
     tech_linear(qh, T, A(SINK), NULL, sink);
     if (!reuse_workspace) tech_linear(qh, T, A(GATE), NULL, gate);
+    const size_t workers = clipped_workers(L, H, T * H * D * sizeof(float));
     for (size_t r0 = 0; r0 < T; r0 += L) {  // row by row: each its own sequence
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)(L * H), (int)X, (int)R, 1, rel + r0 * H * R, (int)R,
                     A(RELATIVE_PROJ)->data, (int)X, 0, bias, (int)X);
-        parallel_for(H, 1, &(struct clipped_job){p, q + r0 * H * D, key + r0 * KV * D, value + r0 * KV * D, sink + r0 * H,
-                                                 bias, mixed + r0 * H * D, L}, clipped_heads);
+        // At most `workers` chunks of heads, so at most that many score buffers.
+        parallel_for(H, (H + workers - 1) / workers, &(struct clipped_job){p, q + r0 * H * D, key + r0 * KV * D,
+                     value + r0 * KV * D, sink + r0 * H, bias, mixed + r0 * H * D, L}, clipped_heads);
     }
     free(key), free(value), free(rel), free(bias), free(sink);
     // Q is dead after the last row's scores. The gate uses the same shape and can overwrite it.
