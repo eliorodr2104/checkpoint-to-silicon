@@ -142,30 +142,55 @@ static void route_task(const struct phase *p, unsigned t)
     route_token(moe.c, moe.w, moe.layer, moe.x + (size_t)t * MODEL_WIDTH, false, moe.routes + t);
 }
 
+static inline float32x4_t tanhf_libm(float32x4_t x);         // tech/ffn.c, included later
+static void relu2_rows(float *h, size_t n, float clamp);
+
 // The expert FFN's activation on n inner values (n % 4 == 0, whole tiles of rows): g = SiLU(g) u, or the softcapped
-// SwiGLU when c->gate_cap is set, tanh(g / cap) cap sigmoid(g) tanh(u / cap') cap', its sigmoid's expf four at a time
-// (expf_libm, bit for bit libm's), the rest in the same order (the C model's arithmetic).
+// SwiGLU when c->gate_cap is set, tanh(g / cap) cap sigmoid(g) tanh(u / cap') cap', its expf and tanhf four at a time
+// (expf_libm and ffn.c's tanhf_libm, bit for bit libm's), the products in the C model's order.
 static void moe_activate(const struct moe_c *c, float *g, const float *u, unsigned n)
 {
     if (!c->gate_cap) {
         for (unsigned i = 0; i < n; i += 4) vst1q_f32(g + i, silu_up(vld1q_f32(g + i), vld1q_f32(u + i)));
         return;
     }
+    const float32x4_t one = vdupq_n_f32(1), gate_cap = vdupq_n_f32(c->gate_cap), up_cap = vdupq_n_f32(c->up_cap);
     for (unsigned i = 0; i < n; i += 4) {
-        float e[4];
-        vst1q_f32(e, expf_libm(vnegq_f32(vld1q_f32(g + i))));
-        for (unsigned j = 0; j < 4; ++j)
-            g[i + j] = tanhf(g[i + j] / c->gate_cap) * c->gate_cap * (1 / (1 + e[j])) * (tanhf(u[i + j] / c->up_cap) * c->up_cap);
+        const float32x4_t v = vld1q_f32(g + i), sigmoid = vdivq_f32(one, vaddq_f32(one, expf_libm(vnegq_f32(v))));
+        const float32x4_t gate = vmulq_f32(vmulq_f32(tanhf_libm(vdivq_f32(v, gate_cap)), gate_cap), sigmoid);
+        vst1q_f32(g + i, vmulq_f32(gate, vmulq_f32(tanhf_libm(vdivq_f32(vld1q_f32(u + i), up_cap)), up_cap)));
     }
 }
 
-// A gate-free expert's activation on n inner values: h = (clamp max(tanh(h / clamp), 0))^2, as src/reference/tech_ffn.c.
-static void moe_relu2(const struct moe_c *c, float *h, unsigned n)
+// One expert's activation over its tokens' rows of `width` inner values, in the pool from EXPERT_SPAN_ROWS rows
+// (span_run): u NULL, a gate-free expert's (relu2_rows, then rounded when down reads E4M3 blocks), else moe_activate.
+// Rows are independent and hold whole blocks, so the split changes no bit.
+#define EXPERT_SPAN_ROWS 16
+struct expert_activation {
+    const struct moe_c *c;
+    float *g;
+    const float *u;
+    unsigned width;
+};
+
+static void expert_activate_span(void *context, unsigned first, unsigned last)
 {
-    for (unsigned i = 0; i < n; ++i) {
-        const float r = c->clamp * fmaxf(tanhf(h[i] / c->clamp), 0);
-        h[i] = r * r;
+    const struct expert_activation *a = context;
+    for (size_t t = first; t < last; ++t) {
+        float *g = a->g + t * a->width;
+        if (a->u) moe_activate(a->c, g, a->u + t * a->width, a->width);
+        else {
+            relu2_rows(g, a->width, a->c->clamp);
+            if (fp8_inputs && a->c->round_inputs) e4m3_blocks(g, a->width);
+        }
     }
+}
+
+static void expert_activate(const struct moe_c *c, float *g, const float *u, unsigned tokens, unsigned width)
+{
+    const struct kscope outer = kscope_set(K_OTHER, 0);
+    span_run(expert_activate_span, &(struct expert_activation){c, g, u, width}, tokens, EXPERT_SPAN_ROWS);
+    kscope = outer;
 }
 
 #if SME_PREFILL
@@ -175,8 +200,7 @@ static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights,
     const unsigned rows[] = {hidden, hidden};
     if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up into output[0], then its activation (down's input)
         quant_multiply_many(1, weights + 1, output, rows, x, MODEL_EXPERT_WIDTH, tokens, false, INPUT_GATE_UP);
-        moe_relu2(c, output[0], tokens * hidden);
-        if (fp8_inputs && c->round_inputs) e4m3_blocks(output[0], (size_t)tokens * hidden);
+        expert_activate(c, output[0], NULL, tokens, hidden);
         return;
     }
     if (sme_capped_epilogue && c->gate_cap && sme_fused && hidden % 32 == 0) {
@@ -185,8 +209,7 @@ static void moe_sme_gate_up(const struct moe_c *c, const struct weight *weights,
         return;
     }
     quant_multiply_many(2, weights, output, rows, x, MODEL_WIDTH, tokens, !c->gate_cap, INPUT_GATE_UP);
-    for (unsigned t = 0; c->gate_cap && t < tokens; ++t)
-        moe_activate(c, output[0] + (size_t)t * hidden, output[1] + (size_t)t * hidden, hidden);
+    if (c->gate_cap) expert_activate(c, output[0], output[1], tokens, hidden);
 }
 #endif
 
@@ -236,8 +259,6 @@ static void expert_add_span(void *context, unsigned first, unsigned last)
     const struct expert_rows *r = context;
     for (unsigned j = first; j < last; ++j) expert_add(r->out[r->token[j]], r->down[j], r->weight[j]);
 }
-
-#define EXPERT_SPAN_ROWS 16
 
 // Each token routed to an SME expert is rotated and quantized once per layer visit (expert_prepare_span, the same
 // sme_prepare_row), and an expert only places those rows into its tiles (expert_place_span, the same sme_place) instead
@@ -366,7 +387,7 @@ static void group_gate_up(const struct phase *p, unsigned u)
 #endif
     if (MODEL_EXPERT_MATRICES == 2) {  // gate-free: up, then its activation in place
         group_rows(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], r0, n, hidden, begin, end, false);
-        for (unsigned t = 0; t < n; ++t) moe_relu2(group.c, hidden + (size_t)t * F + begin, end - begin);
+        for (unsigned t = 0; t < n; ++t) relu2_rows(hidden + (size_t)t * F + begin, end - begin, group.c->clamp);
     } else {
         group_rows(expert_matrix(experts, group.where[j], 0), F, input, group.in_row[j], r0, n, hidden, begin, end, false);
         group_rows(expert_matrix(experts, group.where[j], 1), F, input, group.in_row[j], r0, n, up, begin, end, false);
@@ -835,7 +856,7 @@ static bool expert_gpu_pair(const struct moe_c *c, const struct weight *slots, c
         projection[j] = (struct gpu_expert_matrix){weight_base(d), down + start * MODEL_WIDTH, MODEL_WIDTH, d.bits};
     }
     if (!gpu_hybrid_expert_groups(in, gate_up, 2, 2)) return false;
-    for (unsigned t = 0; t < n + m; ++t) moe_activate(c, hidden + (size_t)t * F, up + (size_t)t * F, F);
+    expert_activate(c, hidden, up, n + m, F);
     quant_prepare(&group_down_in, hidden, F, n + m, (RESIDUAL_INPUTS & INPUT_DOWN) != 0);
     in[0] = expert_gpu_input(&group_down_in, n, NULL);
     in[1] = expert_gpu_input(&group_down_in, m, NULL);
@@ -859,7 +880,7 @@ static bool expert_gpu(const struct moe_c *c, struct weight gate, const unsigned
         const struct gpu_expert_matrix gate_up[] = {{weight_base(gate_w), hidden, F, gate_w.bits},
                                                     {weight_base(up_w), up, F, up_w.bits}};
         if (!gpu_hybrid_expert_project(&input, gate_up, 2)) return false;
-        for (unsigned t = 0; t < T; ++t) moe_activate(c, hidden + (size_t)t * F, up + (size_t)t * F, F);
+        expert_activate(c, hidden, up, T, F);
         quant_prepare(&group_down_in, hidden, F, T, (RESIDUAL_INPUTS & INPUT_DOWN) != 0);
         const struct gpu_expert_input next = expert_gpu_input(&group_down_in, T, NULL);
         const struct gpu_expert_matrix projection = {weight_base(down_w), down + (size_t)first * MODEL_WIDTH, MODEL_WIDTH, down_w.bits};
@@ -1010,6 +1031,27 @@ static void route_select_span(void *context, unsigned first, unsigned last)
                    route_select_job.routes + t);
 }
 
+// quant_prepare of the experts' input into group_x, token ranges in the pool: a token's row is prepared on its own
+// (prepare_span), so the bytes are those of the loop on main, where fewer than EXPERT_SPAN_ROWS tokens stay.
+static void expert_quant_span(void *context, unsigned first, unsigned last)
+{
+    const float *x = context;
+    for (unsigned t = first; t < last; ++t) prepare_span(&group_x, x + (size_t)t * MODEL_EXPERT_WIDTH, t, 0, MODEL_EXPERT_WIDTH);
+}
+
+static void expert_quant(float *x, unsigned T, bool residual)
+{
+    if (T < EXPERT_SPAN_ROWS) {
+        quant_prepare(&group_x, x, MODEL_EXPERT_WIDTH, T, residual);
+        return;
+    }
+    check(T <= BLOCK, "invalid quantized input");
+    group_x.cols = MODEL_EXPERT_WIDTH, group_x.tokens = T, group_x.residual = residual;
+    const struct kscope outer = kscope_set(K_OTHER, 0);
+    span_run(expert_quant_span, x, T, EXPERT_SPAN_ROWS);
+    kscope = outer;
+}
+
 // Decode reads the next layer's predicted experts ahead (prefetch_next). MODEL_SKIP=tau (decode, off by default; it
 // changes the output): a chosen expert that would be read from the SSD and whose weight is below tau is dropped and the
 // others renormalized (11). plan: the op's entry in model_plan (its experts, unknown before routing). x: the router's
@@ -1157,7 +1199,7 @@ static void moe_experts(const struct moe_c *c, const struct moe_w *w, const stru
                 // Preparing activations uses fixed storage and can run while the first expert reads are in flight.
                 if (!scheduled && T == 1 && batch.spare_slots) prefetch_next(c, next, next_layer, x[0], plan, routes[0].expert[0], batch.spare_slots);
                 const uint64_t mark = detail_start();
-                quant_prepare(&group_x, xe[0], MODEL_EXPERT_WIDTH, T, residual);
+                expert_quant(xe[0], T, residual);
                 detail_end(DETAIL_QUANT, mark);
             }
         }
