@@ -115,6 +115,46 @@ kernel void bf16_project_f32(device const ushort *weights [[buffer(0)]], device 
     }
 }
 
+// Up to 8 rows per BF16 weight read, with the bits of the CPU's dot_bf16: a lane keeps one of its 8 FMA chains for one row
+// in each of two tiles of 4. Columns come in whole groups of 8.
+template <uint Tokens>
+kernel void bf16_batch(device const ushort *weights [[buffer(0)]], device const float *input [[buffer(1)]],
+                       device float *output [[buffer(2)]], constant metal_batch_args &a [[buffer(3)]],
+                       uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+    constexpr uint Tiles = METAL_BATCH_BF16_ROWS / 4;
+    device const float *x[Tokens];
+    for (uint t = 0; t < Tokens; ++t) x[t] = input + ulong(a.row[min(t, a.tokens - 1)]) * a.cols;
+    device const ushort *w[Tiles];
+    float chain[Tiles][Tokens];
+    const uint row = METAL_BATCH_BF16_ROWS * tile + lane % 4;
+    for (uint k = 0; k < Tiles; ++k) {
+        w[k] = weights + ulong(min(row + 4 * k, a.rows - 1)) * a.cols;
+        for (uint t = 0; t < Tokens; ++t) chain[k][t] = 0;
+    }
+    for (uint c = lane / 4; c < a.cols; c += 8) {
+        float v[Tokens];
+        for (uint t = 0; t < Tokens; ++t) v[t] = x[t][c];
+        for (uint k = 0; k < Tiles; ++k) {
+            const float value = as_type<float>(ushort2(0, w[k][c]));
+            for (uint t = 0; t < Tokens; ++t) chain[k][t] = fma(value, v[t], chain[k][t]);
+        }
+    }
+    for (uint k = 0; k < Tiles; ++k)
+        for (uint t = 0; t < Tokens; ++t) {
+            float y = chain[k][t];
+            y += simd_shuffle_xor(y, 16);
+            y += simd_shuffle_xor(y, 4);
+            y += simd_shuffle_xor(y, 8);
+            if (lane < 4 && t < a.tokens && row + 4 * k < a.rows) output[ulong(t) * a.rows + row + 4 * k] = y;
+        }
+}
+#define BF16_BATCH(T) template [[host_name("bf16_batch_" #T)]] kernel void bf16_batch<T>( \
+    device const ushort *, device const float *, device float *, constant metal_batch_args &, uint, uint);
+BF16_BATCH(1) BF16_BATCH(2) BF16_BATCH(3) BF16_BATCH(4) BF16_BATCH(8)
+
 // Four SIMD groups each compute a 16 x 16 quadrant. Zero-fill both panels
 // before the collective loads, then scatter only live cells from the last tile.
 kernel void bf16_project_tiled_f32(device const ushort *weights [[buffer(0)]], device const float *input [[buffer(1)]],

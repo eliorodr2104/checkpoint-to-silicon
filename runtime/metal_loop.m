@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 size_t metal_loop_scratch_bytes(struct metal_loop_shape p)
 {
@@ -89,6 +90,241 @@ bool metal_loop_encode(id<MTLComputeCommandEncoder> e, const struct metal_loop_p
     [e setBuffer:scratch offset:gain atIndex:3];
     [e setBuffer:b->output.buffer offset:b->output.offset atIndex:4];
     [e dispatchThreads:MTLSizeMake((size_t)p.tokens * p.width, 1, 1) threadsPerThreadgroup:group];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return true;
+}
+
+static const unsigned batch_sizes[] = {1, 2, 3, 4, 8};
+static unsigned batch_slot(unsigned tokens) { return tokens > 4 ? 4 : tokens - 1; }
+
+bool metal_batch_open(struct metal_batch_kernels *k, id<MTLComputePipelineState> (^load)(NSString *name))
+{
+    __block bool ok = true;
+    id<MTLComputePipelineState> (^get)(NSString *) = ^(NSString *name) {
+        id<MTLComputePipelineState> state = ok ? load(name) : nil;
+        ok = state && state.threadExecutionWidth == METAL_OP_SIMD_WIDTH && state.maxTotalThreadsPerThreadgroup >= METAL_OP_SIMD_WIDTH;
+        return state;
+    };
+    for (unsigned t = 0; t < 5; ++t) {
+        for (unsigned b = 0; b < 3; ++b)
+            k->affine[b][t] = get([NSString stringWithFormat:@"affine_batch%u_%u", b + 2, batch_sizes[t]]);
+        k->bf16[t] = get([NSString stringWithFormat:@"bf16_batch_%u", batch_sizes[t]]);
+    }
+    k->quantize = get(@"expert_quantize_f32"), k->swiglu = get(@"batch_swiglu_f32"), k->mix = get(@"expert_mix_f32");
+    return ok;
+}
+
+static bool holds(struct metal_loop_view v, size_t bytes) { return fits(v.buffer, v.offset, bytes) && v.offset % 16 == 0; }
+
+static bool apart(struct metal_loop_view a, size_t size, struct metal_loop_view b, size_t bytes)
+{
+    return a.buffer != b.buffer || a.offset + size <= b.offset || b.offset + bytes <= a.offset;
+}
+
+static struct metal_loop_view view_at(struct metal_loop_view v, size_t offset)
+{
+    return (struct metal_loop_view){v.buffer, v.offset + offset};
+}
+
+static void bind_view(id<MTLComputeCommandEncoder> e, struct metal_loop_view v, NSUInteger index)
+{
+    [e setBuffer:v.buffer offset:v.offset atIndex:index];
+}
+
+static bool batch_shape(const struct metal_batch_args *a, unsigned row_unit, unsigned col_unit, unsigned *inputs)
+{
+    if (!a || !a->rows || a->rows % row_unit || !a->cols || a->cols % col_unit || !a->tokens || a->tokens > METAL_BATCH_TOKENS)
+        return false;
+    *inputs = 0;
+    for (unsigned t = 0; t < a->tokens; ++t) {
+        if (a->row[t] == UINT_MAX) return false;
+        if (a->row[t] >= *inputs) *inputs = a->row[t] + 1;
+    }
+    return true;
+}
+
+static size_t affine_bytes(unsigned rows, unsigned cols, unsigned bits)
+{
+    return (size_t)rows * (2 + (size_t)(cols / 64) * (2 + 8 * bits));
+}
+
+static size_t stat_bytes(unsigned cols, size_t rows)
+{
+    return (rows * (cols / 64) * sizeof(struct metal_expert_stats) + 15) & ~(size_t)15;
+}
+
+bool metal_batch_affine(id<MTLComputeCommandEncoder> e, const struct metal_batch_kernels *k, unsigned bits,
+                        struct metal_loop_view weights, struct metal_loop_view q, struct metal_loop_view stats,
+                        struct metal_loop_view out, const struct metal_batch_args *a)
+{
+    unsigned inputs;
+    if (!batch_shape(a, 8, 64, &inputs) || a->cols > METAL_BATCH_COLS || bits < 2 || bits > 4
+        || !fits(weights.buffer, weights.offset, affine_bytes(a->rows, a->cols, bits))
+        || !holds(q, (size_t)inputs * a->cols * sizeof(uint16_t))
+        || !fits(stats.buffer, stats.offset, (size_t)inputs * (a->cols / 64) * sizeof(struct metal_expert_stats))
+        || !holds(out, (size_t)a->tokens * a->rows * sizeof(float)))
+        return false;
+    const unsigned slot = batch_slot(a->tokens), rows = 4 * METAL_BATCH_TILES(a->tokens);
+    [e setComputePipelineState:k->affine[bits - 2][slot]];
+    bind_view(e, weights, 0), bind_view(e, q, 1), bind_view(e, stats, 2), bind_view(e, out, 3);
+    [e setBytes:a length:sizeof(*a) atIndex:4];
+    [e setThreadgroupMemoryLength:(NSUInteger)rows * batch_sizes[slot] * (a->cols / 64) * sizeof(float) atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(a->rows / rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, 1, 1)];
+    return true;
+}
+
+bool metal_batch_bf16(id<MTLComputeCommandEncoder> e, const struct metal_batch_kernels *k, struct metal_loop_view weights,
+                      struct metal_loop_view input, struct metal_loop_view out, const struct metal_batch_args *a)
+{
+    unsigned inputs;
+    if (!batch_shape(a, 1, 8, &inputs) || a->rows > UINT_MAX - METAL_BATCH_BF16_ROWS
+        || !fits(weights.buffer, weights.offset, (size_t)a->rows * a->cols * sizeof(uint16_t))
+        || !fits(input.buffer, input.offset, (size_t)inputs * a->cols * sizeof(float))
+        || !fits(out.buffer, out.offset, (size_t)a->tokens * a->rows * sizeof(float)))
+        return false;
+    [e setComputePipelineState:k->bf16[batch_slot(a->tokens)]];
+    bind_view(e, weights, 0), bind_view(e, input, 1), bind_view(e, out, 2);
+    [e setBytes:a length:sizeof(*a) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake((a->rows + METAL_BATCH_BF16_ROWS - 1) / METAL_BATCH_BF16_ROWS, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, 1, 1)];
+    return true;
+}
+
+bool metal_batch_quantize(id<MTLComputeCommandEncoder> e, const struct metal_batch_kernels *k, struct metal_loop_view input,
+                          struct metal_loop_view up, struct metal_loop_view signs, struct metal_loop_view q,
+                          struct metal_loop_view stats, const struct metal_quant_args *a, unsigned rows)
+{
+    // The rotation blocks of runtime rotation_of: the largest power of two dividing cols, up to 128.
+    if (!a || !rows || !a->cols || a->cols % 64 || a->cols > METAL_BATCH_COLS || a->block != (a->cols % 128 ? 64 : 128)
+        || !(a->gate_cap >= 0 && a->up_cap >= 0) || (a->gate_cap > 0) != (a->up_cap > 0))
+        return false;
+    const size_t plane = (size_t)rows * a->cols * sizeof(float);
+    if (!holds(input, plane) || (a->gated && !holds(up, plane)) || !holds(signs, a->cols) || !holds(q, plane / 2)
+        || !fits(stats.buffer, stats.offset, (size_t)rows * (a->cols / 64) * sizeof(struct metal_expert_stats)))
+        return false;
+    [e setComputePipelineState:k->quantize];
+    bind_view(e, input, 0), bind_view(e, a->gated ? up : input, 1), bind_view(e, q, 2), bind_view(e, stats, 3), bind_view(e, signs, 4);
+    [e setBytes:a length:sizeof(*a) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((a->cols + 127) / 128, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, 1, 1)];
+    return true;
+}
+
+size_t metal_batch_ffn_scratch(unsigned hidden, unsigned tokens)
+{
+    return tokens && tokens <= METAL_BATCH_TOKENS && hidden && hidden % 8 == 0 ? (size_t)2 * tokens * hidden * sizeof(float) : 0;
+}
+
+bool metal_batch_ffn(id<MTLComputeCommandEncoder> e, const struct metal_batch_kernels *k, const struct metal_batch_ffn *p)
+{
+    const size_t scratch = metal_batch_ffn_scratch(p->hidden, p->tokens), row = (size_t)p->tokens * p->width * sizeof(float);
+    const size_t matrix = (size_t)p->width * p->hidden * sizeof(uint16_t);
+    const struct metal_loop_view parts[] = {p->gate, p->up, p->down};
+    if (!e || !k || !scratch || !p->width || p->width % 8 || !holds(p->scratch, scratch) || !holds(p->input, row)
+        || !holds(p->output, row) || !apart(p->scratch, scratch, p->input, row) || !apart(p->scratch, scratch, p->output, row)
+        || !apart(p->output, row, p->input, row))
+        return false;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!fits(parts[i].buffer, parts[i].offset, matrix) || !apart(p->scratch, scratch, parts[i], matrix)
+            || !apart(p->output, row, parts[i], matrix)) return false;
+    const struct metal_loop_view up = view_at(p->scratch, scratch / 2);
+    const struct metal_batch_args in = {p->hidden, p->width, p->tokens, {0, 1, 2, 3, 4, 5, 6, 7}};
+    const struct metal_batch_args out = {p->width, p->hidden, p->tokens, {0, 1, 2, 3, 4, 5, 6, 7}};
+    metal_batch_bf16(e, k, p->gate, p->input, p->scratch, &in);
+    metal_batch_bf16(e, k, p->up, p->input, up, &in);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:k->swiglu];
+    bind_view(e, p->scratch, 0), bind_view(e, up, 1);
+    [e dispatchThreads:MTLSizeMake((size_t)p->tokens * p->hidden / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, 1, 1)];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    metal_batch_bf16(e, k, p->down, p->scratch, p->output, &out);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return true;
+}
+
+// Scratch of a routed visit: the shared gate/up input, then one row per (expert, token) route of each intermediate.
+struct batch_layout { size_t stats, gate, up, q, down_stats, down, bytes; };
+static struct batch_layout batch_layout(unsigned width, unsigned hidden, unsigned tokens, unsigned routed)
+{
+    struct batch_layout l;
+    l.stats = (size_t)tokens * width * sizeof(uint16_t);
+    l.gate = l.stats + stat_bytes(width, tokens);
+    l.up = l.gate + (size_t)routed * hidden * sizeof(float);
+    l.q = l.up + (size_t)routed * hidden * sizeof(float);
+    l.down_stats = l.q + (size_t)routed * hidden * sizeof(uint16_t);
+    l.down = l.down_stats + stat_bytes(hidden, routed);
+    l.bytes = l.down + (size_t)routed * width * sizeof(float);
+    return l;
+}
+
+size_t metal_batch_experts_scratch(unsigned width, unsigned hidden, unsigned tokens, unsigned routed)
+{
+    if (!width || width % 64 || width > METAL_BATCH_COLS || !hidden || hidden % 64 || hidden > METAL_BATCH_COLS
+        || !tokens || tokens > METAL_BATCH_TOKENS || !routed || routed > METAL_BATCH_TOKENS * METAL_BATCH_ROUTES)
+        return 0;
+    return batch_layout(width, hidden, tokens, routed).bytes;
+}
+
+bool metal_batch_experts(id<MTLComputeCommandEncoder> e, const struct metal_batch_kernels *k, const struct metal_batch_layer *p)
+{
+    struct metal_mix_args mix = {.width = p->width};
+    unsigned routed = 0;
+    for (unsigned i = 0; i < p->count; ++i) {
+        const struct gpu_batch_expert *r = p->experts[i].route;
+        if (!r->tokens || r->tokens > p->tokens || p->tokens > METAL_BATCH_TOKENS) return false;
+        for (unsigned j = 0; j < r->tokens; ++j) {
+            const unsigned t = r->token[j];
+            if (t >= p->tokens || mix.count[t] == METAL_BATCH_ROUTES) return false;
+            mix.route[t][mix.count[t]++] = (struct metal_route){routed++, r->weight[j]};
+        }
+    }
+    const size_t bytes = metal_batch_experts_scratch(p->width, p->hidden, p->tokens, routed);
+    const size_t row = (size_t)p->tokens * p->width * sizeof(float);
+    if (!e || !k || !bytes || !holds(p->scratch, bytes) || !holds(p->input, row) || !holds(p->output, row)
+        || !holds(p->width_signs, p->width) || !holds(p->hidden_signs, p->hidden)
+        || !(p->gate_cap >= 0 && p->up_cap >= 0) || (p->gate_cap > 0) != (p->up_cap > 0)
+        || !apart(p->scratch, bytes, p->input, row) || !apart(p->scratch, bytes, p->output, row) || !apart(p->output, row, p->input, row))
+        return false;
+    for (unsigned i = 0; i < p->count; ++i) {
+        const struct metal_batch_expert *x = p->experts + i;
+        const struct metal_loop_view parts[] = {x->gate, x->up, x->down};
+        const unsigned bits[] = {x->route->gate_bits, x->route->up_bits, x->route->down_bits};
+        for (unsigned j = 0; j < 3; ++j) {
+            const size_t size = bits[j] < 2 || bits[j] > 4 ? 0 : j < 2 ? affine_bytes(p->hidden, p->width, bits[j])
+                                                                    : affine_bytes(p->width, p->hidden, bits[j]);
+            if (!size || !fits(parts[j].buffer, parts[j].offset, size) || !apart(p->scratch, bytes, parts[j], size)
+                || !apart(p->output, row, parts[j], size)) return false;
+        }
+    }
+
+    const struct batch_layout l = batch_layout(p->width, p->hidden, p->tokens, routed);
+    const struct metal_loop_view s = p->scratch;
+    const size_t F = p->hidden, W = p->width, groups = (F / 64) * sizeof(struct metal_expert_stats);
+    const struct metal_quant_args in = {p->width, p->width % 128 ? 64 : 128, 0, 0, 0};
+    const struct metal_quant_args act = {p->hidden, p->hidden % 128 ? 64 : 128, 1, p->gate_cap, p->up_cap};
+    metal_batch_quantize(e, k, p->input, p->input, p->width_signs, s, view_at(s, l.stats), &in, p->tokens);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (unsigned i = 0, first = 0; i < p->count; first += p->experts[i++].route->tokens) {
+        const struct metal_batch_expert *x = p->experts + i;
+        struct metal_batch_args a = {p->hidden, p->width, x->route->tokens, {0}};
+        memcpy(a.row, x->route->token, a.tokens * sizeof(*a.row));
+        metal_batch_affine(e, k, x->route->gate_bits, x->gate, s, view_at(s, l.stats), view_at(s, l.gate + first * F * sizeof(float)), &a);
+        metal_batch_affine(e, k, x->route->up_bits, x->up, s, view_at(s, l.stats), view_at(s, l.up + first * F * sizeof(float)), &a);
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    metal_batch_quantize(e, k, view_at(s, l.gate), view_at(s, l.up), p->hidden_signs, view_at(s, l.q), view_at(s, l.down_stats), &act, routed);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (unsigned i = 0, first = 0; i < p->count; first += p->experts[i++].route->tokens) {
+        const struct metal_batch_expert *x = p->experts + i;
+        const struct metal_batch_args a = {p->width, p->hidden, x->route->tokens, {0, 1, 2, 3, 4, 5, 6, 7}};
+        metal_batch_affine(e, k, x->route->down_bits, x->down, view_at(s, l.q + first * F * sizeof(uint16_t)),
+                           view_at(s, l.down_stats + first * groups), view_at(s, l.down + first * W * sizeof(float)), &a);
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:k->mix];
+    bind_view(e, view_at(s, l.down), 0), bind_view(e, p->output, 1);
+    [e setBytes:&mix length:sizeof(mix) atIndex:2];
+    [e dispatchThreads:MTLSizeMake(W / 4, p->tokens, 1) threadsPerThreadgroup:MTLSizeMake(METAL_OP_SIMD_WIDTH, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     return true;
 }
