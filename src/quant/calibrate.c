@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "../common/util.h"
@@ -524,7 +525,7 @@ static float *quantize_one(const struct matrix *w, const struct tensor *source, 
 
 // ---- The cache (calibrate_cache): chain keys and entries ----
 
-static const char quantizer_version[] = "modelc calibration 1";  // change it when any quantizer's arithmetic changes
+static const char quantizer_version[] = "modelc calibration 2";  // change it when any quantizer's arithmetic changes
 
 static void hash_bytes(CC_SHA256_CTX *h, const void *data, size_t size)
 {
@@ -588,8 +589,55 @@ static void key_hex(const unsigned char key[CC_SHA256_DIGEST_LENGTH], char *path
     snprintf(path, size, "%s/%s.%s", calibrate_cache, hex, kind);
 }
 
-// An entry is a file of records; written to a temporary name and renamed, so a reader sees it whole or not at all.
-struct entry { FILE *file; char path[1024], temporary[1040]; };
+// An entry is a file of records: codes, then in a segment's the state after it (part 1). It is written to a temporary
+// name, synced and renamed, so a reader sees it whole or not at all. Each part's checksum is in an extended attribute of
+// the file: renames keep it, and the carry can be cut off (MODELC_CACHE_CARRY=last) without touching it. A copy without
+// it (cp without -p) is a miss.
+struct entry_sums { uint64_t bytes[2]; unsigned char hash[2][CC_SHA256_DIGEST_LENGTH]; };
+struct entry {
+    FILE *file;
+    char path[1024], temporary[1040];
+    struct entry_sums sums;
+    unsigned part;         // written: the part being put, its hash so far
+    CC_SHA256_CTX sum;
+    const char *damage;    // read: why its bytes are not the ones written, or NULL
+    bool carryless;        // read: cut after its codes
+};
+static const char entry_attribute[] = "modelc.sha256";
+
+// Before anything is read into the model or the carry. codes_only: the carry's size, not its bytes.
+static void entry_verify(struct entry *e, bool codes_only)
+{
+    const int fd = fileno(e->file);
+    struct stat st;
+    struct entry_sums *s = &e->sums;
+    e->damage = NULL, e->carryless = false;
+    if (fstat(fd, &st) || fgetxattr(fd, entry_attribute, s, sizeof(*s), 0, 0) != sizeof(*s)) {
+        e->damage = "has no checksum";
+        return;
+    }
+    e->carryless = s->bytes[1] && (uint64_t)st.st_size == s->bytes[0];
+    if (!e->carryless && (uint64_t)st.st_size != s->bytes[0] + s->bytes[1]) {
+        e->damage = "is not as long as it was written";
+        return;
+    }
+    const size_t block = 1u << 20;
+    uint8_t *data = checked_malloc(block);
+    for (int part = 0; !e->damage && part < (e->carryless || codes_only ? 1 : 2); ++part) {
+        CC_SHA256_CTX h;
+        unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Init(&h);
+        for (uint64_t left = s->bytes[part], n; left; left -= n) {
+            n = left < block ? left : block;
+            if (fread(data, 1, n, e->file) != n) break;  // the hash will not match
+            hash_bytes(&h, data, n);
+        }
+        CC_SHA256_Final(hash, &h);
+        if (s->bytes[part] && memcmp(hash, s->hash[part], sizeof(hash))) e->damage = "does not match its checksum";
+    }
+    free(data);
+    rewind(e->file);
+}
 
 static bool entry_read(struct entry *e, const unsigned char key[CC_SHA256_DIGEST_LENGTH], const char *kind)
 {
@@ -602,7 +650,12 @@ static bool entry_read(struct entry *e, const unsigned char key[CC_SHA256_DIGEST
         e->file = fdopen(fd, "rb");
         check(e->file, "cache-only: cannot open %s: %s", e->path, strerror(errno));
     } else e->file = fopen(e->path, "rb");
-    return e->file != NULL;
+    if (!e->file) return false;
+    entry_verify(e, calibrate_cache_only);
+    if (!e->damage || calibrate_cache_only) return true;  // cache-only: what is wrong with its structure is said first
+    fprintf(stderr, "cache: %s %s; calibrating again\n", e->path, e->damage);
+    fclose(e->file);
+    return false;
 }
 
 static void entry_finish_read(struct entry *e)
@@ -612,6 +665,7 @@ static void entry_finish_read(struct entry *e)
         struct stat st;
         check(at >= 0 && fgetc(e->file) == EOF && !ferror(e->file) && !fstat(fileno(e->file), &st) && st.st_size == at,
               "cache-only: %s has trailing bytes or a read error", e->path);
+        check(!e->damage, "cache-only: %s %s", e->path, e->damage);
     }
     fclose(e->file);
 }
@@ -622,16 +676,28 @@ static void entry_write(struct entry *e, const unsigned char key[CC_SHA256_DIGES
     snprintf(e->temporary, sizeof(e->temporary), "%s.%d", e->path, (int)getpid());
     e->file = fopen(e->temporary, "wb");
     check(e->file, "cache: cannot write %s: %s", e->temporary, strerror(errno));
+    e->sums = (struct entry_sums){0}, e->part = 0;
+    CC_SHA256_Init(&e->sum);
+}
+
+static void entry_end_part(struct entry *e)
+{
+    CC_SHA256_Final(e->sums.hash[e->part++], &e->sum);
+    CC_SHA256_Init(&e->sum);
 }
 
 static void entry_commit(struct entry *e)
 {
-    check(fclose(e->file) == 0 && rename(e->temporary, e->path) == 0, "cache: cannot write %s", e->path);
+    entry_end_part(e);
+    const int fd = fileno(e->file);
+    check(!fflush(e->file) && !fsetxattr(fd, entry_attribute, &e->sums, sizeof(e->sums), 0, 0) && !fsync(fd)
+          && !fclose(e->file) && !rename(e->temporary, e->path), "cache: cannot write %s: %s", e->path, strerror(errno));
 }
 
 static void put(struct entry *e, const void *data, size_t size)
 {
     check(fwrite(data, 1, size, e->file) == size, "cache: cannot write %s", e->temporary);
+    hash_bytes(&e->sum, data, size), e->sums.bytes[e->part] += size;
 }
 
 static void get(struct entry *e, void *data, size_t size)
@@ -909,6 +975,7 @@ static void segment_store(struct calibration *x, const struct segment *g)
         if (E) put(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
     const off_t codes = ftello(e.file);
+    entry_end_part(&e);
     put_state(x, &e);
     entry_commit(&e);
     if (!carry_last(x)) return;
@@ -939,16 +1006,27 @@ static bool segment_load(struct calibration *x, struct segment *g)
         }
         if (E) get(&e, x->q->expert_uses + (size_t)l * E, E * sizeof(uint32_t));
     }
-    const bool last = carry_last(x) && !calibrate_cache_only;
     const off_t codes = ftello(e.file);
-    x->carryless = last && fgetc(e.file) == EOF;
-    check(!last || x->carryless || !fseeko(e.file, codes, SEEK_SET), "cache: cannot read %s", e.path);
+    x->carryless = e.carryless;
     if (calibrate_cache_only) skip_state(x, &e, g);
     else if (!x->carryless) get_state(x, &e);
-    if (last) snprintf(x->carry_record, sizeof(x->carry_record), "%s", e.path), x->carry_codes = codes;
+    if (carry_last(x) && !calibrate_cache_only)
+        snprintf(x->carry_record, sizeof(x->carry_record), "%s", e.path), x->carry_codes = codes;
     entry_finish_read(&e);
     g->ready |= R_CACHED;
     return true;
+}
+
+// The next segment from the cache. The first miss ends the hits, and calibration goes on from the state after the last
+// one: x->stream or x->carry holds it unless that record's carry was cut off.
+static bool segment_cached(struct calibration *x, struct segment *g)
+{
+    if (!calibrate_cache) return false;
+    segment_key(x, g);
+    if (x->hits && segment_load(x, g)) return true;
+    check(!x->carryless, "cache: no record of layer %u follows the one whose carry was dropped (MODELC_CACHE_CARRY=last); "
+                         "remove %s", g->layers[0], calibrate_cache);
+    return x->hits = false;
 }
 
 // ---- Taps: the moments of every matrix input over the segment's applications ----
@@ -1480,15 +1558,11 @@ static const struct pass passes[] = {
 static void run_segment(struct calibration *x, struct segment *g)
 {
     g->start = seconds();
-    if (calibrate_cache) {
-        segment_key(x, g);
-        if (x->hits && segment_load(x, g)) {
-            x->cached_seconds += seconds() - g->start;
-            fprintf(stderr, "quantize: layer%s %u%s from the cache (%.1f s)\n", g->count > 1 ? "s" : "", g->layers[0],
-                    g->count > 1 ? " ..." : "", seconds() - g->start);
-            return;
-        }
-        x->hits = false;
+    if (segment_cached(x, g)) {
+        x->cached_seconds += seconds() - g->start;
+        fprintf(stderr, "quantize: layer%s %u%s from the cache (%.1f s)\n", g->count > 1 ? "s" : "", g->layers[0],
+                g->count > 1 ? " ..." : "", seconds() - g->start);
+        return;
     }
     check(!calibrate_cache_only, "cache-only: cannot reconstruct a missing segment");
     g->ready = R_STATE | R_WEIGHTS;
@@ -1888,15 +1962,9 @@ static void quantize_bound(struct calibration *x, struct word_cache *cache, cons
         const struct application *a = c->run + j;
         unsigned l = a->layer;
         struct segment segment = {.a0 = j, .a1 = j + 1, .index = j, .layers = &l, .count = 1, .start = seconds()};
-        if (calibrate_cache) {
-            segment_key(x, &segment);
-            if (x->hits && segment_load(x, &segment)) {
-                fprintf(stderr, "quantize: bound layer %u from cache\n", l);
-                continue;
-            }
-            check(!x->carryless, "cache: no record of bound layer %u follows the one whose carry was dropped "
-                                 "(MODELC_CACHE_CARRY=last); remove %s", l, calibrate_cache);
-            x->hits = false;
+        if (segment_cached(x, &segment)) {
+            fprintf(stderr, "quantize: bound layer %u from cache\n", l);
+            continue;
         }
         check(!calibrate_cache_only, "cache-only: missing bound layer %u", l);
         bound_application_codes(x, a, &x->stream, &x->stream, row, inputs, options);
