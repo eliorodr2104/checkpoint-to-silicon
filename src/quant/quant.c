@@ -4,6 +4,7 @@
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -137,11 +138,28 @@ enum { CHOLESKY_TILE = 256, CHOLESKY_LANES = 4 };
 // slower alone at 1536, no faster on that model. Off because a variant also has its own saved sensitivity tables
 // (*.tilechol: those measured with LAPACK would be measured again), keeps the head from running beside the layers and
 // makes the expert loops serial: those come apart first.
-const char *quant_factor_variant(void)
+static bool tiled_cholesky(void)
 {
     const char *mode = getenv("MODELC_TILED_CHOLESKY");
     check(!mode || !strcmp(mode, "0") || !strcmp(mode, "1"), "MODELC_TILED_CHOLESKY: expected 0 or 1");
-    return mode && mode[0] == '1' ? "tile-cholesky-256-v1" : NULL;
+    return mode && mode[0] == '1';
+}
+
+static unsigned joint_rounds(void)
+{
+    const char *mode = getenv("MODELC_JOINT_REFINE");
+    check(!mode || (mode[0] >= '0' && mode[0] <= '9' && !mode[1]), "MODELC_JOINT_REFINE: expected 0 to 9 rounds");
+    return mode ? (unsigned)(mode[0] - '0') : 0;
+}
+
+const char *quant_factor_variant(void)
+{
+    static _Thread_local char name[48];
+    const char *tiled = tiled_cholesky() ? "tile-cholesky-256-v1" : NULL;
+    const unsigned rounds = joint_rounds();
+    if (!rounds) return tiled;
+    snprintf(name, sizeof(name), "%s+joint-refine-v1-%u", tiled ? tiled : "", rounds);
+    return name;
 }
 
 struct cholesky_panel { double *matrix, *column; int n, first, width; };
@@ -252,7 +270,7 @@ static float *inverse_cholesky(double *h, size_t n)
     double *b = checked_malloc(n * n * sizeof(double));
     for (size_t i = 0; i < n; ++i)  // b = J (h + damping) J, symmetric: the same in either order
         for (size_t j = 0; j < n; ++j) b[i * n + j] = h[(n - 1 - i) * n + n - 1 - j] + (i == j ? 0.01 * mean : 0);
-    if (n >= 2 * CHOLESKY_TILE && quant_factor_variant()) {
+    if (n >= 2 * CHOLESKY_TILE && tiled_cholesky()) {
         cholesky_tiles(b, (int)n);
     } else {
         __LAPACK_int size = (__LAPACK_int)n, info;
@@ -849,22 +867,114 @@ void quant_prepare(double *h, size_t n, const struct rotation *rotation, struct 
 
 size_t quant_prepare_bytes(size_t n)
 {
-    const size_t panel = n >= 2 * CHOLESKY_TILE && quant_factor_variant() ? n * CHOLESKY_TILE * sizeof(double) : 0;
+    const size_t panel = n >= 2 * CHOLESKY_TILE && tiled_cholesky() ? n * CHOLESKY_TILE * sizeof(double) : 0;
     return n * n * (2 * sizeof(float) + sizeof(double)) + n * (n / QUANT_GROUP) * sizeof(float) + n * sizeof(float) + panel;
 }
+
+enum { REFINE_ROWS = 32, REFINE_SWEEPS = 8 };
 
 size_t quantize_prepared_bytes(size_t rows, size_t n)
 {
     const size_t blocks = (n / QUANT_GROUP) * (n / QUANT_GROUP) * sizeof(double);
+    const size_t refine = joint_rounds() ? rows * (n + 2 * n / QUANT_GROUP * sizeof(float) + 2 * sizeof(double))
+                                           + 16 * 2 * REFINE_ROWS * n * sizeof(float) : 0;
     return rows * n * (1 + sizeof(float)) + rows * (2 * n / QUANT_GROUP + 1 + GPTQ_BLOCK) * sizeof(float)
            + (2 + 16) * n * REPAIR_ROWS * sizeof(float) + 2 * REPAIR_ROWS * blocks  // 16 repair products or batches at once
-           + 16 * (REPAIR_BATCH + 1) * 4 * blocks;
+           + 16 * (REPAIR_BATCH + 1) * 4 * blocks + refine;
 }
 
 void quant_prepared_free(struct prepared *p)
 {
     free(p->rotation.signs), free(p->hf), free(p->sums), free(p->oo), free(p->dead), free(p->u);
     memset(p, 0, sizeof(*p));
+}
+
+// ---- Joint refinement of codes and headers (MODELC_JOINT_REFINE=K rounds; the stored format does not change) ----
+
+struct refine_job {
+    const float *w, *hf;
+    size_t rows, n;
+    unsigned levels, sweeps;  // sweeps 0: only the errors
+    float ridge;
+    uint8_t *codes;
+    const float *offsets, *scales;
+    double *errors;           // per row, e H e^T before the sweeps, e = w - v
+};
+
+// Coordinate descent on the codes of REFINE_ROWS rows, headers fixed. Moving code i by k steps changes e_i by -k scale,
+// so the best k is the rounded minimum of a parabola read from the gradient g = e H; a move adds one row of H to g.
+static void refine_rows(void *context, size_t chunk)
+{
+    const struct refine_job *j = context;
+    const size_t n = j->n, G = n / QUANT_GROUP, r0 = chunk * REFINE_ROWS;
+    const size_t R = j->rows - r0 < REFINE_ROWS ? j->rows - r0 : REFINE_ROWS;
+    float *errors = checked_malloc(2 * R * n * sizeof(float)), *gradients = errors + R * n;
+    for (size_t r = 0; r < R; ++r)
+        for (size_t i = 0; i < n; ++i) {
+            const size_t at = (r0 + r) * n + i, group = (r0 + r) * G + i / QUANT_GROUP;
+            errors[r * n + i] = j->w[at] - (j->codes[at] * j->scales[group] + j->offsets[group]);
+        }
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: see the note above repair()
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, (int)n, (int)n, 1, errors, (int)n, j->hf, (int)n, 0,
+                gradients, (int)n);
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t r = 0; r < R; ++r) {
+        float *restrict e = errors + r * n, *restrict g = gradients + r * n;
+        const float *scales = j->scales + (r0 + r) * G;
+        uint8_t *code = j->codes + (r0 + r) * n;
+        double f = 0;
+        for (size_t i = 0; i < n; ++i) f += (double)e[i] * g[i];
+        j->errors[r0 + r] = f;
+        bool moved = true;
+        for (unsigned sweep = 0; moved && sweep < j->sweeps; ++sweep) {
+            moved = false;
+            for (size_t i = 0; i < n; ++i) {
+                const float *restrict h = j->hf + i * n;
+                if (!(h[i] > 0)) continue;  // a dead input
+                const float scale = scales[i / QUANT_GROUP], curve = h[i] + j->ridge, slope = g[i] + j->ridge * e[i];
+                const float next = fminf(fmaxf(code[i] + rintf(slope / (scale * curve)), 0), j->levels);
+                const float d = (next - code[i]) * scale;
+                if (!(d * (d * curve - 2 * slope) < 0)) continue;
+                for (size_t k = 0; k < n; ++k) g[k] -= d * h[k];
+                e[i] -= d, code[i] = (uint8_t)next, moved = true;
+            }
+        }
+    }
+    free(errors);
+}
+
+// GPTQ fixes each code once, before the later columns are rounded and the repair moves the grids. A round moves the codes
+// under the grids as they are now (refine_rows), then repairs the headers for the new codes. The code moves minimize e H e^T
+// plus GPTQ's dampening (1% of the mean diagonal) times |e|^2, which generalizes better: on the 0.5B at 2-4 bits it costs
+// about 0.5% of e H e^T on the calibration inputs and saves about 0.5% on held-out ones. A round can therefore raise
+// e H e^T itself: a row whose final error is not below its error after the first repair gets those codes and headers back.
+static void refine(const float *w, const struct prepared *p, size_t rows, unsigned bits, unsigned rounds, uint8_t *codes,
+                   float *units, float *offsets, float *scales)
+{
+    const size_t n = p->n, G = n / QUANT_GROUP, chunks = (rows + REFINE_ROWS - 1) / REFINE_ROWS;
+    uint8_t *old_codes = checked_malloc(rows * n);
+    float *old_offsets = checked_malloc(2 * rows * G * sizeof(float)), *old_scales = old_offsets + rows * G;
+    double *before = checked_malloc(2 * rows * sizeof(double)), *after = before + rows, trace = 0;
+    memcpy(old_codes, codes, rows * n);
+    memcpy(old_offsets, offsets, rows * G * sizeof(float)), memcpy(old_scales, scales, rows * G * sizeof(float));
+    for (size_t i = 0; i < n; ++i) trace += p->hf[i * n + i];
+    struct refine_job job = {w, p->hf, rows, n, (1u << bits) - 1, REFINE_SWEEPS, (float)(0.01 * trace / n), codes, offsets,
+                             scales, before};
+    for (unsigned round = 0; round <= rounds; ++round) {  // the last pass only measures
+        if (round == rounds) job.sweeps = 0;
+        const double start = seconds();
+        apply(chunks, &job, refine_rows);
+        timers[TIME_GPTQ] += seconds() - start;
+        job.errors = after;
+        if (round < rounds) repair(w, p, rows, codes, units, offsets, scales, NULL, false, NULL, false);
+    }
+    for (size_t r = 0; r < rows; ++r)
+        if (!(after[r] < before[r])) {  // the units did not change: the repair does not search them here
+            memcpy(codes + r * n, old_codes + r * n, n);
+            memcpy(offsets + r * G, old_offsets + r * G, G * sizeof(float));
+            memcpy(scales + r * G, old_scales + r * G, G * sizeof(float));
+        }
+    free(old_codes), free(old_offsets), free(before);
 }
 
 void quantize_prepared(float *w, size_t rows, const struct prepared *p, unsigned bits, float *values, uint8_t *packed)
@@ -890,6 +1000,8 @@ void quantize_prepared(float *w, size_t rows, const struct prepared *p, unsigned
             for (size_t r = 0; r < rows; ++r) w[r * n + j] = 0;
     gptq(w, rows, n, p->u, bits, units, codes, offsets, scales, NULL);
     repair(original, p, rows, codes, units, offsets, scales, NULL, false, NULL, bits == WIDTH_TERNARY);
+    const unsigned rounds = bits >= 2 && bits <= 4 ? joint_rounds() : 0;
+    if (rounds) refine(original, p, rows, bits, rounds, codes, units, offsets, scales);
     free(original);
     if (packed) pack_matrix(codes, units, offsets, scales, rows, n, bits, packed);
     dequantize(codes, offsets, scales, rows, n, rotation, values);
