@@ -147,6 +147,10 @@ static void stage_identity(const struct model *m, const char *manifest, const un
           stage_json_matches(record, "ids_sha256", c->ids) && stage_size(record, "rows") == c->rows && stage_size(record, "tokens") == c->tokens &&
           json_number(record, "weighting", -1) == c->weighting && json_number(record, "prior", -1) == c->prior,
           "stage codes: stage source, reference, calibration rows or fitting policy differs");
+    const char *expected_variant = quant_factor_variant();
+    const char *got_variant = json_string(record, "quantizer_variant", "");
+    check(expected_variant ? !strcmp(got_variant, expected_variant) : !got_variant[0],
+          "stage codes: stage used a different quantizer variant");
     if (head) {
         stage_digest(record, "bf16_carry_input_sha256");
         check(stage_size(record, "bf16_carry_input_bytes") == c->carry_bytes &&

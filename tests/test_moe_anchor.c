@@ -86,6 +86,7 @@ int main(int argc, char **argv)
     moe_range(&plain, &lo, &hi);
     unsigned *wide = moe_allocate(&plain, hi), *narrow = moe_allocate(&plain, lo);
     assert(wide[embedding] == (t->embedding_wide_kl[1] < t->embedding_wide_kl[0] ? 8 : 6) && narrow[embedding] == 3 && wide[0] == 4);
+    assert(t->embedding_wide_kl[1] < t->embedding_wide_kl[0]);  // guards the 8-bit header zero-cap fix in quant.c:units_range
     for (size_t u = 0; u < embedding; ++u) assert(wide[u] <= 4);
     // The wide widths are options of the embedding alone.
     unsigned *head = checked_malloc(plain.count * sizeof(unsigned));

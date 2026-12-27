@@ -1046,7 +1046,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
     const size_t L = c.length, D = model_expert_width(m);  // D: the experts' input width (a latent MoE's latent)
     const struct expert_measure_resume *resume = domains ? domains->resume : NULL;
     const bool whole = resume && resume->load;  // the whole measurement resumes, so the last layers replay too
-    check(!resume || (!merges && (whole || (!targets && !keep && !kept && !head))), "experts: resuming local errors only");
+    check(!resume || (!merges && (whole || (!targets && !kept && !head))), "experts: resuming local errors only");
     unsigned end = m->layers;
     while (resume && !whole && end && resume->restored[end - 1]) --end;
     if (!end) return;
@@ -1178,7 +1178,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         // width. Several experts at once within the memory budget (the kept codes counted), the sums in expert order.
         uint8_t *codes[EXPERT_WIDTHS] = {NULL};
         size_t kept_bytes = 0;
-        for (unsigned b = EXPERT_MIN_BITS; keep && b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b)
+        for (unsigned b = EXPERT_MIN_BITS; keep && kept && b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b)
             if (keep[l] >> b & 1 && b != WIDTH_PRUNED) {
                 const size_t bytes = layer_expert_bytes(m, NULL, b);
                 kept_bytes += bytes;
@@ -1634,7 +1634,7 @@ void measure_applied_experts(const struct reference *r, struct rows c, const uns
         rotation_free(&rotation), free(h);
         uint8_t *codes[EXPERT_WIDTHS] = {NULL};
         size_t kept_bytes = 0;
-        for (unsigned b = EXPERT_MIN_BITS; keep && b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b)
+        for (unsigned b = EXPERT_MIN_BITS; keep && kept && b < EXPERT_MIN_BITS + EXPERT_WIDTHS; ++b)
             if (keep[l] >> b & 1 && b != WIDTH_PRUNED) {
                 kept_bytes += layer_expert_bytes(m, NULL, b);
                 codes[b - EXPERT_MIN_BITS] = kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS] = scratch_map(layer_expert_bytes(m, NULL, b));

@@ -1734,7 +1734,7 @@ static bool matching_domain_layer(const struct domain_recovery *r, unsigned laye
         for (unsigned w = 0; w < EXPERT_WIDTHS; ++w) {
             const size_t index = e * EXPERT_WIDTHS + w;
             const bool measured = !r->wanted || (r->wanted[layer] >> w & 1u) ||
-                                  (r->observed->uses[e] < QUANT_GROUP && w != WIDTH_PRUNED);
+                                  (r->pooled->anchor4 && r->observed->uses[e] < QUANT_GROUP && w != WIDTH_PRUNED);
             if (w >= EXPERT_PAIR_MIN && w <= EXPERT_PAIR_MAX) affine &= measured;
             if (w == EXPERT_PAIR_TERNARY) ternary = measured;
             if (measured) {
@@ -1805,10 +1805,15 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
     double *residual = checked_malloc(t->layers * sizeof(*residual));
     bool complete = true;
     enum source *source = t->anchor4 ? checked_malloc(t->layers * sizeof(*source)) : NULL;
-    unsigned *wanted = t->anchor4 ? checked_malloc(t->layers * sizeof(*wanted)) : NULL;
-    if (wanted) {
+    unsigned *probe = calloc(t->layers, sizeof(*probe));
+    check(probe, "out of memory");
+    probe[moe_probe_widths(t, probe)] |= 1u << WIDTH_PRUNED;
+    unsigned *wanted = t->anchor4 || !r->inkling ? checked_malloc(t->layers * sizeof(*wanted)) : NULL;
+    if (t->anchor4) {
         anchor_widths(r->model->composition, t->layers / 3, source, wanted);
         moe_probe_widths(t, wanted);  // widths the cold sweep also measures to retain codes for its probes
+    } else if (wanted) {
+        for (size_t l = 0; l < t->layers; ++l) wanted[l] = routed_widths(t) | probe[l];
     }
     struct domain_recovery recovery = {.pooled = t, .observed = &observed, .domains = domains, .wanted = wanted, .file = file,
                                         .bytes = t->experts * (sizeof(uint32_t) + EXPERT_WIDTHS * sizeof(double) +
@@ -1845,11 +1850,11 @@ static bool recover_domain_errors(const struct reference *r, struct rows c, cons
         if (source) complete = anchor_errors(&observed, source, false);
     } else {
         const struct expert_options options = {.weighting = t->weighting, .prior = t->prior, .focus = -1, .widths = routed_widths(t)};
-        measure_routed_experts(r, c, &options, observed.errors, observed.pairs, NULL, observed.uses, NULL, NULL, residual, NULL, &local, NULL);
+        measure_routed_experts(r, c, &options, observed.errors, observed.pairs, NULL, observed.uses, probe, NULL, residual, NULL, &local, NULL);
     }
     const bool match = complete && !memcmp(observed.uses, t->uses, uses) && !memcmp(observed.errors, t->errors, errors)
                        && (!pairs || !memcmp(observed.pairs, t->pairs, pairs)) && matching_domain_errors(t, domains);
-    free(restored), free(recovery.payload), free(wanted), free(source);
+    free(restored), free(recovery.payload), free(wanted), free(probe), free(source);
     free(residual), free(observed.uses), free(observed.errors), free(observed.pairs);
     return match;
 }

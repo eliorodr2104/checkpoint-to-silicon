@@ -77,6 +77,10 @@ static struct file_hash *open_stage_input(const struct layer_stage_request *requ
               "quantize-layer: previous stage differs in source, reference or ordered calibration IDs");
         check(stage_json_matches(record, "reference_settings_sha256", id->settings),
               "quantize-layer: previous stage used different reference settings");
+        const char *expected_variant = quant_factor_variant();
+        const char *got_variant = json_string(record, "quantizer_variant", "");
+        check(expected_variant ? !strcmp(got_variant, expected_variant) : !got_variant[0],
+              "quantize-layer: previous stage used a different quantizer variant");
         check(json_number(record, "rows", -1) == (double)request->rows.count &&
               json_number(record, "tokens", -1) == (double)request->rows.length &&
               json_number(record, "carry_bytes", -1) == (double)id->carry_bytes &&
@@ -148,6 +152,7 @@ static void emit_stage_record(FILE *out, const struct layer_stage_request *reque
     if (request->head)
         fprintf(out, ",\"bf16_carry_input_sha256\":\"%s\",\"bf16_carry_input_bytes\":%zu", id->input_sha, id->carry_bytes);
     if (request->ple) fprintf(out, ",\"ple_receipt_sha256\":\"%s\"", request->ple_pin);
+    if (quant_factor_variant()) fprintf(out, ",\"quantizer_variant\":\"%s\"", quant_factor_variant());
     fputs("}\n", out);
 }
 

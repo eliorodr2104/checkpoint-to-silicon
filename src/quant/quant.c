@@ -336,8 +336,20 @@ static void units_range(const void *context, size_t begin, size_t end)
             top = fmaxf(top, span);
         }
         // the widest group's step at code 255, with room for the error GPTQ feeds forward; FP16, as stored
-        units[r] = (float)(_Float16)(1.1f * top / ((1u << bits) - 1) / 255);
-        if (!(units[r] > 0)) units[r] = 0x1p-24f;
+        const float need = 1.1f * top / levels / 255;
+        float unit = (float)(_Float16)need;
+        if (levels > 63 && need > 0 && unit < need) {
+            const _Float16 h = (_Float16)unit;
+            uint16_t bits16;
+            memcpy(&bits16, &h, sizeof(bits16));
+            if (bits16 < 0x7bffu) {  // step to the next finite positive FP16 value (handles subnormals and +0.0)
+                ++bits16;
+                _Float16 up;
+                memcpy(&up, &bits16, sizeof(up));
+                unit = (float)up;
+            }
+        }
+        units[r] = unit > 0 ? unit : 0x1p-24f;
     }
 }
 
