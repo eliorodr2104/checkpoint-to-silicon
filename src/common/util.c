@@ -482,15 +482,21 @@ void run_program(const char *const *argv, const char *input, char **output)
         close(pipe_fds[1]);
         size_t size = 0, capacity = 4096;
         char *text = checked_malloc(capacity);
-        ssize_t got;
-        while ((got = read(pipe_fds[0], text + size, capacity - size - 1)) > 0)
+        for (;;) {
+            ssize_t got = read(pipe_fds[0], text + size, capacity - size - 1);
+            if (got < 0 && errno == EINTR) continue;
+            check(got >= 0, "read %s: %s", argv[0], strerror(errno));
+            if (!got) break;
             if ((size += (size_t)got) + 1 == capacity) text = checked_realloc(text, capacity *= 2);
+        }
         close(pipe_fds[0]);
         text[size] = '\0';
         *output = text;
     }
     int status;
-    check(waitpid(pid, &status, 0) == pid, "waitpid: %s", strerror(errno));
+    pid_t waited;
+    do waited = waitpid(pid, &status, 0); while (waited < 0 && errno == EINTR);
+    check(waited == pid, "waitpid: %s", strerror(errno));
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "%s %s failed", argv[0], argv[1] ? argv[1] : "");
 }
 

@@ -1,5 +1,6 @@
 // C2Si compiles a model into a standalone macOS arm64 executable. See docs/spec.md for the stages.
 #include <mach-o/dyld.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1012,7 +1013,13 @@ int main(int argc, char **argv)
                 corpora_selected = true;
             }
             else if (!strcmp(argv[i], "--reduction")) o.reduction = atof(argv[i + 1]);
-            else if (!strcmp(argv[i], "--budget")) o.budget = atof(argv[i + 1]);
+            else if (!strcmp(argv[i], "--budget")) {
+                char *end;
+                errno = 0;
+                o.budget = strtod(argv[i + 1], &end);
+                check(!errno && end != argv[i + 1] && !*end && isfinite(o.budget) && o.budget > 0,
+                      "--budget expects a positive number of bytes, got %s", argv[i + 1]);
+            }
             else if (!strcmp(argv[i], "--quality")) o.quality = atof(argv[i + 1]);
             else if (!strcmp(argv[i], "--bits")) o.bits = argv[i + 1];
             else if (!strcmp(argv[i], "--qsa-context"))
@@ -1128,7 +1135,12 @@ int main(int argc, char **argv)
                     }
                 }
             }
-            return compile_model(&o);
+            check(*o.output, "compile: empty output path");
+            char *local = strchr(o.output, '/') ? NULL : path_join(".", o.output);
+            if (local) o.output = local;
+            int result = compile_model(&o);
+            free(local);
+            return result;
         }
         return 0;
     }

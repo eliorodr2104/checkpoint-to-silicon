@@ -732,16 +732,25 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     const size_t W = model_expert_width(m), F = m->expert_hidden, E = m->experts, K = m->experts_per_token;
     const unsigned e = (unsigned)item, gated = !j->clamp;  // 1: a gate before up (SwiGLU)
     const size_t n = gather(w, j->x, j->chosen, j->weight, j->N, K, W, e);
-    if (gated) fitting_weight(j, e, 0, w->wg);
-    fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
-    down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp, j->round);
-    product(w->d, n, w->wd, W, F, w->yf);
-    shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
-    down_moment(j, w, n);
-    shrink(w->hd, j->down_pool, F, j->samples[e], o->prior);
-    struct prepared p, pd;
-    prepare_moment(w->h, W, &p);
-    prepare_moment(w->hd, F, &pd);
+    // No routed tokens means zero replay error, but held-out probes still need their codes.
+    unsigned fit = j->measured & ~(1u << WIDTH_PRUNED);
+    if (!n)
+        for (unsigned i = 0; i < EXPERT_WIDTHS; ++i)
+            if (!j->kept[i]) fit &= ~(1u << (EXPERT_MIN_BITS + i));
+    if (n || fit) {
+        if (gated) fitting_weight(j, e, 0, w->wg);
+        fitting_weight(j, e, 1, w->wu), fitting_weight(j, e, 2, w->wd);
+        down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->d, j->clamp, j->round);
+        product(w->d, n, w->wd, W, F, w->yf);
+    }
+    struct prepared p = {0}, pd = {0};
+    if (fit) {
+        shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
+        down_moment(j, w, n);
+        shrink(w->hd, j->down_pool, F, j->samples[e], o->prior);
+        prepare_moment(w->h, W, &p);
+        prepare_moment(w->hd, F, &pd);
+    }
     const unsigned affine = (1u << EXPERT_PAIR_MIN | 1u << 3 | 1u << EXPERT_PAIR_MAX);
     const bool pairs = j->pair_errors && (j->measured & affine) == affine;
     const bool ternary_pairs = pairs && (j->measured >> EXPERT_PAIR_TERNARY & 1);
@@ -755,23 +764,30 @@ static void measure_widths(void *context, unsigned worker, size_t item)
         }
         for (int k = 0; language && k < CORPUS_LANGUAGES; ++k) language[k] = 0;
         double error = 0;
-        if (b == WIDTH_PRUNED) {
+        if (b == WIDTH_PRUNED && n) {
             pruned_errors(j, w, n, e, &error, language);
-        } else {
+        } else if (fit >> b & 1) {
             uint8_t *at = j->kept[b - EXPERT_MIN_BITS] ? j->kept[b - EXPERT_MIN_BITS] + e * expert_bytes(m, b) : NULL;
-            memcpy(w->vg, w->wg, F * W * sizeof(float)), memcpy(w->vu, w->wu, F * W * sizeof(float));
-            memcpy(w->vd, w->wd, W * F * sizeof(float));
-            if (gated) quantize_prepared(w->vg, F, &p, b, w->vg, at);
-            quantize_prepared(w->vu, F, &p, b, w->vu, at ? at + gated * pack_bytes(F, W, b) : NULL);
-            quantize_prepared(w->vd, W, &pd, b, w->vd, at ? at + (gated + 1) * pack_bytes(F, W, b) : NULL);
-            if (n) {
-                down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
-                product(w->d, n, w->vd, W, F, w->ye);
-                error = replay_error(j, w, n, language);
+            // GPTQ overwrites its input. The final width can consume the original matrices directly.
+            const bool last = !(fit >> (b + 1));
+            const size_t bytes = F * W * sizeof(float);
+            const bool pair = b == EXPERT_PAIR_TERNARY ? ternary_pairs : pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX;
+            float *d = pair ? w->pq[b - EXPERT_PAIR_TERNARY] : w->d;
+            float *vd = pair ? w->pv[b - EXPERT_PAIR_TERNARY] : w->vd;
+            if (!last) {
+                if (gated) memcpy(w->vg, w->wg, bytes);
+                memcpy(w->vu, w->wu, bytes);
+                memcpy(vd, w->wd, bytes);
             }
-            if ((b == EXPERT_PAIR_TERNARY ? ternary_pairs : pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX)) {
-                memcpy(w->pq[b - EXPERT_PAIR_TERNARY], w->d, n * F * sizeof(float));
-                memcpy(w->pv[b - EXPERT_PAIR_TERNARY], w->vd, W * F * sizeof(float));
+            if (gated) quantize_prepared(last ? w->wg : w->vg, F, &p, b, w->vg, at);
+            quantize_prepared(last ? w->wu : w->vu, F, &p, b, w->vu,
+                              at ? at + gated * pack_bytes(F, W, b) : NULL);
+            quantize_prepared(last ? w->wd : vd, W, &pd, b, vd,
+                              at ? at + (gated + 1) * pack_bytes(F, W, b) : NULL);
+            if (n) {
+                down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, d, j->clamp, j->round);
+                product(d, n, vd, W, F, w->ye);
+                error = replay_error(j, w, n, language);
             }
         }
         j->errors[at_error] = error / j->N;

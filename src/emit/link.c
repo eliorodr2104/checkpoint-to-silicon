@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <removefile.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,12 +154,22 @@ static char *metal_compiler(void)
     return tool;
 }
 
+static char *pending_runtime;
+
+static void discard_runtime(void)
+{
+    if (pending_runtime) removefile(pending_runtime, NULL, REMOVEFILE_RECURSIVE);
+    pending_runtime = NULL;
+}
+
 void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
 {
     r->storage = EMBEDDED_WEIGHTS;
     const char *base = compiler_tmpdir();
     r->scratch = path_join(base, "modelc.XXXXXX");
+    check(!pending_runtime && !atexit(discard_runtime), "link: cannot register runtime cleanup");
     check(mkdtemp(r->scratch), "mkdtemp: %s", strerror(errno));
+    pending_runtime = r->scratch;
     r->metallib = path_join(r->scratch, "prefill.metallib"), r->metal_object = path_join(r->scratch, "metal.o");
     snprintf(r->mcpu, sizeof(r->mcpu), "-mcpu=%s", cpu);
 
@@ -343,8 +354,19 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
         // A MoE payload's expert file (lower: WEIGHTS.experts) goes next to the binary as OUTPUT.experts, an APFS clone.
         char *experts = checked_malloc(strlen(weights) + sizeof(".experts")), *copy = checked_malloc(strlen(output) + sizeof(".experts"));
         strcat(strcpy(experts, weights), ".experts"), strcat(strcpy(copy, output), ".experts");
-        remove(copy);
-        check(access(experts, F_OK) || clonefile(experts, copy, 0) == 0, "cannot clone %s to %s: %s", experts, copy, strerror(errno));
+        if (!access(experts, F_OK)) {
+            char *dir = path_sibling(copy, ".experts-link.XXXXXX");
+            check(mkdtemp(dir), "link: cannot stage %s: %s", copy, strerror(errno));
+            char *staging = path_join(dir, "experts");
+            int failed = clonefile(experts, staging, 0) || rename(staging, copy);
+            int error = errno;
+            unlink(staging), rmdir(dir);
+            free(staging), free(dir);
+            check(!failed, "cannot publish %s to %s: %s", experts, copy, strerror(error));
+        } else {
+            check(errno == ENOENT, "cannot inspect %s: %s", experts, strerror(errno));
+            check(!unlink(copy) || errno == ENOENT, "cannot remove stale %s: %s", copy, strerror(errno));
+        }
         free(experts), free(copy);
         ple_hash = ple ? link_ple(weights, output, ple_payload, ple_digest, ple_source) : NULL;
     }
@@ -352,8 +374,10 @@ struct file_hash *runtime_link_attested(const struct runtime *r, const char *sch
     // A source decoder references shards directly and has no compact payload yet.
     struct mapped payload = weights ? map_file(weights) : (struct mapped){0};
     char *info_text;
-    const char *info[] = {output, "info", NULL};
+    char *local = strchr(output, '/') ? NULL : path_join(".", output);
+    const char *info[] = {local ? local : output, "info", NULL};
     run_program(info, NULL, &info_text);
+    free(local);
     const char *error = NULL;
     struct json *info_json = json_parse(info_text, &error);
     check(info_json, "%s info: %s", output, error);
@@ -374,13 +398,7 @@ void runtime_link(const struct runtime *r, const char *schedule, const char *wei
 
 void runtime_free(struct runtime *r)
 {
-    if (r->metal_object) {
-        char *manifest = path_join(r->scratch, "prefill.metallib.manifest");
-        unlink(manifest);
-        free(manifest);
-        unlink(r->metallib), unlink(r->metal_object);
-    }
-    rmdir(r->scratch);
+    discard_runtime();
     free(r->metallib), free(r->metal_object), free(r->scratch);
     memset(r, 0, sizeof(*r));
 }

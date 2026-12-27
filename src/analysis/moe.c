@@ -1456,17 +1456,20 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
     struct json *root = json_parse(text, &error);
     check(root, "%s: %s", file, error);
     // A table written without the pair table cannot serve a run that wants it: it is measured again.
-    const struct json *first_layers = json_get(root, "layers");
-    const bool paired = !t->pairs || (first_layers && first_layers->count && json_get(first_layers->items, "pairs"));
+    const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
+    const struct json *head = json_get(root, "head_kl"), *embedding = json_get(root, "embedding_kl");
     bool fresh = json_number(root, "version", 0) == MOE_VERSION && !strcmp(json_string(root, "key", ""), key)
-                 && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0) && paired;
+                 && json_number(root, "anchor_bits", 0) == (t->anchor4 ? 4 : 0)
+                 && layers && layers->type == JSON_ARRAY && layers->count == t->layers
+                 && (!t->pairs || (layers->count && json_get(layers->items, "pairs")))
+                 && probes && probes->type == JSON_ARRAY && probes->count <= MOE_PROBES
+                 && head && head->type == JSON_ARRAY && head->count == 2
+                 && embedding && embedding->type == JSON_ARRAY && embedding->count == 2;
     if (fresh) {
-        const struct json *layers = json_get(root, "layers"), *probes = json_get(root, "probes");
-        check(layers && layers->count == t->layers && probes, "%s: not a table of this model", file);
         for (int k = 0; k < 2; ++k)
-            t->head_kl[k] = get(json_get(root, "head_kl")->items + k), t->embedding_kl[k] = get(json_get(root, "embedding_kl")->items + k);
+            t->head_kl[k] = get(head->items + k), t->embedding_kl[k] = get(embedding->items + k);
         t->probes = (int)probes->count;
-        for (int i = 0; i < t->probes && i < MOE_PROBES; ++i) {
+        for (int i = 0; i < t->probes; ++i) {
             snprintf(t->probe[i].what, 48, "%s", json_string(probes->items + i, "what", ""));
             t->probe[i].measured = get(json_get(probes->items + i, "measured"));
             t->probe[i].predicted = get(json_get(probes->items + i, "predicted"));
@@ -1474,11 +1477,12 @@ static bool moe_load(const char *file, const char *key, struct moe_sensitivity *
         for (unsigned l = 0; l < t->layers; ++l) {
             const struct json *y = layers->items + l, *uses = json_get(y, "uses"), *errors = json_get(y, "errors");
             t->kappa[l] = get(json_get(y, "kappa")), t->residual[l] = get(json_get(y, "residual"));
-            check(uses && uses->count == t->experts && errors && errors->count == t->experts * EXPERT_WIDTHS, "%s: layer %u", file, l);
+            check(uses && uses->type == JSON_ARRAY && uses->count == t->experts && errors && errors->type == JSON_ARRAY
+                  && errors->count == t->experts * EXPERT_WIDTHS, "%s: layer %u", file, l);
             for (unsigned e = 0; e < t->experts; ++e) t->uses[l * t->experts + e] = (uint32_t)uses->items[e].number;
             for (unsigned i = 0; i < t->experts * EXPERT_WIDTHS; ++i) t->errors[(size_t)l * t->experts * EXPERT_WIDTHS + i] = get(errors->items + i);
             const struct json *pairs = t->pairs ? json_get(y, "pairs") : NULL;
-            check(!t->pairs || (pairs && pairs->count == t->experts * EXPERT_PAIRS), "%s: layer %u pairs", file, l);
+            check(!t->pairs || (pairs && pairs->type == JSON_ARRAY && pairs->count == t->experts * EXPERT_PAIRS), "%s: layer %u pairs", file, l);
             for (unsigned i = 0; t->pairs && i < t->experts * EXPERT_PAIRS; ++i) t->pairs[(size_t)l * t->experts * EXPERT_PAIRS + i] = get(pairs->items + i);
         }
         fresh = low_widths_measured(t);

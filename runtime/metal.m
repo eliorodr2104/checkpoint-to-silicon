@@ -119,6 +119,12 @@ static void profile_collect(MTLTimestamp cpu0, MTLTimestamp gpu0)
     stages = 0;
 }
 
+static void profile_reset(void)
+{
+    stages = 0;
+    memset(kind_ms, 0, sizeof(kind_ms)), memset(kind_count, 0, sizeof(kind_count)), span_ms = 0;
+}
+
 static void profile_report(unsigned tokens)
 {
     double total = 0;
@@ -127,7 +133,7 @@ static void profile_report(unsigned tokens)
     for (unsigned k = 0; k < KINDS; ++k)
         if (kind_count[k])
             fprintf(stderr, "  %-12s %4u  %8.3f ms  %5.1f%%\n", kind_name[k], kind_count[k], kind_ms[k], 100 * kind_ms[k] / total);
-    memset(kind_ms, 0, sizeof(kind_ms)), memset(kind_count, 0, sizeof(kind_count)), span_ms = 0;
+    profile_reset();
 }
 
 static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString *name)
@@ -199,6 +205,7 @@ bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
         const size_t rope_bytes = head_width / 2 * sizeof(float), half_rows = (size_t)CAPACITY * largest * 2;
         const size_t width_rows = (size_t)CAPACITY * m->width * sizeof(float), kv_rows = (size_t)CAPACITY * m->kv * sizeof(float);
         const size_t hidden_rows = (size_t)CAPACITY * m->hidden * sizeof(float), split_rows = (size_t)SPLITS * SPLIT_TOKENS * largest * sizeof(float);
+        gpu_cache_reuse(false);
         model = *m;
         id<MTLLibrary> library = open_library();
         if (!library) return false;
@@ -218,12 +225,23 @@ bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
         if (getenv("MODEL_GPU_STAGING")) model.staging = (unsigned)atoi(getenv("MODEL_GPU_STAGING"));
         static const char *const staging[3] = {"", "_s", "_sd"};  // prefill.metal: matmul staging variants
         if (model.staging > 2) model.staging = 0;
-        static const unsigned widths[] = {2, 3, 4, 5, 6, 8};
-        for (unsigned i = 0; i < 6; ++i) {
-            if (!(matvec[widths[i]] = pipeline(library, [NSString stringWithFormat:@"matvec%u", widths[i]]))) return false;
+        // Build once during single-threaded model setup, before dispatch can read the tables.
+        if (!m->layer || !m->layers) return false;
+        bool used[9] = {0};
+        for (unsigned i = 0; i < m->layers; ++i) {
+            const struct gpu_layer *l = m->layer + i;
+            const unsigned bits[] = {l->q.bits, l->k.bits, l->v.bits, l->o.bits, l->gate.bits, l->up.bits, l->down.bits};
+            for (unsigned k = 0; k < sizeof(bits) / sizeof(*bits); ++k) {
+                if (bits[k] < 2 || bits[k] == 7 || bits[k] > 8) return false;
+                used[bits[k]] = true;
+            }
+        }
+        for (unsigned w = 2; w <= 8; ++w) {
+            if (!used[w]) continue;
+            if (!(matvec[w] = pipeline(library, [NSString stringWithFormat:@"matvec%u", w]))) return false;
             for (unsigned j = 0; j < TILES; ++j)
-                if (!(matmul[widths[i]][j] = pipeline(library, [NSString stringWithFormat:@"matmul%u_%ux%u%s", widths[i], tile_rows[j],
-                                                                                          tile_tokens[j], staging[model.staging]])))
+                if (!(matmul[w][j] = pipeline(library, [NSString stringWithFormat:@"matmul%u_%ux%u%s", w, tile_rows[j],
+                                                                                  tile_tokens[j], staging[model.staging]])))
                     return false;
         }
         const char *forced = getenv("MODEL_GPU_TILE");
@@ -996,18 +1014,41 @@ static void start(float *xs, unsigned n, unsigned position)
 
 static MTLTimestamp cpu0, gpu0;  // profile: CPU / GPU timestamps around the pass
 
-static void finish(float *xs, unsigned n)
+static bool finish(float *xs, unsigned n)
 {
     if (!complete(buffer)) {
-        fprintf(stderr, "metal: %s\n", buffer.error.localizedDescription.UTF8String);
-        abort();
+        fprintf(stderr, "metal: %s\n", buffer.error.localizedDescription.UTF8String ?: "command failed");
+        profile_reset();
+        return false;
     }
     if (samples) profile_collect(cpu0, gpu0);
     memcpy(xs, x.contents, (size_t)n * model.width * sizeof(float));
+    return true;
+}
+
+static bool reuse_cache;
+
+void gpu_cache_reuse(bool enable)
+{
+    reuse_cache = enable;
+    if (!enable) kv_keys = kv_values = nil;
+}
+
+static void release_pass(void)
+{
+    e = nil, buffer = nil;
+    if (!reuse_cache) kv_keys = kv_values = nil;
 }
 
 static bool map_cache(void *const *keys, void *const *values, size_t bytes)
 {
+    if (kv_keys.count == model.layers) {
+        unsigned l = 0;
+        for (; l < model.layers; ++l)
+            if (kv_keys[l].contents != keys[l] || kv_values[l].contents != values[l] ||
+                kv_keys[l].length != bytes || kv_values[l].length != bytes) break;
+        if (l == model.layers) return true;
+    }
     kv_keys = [NSMutableArray arrayWithCapacity:model.layers], kv_values = [NSMutableArray arrayWithCapacity:model.layers];
     for (unsigned l = 0; l < model.layers; ++l) {
         id<MTLBuffer> k = borrow(keys[l], bytes, NULL), v = borrow(values[l], bytes, NULL);
@@ -1036,11 +1077,14 @@ bool gpu_forward(float *xs, unsigned T, unsigned position, void *const *keys, vo
             const unsigned n = T - done < CAPACITY ? T - done : CAPACITY;
             if (samples) [device sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
             start(xs + (size_t)done * W, n, position + done);
-            finish(xs + (size_t)done * W, n);
+            if (!finish(xs + (size_t)done * W, n)) {
+                release_pass();
+                return false;
+            }
             done += n;
         }
         if (samples) profile_report(T);
-        e = nil, buffer = nil, kv_keys = nil, kv_values = nil;
+        release_pass();
     }
     return true;
 }
@@ -1062,24 +1106,30 @@ bool gpu_begin(float *xs, unsigned T, unsigned position, void *const *keys, void
     return true;
 }
 
-void gpu_wait_layer(unsigned layer)
+bool gpu_wait_layer(unsigned layer)
 {
+    if (!buffer || layer >= model.layers) return false;
     const uint64_t wanted = signaled - model.layers + layer + 1;
+    // A failed command may never signal. Check terminal status between bounded sleeps.
     while (event.signaledValue < wanted) {
-        if (buffer.status == MTLCommandBufferStatusError) {
-            fprintf(stderr, "metal: %s\n", buffer.error.localizedDescription.UTF8String);
-            abort();
-        }
+        const MTLCommandBufferStatus status = buffer.status;
+        if (status == MTLCommandBufferStatusError) return false;
+        if (status == MTLCommandBufferStatusCompleted) return event.signaledValue >= wanted;
+        [event waitUntilSignaledValue:wanted timeoutMS:10];
     }
+    return true;
 }
 
 double gpu_end(float *xs, unsigned T)
 {
     @autoreleasepool {
-        finish(xs, T);
+        if (!finish(xs, T)) {
+            release_pass();
+            return -1;
+        }
         if (samples) profile_report(T);
         const double ms = (buffer.GPUEndTime - begun) * 1e3;
-        e = nil, buffer = nil, kv_keys = nil, kv_values = nil;
+        release_pass();
         return ms;
     }
 }

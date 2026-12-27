@@ -1139,9 +1139,11 @@ static void attention_layer(const struct attention_c *c, const struct attention_
     kivi_rewrite(layer, position);
 #if GPU_PREFILL
     if (split_waiting) {  // the GPU's earlier positions first: compact stores positions in order
+        if (split_failed) return;
         const double waited = milliseconds();
-        gpu_wait_layer(layer);
+        const bool ok = gpu_wait_layer(layer);
         split_wait_ms += milliseconds() - waited;
+        if (!ok) { split_failed = true; return; }
         if (shadow && position == shadow_from + shadow_tokens) shadow_pack(model, layer);
     }
 #endif

@@ -25,17 +25,20 @@ struct gpu_model {
 bool gpu_open(const struct gpu_model *model, void (*reserve)(size_t), size_t budget);
 // The rotary frequencies and their cos/sin gain from the next pass on (dynamic YaRN, native.c's rope_rotate).
 void gpu_rope(const float *frequency, float gain);
+// Opt in only for stable KV mappings. Disable between passes before unmapping or changing protection.
+void gpu_cache_reuse(bool enable);
 // x: T rows of `width` floats, the embeddings in, the last hidden states (before the output norm) out.
 // keys[l], values[l]: layer l's FP16 keys and values in the CPU's KV cache, `kv` halves per position, page aligned.
 // Each is wrapped without a copy for `bytes` (a page multiple covering position + T positions): Metal wires what a
 // command buffer uses, so it gets only the positions in use, never the cache's reservation.
-// Returns false before submission if a cache view cannot be borrowed.
+// On false discard x and recompute from token IDs. Earlier chunks and new KV slots may have been written.
 bool gpu_forward(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
 // The same pass without waiting (one split pass, T <= 512, else false): gpu_wait_layer returns once the keys and values
 // of that layer are in the cache, gpu_end waits for the pass, writes x as gpu_forward does and returns the ms from
-// gpu_begin to the GPU's end.
+// gpu_begin to the GPU's end. On a failed wait skip consumers and still call gpu_end.
+// A negative duration means command failure. Retry the whole split on CPU.
 bool gpu_begin(float *x, unsigned T, unsigned position, void *const *keys, void *const *values, size_t bytes);
-void gpu_wait_layer(unsigned layer);
+bool gpu_wait_layer(unsigned layer);
 double gpu_end(float *x, unsigned T);
 
 // CPU-led prefill joins each command before the first consumer of its rows.

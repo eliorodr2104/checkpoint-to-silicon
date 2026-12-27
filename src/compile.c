@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <removefile.h>
+#include <sys/clonefile.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -413,6 +415,7 @@ static double structure_ratios(const struct model *m, const unsigned *widths, co
         const double kl = s->kl[i * QUANT_WIDTHS + b - 1 - QUANT_MIN_BITS] - s->kl[i * QUANT_WIDTHS + b - QUANT_MIN_BITS];
         lambda = fmin(lambda, fmax(kl, 0) / (quant_bytes(s->elements[i], b) - quant_bytes(s->elements[i], b - 1)));
     }
+    if (!isfinite(lambda) || lambda <= 0) lambda = NAN;
     for (unsigned l = 0; l < m->layers; ++l) {
         double layer = 0, ffn = 0;
         for (size_t k = 0; k < LAYER_MATRICES; ++k) {
@@ -464,6 +467,13 @@ static double compact_bytes_at(const struct sensitivity *s, const unsigned *widt
 // near-zero scale is the matrix itself (ratio 0.998-1.00 on the 0.5B's v matrices).
 static const double BEATS_BITS = 0.95;
 
+static bool measured_structure(const struct model *m, const struct sensitivity *s)
+{
+    for (size_t i = 0; i < (size_t)m->layers * STRUCTURE_CANDIDATES; ++i)
+        if (isfinite(s->structure[i])) return true;
+    return false;
+}
+
 void structure_note(const struct model *m, const unsigned *widths, const struct sensitivity *s)
 {
     if (table_offered()) {
@@ -475,6 +485,7 @@ void structure_note(const struct model *m, const unsigned *widths, const struct 
                         "predicted KL: %.2f MB\n", tables[0], tables[1], with_tables / 1e6, compact / 1e6);
     }
 
+    if (!measured_structure(m, s)) return;
     double *ratio = checked_malloc((size_t)m->layers * STRUCTURE_CANDIDATES * sizeof(double));
     const double lambda = structure_ratios(m, widths, s, ratio);
     double top[3] = {INFINITY, INFINITY, INFINITY};
@@ -483,18 +494,26 @@ void structure_note(const struct model *m, const unsigned *widths, const struct 
         double r[3];
         replacement_ratios(s, widths, lambda, i, r, r + 1, r + 2);
         for (int k = 0; k < 3; ++k)
-            if (r[k] < top[k]) top[k] = r[k], at[k] = i;  // NAN compares false
+            if (isfinite(r[k]) && r[k] < top[k]) top[k] = r[k], at[k] = i;
     }
-    fprintf(stderr, "candidates: sharing at best %.1fx the KL per byte of bits (%s); at equal bytes, low rank + quantized "
+    if (isfinite(top[0]) && isfinite(top[1]) && isfinite(top[2]))
+        fprintf(stderr, "candidates: sharing at best %.1fx the KL per byte of bits (%s); at equal bytes, low rank + quantized "
                     "residual %.2fx the error of bits (%s), delta code %.2fx (%s); %s\n", top[0], s->labels[at[0]], top[1],
             s->labels[at[1]], top[2], s->labels[at[2]], top[0] < BEATS_BITS || top[1] < BEATS_BITS || top[2] < BEATS_BITS ? "SOME WOULD BEAT BITS (not applied yet)" : "none beats bits");
-    size_t best = 0;
-    for (size_t i = 1; i < (size_t)m->layers * STRUCTURE_CANDIDATES; ++i)
-        if (ratio[i] < ratio[best]) best = i;
-    fprintf(stderr, "structure: best candidate %s of layer %zu at %.1fx the KL per byte of bits; %s\n",
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < (size_t)m->layers * STRUCTURE_CANDIDATES; ++i)
+        if (isfinite(ratio[i]) && (best == SIZE_MAX || ratio[i] < ratio[best])) best = i;
+    if (best != SIZE_MAX)
+        fprintf(stderr, "structure: best candidate %s of layer %zu at %.1fx the KL per byte of bits; %s\n",
             best % STRUCTURE_CANDIDATES == STRUCTURE_LAYER ? "removal" : "FFN/8 pruning", best / STRUCTURE_CANDIDATES,
             ratio[best], ratio[best] < BEATS_BITS ? "IT WOULD BEAT BITS (not applied: no lowering for it yet)" : "none applied");
     free(ratio);
+}
+
+static void report_number(FILE *out, double value, int precision)
+{
+    if (isfinite(value)) fprintf(out, "%.*g", precision, value);
+    else fputs("null", out);
 }
 
 void widths_json(FILE *out, const struct model *m, const unsigned *widths, const struct sensitivity *s)
@@ -564,22 +583,41 @@ void widths_json(FILE *out, const struct model *m, const unsigned *widths, const
     fputs("},\n \"heldout_error_ratio\": {", out);  // held-out over calibration output error, at the anchor width
     for (size_t i = 0, first = 1; i < s->count; ++i)
         if (!isnan(s->heldout[i])) fprintf(out, "%s\"%s\": %.3g", first ? "" : ", ", s->labels[i], s->heldout[i]), first = 0;
+    if (!measured_structure(m, s)) {
+        fputc('}', out);
+        return;
+    }
     double *ratio = checked_malloc((size_t)m->layers * STRUCTURE_CANDIDATES * sizeof(double));
     const double lambda = structure_ratios(m, widths, s, ratio);
     fputs("},\n \"replacements\": {", out);
     for (size_t i = 0, first = 1; i < s->count; ++i) {
         double r[3];
         replacement_ratios(s, widths, lambda, i, r, r + 1, r + 2);
-        if (isnan(r[0]) && isnan(r[1]) && isnan(r[2])) continue;
-        fprintf(out, "%s\n  \"%s\": {\"shared_vs_bits\": %.3g, \"low_rank_vs_bits\": %.3g, \"delta_vs_bits\": %.3g}", first ? "" : ",",
-                s->labels[i], isnan(r[0]) ? -1 : r[0], isnan(r[1]) ? -1 : r[1], isnan(r[2]) ? -1 : r[2]);
+        if (!isfinite(r[0]) && !isfinite(r[1]) && !isfinite(r[2])) continue;
+        fprintf(out, "%s\n  \"%s\": {\"shared_vs_bits\": ", first ? "" : ",", s->labels[i]);
+        report_number(out, r[0], 3);
+        fputs(", \"low_rank_vs_bits\": ", out);
+        report_number(out, r[1], 3);
+        fputs(", \"delta_vs_bits\": ", out);
+        report_number(out, r[2], 3);
+        fputc('}', out);
         first = 0;
     }
-    fprintf(out, "},\n \"structure\": {\"bits_kl_per_mb\": %.6g, \"applied\": \"none\", \"layers\": [", isfinite(lambda) ? lambda * 1e6 : 0);  // JSON has no inf (tiny models)
-    for (unsigned l = 0; l < m->layers; ++l)
-        fprintf(out, "%s\n  {\"removed_kl\": %.6g, \"removed_vs_bits\": %.3g, \"ffn_eighth_kl\": %.6g, \"ffn_eighth_vs_bits\": %.3g}",
-                l ? "," : "", s->structure[l * STRUCTURE_CANDIDATES], ratio[l * STRUCTURE_CANDIDATES],
-                s->structure[l * STRUCTURE_CANDIDATES + 1], ratio[l * STRUCTURE_CANDIDATES + 1]);
+    fputs("},\n \"structure\": {\"bits_kl_per_mb\": ", out);
+    report_number(out, lambda * 1e6, 6);
+    fputs(", \"applied\": \"none\", \"layers\": [", out);
+    for (unsigned l = 0; l < m->layers; ++l) {
+        size_t i = l * STRUCTURE_CANDIDATES;
+        fprintf(out, "%s\n  {\"removed_kl\": ", l ? "," : "");
+        report_number(out, s->structure[i], 6);
+        fputs(", \"removed_vs_bits\": ", out);
+        report_number(out, ratio[i], 3);
+        fputs(", \"ffn_eighth_kl\": ", out);
+        report_number(out, s->structure[i+1], 6);
+        fputs(", \"ffn_eighth_vs_bits\": ", out);
+        report_number(out, ratio[i+1], 3);
+        fputc('}', out);
+    }
     fputs("]}", out);
     free(ratio);
 }
@@ -601,7 +639,10 @@ static double worst_gap(const double *gap, const double *weight)
 {
     double worst = -INFINITY;
     for (int lang = 0; lang < LANGUAGES; ++lang)
-        if (weight[lang] > 0) worst = fmax(worst, gap[lang] * weight[lang]);
+        if (weight[lang] > 0) {
+            check(isfinite(gap[lang]), "compile: non-finite gap for %s", language_names[lang]);
+            worst = fmax(worst, gap[lang] * weight[lang]);
+        }
     return worst;
 }
 
@@ -1074,6 +1115,26 @@ static void hybrid_package(const struct compile_options *o)
     pending_package = NULL;
 }
 
+static char *pending_work;
+
+static void discard_work(void)
+{
+    if (pending_work) removefile(pending_work, NULL, REMOVEFILE_RECURSIVE);
+    pending_work = NULL;
+}
+
+static void check_destination(const char *path)
+{
+    check(*path, "compile: empty destination");
+    char *parent = path_sibling(path, ".");
+    check(!access(parent, W_OK | X_OK), "compile: cannot write %s: %s", path, strerror(errno));
+    struct stat st;
+    if (!stat(path, &st))
+        check(!S_ISDIR(st.st_mode) && !access(path, W_OK), "compile: cannot write %s", path);
+    else check(errno == ENOENT, "compile: cannot inspect %s: %s", path, strerror(errno));
+    free(parent);
+}
+
 int compile_model(const struct compile_options *o)
 {
     if (o->source_weights) {
@@ -1103,9 +1164,24 @@ int compile_model(const struct compile_options *o)
         projected_experts |= (widths[i] & EXPERT_PROJECTION_FORMAT_V1) != 0;
     if (projected_experts)
         fputs("compile: mixed expert projections run on NEON or SME, not Metal; their sensitivity is unmeasured\n", stderr);
+    if (!lower_general_kind(m.composition)) {
+        check(!model_find(&m, ROLE_O_BIAS, 0, -1), "compile: output-projection biases are unsupported");
+        check(m.head_dim % 64 == 0, "compile: head dimension must be a multiple of 64 (%u)", m.head_dim);
+        check(m.stop_count, "compile: no end-of-sequence token in the model configuration");
+    }
+    struct target target;
+    stage = seconds();
+    target_load(&target, o->target);
+    stage_time("target profile", &stage);
+    fprintf(stderr, "compile: target %s, -mcpu=%s (%s)\n", target.name, target.cpu, target.source);
     if (o->keep_build)
         check(mkdir(o->keep_build, 0700) == 0, "compile: cannot create --keep-build directory %s: %s",
               o->keep_build, strerror(errno));
+    const size_t report_length = strlen(o->output) + sizeof(".json");
+    char *report_path = checked_malloc(report_length);
+    snprintf(report_path, report_length, "%s.json", o->output);
+    check_destination(o->output);
+    check_destination(o->report ? o->report : report_path);
     const unsigned checkpoint_passes = m.composition->loop.passes;
     const bool from_quality = !o->budget && !o->reduction && !o->bits;
     check(!m.experts || !from_quality, "compile: a MoE model takes --budget, --reduction or --bits (an attempt is hours of "
@@ -1114,6 +1190,31 @@ int compile_model(const struct compile_options *o)
     const size_t ple_bytes = ple_bundle_bytes(m.ple);
     check(!ple_bytes || (double)ple_bytes < budget, "compile: the PLE table alone needs %zu bytes; budget %.0f", ple_bytes, budget);
     if (m.experts) room = budget - moe_fixed_bytes(&m);  // the budget includes fixed tensors, PLE and expert codes
+    const size_t length = strlen(o->keep_build ? o->keep_build : o->output) + 32;
+    char *work = checked_malloc(length), *schedule = checked_malloc(length + 16), *weights = checked_malloc(length + 24);
+    char *scratch = checked_malloc(length + 16);
+    if (o->keep_build) snprintf(work, length, "%s/.work-XXXXXX", o->keep_build);
+    else snprintf(work, length, "%s.build-XXXXXX", o->output);
+    if (!o->keep_build) check(!atexit(discard_work), "compile: cannot register work cleanup");
+    check(mkdtemp(work), "mkdtemp %s: %s", work, strerror(errno));
+    if (!o->keep_build) pending_work = work;
+    if (o->keep_build) fprintf(stderr, "compile: working in %s\n", work);
+    snprintf(schedule, length + 16, "%s/schedule.h", work);
+    snprintf(scratch, length + 16, "%s/rows.txt", work);
+    char *attempt_schedule = checked_malloc(length + 24);  // an attempt's lowered files: schedule.N.h, weights.N.bin
+
+    if (m.experts || ple_bytes) {
+        char *probe = path_join(work, "clone-source");
+        int fd = open(probe, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        check(fd >= 0 && !close(fd), "compile: cannot create clone probe: %s", strerror(errno));
+        char *dir = path_sibling(o->output, ".clone-check.XXXXXX");
+        check(mkdtemp(dir), "compile: cannot stage clone: %s", strerror(errno));
+        char *dest = path_join(dir, "clone");
+        int result = clonefile(probe, dest, 0), error = errno;
+        unlink(dest), rmdir(dir), unlink(probe);
+        free(dest), free(dir), free(probe);
+        check(!result, "compile: cannot clone sidecars to %s: %s", o->output, strerror(error));
+    }
     // Streaming compilation: the reference stays mapped and widens one layer at a time, unless block
     // reconstruction needs every layer of the quantized model in memory.
     struct reference r;
@@ -1183,17 +1284,6 @@ int compile_model(const struct compile_options *o)
     quality_reference_cached(&quality, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
     stage_time("search reference", &stage);
     compile_loop_variant(&m, &r, o);
-
-    const size_t length = strlen(o->keep_build ? o->keep_build : o->output) + 32;
-    char *work = checked_malloc(length), *schedule = checked_malloc(length + 16), *weights = checked_malloc(length + 24);
-    char *scratch = checked_malloc(length + 16);
-    if (o->keep_build) snprintf(work, length, "%s/.work-XXXXXX", o->keep_build);
-    else snprintf(work, length, "%s.build-XXXXXX", o->output);
-    check(mkdtemp(work), "mkdtemp %s: %s", work, strerror(errno));
-    if (o->keep_build) fprintf(stderr, "compile: working in %s\n", work);
-    snprintf(schedule, length + 16, "%s/schedule.h", work);
-    snprintf(scratch, length + 16, "%s/rows.txt", work);
-    char *attempt_schedule = checked_malloc(length + 24);  // an attempt's lowered files: schedule.N.h, weights.N.bin
 
     // Quantize; for the quality-driven size, refit the predicted-to-measured factor and quantize again, keeping the
     // smallest widths whose C model stays under the target. The smallest that passed is lowered when it is measured,
@@ -1295,11 +1385,6 @@ int compile_model(const struct compile_options *o)
     // gap over the C model, from the attempts done when one fits, at most GATE_RETRIES times; then ship the largest.
     const bool native_qsa = m.composition->indexed_attention;
     char *saved_qsa = pin_native_qsa(native_qsa);
-    struct target target;
-    stage = seconds();
-    target_load(&target, o->target);
-    stage_time("target profile", &stage);
-    fprintf(stderr, "compile: target %s, -mcpu=%s (%s)\n", target.name, target.cpu, target.source);
     const bool host = !strcmp(o->target, "host");
     struct tuning tuning;
     struct quality native;
@@ -1418,6 +1503,7 @@ int compile_model(const struct compile_options *o)
             double tokens = 0, gap = 0;
             for (int panel = 0; panel < PANELS; ++panel)
                 gap += native.nll[panel][lang][1] - quality.nll[panel][lang][1], tokens += quality.tokens[panel][lang];
+            check(tokens > 0 && isfinite(gap / tokens), "compile: invalid native gap for %s", language_names[lang]);
             disagreement = fmax(disagreement, fabs(gap / tokens));
         }
         for (int lang = 0; lang < LANGUAGES; ++lang) shown[lang] = served >> lang & 1 ? quality_gap(&native, lang) : 0;
@@ -1531,9 +1617,6 @@ int compile_model(const struct compile_options *o)
 
     // Hashes of what went in and what came out; the tokenizer goes next to the binary for the test tools.
     char hash[65];
-    const size_t report_length = strlen(o->output) + sizeof(".json");
-    char *report_path = checked_malloc(report_length);
-    snprintf(report_path, report_length, "%s.json", o->output);
     FILE *out = fopen(o->report ? o->report : report_path, "w");
     check(out, "cannot write %s", o->report ? o->report : report_path);
     fprintf(out, "{\"model\": \"%s\", \"architecture\": \"%s\", \"original_fp16_bytes\": %.0f, \"budget_bytes\": %.1f,\n"
@@ -1685,7 +1768,8 @@ int compile_model(const struct compile_options *o)
         if (m.experts) strcat(weights, ".experts"), remove(weights), weights[end] = '\0';
         if (ple_bytes) strcat(weights, ".ple"), remove(weights);
     }
-    rmdir(work);
+    if (o->keep_build) rmdir(work);
+    else discard_work();
     free(work), free(schedule), free(weights), free(scratch), free(report_path), free(checkpoint_hash);
     free(attempt_schedule);
     word_cache_free(&word);

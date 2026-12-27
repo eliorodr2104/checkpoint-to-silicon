@@ -66,13 +66,18 @@ chat: chat-ui
 	"$(PYTHON)" frontend/chat/app.py --workspace "$(WORKSPACE)"
 
 OBJECTS := $(patsubst src/%.c,build/obj/%.o,$(LIBRARY))
-REFERENCE_OBJECTS := $(filter-out build/obj/lower/% build/obj/emit/% build/obj/target/%,$(OBJECTS))
+REFERENCE_OBJECTS := $(filter-out build/obj/compile.o build/obj/lower/% build/obj/emit/% build/obj/target/%,$(OBJECTS))
 OBJECTS += build/obj/reference_id.o
 CPPFLAGS += -DRUNTIME_DIR='"$(RUNTIME)"'
 
 # Native-only changes do not change the checkpoint reference used by the search and gate.
 build/obj/reference_id.o: $(REFERENCE_OBJECTS)
-	@/usr/bin/shasum -a 256 $^ | /usr/bin/shasum -a 256 | awk '{ print "const char modelc_reference_id[65] = \"" $$1 "\";" }' | $(CC) $(CFLAGS) -x c -c - -o $@
+	@set -e; trap 'rm -f $@.stripped $@.hashes' EXIT; \
+	for obj in $^; do \
+		xcrun strip -S -o $@.stripped "$$obj"; \
+		/usr/bin/shasum -a 256 < $@.stripped; \
+	done > $@.hashes; \
+	/usr/bin/shasum -a 256 $@.hashes | awk '{ print "const char modelc_reference_id[65] = \"" $$1 "\";" }' | $(CC) $(CFLAGS) -x c -c - -o $@
 
 build/obj/%.o: src/%.c Makefile
 	@mkdir -p $(@D)
@@ -259,7 +264,7 @@ test-planning: build/test_moe_cache build/test_expert_order build/test_expert_sc
 build/test_text_config: tests/test_text_config.c src/frontend/model.c src/common/json.c src/common/util.c $(HEADERS) | build
 	$(CC) $(CFLAGS) -Wl,-dead_strip $< src/common/json.c src/common/util.c -o $@
 
-test: test-planning runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -285,6 +290,7 @@ test: test-planning runtime-check test-hybrid-reference test-hybrid-native build
 	python3 -I tests/check_checkpoint_metadata.py build/modelc build/test_tech
 	python3 -I tests/check_gate_detached.py --c2si build/modelc --work build --cache build/cache
 	python3 -I tests/check_link_target.py build/modelc
+	build/test_widths_report
 	build/test_json
 	build/test_tokenizer --synthetic build build/modelc
 	build/test_quant
@@ -321,7 +327,7 @@ build:
 	mkdir -p build
 
 clean:
-	rm -rf build
+	@test ! -d build || find build -mindepth 1 -maxdepth 1 ! -name cache ! -name .certify-keys -exec rm -rf {} +
 
 # Tiny dense archive. DENSE_BASE may point at a pre-refactor archive for byte comparisons.
 METAL_CC = $(if $(MODELC_METAL),$(MODELC_METAL),xcrun metal)

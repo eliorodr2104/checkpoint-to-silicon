@@ -1,4 +1,5 @@
 // Hugging Face directory -> struct model: config.json, checkpoint, tensor roles and shape checks.
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,8 +127,11 @@ static void byte_rank_stop_id(struct model *m)
         free(text);
         const struct json *special = json_get(root, "special_tokens");
         for (size_t i = 0; special && special->type == JSON_ARRAY && i < special->count && !m->stop_count; ++i)
-            if (!strcmp(json_string(special->items + i, "token_str", ""), "</s>"))
-                m->stop_ids[m->stop_count++] = (unsigned)json_number(special->items + i, "rank", -1);
+            if (!strcmp(json_string(special->items + i, "token_str", ""), "</s>")) {
+                double rank = json_number(special->items + i, "rank", -1);
+                check(rank >= 0 && rank <= UINT_MAX && rank == floor(rank), "%s: invalid </s> rank", path);
+                m->stop_ids[m->stop_count++] = (unsigned)rank;
+            }
         json_free(root);
     }
     free(path);

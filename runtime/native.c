@@ -4117,6 +4117,7 @@ static void memory_fit(void)
 
 #if GPU_PREFILL
 static bool split_waiting;  // a split pass: each layer's attention waits for the GPU's earlier tokens (split_layers)
+static bool split_failed;
 static double split_wait_ms;
 
 // Compact: Metal reads and writes FP16 keys and values, so a GPU pass runs on a transient FP16 cache, the shadow
@@ -5005,7 +5006,7 @@ static float (*gpu_layers(struct compiled_model *model, const unsigned *ids, uns
     const size_t bytes = compact ? gpu_spans(cache, shadow_context, KV_FP16, position + T, keys, values)
                                  : gpu_spans(cache, model->context, model->format, position + T, keys, values);
     if (!gpu_forward(x[0], T, position, keys, values, bytes)) {
-        if (compact) shadow_close();
+        if (compact) shadow_valid = 0, shadow_close();
         temporary_workspace_free(x, (size_t)T * sizeof(*x));
         return NULL;
     }
@@ -5081,8 +5082,8 @@ static bool split_layers(struct compiled_model *model, const unsigned *ids, unsi
         temporary_workspace_free(x, (size_t)g * sizeof(*x));
         return false;
     }
-    split_waiting = true, split_wait_ms = 0;
-    for (unsigned i = g; i < count;) {
+    split_waiting = true, split_failed = false, split_wait_ms = 0;
+    for (unsigned i = g; i < count && !split_failed;) {
         const unsigned T = count - i < BLOCK ? count - i : BLOCK;
         block_step(model, ids + i, T, position + i, i + T == count ? model->work->logits : NULL, false);
         i += T;
@@ -5090,6 +5091,10 @@ static bool split_layers(struct compiled_model *model, const unsigned *ids, unsi
     split_waiting = false;
     const double cpu = milliseconds() - start - split_wait_ms, gpu = gpu_end(x[0], g);
     temporary_workspace_free(x, (size_t)g * sizeof(*x));
+    if (split_failed || !(gpu >= 0)) {
+        if (compact) shadow_valid = 0, shadow_close();
+        return false;
+    }
     if (compact) shadow_close();
     if (share_fixed || !(cpu > 0 && gpu > 0)) return true;
     const double gpu_rate = g / gpu, cpu_rate = (count - g) / cpu;

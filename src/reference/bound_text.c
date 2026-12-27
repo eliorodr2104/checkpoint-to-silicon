@@ -24,11 +24,19 @@ struct matrix bound_text_read_weight(const struct binding *b, float **owned)
     if (!t) return (struct matrix){0};
     check(!b->row0 && !b->stride && !b->experts, "reference: unsupported bound tensor layout %s", t->name);
     float *view;
-    size_t columns = t->rank > 1 ? t->shape[1] : 1;
+    size_t columns = 1;
+    for (unsigned d = 1; d < t->rank; ++d) {
+        check(t->shape[d] > 0 && columns <= SIZE_MAX / t->shape[d], "reference: bound tensor shape overflow %s", t->name);
+        columns *= t->shape[d];
+    }
     if (t->dtype == DTYPE_F32 && b->source == SRC_PLAIN) {
         view = (float *)t->data;
     } else {
-        if (b->source == SRC_MXFP4) columns *= 2;
+        if (b->source == SRC_MXFP4) {
+            check(columns <= SIZE_MAX / 2, "reference: bound tensor shape overflow %s", t->name);
+            columns *= 2;
+        }
+        check(!t->shape[0] || columns <= SIZE_MAX / t->shape[0], "reference: bound tensor shape overflow %s", t->name);
         const size_t n = t->shape[0] * columns;
         view = *owned = checked_malloc(n * sizeof(float));
         reference_widen_binding(b, 0, 0, n, view);

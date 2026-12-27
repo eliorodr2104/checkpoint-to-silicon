@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../common/json.h"
 #include "../common/util.h"
@@ -435,11 +436,21 @@ static void sensitivity_allocate(const struct model *m, struct sensitivity *out)
     for (size_t i = 0; i < out->count; ++i) out->shared[i] = out->delta[i] = out->low_rank[i] = out->fold[i] = out->heldout[i] = NAN;
 }
 
+// MODELC_SENSITIVITY_REPORT=1 includes the structural and replacement diagnostics. Folds always affect allocation.
+static bool report_requested(void)
+{
+    const char *value = getenv("MODELC_SENSITIVITY_REPORT");
+    check(!value || !strcmp(value, "0") || !strcmp(value, "1"), "MODELC_SENSITIVITY_REPORT: expected 0 or 1");
+    return value && *value == '1';
+}
+
 void sensitivity_measure(const struct reference *r, struct rows calibration, struct rows english, struct rows italian,
                          struct sensitivity *out)
 {
     const struct model *m = r->model;
     sensitivity_allocate(m, out);
+    const bool report = report_requested();
+    if (!report) fprintf(stderr, "sensitivity: skipping diagnostic candidates (MODELC_SENSITIVITY_REPORT=1 to measure)\n");
     // The layer matrices as the composition lists them (its widths order), each with its role in this store and the
     // input it reads: 0 the attention's, 1 the mixed heads (o), 2 the FFN's, 3 down's.
     const size_t per_layer = (out->count - 1 - !m->tied_embeddings) / m->layers;
@@ -558,7 +569,8 @@ void sensitivity_measure(const struct reference *r, struct rows calibration, str
             context = (struct replacement){&t, l, roles[k]};
             double gain;
             const size_t elements = w->rows * w->columns;
-            float *lower = checked_malloc(elements * sizeof(float)), *anchored = checked_malloc(elements * sizeof(float));
+            float *lower = report && sampled ? checked_malloc(elements * sizeof(float)) : NULL;
+            float *anchored = report && l + 1 < m->layers ? checked_malloc(elements * sizeof(float)) : NULL;
             measure(w, moments[input_of[k]], prepared + input_of[k], out->kl + i * QUANT_WIDTHS, replace_matrix, &context, &gain,
                     held[input_of[k]], out->heldout + i, lower, anchored, out->table + i * TABLE_WIDTHS, sampled, ratios + i * RATIOS);
             const double error = out->kl[i * QUANT_WIDTHS + SENSITIVITY_ANCHOR - QUANT_MIN_BITS] / gain;
@@ -566,9 +578,11 @@ void sensitivity_measure(const struct reference *r, struct rows calibration, str
             const float *norm = input_of[k] == 0 ? r->layers[l].attention_norm : input_of[k] == 2 ? r->layers[l].ffn_norm : NULL;
             if (folded_h[input_of[k]])
                 out->fold[i] = fold_ratio(w, folded_h[input_of[k]], folded + input_of[k], norm, error);
-            if (!factors[input_of[k]]) factors[input_of[k]] = cholesky_factor(moments[input_of[k]], w->columns);
-            if (sampled) out->low_rank[i] = low_rank_ratio(w, lower, factors[input_of[k]], error);
-            if (l) {
+            if (lower) {
+                if (!factors[input_of[k]]) factors[input_of[k]] = cholesky_factor(moments[input_of[k]], w->columns);
+                out->low_rank[i] = low_rank_ratio(w, lower, factors[input_of[k]], error);
+            }
+            if (previous[k]) {
                 out->shared[i] = gain * shared_error(w, reference_slot(&r->layers[l - 1], roles[k]), moments[input_of[k]]);
                 out->delta[i] = delta_ratio(w, previous[k], moments[input_of[k]], prepared + input_of[k], error);
             }
@@ -577,9 +591,12 @@ void sensitivity_measure(const struct reference *r, struct rows calibration, str
             candidate_seconds += seconds() - c0;
             fprintf(stderr, " %s=%.6f (held-out %.2fx)", strchr(out->labels[i], '.') + 1, out->kl[i * QUANT_WIDTHS + 4 - QUANT_MIN_BITS], out->heldout[i]);
         }
-        structure_measure(&t, l, moments[3], out->structure + (size_t)l * STRUCTURE_CANDIDATES);
-        fprintf(stderr, ", removed %.4f, FFN/8 %.4f, %.0f s\n", out->structure[l * STRUCTURE_CANDIDATES],
-                out->structure[l * STRUCTURE_CANDIDATES + 1], seconds() - start);
+        double *structure = out->structure + (size_t)l * STRUCTURE_CANDIDATES;
+        if (report) {
+            structure_measure(&t, l, moments[3], structure);
+            fprintf(stderr, ", removed %.4f, FFN/8 %.4f", structure[STRUCTURE_LAYER], structure[STRUCTURE_FFN]);
+        } else for (int k = 0; k < STRUCTURE_CANDIDATES; ++k) structure[k] = NAN;
+        fprintf(stderr, ", %.0f s\n", seconds() - start);
         for (int k = 0; k < 4; ++k) {
             free(moments[k]), free(held[k]), free(factors[k]), quant_prepared_free(prepared + k);
             if (folded_h[k]) free(folded_h[k]), quant_prepared_free(folded + k);
@@ -657,7 +674,7 @@ static void sensitivity_key(const struct model *m, const char (*checkpoint)[65],
 
 int sensitivity_version(void) { return table_offered() ? SENSITIVITY_VERSION_TABLE : SENSITIVITY_VERSION; }
 
-static bool sensitivity_load(const char *file, const char *key, const struct model *m, struct sensitivity *s)
+static bool sensitivity_load(const char *file, const char *key, const char *full_key, const struct model *m, struct sensitivity *s)
 {
     if (!file_exists(file)) return false;
     char *text = read_text(file, NULL);
@@ -665,7 +682,8 @@ static bool sensitivity_load(const char *file, const char *key, const struct mod
     struct json *root = json_parse(text, &error);
     check(root, "%s: %s", file, error);
     const struct json *matrices = json_get(root, "matrices"), *structure = json_get(root, "structure");
-    const bool fresh = json_number(root, "version", 0) == sensitivity_version() && !strcmp(json_string(root, "key", ""), key);
+    const char *saved = json_string(root, "key", "");
+    const bool fresh = json_number(root, "version", 0) == sensitivity_version() && (!strcmp(saved, key) || !strcmp(saved, full_key));
     if (fresh) {
         sensitivity_allocate(m, s);
         check(matrices && matrices->type == JSON_ARRAY && matrices->count == s->count && structure &&
@@ -691,7 +709,7 @@ static bool sensitivity_load(const char *file, const char *key, const struct mod
         }
         fprintf(stderr, "sensitivity: read from %s\n", file);
     } else {
-        fprintf(stderr, "sensitivity: %s is from another checkpoint, rows or version: measuring again\n", file);
+        fprintf(stderr, "sensitivity: %s does not match the checkpoint, rows, version or report mode: measuring again\n", file);
     }
     json_free(root);
     free(text);
@@ -700,8 +718,15 @@ static bool sensitivity_load(const char *file, const char *key, const struct mod
 
 static void sensitivity_save(const char *file, const char *key, unsigned layers, const struct sensitivity *s)
 {
-    FILE *out = fopen(file, "w");
-    check(out, "cannot write %s", file);
+    char *temp = checked_malloc(strlen(file) + sizeof(".XXXXXX"));
+    sprintf(temp, "%s.XXXXXX", file);
+    const int fd = mkstemp(temp);
+    FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!out) {
+        if (fd >= 0) close(fd), unlink(temp);
+        free(temp);
+        fail("cannot write %s", file);
+    }
     fprintf(out, "{\"version\": %d, \"key\": \"%s\",\n \"matrices\": [", sensitivity_version(), key);
     for (size_t i = 0; i < s->count; ++i) {
         fprintf(out, "%s\n  {\"label\": \"%s\", \"elements\": %llu, \"kl\": [", i ? "," : "", s->labels[i],
@@ -722,7 +747,12 @@ static void sensitivity_save(const char *file, const char *key, unsigned layers,
         fputc(']', out);
     }
     fputs("]}\n", out);
-    check(fclose(out) == 0, "cannot write %s", file);
+    bool ok = !ferror(out) && fflush(out) == 0 && fsync(fd) == 0;
+    if (fclose(out)) ok = false;
+    if (ok) ok = rename(temp, file) == 0;
+    if (!ok) unlink(temp);
+    free(temp);
+    check(ok, "cannot write %s", file);
 }
 
 void sensitivity_cached(const char *file, const char (*checkpoint)[65], const struct reference *r, struct rows calibration,
@@ -735,9 +765,17 @@ void sensitivity_cached(const char *file, const char (*checkpoint)[65], const st
         sprintf(experimental, "%s.tilechol", file);
         file = experimental;
     }
-    char key[65];
-    if (file) sensitivity_key(r->model, checkpoint, (struct rows[]){calibration, english, italian}, key);
-    if (file && sensitivity_load(file, key, r->model, s)) {
+    // Old full tables serve both modes. Keep reduced tables out of older readers and full-report runs.
+    char full[65], reduced[65];
+    const char *key = full;
+    if (file) {
+        sensitivity_key(r->model, checkpoint, (struct rows[]){calibration, english, italian}, full);
+        if (!report_requested()) {
+            sha256_bytes((const uint8_t *)full, 64, reduced);
+            key = reduced;
+        }
+    }
+    if (file && sensitivity_load(file, key, full, r->model, s)) {
         free(experimental);
         return;
     }
