@@ -867,20 +867,62 @@ void moe_json(FILE *out, const struct sensitivity *s, const unsigned *widths)
 
 // ---- Measurement ----
 
-double moe_probe(const struct model *m, uint8_t *const *packed, const unsigned *bits, const unsigned *expert_bits,
-                 struct rows held, const uint32_t *top, const float *logp)
+// Limit the scorer's own sweeps to the unchanged layers. A different row batch changes the bits of MoE products.
+static struct stream probe_prefix(const struct model *m, struct rows held, unsigned from)
+{
+    struct stream prefix = {.fd = -1};
+    const struct composition *c = m->composition;
+    if (!from || from >= m->layers || c->loop.passes) return prefix;
+    const bool bound = c->checkpoint_layout == CHECKPOINT_BOUND_TEXT_V1;
+    if (bound) {
+        if (c->run_count != m->layers) return prefix;
+        for (unsigned l = 0; l < c->run_count; ++l) if (c->run[l].layer != l) return prefix;
+    } else if (c->checkpoint_layout != CHECKPOINT_ROLE_TAGGED) return prefix;
+
+    struct model cut = *m;
+    struct composition run = *c;
+    if (bound) run.run_count = from, cut.composition = &run;
+    else cut.layers = from;
+    struct reference r;
+    reference_map(&r, &cut);
+    const size_t T = held.length - 1;
+    if (bound) {
+        prefix = bound_text_sweep(&r, (struct rows){held.ids, held.count, T}, held.length, NULL, NULL);
+    } else {
+        prefix = stream_open(T * m->width * sizeof(float));
+        float *row = checked_malloc(prefix.row_bytes);
+        for (size_t j = 0; j < held.count; ++j) {
+            reference_embed(&r, NULL, held.ids + j * held.length, T, row);
+            stream_write(&prefix, j, 1, row);
+        }
+        free(row);
+        reference_sweep(&r, &prefix, held.count, T, NULL, NULL, NULL);
+    }
+    reference_close(&r);
+    return prefix;
+}
+
+static double moe_probe_from(const struct model *m, uint8_t *const *packed, const unsigned *bits, const unsigned *expert_bits,
+                             struct rows held, const uint32_t *top, const float *logp, unsigned from, const struct stream *prefix)
 {
     struct reference p;
     reference_map(&p, m);
     p.packed = packed, p.bits = bits, p.expert_bits = expert_bits;
     struct score *scores = checked_malloc(held.count * sizeof(struct score));
-    reference_score_kl(&p, held.ids, held.count, held.length, scores, top, logp);
+    if (prefix && prefix->fd >= 0) reference_score_kl_from(&p, held, from, prefix, scores, top, logp);
+    else reference_score_kl(&p, held.ids, held.count, held.length, scores, top, logp);
     double kl = 0, tokens = 0;
     for (size_t i = 0; i < held.count; ++i) kl += scores[i].kl, tokens += scores[i].tokens;
     free(scores);
     p.packed = NULL, p.bits = NULL, p.expert_bits = NULL;
     reference_close(&p);
     return kl / tokens;
+}
+
+double moe_probe(const struct model *m, uint8_t *const *packed, const unsigned *bits, const unsigned *expert_bits,
+                 struct rows held, const uint32_t *top, const float *logp)
+{
+    return moe_probe_from(m, packed, bits, expert_bits, held, top, logp, 0, NULL);
 }
 
 // A vocabulary matrix (the head against h, the embedding to nearest) at bits into codes, 4,096 rows at a time.
@@ -1270,6 +1312,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     check(packed != NULL, "out of memory");
     for (size_t i = 0; i < C; ++i) bits[i] = 4;
     double anchor_kappa[MOE_ANCHORS];
+    struct stream prefix = probe_prefix(m, held, check_layer);
     for (unsigned a = 0; a < t->anchor_count; ++a) {  // every expert of the anchor layer at 3 bits
         const unsigned l = t->anchors[a];
         const struct op *op;
@@ -1277,7 +1320,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
         double sum = 0;
         for (size_t e = 0; e < E; ++e) sum += t->errors[(l * E + e) * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS];
         packed[slot] = kept[l * EXPERT_WIDTHS + 3 - EXPERT_MIN_BITS], bits[slot] = 3;
-        const double kl = moe_probe(m, packed, bits, NULL, held, top, logp);
+        const double kl = moe_probe_from(m, packed, bits, NULL, held, top, logp, check_layer, l >= check_layer ? &prefix : NULL);
         if (spill) scratch_drop(packed[slot]);
         packed[slot] = NULL;
         anchor_kappa[a] = kl / sum;
@@ -1323,7 +1366,7 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
             if (spill)
                 for (unsigned b = WIDTH_TERNARY; b <= 4; ++b) scratch_drop(kept[l * EXPERT_WIDTHS + b - EXPERT_MIN_BITS]);
             packed[slot] = mixed, bits[slot] = 3;
-            const double kl = moe_probe(m, packed, bits, expert_bits, held, top, logp);
+            const double kl = moe_probe_from(m, packed, bits, expert_bits, held, top, logp, check_layer, &prefix);
             packed[slot] = NULL;
             free(mixed);
             snprintf(t->probe[t->probes].what, 48, "layer %u, %s", l, what[which]);
@@ -1335,19 +1378,21 @@ static void moe_measure(const struct reference *r, struct rows c, struct rows he
     // The head (against its input moment) and the embedding (to nearest) at 3 and 4 bits.
     const struct tensor *head_tensor = m->composition->matrices[0].binding->tensor;  // the tied head: the embedding
     const struct tensor *embedding = m->tied_embeddings ? head_tensor : m->composition->matrices[C - 1].binding->tensor;
-    for (int which = 0; which < 2; ++which)
+    for (int which = 0; which < 2; ++which) {
+        if (prefix.fd >= 0 && (which || m->tied_embeddings)) stream_close(&prefix);
         for (unsigned b = 3; b <= 4; ++b) {
             const size_t i = which ? C - 1 : 0;
             check(which ? !m->tied_embeddings : true, "experts: tied embeddings are not measured apart");
             uint8_t *codes = checked_malloc(pack_bytes(m->vocab, W, b));
             word_codes(which ? embedding : head_tensor, m->vocab, W, which ? NULL : head, b, codes);
             packed[i] = codes, bits[i] = b;
-            const double kl = moe_probe(m, packed, bits, NULL, held, top, logp);
+            const double kl = moe_probe_from(m, packed, bits, NULL, held, top, logp, check_layer, &prefix);
             packed[i] = NULL, bits[i] = 4;
             free(codes);
             (which ? t->embedding_kl : t->head_kl)[b - 3] = kl;
             fprintf(stderr, "experts: %s at %u bits: KL %.6f nat\n", which ? "embedding" : "head", b, kl);
         }
+    }
     for (size_t i = 0; i < L * EXPERT_WIDTHS; ++i)
         if (spill) scratch_unmap_reclaimable(kept[i]);
         else scratch_unmap(kept[i], layer_expert_bytes(m, NULL, i % EXPERT_WIDTHS + EXPERT_MIN_BITS));

@@ -28,14 +28,14 @@ int main(void)
             for (unsigned j = 0; j < TILES; ++j) assert(!!matmul[i][j] == (i == 4));
         }
         void *keys[] = {cache[0]}, *values[] = {cache[1]};
-        gpu_cache_reuse(true);
         assert(gpu_forward(rows, 1, 0, keys, values, vm_page_size));
-        id<MTLBuffer> first = kv_keys[0];
+        assert(!kv_keys && !kv_values);
         assert(gpu_begin(rows, 1, 1, keys, values, vm_page_size));
-        assert(kv_keys[0] == first && gpu_wait_layer(0));
+        assert(kv_keys[0].contents == keys[0] && kv_values[0].contents == values[0]);
+        assert(gpu_wait_layer(0));
         assert(gpu_end(rows, 1) >= 0);
-        assert(gpu_forward(rows, 513, 0, keys, values, sizeof(cache[0])) && kv_keys[0] != first);
-        gpu_cache_reuse(false);
+        assert(!kv_keys && !kv_values);
+        assert(gpu_forward(rows, 513, 0, keys, values, sizeof(cache[0])));
         assert(!kv_keys && !kv_values);
 
         buffer = (id)[FailedCommand new];

@@ -205,7 +205,6 @@ bool gpu_open(const struct gpu_model *m, void (*reserve)(size_t), size_t budget)
         const size_t rope_bytes = head_width / 2 * sizeof(float), half_rows = (size_t)CAPACITY * largest * 2;
         const size_t width_rows = (size_t)CAPACITY * m->width * sizeof(float), kv_rows = (size_t)CAPACITY * m->kv * sizeof(float);
         const size_t hidden_rows = (size_t)CAPACITY * m->hidden * sizeof(float), split_rows = (size_t)SPLITS * SPLIT_TOKENS * largest * sizeof(float);
-        gpu_cache_reuse(false);
         model = *m;
         id<MTLLibrary> library = open_library();
         if (!library) return false;
@@ -1026,29 +1025,14 @@ static bool finish(float *xs, unsigned n)
     return true;
 }
 
-static bool reuse_cache;
-
-void gpu_cache_reuse(bool enable)
-{
-    reuse_cache = enable;
-    if (!enable) kv_keys = kv_values = nil;
-}
-
 static void release_pass(void)
 {
     e = nil, buffer = nil;
-    if (!reuse_cache) kv_keys = kv_values = nil;
+    kv_keys = kv_values = nil;
 }
 
 static bool map_cache(void *const *keys, void *const *values, size_t bytes)
 {
-    if (kv_keys.count == model.layers) {
-        unsigned l = 0;
-        for (; l < model.layers; ++l)
-            if (kv_keys[l].contents != keys[l] || kv_values[l].contents != values[l] ||
-                kv_keys[l].length != bytes || kv_values[l].length != bytes) break;
-        if (l == model.layers) return true;
-    }
     kv_keys = [NSMutableArray arrayWithCapacity:model.layers], kv_values = [NSMutableArray arrayWithCapacity:model.layers];
     for (unsigned l = 0; l < model.layers; ++l) {
         id<MTLBuffer> k = borrow(keys[l], bytes, NULL), v = borrow(values[l], bytes, NULL);

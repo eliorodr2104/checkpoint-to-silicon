@@ -25,8 +25,6 @@ struct gpu_model {
 bool gpu_open(const struct gpu_model *model, void (*reserve)(size_t), size_t budget);
 // The rotary frequencies and their cos/sin gain from the next pass on (dynamic YaRN, native.c's rope_rotate).
 void gpu_rope(const float *frequency, float gain);
-// Opt in only for stable KV mappings. Disable between passes before unmapping or changing protection.
-void gpu_cache_reuse(bool enable);
 // x: T rows of `width` floats, the embeddings in, the last hidden states (before the output norm) out.
 // keys[l], values[l]: layer l's FP16 keys and values in the CPU's KV cache, `kv` halves per position, page aligned.
 // Each is wrapped without a copy for `bytes` (a page multiple covering position + T positions): Metal wires what a
