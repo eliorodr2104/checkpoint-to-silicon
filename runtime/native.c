@@ -4204,7 +4204,7 @@ static inline uint64_t attention_detail_start(void)
 #if MODEL_DFLASH || MODEL_MIXED_HYPER
 #include "tech/group32.h"
 #endif
-#if MODEL_MIXED_HYPER
+#if MODEL_MIXED_HYPER && !MODEL_COMPACT_HYPER
 static bool mixed_hyper;
 #endif
 #if MODEL_DFLASH
@@ -6755,7 +6755,11 @@ int main(int argc, char **argv)
              "Forward-only DeltaNet/hyper: off if unset. Explicit greedy lookup needs bounded memory, NEON/CPU,\n"
              "FP16 RAM KV or compact KV5 in RAM or on disk, affine NEON kernels, and direct DeltaNet.\n"
              "Use MODEL_DELTANET_DIRECT_TOKENS=N+1 for N drafts. Other arithmetic paths take ordinary steps.\n"
+#if MODEL_COMPACT_HYPER
+             "Compact hyper projections are always active. MODEL_HYPER_MIXED=0 requires a paired --hyper mixed link.\n"
+#else
              "MODEL_HYPER_MIXED=1: enable the optional --hyper mixed projections (changes model numerics).\n"
+#endif
              "MODEL_VERIFY_METAL=1: hybrid ops during forward verification only (neon prefill, default HYBRID_OPS=32).\n"
              "MODEL_EXPERT_RECENT=1 weights routes by token age and active slot capacity.\n"
              "MODEL_EXPERT_PAIR=1 pairs adjacent expert reads. MODEL_EXPERT_COST=1 weights slot demand by transfer cost.\n"
@@ -6791,6 +6795,9 @@ int main(int argc, char **argv)
         return argc == 1;
     }
     check((uintptr_t)weight_end - (uintptr_t)weight_start == OPERAND_BYTES, "invalid embedded operand size");
+#if MODEL_COMPACT_HYPER
+    check(setting("HYPER_MIXED", 1, 1), "MODEL_HYPER_MIXED=0: compact hyper has no BF16 fallback");
+#endif
     const char *qsa = SETTING("QSA");
     check(!qsa || !strcmp(qsa, "0") || !strcmp(qsa, "1"), "MODEL_QSA: expected 0 or 1");
     qsa_enabled = qsa && *qsa == '1';
@@ -6821,6 +6828,9 @@ int main(int argc, char **argv)
 #endif
 #if MODEL_MIXED_HYPER
         printf("\"mixed_hyper\":true,");
+#if MODEL_COMPACT_HYPER
+        printf("\"compact_hyper\":true,");
+#endif
 #endif
         unsigned lookup_formats = 0;
 #if FORWARD_LOOKUP_AVAILABLE
@@ -7079,9 +7089,9 @@ int main(int argc, char **argv)
     metal_request.backend = prefill_on;
     const bool hybrid_requested = !strcmp(prefill_on, "hybrid");
     fp8_inputs = setting("FP8_INPUTS", 0, 1);
-#if MODEL_MIXED_HYPER
+#if MODEL_MIXED_HYPER && !MODEL_COMPACT_HYPER
     mixed_hyper = setting("HYPER_MIXED", 0, 1);
-#else
+#elif !MODEL_MIXED_HYPER
     check(!setting("HYPER_MIXED", 0, 1), "MODEL_HYPER_MIXED requires link-staged --hyper mixed");
 #endif
     bool on_cpu = kv_spill_enabled || !strcmp(prefill_on, "cpu") || !strcmp(prefill_on, "neon") || hybrid_requested;

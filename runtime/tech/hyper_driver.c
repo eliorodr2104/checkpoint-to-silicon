@@ -122,14 +122,28 @@ static void hyper_read_product(const struct hyper_p *p, const struct hyper_w *w,
     const size_t limit = (2 * (size_t)channels + MODEL_HYPER_RANK_MAX) * sizeof(float);
 #if MODEL_MIXED_HYPER
     const struct mixed_projection *packed = NULL;
-    if (mixed_hyper && inject) {
+#if !MODEL_COMPACT_HYPER
+    if (mixed_hyper && inject)
+#endif
+    {
         for (size_t i = 0; i < sizeof(mixed_rows) / sizeof(*mixed_rows); ++i)
             if (mixed_rows[i].source == w->down) {
                 packed = mixed_rows + i;
                 break;
             }
-        check(packed && p->rank == MIX_RANK && channels == MIX_CHANNELS && w->up == w->down + 2ull * MIX_CHANNELS * MIX_RANK,
-              "mixed hyper: unbound projection");
+        check(packed && p->rank == MIX_RANK && channels == MIX_CHANNELS, "mixed hyper: unbound projection");
+#if MODEL_COMPACT_HYPER
+        const size_t groups = (size_t)MIX_CHANNELS * MIX_RANK / 32;
+        check(packed->down == w->down && packed->up == w->up &&
+              (packed->db == 4 || packed->db == 8) && (packed->ub == 4 || packed->ub == 8) &&
+              w->up == w->down + groups * (2 + 4 * packed->db) &&
+              w->up + groups * (2 + 4 * packed->ub) <= OPERAND_BYTES &&
+              (inject ? w->inject == w->up + groups * (2 + 4 * packed->ub) &&
+                        w->inject + (size_t)p->streams * MIX_CHANNELS / 32 * 34 <= OPERAND_BYTES : w->inject == SIZE_MAX),
+              "compact hyper: invalid projection");
+#else
+        check(w->up == w->down + 2ull * MIX_CHANNELS * MIX_RANK, "mixed hyper: unbound projection pair");
+#endif
     }
 #endif
 #if MODEL_GPU_HYBRID
@@ -157,10 +171,28 @@ static void hyper_read_product(const struct hyper_p *p, const struct hyper_w *w,
 #if MODEL_MIXED_HYPER
     if (packed) {
         kscope_set(K_HYPER, packed->db);
+#if MODEL_COMPACT_HYPER
+        if (inject && T == 1) {
+            // Down and injection see the same normalized row. Pack it once per decode read.
+            int8_t input[MIX_CHANNELS];
+            float scales[MIX_CHANNELS / 32];
+            g32_pack(Hn, MIX_CHANNELS / 32, input, scales);
+            g32_packed_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, input, scales, down, 1);
+            kscope_set(K_HYPER, 8);
+            g32_packed_product(w->inject, 8, p->streams, MIX_CHANNELS, input, scales, inject, 1);
+        } else {
+            g32_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T);
+            if (inject) {
+                kscope_set(K_HYPER, 8);
+                g32_product(w->inject, 8, p->streams, MIX_CHANNELS, Hn, inject, T);
+            }
+        }
+#else
         g32_product(packed->down, packed->db, MIX_RANK, MIX_CHANNELS, Hn, down, T);
         const struct bf16_job job = {bf16_rows(w->inject), Hn, inject, p->streams};
         kscope_set(K_HYPER, KBITS_BF16);
         bf16_neon(1, &job, channels, T);
+#endif
     } else
 #endif
     if (sme) {
