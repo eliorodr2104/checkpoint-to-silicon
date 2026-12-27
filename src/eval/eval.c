@@ -678,12 +678,6 @@ static bool score_groups_independent(void)
     return !skip || !(strtof(skip, NULL) > 0);
 }
 
-// run_program and env look a name without a slash up on PATH, where the binary just linked in this directory is not.
-static char *local_program(const char *binary)
-{
-    return strchr(binary, '/') ? checked_strdup(binary) : path_join(".", binary);
-}
-
 static void run_native_score(const char *binary, const char *work, size_t group, const char *top,
                              bool decode, size_t rows, char **output)
 {
@@ -706,7 +700,7 @@ static void run_native_score(const char *binary, const char *work, size_t group,
     args[i++] = row_setting;
     if (decode) args[i++] = "MODEL_SCORE_STEP=1";
     if (native_memory_setting(memory)) args[i++] = memory;
-    char *program = local_program(binary);
+    char *program = program_path(binary);
     args[i++] = program;
     args[i] = "score";
     run_program(args, work, output);
@@ -1017,7 +1011,7 @@ void checkpoint_index_hash(const struct model *m, char digest[65])
 void gate_binding_json(FILE *out, const struct model *m, const char *binary, unsigned domains, size_t readout_rows,
                        const char *readout_mask)
 {
-    char *text, *program = local_program(binary);
+    char *text, *program = program_path(binary);
     run_program((const char *const[]){program, "info", NULL}, NULL, &text);
     free(program);
     const char *error;
@@ -1347,7 +1341,7 @@ static void clear_mapped_rows(void)
 
 static unsigned mapped_info(const char *binary, char layout[65], bool reference)
 {
-    char *text, *program = local_program(binary);
+    char *text, *program = program_path(binary);
     run_program((const char *const[]){program,"info",NULL}, NULL, &text);
     free(program);
     const char *why = NULL;
@@ -1397,7 +1391,7 @@ static void mapped_scores(const char *binary, const char *directory, const struc
     const char *batch = side == GATE_DECODE ? "MODEL_BATCH=1" : "MODEL_BATCH=8";
     char window[64];
     snprintf(window, sizeof(window), "MODEL_SCORE_ROWS=%zu", side == GATE_DECODE ? 0 : count*LANGUAGES*(g ? 1 : PANELS));
-    char *output, *program = local_program(binary);
+    char *output, *program = program_path(binary);
     char write_top[sizeof("MODELC_WRITE_TOP=")+(teacher ? strlen(teacher) : 0)];
     const char *args[14] = {"/usr/bin/env","-u","MODELC_NATIVE_ROWS","-u","MODELC_WRITE_TOP",
                             batch,window,"MODEL_VERIFY=full","MODEL_SCORE_PROGRESS=1"};

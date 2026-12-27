@@ -872,6 +872,7 @@ static void discard_package(void)
         free(path);
     }
     rmdir(pending_package);
+    temp_dir_forget(pending_package);
     free(pending_package);
     pending_package = NULL;
 }
@@ -1104,6 +1105,7 @@ static void hybrid_package(const struct compile_options *o)
     char *dir = path_sibling(o->output, ".package-XXXXXX");
     check(mkdtemp(dir), "compile: cannot create package staging directory");
     pending_package = dir;
+    temp_dir_remove_on_signal(dir);
     check(!atexit(discard_package), "compile: cannot register package cleanup");
     for (size_t i = 7; i < sizeof(package_files)/sizeof(*package_files); ++i) {
         char *src = path_join(o->model, package_files[i]), *dst = path_join(dir, package_files[i]);
@@ -1116,6 +1118,7 @@ static void hybrid_package(const struct compile_options *o)
     else hybrid_search(o, dir, binary);
     free(binary);
     check(!renamex_np(dir, o->output, RENAME_EXCL), "compile: cannot publish package: %s", strerror(errno));
+    temp_dir_forget(dir);
     free(dir);
     pending_package = NULL;
 }
@@ -1124,7 +1127,9 @@ static char *pending_work;
 
 static void discard_work(void)
 {
-    if (pending_work) removefile(pending_work, NULL, REMOVEFILE_RECURSIVE);
+    if (!pending_work) return;
+    removefile(pending_work, NULL, REMOVEFILE_RECURSIVE);
+    temp_dir_forget(pending_work);
     pending_work = NULL;
 }
 
@@ -1197,7 +1202,7 @@ int compile_model(const struct compile_options *o)
     else snprintf(work, length, "%s.build-XXXXXX", o->output);
     if (!o->keep_build) check(!atexit(discard_work), "compile: cannot register work cleanup");
     check(mkdtemp(work), "mkdtemp %s: %s", work, strerror(errno));
-    if (!o->keep_build) pending_work = work;
+    if (!o->keep_build) pending_work = work, temp_dir_remove_on_signal(work);
     if (o->keep_build) fprintf(stderr, "compile: working in %s\n", work);
     snprintf(schedule, length + 16, "%s/schedule.h", work);
     snprintf(scratch, length + 16, "%s/rows.txt", work);
