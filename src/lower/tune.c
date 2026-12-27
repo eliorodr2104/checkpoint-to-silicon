@@ -58,6 +58,7 @@ static unsigned tune_languages(const struct panels *p)
 }
 enum { SWEEP_MOST = 5, EXPERT_BUDGET_STEP = 256 << 20 };
 static const double NOISE = 0.03;
+static const double CLEAR = 0.15;  // both B runs this much slower than the first A: the last A is skipped (clearly_slower)
 
 enum { POOL_KNOBS = KNOB_SME_WIDE };
 static const unsigned POOL_VALUES[POOL_KNOBS][3] = {
@@ -147,6 +148,10 @@ static void hash_file(CC_SHA256_CTX *digest, const char *path)
     CC_SHA256_Update(digest, hash, 64);
 }
 
+// The key keeps everything that can move a timing or a choice, whole. Not narrowed, on purpose: the compiler executable
+// (it holds the search itself, the link flags and struct tuning's layout, which a complete record is a copy of), all of
+// runtime/ (linked into the measured binary) and the OS build (scheduler, Metal driver). Only the host name is replaced,
+// by the hardware UUID: it follows the network, so moving a laptop threw hours of tuning away.
 static bool sweep_cache_id(const struct tune_inputs *r, const struct target *target, const struct panels *p,
                            const struct tuning *t, unsigned formats, bool experts, char id[65])
 {
@@ -162,13 +167,17 @@ static bool sweep_cache_id(const struct tune_inputs *r, const struct target *tar
     char compiler[PATH_MAX];
     uint32_t length = sizeof(compiler);
     if (!r || !r->runtime_id || uname(&host) || _NSGetExecutablePath(compiler, &length)) return false;
+    uuid_t hardware;
+    if (gethostuuid(hardware, &(const struct timespec){.tv_sec = 5})) return false;
+    memset(host.nodename, 0, sizeof(host.nodename));
+    memcpy(host.nodename, hardware, sizeof(hardware));
     unsigned active;
     size_t cpu_size = sizeof(active);
     if (sysctlbyname("hw.activecpu", &active, &cpu_size, NULL, 0) || cpu_size != sizeof(active) || !active) return false;
 
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
-    static const char version[] = "modelc tune sweeps v7";
+    static const char version[] = "modelc tune sweeps v8";
     CC_SHA256_Update(&digest, version, sizeof(version));
     CC_SHA256_Update(&digest, r->runtime_id, 64);
     if (r->metallib) {
@@ -536,12 +545,12 @@ static struct measurement one(const char *binary, const char *const *settings, c
 }
 
 static bool verify_repetitions(struct server *s, const uint32_t *ids, unsigned count, unsigned prompt, unsigned step,
-                               int repeats, double *cost)
+                               bool keeps, int repeats, double *cost)
 {
     struct measurement best = {0};
     for (int i = 0; i < repeats; ++i) {
-        const struct measurement m = step ? server_verify(s, ids, count, prompt, step) : server_bench(s, ids, count, prompt);
-        if (step && (!m.verify_reusable || m.reused_tokens != prompt)) return false;
+        const struct measurement m = server_verify(s, ids, count, prompt, step);
+        if (m.verify_reusable != keeps || m.reused_tokens != (keeps ? prompt : 0)) return false;
         if (!i || m.prefill_ms + m.decode_ms < best.prefill_ms + best.decode_ms) best = m;
     }
     check(best.decode_steps, "tune: empty draft verification measurement");
@@ -549,42 +558,46 @@ static bool verify_repetitions(struct server *s, const uint32_t *ids, unsigned c
     return true;
 }
 
-// Every depth warms up on the same suffix even when it can keep the prompt. If the first warmup reports that it
-// cannot rewind, finish just the original one-token trial here. A later loss of reuse invalidates the entire curve.
-static unsigned verify_prefix_curve(const char *binary, const struct tuning *t, const uint32_t *ids, unsigned count,
-                                     unsigned prompt, int repeats, double *cost, const char **status)
+// Every depth in one process; how many were measured, all or none. A runtime that keeps the prompt warms each depth up on
+// the same suffix. One that cannot (streamed experts, compact KV, recurrent state) prefills it again on every request, as
+// a process of its own would, and that prefill leaves the same state before every depth: it is at least one 256-token
+// block, after which an expert use from the depth before weighs 0.95^256 in the eviction. The request before is then
+// the warm-up. A change between the two within the curve invalidates it.
+static unsigned verify_curve(const char *binary, const struct tuning *t, const uint32_t *ids, unsigned count,
+                             unsigned prompt, int repeats, double *cost, const char **status)
 {
     struct environment e;
     struct server s;
     server_open(&s, binary, environment(&e, t, NULL));
-    struct measurement warm = server_verify(&s, ids, count, prompt, STEPS[0]);
-    if (!warm.verify_reusable) {
-        verify_repetitions(&s, ids, count, prompt, 0, repeats, cost);
-        server_close(&s);
-        *status = "independent sessions (runtime could not keep the prompt)";
-        return 1;
-    }
+    const bool keeps = server_verify(&s, ids, count, prompt, STEPS[0]).verify_reusable;
     unsigned finished = 0;
-    for (int i = 0; i < TUNE_STEPS; ++i) {
-        if (i) warm = server_verify(&s, ids, count, prompt, STEPS[i]);
-        if (!warm.verify_reusable || (i && warm.reused_tokens != prompt)
-            || !verify_repetitions(&s, ids, count, prompt, STEPS[i], repeats, cost + i)) break;
-        ++finished;
+    for (; finished < TUNE_STEPS; ++finished) {
+        if (keeps && finished) {
+            const struct measurement warm = server_verify(&s, ids, count, prompt, STEPS[finished]);
+            if (!warm.verify_reusable || warm.reused_tokens != prompt) break;
+        }
+        if (!verify_repetitions(&s, ids, count, prompt, STEPS[finished], keeps, repeats, cost + finished)) break;
     }
     server_close(&s);
-    *status = finished == TUNE_STEPS ? "one session with an identical prompt"
-                                     : "independent sessions (prompt stopped being reusable)";
+    *status = finished < TUNE_STEPS ? "independent sessions (prompt reuse changed)"
+              : keeps ? "one session with an identical prompt" : "one session, a new prefill per depth";
     return finished == TUNE_STEPS ? finished : 0;
+}
+
+// run_program looks a name without a slash up on PATH, where the binary just linked in this directory is not.
+static char *local_program(const char *binary)
+{
+    return strchr(binary, '/') ? checked_strdup(binary) : path_join(".", binary);
 }
 
 // What the binary declares (its info): whether it has a GPU path, the KV formats its attention keeps (bit f: format
 // f; FP16 alone for a binary from before the field) and its expert file's size (0: no experts).
 static bool binary_info(const char *binary, unsigned *kv_formats, double *expert_file_bytes)
 {
-    const char *argv[] = {binary, "info", NULL};
-    char *text;
+    char *text, *program = local_program(binary);
     const char *error = NULL;
-    run_program(argv, NULL, &text);
+    run_program((const char *const[]){program, "info", NULL}, NULL, &text);
+    free(program);
     struct json *info = json_parse(text, &error);
     check(info, "%s info: %s", binary, error);
     const bool gpu = json_bool(info, "gpu", false);
@@ -622,9 +635,12 @@ static size_t expert_budget(double core_bytes, double file_bytes, size_t child_m
 // counter needs ~1 s to settle).
 enum trial { DECODE, EXPERT_DECODE, MEDIUM, LONG, LONG_EXACT, SME, GPU };
 struct sample { double ms, joules; };
-struct kv_work { unsigned requests, prefill_tokens; };
+// requests, prefill_tokens: what the context trials cost. For a caller that only needs to know that a candidate lost,
+// not by how much: early skips the last A (clearly_slower), and carry keeps the A server a serial comparison ends on
+// for the next one, whose A must have the same settings; the caller closes it.
+struct trial_work { unsigned requests, prefill_tokens; bool early; struct server *carry; };
 
-static struct sample trial_run(struct server *s, enum trial trial, const uint32_t *ids, struct kv_work *work)
+static struct sample trial_run(struct server *s, enum trial trial, const uint32_t *ids, struct trial_work *work)
 {
     static const unsigned GPU_LENGTHS[] = {16, 32, 64, 128, 512};
     struct measurement m;
@@ -669,34 +685,56 @@ static struct sample trial_run(struct server *s, enum trial trial, const uint32_
     return (struct sample){0, 0};
 }
 
+// After A B B: whether b lost whatever the last A reads. With both B runs 1.15 a or more, it would have to read over
+// 1.23 a to bring (b1 + b2) / (a + a2) under 1 + NOISE. Only a loss ends early: a candidate is taken on all four runs.
+static bool clearly_slower(double a, const double b[2])
+{
+    return ROUNDS == 1 && fmin(b[0], b[1]) >= (1 + CLEAR) * a;
+}
+
+// The ratios of b to a from their sums over runs[side] runs.
+static void trial_ratios(const struct sample sum[2], const unsigned runs[2], double *time, double *energy)
+{
+    const double scale = (double)runs[0] / runs[1];
+    *time = sum[1].ms / sum[0].ms * scale, *energy = sum[0].joules > 0 ? sum[1].joules / sum[0].joules * scale : 1;
+}
+
 // b against a, A B B A order after one warm-up each: time and energy ratios.
-static bool abba(struct server *a, struct server *b, enum trial trial, const uint32_t *ids, double *time, double *energy,
-                 struct kv_work *work)
+static bool abba(struct server *a, struct server *b, enum trial trial, const uint32_t *ids, bool early, double *time,
+                 double *energy, struct trial_work *work)
 {
     trial_run(a, trial, ids, work);
     if (a->memory_failed) return false;
     trial_run(b, trial, ids, work);
     if (b->memory_failed) return false;
     struct sample sum[2] = {{0, 0}, {0, 0}};
-    for (int r = 0; r < ROUNDS; ++r)
-        for (int i = 0; i < 4; ++i) {
-            const int side = i == 1 || i == 2;
-            struct server *s = side ? b : a;
-            const struct sample x = trial_run(s, trial, ids, work);
-            if (s->memory_failed) return false;
-            sum[side].ms += x.ms, sum[side].joules += x.joules;
-        }
-    *time = sum[1].ms / sum[0].ms, *energy = sum[0].joules > 0 ? sum[1].joules / sum[0].joules : 1;
+    unsigned runs[2] = {0, 0};
+    double slow[2];
+    for (int i = 0; i < 4 * ROUNDS; ++i) {
+        const int side = i % 4 == 1 || i % 4 == 2;
+        struct server *s = side ? b : a;
+        const struct sample x = trial_run(s, trial, ids, work);
+        if (s->memory_failed) return false;
+        sum[side].ms += x.ms, sum[side].joules += x.joules, ++runs[side];
+        if (side) slow[i % 4 - 1] = x.ms;
+        if (early && i == 2 && clearly_slower(sum[0].ms, slow)) break;
+    }
+    trial_ratios(sum, runs, time, energy);
     return true;
 }
 
 // Recreate the same per-side request history on a reopen. Warm-up and replay are outside the measured A B B A samples.
 static void abba_serial(const char *binary, const char *const *const settings[2], enum trial trial,
-                        const uint32_t *ids, double *time, double *energy, struct kv_work *work)
+                        const uint32_t *ids, bool early, double *time, double *energy, struct trial_work *work)
 {
-    struct server s = {0};
+    struct server s = {0}, *carry = work ? work->carry : NULL;
     struct sample sum[2] = {{0, 0}, {0, 0}};
     unsigned seen[2] = {0, 0}, active = 2;
+    double slow[2];
+    if (carry && carry->pid) {  // still on A: one warm-up, like the server a paired sweep keeps
+        s = *carry, *carry = (struct server){0}, active = 0;
+        trial_run(&s, trial, ids, work);
+    }
     for (unsigned i = 0; i < 4 * ROUNDS; ++i) {
         const unsigned side = i % 4 == 1 || i % 4 == 2;
         if (side != active) {
@@ -707,14 +745,17 @@ static void abba_serial(const char *binary, const char *const *const settings[2]
         }
         const struct sample x = trial_run(&s, trial, ids, work);
         sum[side].ms += x.ms, sum[side].joules += x.joules, ++seen[side];
+        if (side) slow[i % 4 - 1] = x.ms;
+        if (early && i == 2 && clearly_slower(sum[0].ms, slow)) break;
     }
-    server_close(&s);
-    *time = sum[1].ms / sum[0].ms, *energy = sum[0].joules > 0 ? sum[1].joules / sum[0].joules : 1;
+    if (carry && active == 0) *carry = s;
+    else server_close(&s);
+    trial_ratios(sum, seen, time, energy);
 }
 
 static bool compare_trials(const char *binary, const struct tuning *t, struct server *kept,
                            const char *const *a_settings, const char *const *b_settings, enum trial trial,
-                           const uint32_t *ids, bool medium_first, double *time, double *energy, struct kv_work *work)
+                           const uint32_t *ids, bool medium_first, double *time, double *energy, struct trial_work *work)
 {
     // The parent may have touched more pages since the tune's cache key was selected.
     if (!t->serial_abba && memory_budget && comparison_memory(t) > native_memory_room() / 2) return false;
@@ -735,8 +776,11 @@ static bool compare_trials(const char *binary, const struct tuning *t, struct se
     for (unsigned i = 0; ok && i < (contexts ? 2u : 1u); ++i) {
         const bool shorter = contexts && order[i] == MEDIUM;
         double *m = shorter ? &medium : time, *j = shorter ? &medium_energy : energy;
-        if (t->serial_abba) abba_serial(binary, settings, order[i], ids, m, j, work);
-        else ok = abba(a, &b, order[i], ids, m, j, work);
+        // Two contexts give the geometric mean of their ratios: only a second one can settle it, once the first is no gain
+        // (then the mean is at least sqrt(1.15), a loss).
+        const bool early = work && work->early && (!contexts || (i && (order[0] == MEDIUM ? medium : *time) >= 1));
+        if (t->serial_abba) abba_serial(binary, settings, order[i], ids, early, m, j, work);
+        else ok = abba(a, &b, order[i], ids, early, m, j, work);
     }
     server_close(&b);
     server_close(&local);
@@ -778,9 +822,10 @@ static unsigned score_rows(const char *binary, const char *const *settings, cons
         previous[n] = value ? checked_strdup(value) : NULL;
         setenv(names[n], settings[n] + name + 1, 1);
     }
-    char *output;
+    char *output, *program = local_program(binary);
     const double start = cost ? seconds() : 0;
-    run_program((const char *const[]){binary, "score", NULL}, work, &output);
+    run_program((const char *const[]){program, "score", NULL}, work, &output);
+    free(program);
     if (cost) {
         cost->elapsed += seconds() - start;
         cost->positions += (size_t)rows * (length - 1);
@@ -801,7 +846,8 @@ static unsigned score_rows(const char *binary, const char *const *settings, cons
     return rows;
 }
 
-// NLL change per token of b against a over paired rows: -1 better, 1 worse beyond one standard error, 0 within it.
+// NLL change per token of b against a over paired rows: -1 better, 1 worse beyond one standard error, 0 within it. A
+// score that is not finite on either side is worse, with a NAN change: no comparison may read it as neutral.
 static int quality_change(const double *a, const double *b, unsigned rows, unsigned length, double *change)
 {
     double mean = 0, squares = 0;
@@ -809,6 +855,10 @@ static int quality_change(const double *a, const double *b, unsigned rows, unsig
     mean /= rows;
     for (unsigned k = 0; k < rows; ++k) squares += pow((b[k] - a[k]) / (length - 1) - mean, 2);
     const double error = rows > 1 ? sqrt(squares / (rows - 1) / rows) : 0;
+    if (!isfinite(mean) || !isfinite(error)) {
+        *change = NAN;
+        return 1;
+    }
     *change = mean;
     return mean > error ? 1 : mean < -error ? -1 : 0;
 }
@@ -884,7 +934,7 @@ static bool sweep(struct tuning *t, const char *binary, int knob, const unsigned
     const char *extra[SWEEP_MOST][5] = {{NULL}};
     struct environment e, baseline;
     struct server a = {0};
-    struct kv_work kv = {0};
+    struct trial_work kv = {.early = true, .carry = &a};
     double time[SWEEP_MOST] = {1}, second[SWEEP_MOST] = {quality ? 0 : 1}, nll[2][2 * 64];
     int verdict[SWEEP_MOST] = {0};
     for (int c = 0; c < n; ++c) {
@@ -978,7 +1028,8 @@ static bool sme_trial(struct sme_sweep *w, const struct tuning *t, const struct 
     struct environment e;
     double energy;
     const char *const *candidate = environment_limit(&e, t, on_sme, comparison_memory(t));
-    return compare_trials(w->binary, t, &w->a, baseline, candidate, SME, p->ids[__builtin_ctz(p->mask)], false, time, &energy, NULL);
+    struct trial_work work = {.early = true};  // no carry: candidates are scored between trials, with all the memory
+    return compare_trials(w->binary, t, &w->a, baseline, candidate, SME, p->ids[__builtin_ctz(p->mask)], false, time, &energy, &work);
 }
 
 static int sme_quality(struct sme_sweep *w, const struct tuning *t, const struct panels *p, const char *work,
@@ -1410,9 +1461,8 @@ static bool tune_attempt(const char *binary, const struct target *target, const 
     for (int c = 0; c < 2; ++c) {
         const unsigned prompt = c ? LONG_CONTEXT : 256;
         double *cost = c ? t->verify_cost_long : t->verify_cost;
-        const char *status = "independent sessions (streamed experts)";
-        const unsigned finished = !t->expert_budget || t->expert_budget >= expert_file
-                                  ? verify_prefix_curve(binary, t, ids, prompt + 128, prompt, repeats, cost, &status) : 0;
+        const char *status;
+        const unsigned finished = verify_curve(binary, t, ids, prompt + 128, prompt, repeats, cost, &status);
         fprintf(stderr, "tune: draft verification at %u tokens: %s\n", prompt, status);
         for (unsigned i = finished; i < TUNE_STEPS; ++i) {
             char setting[32];
@@ -1534,7 +1584,8 @@ void tuning_json(FILE *out, const struct tuning *t)
     row(out, "cost", t->verify_cost, TUNE_STEPS, "%.2f"), fputs(", ", out);
     row(out, "cost_long", t->verify_cost_long, TUNE_STEPS, "%.2f");
     fprintf(out, "},\n  \"sweeps\": {\"rule\": \"A B B A x %d against the current value; a candidate wins beyond %.0f%% "
-                 "time, or on energy or NLL (one paired SE) within it\"", ROUNDS, NOISE * 100);
+                 "time, or on energy or NLL (one paired SE) within it; the last A is skipped once both B runs are %.0f%% "
+                 "slower\"", ROUNDS, NOISE * 100, CLEAR * 100);
     if (*t->sweeps) fprintf(out, ",\n    %s", t->sweeps);
     fputs("}}", out);
 }

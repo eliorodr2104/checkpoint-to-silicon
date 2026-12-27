@@ -3,6 +3,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -407,12 +409,52 @@ bool local_reference_id(char id[65])
     return true;
 }
 
+// The build UUID of the loaded library that defines symbol.
+static bool library_uuid(const char *symbol, char text[33])
+{
+    Dl_info image;
+    const void *address = dlsym(RTLD_DEFAULT, symbol);
+    if (!address || !dladdr(address, &image)) return false;
+    const struct mach_header_64 *header = image.dli_fbase;
+    const struct load_command *c = (const struct load_command *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i, c = (const struct load_command *)((const char *)c + c->cmdsize))
+        if (c->cmd == LC_UUID) {
+            const uint8_t *uuid = ((const struct uuid_command *)c)->uuid;
+            for (unsigned b = 0; b < 16; ++b) snprintf(text + 2 * b, 3, "%02x", uuid[b]);
+            return true;
+        }
+    return false;
+}
+
 enum { REFERENCE_VARIABLES = 4 };
 
-static bool reference_settings(struct utsname *host, char (*environment)[65])
+// What outside this executable identifies its numbers.
+// SETTINGS_TEACHER, the reference's own forward and scores: the CPU family (Accelerate picks its kernels by it) and the
+// builds of BLAS and libm, the only system code that computes them. A call into another library must be added here. The
+// kernel version changes with every OS update and cost hours of teacher for the same bits.
+// SETTINGS_SYSTEM, for the caches and stages of other files, which also cover the sensitivity search (vDSP, vForce) and
+// scores of native binaries: the whole OS version, and the CPU family in place of the host name, which follows the
+// network. SETTINGS_LEGACY: the whole uname, as in records written before 2026-12-27; also when a part of the others
+// cannot be identified.
+enum settings { SETTINGS_TEACHER, SETTINGS_SYSTEM, SETTINGS_LEGACY };
+
+static bool reference_settings(struct utsname *host, char (*environment)[65], enum settings scope)
 {
     memset(host, 0, sizeof(*host));
     if (uname(host)) return false;
+    uint32_t family;
+    size_t size = sizeof(family);
+    char blas[33], libm[33];
+    if (scope != SETTINGS_LEGACY && !sysctlbyname("hw.cpufamily", &family, &size, NULL, 0) && size == sizeof(family) &&
+        library_uuid("cblas_sgemm", blas) && library_uuid("expf", libm)) {
+        memset(host->nodename, 0, sizeof(host->nodename));
+        snprintf(host->nodename, sizeof(host->nodename), "cpu %08x", family);
+        if (scope == SETTINGS_TEACHER) {
+            memset(host->release, 0, sizeof(host->release));
+            memset(host->version, 0, sizeof(host->version));
+            snprintf(host->version, sizeof(host->version), "blas %s libm %s", blas, libm);
+        }
+    }
     static const char *const variables[REFERENCE_VARIABLES] = {
         "MODELC_ROPE_SCALING", "MODELC_THREADS", "VECLIB_MAXIMUM_THREADS", "VECLIB_NUM_THREADS"
     };
@@ -438,7 +480,7 @@ bool reference_settings_id(char id[65])
     struct utsname host;
     char environment[REFERENCE_VARIABLES][65];
     uint8_t bytes[sizeof(host) + sizeof(environment)];
-    if (!reference_settings(&host, environment)) return false;
+    if (!reference_settings(&host, environment, SETTINGS_SYSTEM)) return false;
     memcpy(bytes, &host, sizeof(host));
     memcpy(bytes + sizeof(host), environment, sizeof(environment));
     sha256_bytes(bytes, sizeof(bytes), id);
@@ -447,11 +489,11 @@ bool reference_settings_id(char id[65])
 }
 
 static bool reference_key(const struct reference *r, const struct panels *p, const struct gate_source_identity *source,
-                          struct rows ids, const char *producer, char key[65])
+                          struct rows ids, const char *producer, bool legacy, char key[65])
 {
     struct utsname host;
     char inputs[4 + REFERENCE_VARIABLES][65];
-    if (!reference_settings(&host, inputs + 4)) return false;
+    if (!reference_settings(&host, inputs + 4, legacy ? SETTINGS_LEGACY : SETTINGS_TEACHER)) return false;
     const struct model *m = r->model;
     const unsigned metadata[] = {1, PANELS, LANGUAGES, PANEL_LENGTH, PANEL_ROWS, REFERENCE_TOP, p->mask, m->layers, m->vocab,
                                  m->composition->loop.passes, r->mapped, sizeof(struct quality)};
@@ -499,7 +541,8 @@ void quality_reference_cached(struct quality *q, struct panels *p, const struct 
     struct search_record expected, stored;
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     const struct gate_source_identity source = {.checkpoint = checkpoint, .files = r->model->file_count};
-    if (!reference_key(r, p, &source, (struct rows){ids, rows, PANEL_LENGTH}, producer, expected.key)) {
+    const struct rows input = {ids, rows, PANEL_LENGTH};
+    if (!reference_key(r, p, &source, input, producer, false, expected.key)) {
         check(!producer, "reference cache: cannot identify the original search rows");
         quality_rows(q, p, r, NULL, ids, rows);
         free(ids);
@@ -507,6 +550,9 @@ void quality_reference_cached(struct quality *q, struct panels *p, const struct 
     }
     char *path = checked_malloc(strlen(directory) + sizeof("/search-.bin.XXXXXX") + 64);
     sprintf(path, "%s/search-%s.bin", directory, expected.key);
+    // A pinned producer can predate the narrower key.
+    if (producer && access(path, F_OK) && reference_key(r, p, &source, input, producer, true, expected.key))
+        sprintf(path, "%s/search-%s.bin", directory, expected.key);
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
     bool cached = false;
@@ -632,6 +678,12 @@ static bool score_groups_independent(void)
     return !skip || !(strtof(skip, NULL) > 0);
 }
 
+// run_program and env look a name without a slash up on PATH, where the binary just linked in this directory is not.
+static char *local_program(const char *binary)
+{
+    return strchr(binary, '/') ? checked_strdup(binary) : path_join(".", binary);
+}
+
 static void run_native_score(const char *binary, const char *work, size_t group, const char *top,
                              bool decode, size_t rows, char **output)
 {
@@ -654,9 +706,11 @@ static void run_native_score(const char *binary, const char *work, size_t group,
     args[i++] = row_setting;
     if (decode) args[i++] = "MODEL_SCORE_STEP=1";
     if (native_memory_setting(memory)) args[i++] = memory;
-    args[i++] = binary;
+    char *program = local_program(binary);
+    args[i++] = program;
     args[i] = "score";
     run_program(args, work, output);
+    free(program);
 }
 
 void native_quality(struct quality *native, const struct quality *quality, const struct panels *p, const char *binary,
@@ -819,6 +873,26 @@ static void gate_partial_into(struct gate *g, const struct gate_partial *part, c
     }
 }
 
+static void gate_names(const char *key, char full[96], char partial[96])
+{
+    snprintf(full, 96, "gate-%s.bin", key);
+    snprintf(partial, 96, "gate-partial-%s.bin", key);
+}
+
+// The tokenizer file the checkpoint's token IDs come from, chosen as tokenizer_open does.
+static void tokenizer_hash(const struct model *m, char digest[65])
+{
+    if (m->tokenizer_source) {
+        memcpy(digest, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, 65);
+        return;
+    }
+    char *path = path_join(m->directory, tokenizer_asset_names[TOKENIZER_JSON]);
+    if (!file_exists(path)) free(path), path = path_join(m->directory, "tekken.json");
+    check(file_exists(path), "gate-teacher: %s has neither tokenizer.json nor tekken.json", m->directory);
+    sha256_file(path, digest);
+    free(path);
+}
+
 static struct gate_teacher gate_reference_mode(struct gate *g, const struct panels *p, const struct reference *reference,
                                                const char (*checkpoint)[65], const char *directory, bool sample)
 {
@@ -827,22 +901,28 @@ static struct gate_teacher gate_reference_mode(struct gate *g, const struct pane
     const size_t batch = reference_score_batch(reference, PANEL_LENGTH - 1);
     const bool partial_ok = batch && batch < GATE_ROWS && GATE_ROWS % batch == 0;
     check(!sample || partial_ok, "eval: the gate sample must begin on a teacher batch boundary");
+    // An identified checkpoint without a cache is an export: a missing tokenizer must stop it before hours of scoring.
+    char tokenizer[65];
+    if (checkpoint && !directory) tokenizer_hash(reference->model, tokenizer);
     uint32_t *ids = checked_malloc((size_t)n * GATE_ROWS * PANEL_LENGTH * sizeof(*ids));
     const size_t full_bytes = offsetof(struct gate, decode_rows);
-    char key[65] = {0}, full[96], partial[96];
+    char key[65] = {0}, full[96] = "", partial[96] = "";
     const char *producer = getenv("MODELC_REFERENCE_CACHE_FROM");
     int cache = -1;
     if (directory) {
         gate_ids(ids, p, order, n, 0, GATE_ROWS);
         const struct gate_source_identity source = {.checkpoint = checkpoint, .files = reference->model->file_count};
-        if (reference_key(reference, p, &source, (struct rows){ids, (size_t)n * GATE_ROWS, PANEL_LENGTH}, producer, key)) {
+        const struct rows input = {ids, (size_t)n * GATE_ROWS, PANEL_LENGTH};
+        if (reference_key(reference, p, &source, input, producer, false, key)) {
             if (!producer) mkdir(directory, 0755);
             cache = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         }
+        gate_names(key, full, partial);
+        // A pinned producer can predate the narrower key.
+        if (producer && cache >= 0 && faccessat(cache, full, F_OK, 0) && faccessat(cache, partial, F_OK, 0) &&
+            reference_key(reference, p, &source, input, producer, true, key)) gate_names(key, full, partial);
     }
     check(!producer || key[0], "reference cache: cannot identify the original gate rows");
-    snprintf(full, sizeof(full), "gate-%s.bin", key);
-    snprintf(partial, sizeof(partial), "gate-partial-%s.bin", key);
     if (cache >= 0 && gate_record_read(cache, full, g, full_bytes) && g->mask == p->mask) {
         g->decode_rows = 0;
         if (producer) fprintf(stderr, "compile: reused gate reference from producer %.64s\n", producer);
@@ -937,8 +1017,9 @@ void checkpoint_index_hash(const struct model *m, char digest[65])
 void gate_binding_json(FILE *out, const struct model *m, const char *binary, unsigned domains, size_t readout_rows,
                        const char *readout_mask)
 {
-    char *text;
-    run_program((const char *const[]){binary, "info", NULL}, NULL, &text);
+    char *text, *program = local_program(binary);
+    run_program((const char *const[]){program, "info", NULL}, NULL, &text);
+    free(program);
     const char *error;
     struct json *info = json_parse(text, &error);
     check(info && info->type == JSON_OBJECT, "compile: invalid binary info: %s", error ? error : "expected an object");
@@ -978,7 +1059,7 @@ void gate_teacher_export_source(const char *path, const struct gate *g, const st
     }
     const struct rows ids = gate_teacher_rows(p);
     char key[65], reference[65];
-    check(reference_key(r, p, source, ids, NULL, key) && local_reference_id(reference),
+    check(reference_key(r, p, source, ids, NULL, false, key) && local_reference_id(reference),
           "gate-teacher: cannot identify the original teacher");
     free((void *)ids.ids);
     struct workload_cohorts cohorts;
@@ -1043,18 +1124,14 @@ void gate_teacher_export(const char *path, const struct gate *g, const struct pa
     sha256_file(file, config);
     free(file);
     checkpoint_index_hash(m, index);
-    if (m->tokenizer_source) memcpy(tokenizer, m->tokenizer_source->assets[TOKENIZER_JSON].sha256, sizeof(tokenizer));
-    else {
-        file = path_join(m->directory, "tokenizer.json");
-        sha256_file(file, tokenizer);
-        free(file);
-    }
+    tokenizer_hash(m, tokenizer);
     const struct gate_source_identity source = {
         .checkpoint = checkpoint, .files = m->file_count, .config = config, .index = index, .tokenizer = tokenizer,
         .codec = m->tokenizer_source ? m->tokenizer_source->profile.fingerprint : ""
     };
     gate_teacher_export_source(path, g, p, r, &source, digest);
 }
+
 static size_t side_rows(const struct gate *g, int side)
 {
     return side == GATE_DECODE ? g->decode_rows : GATE_ROWS;
@@ -1133,15 +1210,52 @@ static bool gate_batch(struct gate *g, const struct panels *p, const char *binar
     return same;
 }
 
+// Whether the first rows decode rows (4 or 8) settle the DECODE_ROWS verdict in every domain. Prefill and decode score the
+// same rows, so what is uncertain is only their paired difference per row d, far steadier than either's gap to the
+// reference. Required, with u = |mean d| + t * SE(d): the two paths agree (u within NATIVE_NLL_TOLERANCE), the prefill
+// gap over the DECODE_ROWS rows, measured, plus mean d + t * SE(d) is inside limit, and so is the gap of the decode
+// rows scored, which the caller judges. t is Student's one-sided quantile at rows - 1 degrees of freedom for 0.005:
+// 5% over at most LANGUAGES domains x 2 looks. It assumes the rows' differences are close to normal and that the first
+// rows represent the rest (the panel spreads them over the split). Anything not finite fails a comparison: not settled.
+static bool decode_settled(const struct gate *g, size_t rows, double limit)
+{
+    const double t = rows == 4 ? 5.841 : 3.499;
+    for (int lang = 0; lang < LANGUAGES; ++lang) {
+        if (!(g->mask >> lang & 1)) continue;
+        double prefill = 0, mean = 0, squares = 0, decode = 0;
+        for (size_t k = 0; k < DECODE_ROWS; ++k)
+            prefill += (g->nll[lang][k][GATE_PREFILL] - g->nll[lang][k][GATE_REFERENCE]) / g->tokens[lang][k] / DECODE_ROWS;
+        for (size_t k = 0; k < rows; ++k) {
+            mean += (g->nll[lang][k][GATE_DECODE] - g->nll[lang][k][GATE_PREFILL]) / g->tokens[lang][k] / rows;
+            decode += (g->nll[lang][k][GATE_DECODE] - g->nll[lang][k][GATE_REFERENCE]) / g->tokens[lang][k] / rows;
+        }
+        for (size_t k = 0; k < rows; ++k)
+            squares += pow((g->nll[lang][k][GATE_DECODE] - g->nll[lang][k][GATE_PREFILL]) / g->tokens[lang][k] - mean, 2);
+        const double noise = t * sqrt(squares / (rows - 1) / rows);
+        if (!(fabs(mean) + noise <= NATIVE_NLL_TOLERANCE && prefill + mean + noise <= limit && decode <= limit)) return false;
+    }
+    return true;
+}
+
+// sample: stop decode after 2 rows when they equal prefill's exactly. paired (nats per token, 0: off): instead stop
+// after 4 or 8 rows once decode_settled.
 static void gate_native_mode(struct gate *g, const struct panels *p, const char *binary, const char *work, int side,
-                             bool grouped, bool sample)
+                             bool grouped, bool sample, double paired)
 {
     grouped = grouped && score_groups_independent();
     char *top = checked_malloc(strlen(work) + 5);
     sprintf(top, "%s.top", work);
-    size_t rows = side == GATE_PREFILL ? GATE_ROWS : sample ? 2 : DECODE_ROWS;
+    size_t rows = side == GATE_PREFILL ? GATE_ROWS : paired > 0 ? 4 : sample ? 2 : DECODE_ROWS;
     const bool same = gate_batch(g, p, binary, work, top, side, 0, rows, grouped);
-    if (sample && !same) {
+    if (paired > 0) {
+        while (rows < DECODE_ROWS && !decode_settled(g, rows, paired)) {
+            fprintf(stderr, "gate: %zu decode rows per panel do not settle the verdict; scoring %zu\n", rows, 2 * rows);
+            gate_batch(g, p, binary, work, top, side, rows, 2 * rows, grouped);
+            rows *= 2;
+        }
+        if (rows < DECODE_ROWS)
+            fprintf(stderr, "gate: paired with prefill, %zu of %u decode rows per panel settle the verdict\n", rows, DECODE_ROWS);
+    } else if (sample && !same) {
         fprintf(stderr, "gate: sampled decode differs from prefill; scoring all %u decode rows per panel\n", DECODE_ROWS);
         gate_batch(g, p, binary, work, top, side, rows, DECODE_ROWS, grouped);
         rows = DECODE_ROWS;
@@ -1151,11 +1265,30 @@ static void gate_native_mode(struct gate *g, const struct panels *p, const char 
     free(top);
 }
 
+// Decode rows, one token at a time and hours on a large model:
+//   default                                       all DECODE_ROWS. What the detached gate and the certificate require.
+//   MODELC_GATE_PARITY=1                          2 rows if bit-exact with prefill (never on SME, which rounds apart), else all.
+//   MODELC_GATE_PARITY=1 MODELC_GATE_PAIRED=PCT   4, 8 or all rows, by decode_settled. PCT is the run's own --quality:
+//                                                 this function is not told it, and the caller still applies its limit.
+// Fewer rows are opt-in: the statistics assume a trained model whose rows behave alike, while the fixtures' random
+// weights give differences that say nothing about one, and the report's "rows" states what was measured. Both
+// shortcuts need PARITY=1, which the detached gate refuses.
 void gate_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side, bool grouped)
 {
-    const char *mode = getenv("MODELC_GATE_PARITY");
-    const bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
-    gate_native_mode(g, p, binary, work, side, grouped, sample);
+    const char *mode = getenv("MODELC_GATE_PARITY"), *setting = getenv("MODELC_GATE_PAIRED");
+    bool sample = side == GATE_DECODE && mode && !strcmp(mode, "1");
+    double paired = 0;
+    if (side == GATE_DECODE && setting) {
+        char *end;
+        const double percent = strtod(setting, &end);
+        check(end != setting && !*end && percent > 0 && percent <= 100,
+              "MODELC_GATE_PAIRED: the gate's limit in percent (the --quality of this run), not \"%s\"", setting);
+        // Expert skipping makes a row's score depend on the rows before it, so a part does not stand for the whole.
+        if (sample && score_groups_independent()) paired = log1p(percent / 100);
+        else fprintf(stderr, "gate: MODELC_GATE_PAIRED needs MODELC_GATE_PARITY=1 and no expert skipping; scoring all %u decode rows "
+                             "per panel\n", DECODE_ROWS), sample = false;
+    }
+    gate_native_mode(g, p, binary, work, side, grouped, sample, paired);
 }
 
 void gate_sample_native(struct gate *g, const struct panels *p, const char *binary, const char *work, int side)
@@ -1217,8 +1350,9 @@ static void clear_mapped_rows(void)
 
 static unsigned mapped_info(const char *binary, char layout[65], bool reference)
 {
-    char *text;
-    run_program((const char *const[]){binary,"info",NULL}, NULL, &text);
+    char *text, *program = local_program(binary);
+    run_program((const char *const[]){program,"info",NULL}, NULL, &text);
+    free(program);
     const char *why = NULL;
     struct json *info = json_parse(text, &why);
     const char *id = json_string(info, "layout_sha256", "");
@@ -1266,7 +1400,7 @@ static void mapped_scores(const char *binary, const char *directory, const struc
     const char *batch = side == GATE_DECODE ? "MODEL_BATCH=1" : "MODEL_BATCH=8";
     char window[64];
     snprintf(window, sizeof(window), "MODEL_SCORE_ROWS=%zu", side == GATE_DECODE ? 0 : count*LANGUAGES*(g ? 1 : PANELS));
-    char *output;
+    char *output, *program = local_program(binary);
     char write_top[sizeof("MODELC_WRITE_TOP=")+(teacher ? strlen(teacher) : 0)];
     const char *args[14] = {"/usr/bin/env","-u","MODELC_NATIVE_ROWS","-u","MODELC_WRITE_TOP",
                             batch,window,"MODEL_VERIFY=full","MODEL_SCORE_PROGRESS=1"};
@@ -1275,10 +1409,11 @@ static void mapped_scores(const char *binary, const char *directory, const struc
         snprintf(write_top, sizeof(write_top), "MODELC_WRITE_TOP=%s", teacher);
         args[arg++] = write_top;
     }
-    args[arg++] = binary;
+    args[arg++] = program;
     args[arg++] = routes ? "score-routes" : "score";
     args[arg] = directory;
     run_program(args, mapped_rows_path, &output);
+    free(program);
     clear_mapped_rows();
     const char *line = output;
     for (int panel = 0; panel < (g ? 1 : PANELS); ++panel)
@@ -1377,7 +1512,7 @@ int mapped_gate_panels(const char *directory, const char *source, const char *ca
         }
         for (int side = GATE_PREFILL; side < GATE_SIDES; ++side) {
             fprintf(stderr, "compile: native gate %s\n", side == GATE_PREFILL ? "prefill" : "decode");
-            gate_native_mode(g, p, candidate, work, side, true, false);
+            gate_native_mode(g, p, candidate, work, side, true, false, 0);
         }
         check(g->decode_rows == DECODE_ROWS, "compile: full decode gate required");
     } else {
