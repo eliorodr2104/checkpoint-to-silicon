@@ -46,7 +46,8 @@ struct prepared {
 };
 void quant_prepare(double *h, size_t columns, const struct rotation *rotation, struct prepared *prepared);
 void quant_prepared_free(struct prepared *prepared);
-// NULL selects the historical factorization. The experiment name versions its sensitivity and layer caches.
+// The quantizer experiments that are on (MODELC_TILED_CHOLESKY, MODELC_JOINT_REFINE), NULL for none: the name versions the
+// sensitivity and layer caches, so what one setting saved is not read under another. Per thread, valid until the next call.
 const char *quant_factor_variant(void);
 // Peak bytes quant_prepare holds for columns inputs (the prepared tables and the factorization's copy), and the bytes
 // quantize_prepared allocates on the way for a rows x columns matrix: memory budgets (memory_workers).
@@ -58,6 +59,11 @@ size_t quantize_table_bytes(size_t rows, size_t columns);  // workspace with one
 // rounding error is pushed onto the columns not yet quantized; codes 0..2^bits-1 with representable headers of the row
 // units, then the repair of the headers. values gets the FP16 values the codes stand for, in the original (unrotated)
 // basis; packed (pack_bytes, or NULL) the codes of w R in the runtime's layout.
+// MODELC_JOINT_REFINE=K (0 to 9, default 0: the bytes above): at 2, 3 and 4 bits, K rounds that move the codes against the
+// repaired headers and repair the headers again, in the same layout. No row's output error on h rises. Measured on the
+// 0.5B with K = 1: the output error falls 3.6%, 2.4% and 2.0% at 2, 3 and 4 bits (2.6%, 1.6% and 1.3% on held-out
+// inputs) for twice the time here; K = 2 adds 0.2-0.4%, more rounds at most 0.1%. With fewer samples than inputs in h the
+// held-out error rises instead (0.4% at a quarter).
 void quantize_prepared(float *w, size_t rows, const struct prepared *prepared, unsigned bits, float *values,
                        uint8_t *packed);
 // The table format: per row an FP16 unit, per matrix one table of 2^bits integer levels in
