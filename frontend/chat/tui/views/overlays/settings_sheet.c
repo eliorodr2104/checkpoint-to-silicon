@@ -48,7 +48,7 @@ static const char *mode_text(enum setting field, const char *value)
     if (field == DRAFT) {
         if (!strcmp(value, "default")) return "Runtime default";
         if (!strcmp(value, "lookup2")) return "Prompt lookup · up to 2 drafts";
-        if (!strcmp(value, "dflash2")) return "DFlash · up to 2 drafts";
+        if (!strcmp(value, "dflash2")) return "DFlash · up to 7 drafts";
         if (!strcmp(value, "dspark2")) return "DSpark · up to 2 drafts";
     }
     if (!strcmp(value, "off")) return "Off";
@@ -69,7 +69,7 @@ static const wchar_t *field_detail(const struct app *app)
     case EXPERT_BORROW: return L"Use spare prefill memory for extra expert slots during decode. Faster when routing repeats. Off keeps the usual pool.";
     case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow. Hides disk latency. Off reads on demand.";
     case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode. Hides disk latency. Off reads on demand.";
-    case DRAFT: return L"Propose up to two tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
+    case DRAFT: return L"Propose tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
     case THEME: return L"The terminal's own colors, or fixed ones for a dark or a light background. Takes effect at once.";
     case REASONING: return L"Show the model's reasoning in the transcript. Same as Ctrl-T and /think. Takes effect at once.";
     case MOUSE: return L"On: the wheel scrolls the chat and clicks choose in menus. Off: the terminal selects and copies text. Takes effect at once.";

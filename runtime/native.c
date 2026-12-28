@@ -4269,6 +4269,7 @@ static bool mixed_hyper;
 #endif
 #if MODEL_DFLASH
 static void df_capture(row_t *x, unsigned T);
+static bool df_captures(void);
 static void df_block(unsigned position);
 #endif
 #include "tech/hyper_driver.c"
@@ -4536,7 +4537,7 @@ static __attribute__((unused)) unsigned last_rows(unsigned T, bool read, bool al
     if (hyper_after_write) return T;  // the draft keeps the final streams of every row
 #endif
 #if MODEL_DFLASH
-    if (df.active) return T;
+    if (df_captures()) return T;
 #endif
 #if MODEL_GPU_HYBRID
     if (read && hybrid_prefill) return T;

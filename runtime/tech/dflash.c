@@ -40,6 +40,7 @@ static void df_block(unsigned position)
 
 static void df_stage(unsigned end);
 
+static bool df_captures(void) { return df.active; }
 static void df_capture(row_t *x, unsigned T)
 {
     if (!df.active || (df.reads++ & 1))

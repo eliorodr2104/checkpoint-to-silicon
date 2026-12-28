@@ -10,6 +10,7 @@ GIB = 1 << 30
 MEMORY_VALUE = re.compile(r'\s*(\+?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)([kKmMgG](?:i?B)?)?')
 SWITCHES = {'borrow': 'MODEL_EXPERT_BORROW', 'scheduler': 'MODEL_EXPERT_SCHEDULER',
             'ple': 'MODEL_PLE_PREFETCH'}
+DFLASH_DEPTHS = '2', '7'  # fixed depth, and the ceiling for the adaptive and confidence controllers
 
 
 def memory_bytes(value):
@@ -160,7 +161,7 @@ class DecoderSettings:
         dflash_env = (spill and self.forward_lookup and self.lookup_on_disk and self.aligned_replay
                       and self.turn_reuse and info.get('disk5_dflash_replay') is True
                       and 'MODEL_KV' not in env and not no_spill
-                      and env.get('MODEL_DRAFT') == '2'
+                      and env.get('MODEL_DRAFT') in DFLASH_DEPTHS
                       and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1')
         room = self.kv_room(env)
         exceeds_ram = ('MODEL_KV' not in env and not no_spill
@@ -207,7 +208,7 @@ class DecoderSettings:
             # Preserve a deliberate shell override, including nonstandard depths.
             default = 'default' if configured or not self.forward_lookup else 'off'
             current = 'off' if configured == '0' else default
-            if ('dflash2' in options and configured == '2' and use_disk
+            if ('dflash2' in options and configured in DFLASH_DEPTHS and use_disk
                     and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1'):
                 current = 'dflash2'
             if current not in options:
@@ -229,6 +230,17 @@ class DecoderSettings:
         room = self.kv_room(env)
         hot = max(room * 3 // 4, 256 << 20) if room is not None else GIB
         return f'{hot >> 20}M' if self.kv_bytes and self.kv_bytes > min(hot, GIB) else None
+
+    def dflash_auto(self):
+        """MODEL_DFLASH_AUTO is a depth controller of its own: the runtime refuses it next to DRAFT_ADAPT or DFLASH_CONF."""
+        return self.base_env.get('MODEL_DFLASH_AUTO', '0') != '0'
+
+    def dflash_depth(self):
+        """The shell's DFlash depth, else 7 under the controllers. Without them every step would verify all 7: slower than none."""
+        depth = self.base_env.get('MODEL_DRAFT', '')
+        if self.base_env.get('MODEL_DFLASH', self.base_env.get('QWEN_DFLASH')) == '1' and re.fullmatch('[1-7]', depth):
+            return depth
+        return DFLASH_DEPTHS[0 if self.dflash_auto() else 1]
 
     def lookup_storage(self, kv):
         if kv == 'disk5':
@@ -305,9 +317,13 @@ class DecoderSettings:
         if draft in ('off', 'lookup2', 'dspark2', 'dflash2'):
             env['MODEL_DRAFT'] = '0' if draft == 'off' else '2'
             if draft == 'dflash2':
+                env['MODEL_DRAFT'] = self.dflash_depth()
                 env['MODEL_DFLASH'] = '1'
                 for key in ('DFLASH_FAST', 'DFLASH_KV16', 'DRAFT_REPAIR', 'VERIFY_SHARE'):
                     env.setdefault('MODEL_' + key, '1')
+                if not self.dflash_auto():
+                    env.setdefault('MODEL_DRAFT_ADAPT', '1')
+                    env.setdefault('MODEL_DFLASH_CONF', '1')
                 if self.compact_head:
                     env.setdefault('MODEL_DFLASH_FUSED', '1')
                     if self.shortlist and env['MODEL_DFLASH_FUSED'] == '1':
@@ -357,7 +373,8 @@ class DecoderSettings:
             if direct.isascii() and direct.isdecimal():
                 env['MODEL_DELTANET_DIRECT_TOKENS'] = str(max(3, int(direct)))
             elif 'qsa' not in active:
-                env['MODEL_DELTANET_DIRECT_TOKENS'] = '3'
+                # A verification block is the drafts plus the anchor. The runtime cuts deeper drafts to fit.
+                env['MODEL_DELTANET_DIRECT_TOKENS'] = str(int(env['MODEL_DRAFT']) + 1)
         # A local disk5 measurement only applies to its original budget and plain decode.
         if (disk and self.no_prefetch_budget and env.get('MODEL_MEMORY') == self.no_prefetch_budget
                 and all(active.get(key, 'off') == 'off' for key in ('draft', 'qsa', *SWITCHES))
