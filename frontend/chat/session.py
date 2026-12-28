@@ -15,14 +15,15 @@ import sys
 import time
 from queue import SimpleQueue
 from threading import Event, Thread
+from unicodedata import category
 
 ROOT = Path(__file__).resolve().parents[2]
 if __package__ in (None, ''):
     sys.path.insert(0, str(ROOT))
 
 from frontend.chat import qwen4
-from frontend.chat.experiments import DecoderSettings, GIB, MEMORY_VALUE, memory_bytes
-from frontend.chat.run import Engine, chat_assets, no_visible_answer, starts_in_reasoning
+from frontend.chat.experiments import DecoderSettings, GIB, MEMORY_VALUE, memory_bytes, model_bytes
+from frontend.chat.run import Engine, chat_assets, starts_in_reasoning
 from frontend.chat.template import encode_tool_messages, template_files
 from tools.model_spec import native_context
 
@@ -41,9 +42,11 @@ MAX_INPUT = 2 * 65536 + 32
 DEFAULT_OUTPUT_TOKENS = 4096
 CONTINUATION_SECONDS = 120
 CONTEXT_INTERVAL = 16
+SPEED_SECONDS = .25  # between two STATUS frames of a reply that streams
+ZERO_WIDTH = '\u00ad\u200b\u200c\u200d\u2060\ufeff'
 TOOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 CONTEXT_FILES = ('AGENTS.md', 'CLAUDE.md')
-MAX_CONTEXT_BYTES = 4096  # project instructions share an 8K-token window with the chat
+MAX_CONTEXT_BYTES = 4096  # of project instructions: an eighth of an 8K-token window, and of a smaller one
 SYSTEM_PROMPT = (
     'You are a coding assistant working in the user\'s project folder. Your tools: ls lists a folder, read reads a '
     'file, edit replaces one exact piece of a file, write creates or replaces a whole file. Read a file before you '
@@ -62,8 +65,10 @@ class Wire:
         self.stop, self.frames, self.on_stop = Event(), None, None
 
     def send(self, verb, payload=''):
-        # Show terminal controls literally, including in an edit preview.
-        clean = ''.join(c if c.isprintable() or c in '\n\t' else f'\\u{ord(c):04x}' for c in payload)
+        # Show terminal controls literally, including in an edit preview. No-break and wide spaces are text. Joiners and
+        # other marks without a width are left out: the interface draws cells.
+        clean = ''.join(c if c.isprintable() or c in '\n\t' or category(c) == 'Zs' else
+                        '' if c in ZERO_WIDTH else f'\\u{ord(c):04x}' for c in payload)
         print(f'{verb}\t{clean.encode("utf-8").hex()}', file=self.output, flush=True)
 
     def watch(self, on_stop):
@@ -111,10 +116,14 @@ class Wire:
             if verb == b'QUIT' and not payload:
                 self.closed = True
                 return None
+            if verb in (b'SEND', b'COMPACT'):
+                self.stop.clear()  # as it is read, not as the turn starts: a STOP right behind it counts
             return verb, payload
         return None
 
     def approve(self, preview):
+        if self.stop.is_set():
+            return False  # the turn is ending: its other calls are declined without a question
         nonce = secrets.token_hex(16)
         self.send('CONFIRM', f'{nonce}\n{preview}')
         while (request := self.receive()) is not None:
@@ -214,6 +223,7 @@ class ResponseStream:
     def __init__(self, chat, wire, ids, budget, resumed=None):
         self.chat, self.wire, self.ids, self.budget = chat, wire, ids, budget
         self.used, self.received, self.stopped = len(ids), 0, False
+        self.first = self.told = None  # when the first token came, and the last STATUS went
         self.reported = None
         self.pending, self.chunks = [], {'TEXT': [], 'THINK': []}
         self.has_control = False
@@ -274,6 +284,12 @@ class ResponseStream:
         return 'opaque' if control and self.state == 'THINK' else self.state
 
     def token(self, value):
+        now = time.perf_counter()
+        if not self.received:
+            self.first = self.told = now
+        elif now - self.told >= SPEED_SECONDS:
+            self.told = now
+            self.wire.send('STATUS', f'decode_tps {self.received / (now - self.first):.1f}')
         self.received += 1
         if self.received > self.budget or self.stopped or not 0 <= value < self.chat.spec.vocab:
             raise ValueError('The decoder returned invalid token IDs or exceeded its token budget.')
@@ -323,21 +339,36 @@ class ReplyStopped(ReplyInterrupted, TurnStopped):
     """STOP arrived while tokens were streaming. The partial reply is kept like any interrupted one."""
 
 
+def amount(metrics, *path):
+    """A number from the decoder's metrics, 0 when it is not there."""
+    for key in path:
+        metrics = metrics.get(key) if isinstance(metrics, dict) else None
+    return metrics if type(metrics) in (int, float) and 0 <= metrics <= sys.maxsize else 0
+
+
 class TurnStats:
     """Aggregate native times and token counts across all calls in one user turn."""
 
     def __init__(self):
-        self.prefill, self.decode = [], []
+        self.start, self.first = time.perf_counter(), None
+        self.prefill, self.decode, self.counts, self.calls = [], [], [], []
 
-    def record(self, reply):
+    def record(self, reply, first=None):
         metrics = reply.metrics
+        self.calls.append(metrics)
+        self.first = first if self.first is None else self.first
         prompt, reused = metrics.get('prompt_tokens'), metrics.get('reused_tokens')
         fresh = (prompt - reused if type(prompt) is int and type(reused) is int
                  and 0 <= reused <= prompt <= sys.maxsize else None)
+        self.counts.append((prompt, reused) if fresh is not None else None)
         # TOKEN includes a generated stop. decode_steps can count fewer forwards with drafts.
         generated = max(0, len(reply.tokens) - 1)
         self.prefill.append((fresh, metrics.get('prefill_ms')))
         self.decode.append((generated, metrics.get('decode_ms')))
+
+    def tokens(self):
+        """The prompt tokens of the turn and how many of them came from a cache, zeros unless every call says both."""
+        return map(sum, zip(*self.counts)) if self.counts and None not in self.counts else (0, 0)
 
     def text(self):
         parts = []
@@ -353,7 +384,44 @@ class TurnStats:
                 if math.isfinite(rate):
                     summary += f' · {rate:.1f} tok/s'
             parts.append(summary)
+        _, reused = self.tokens()
+        if parts and reused:
+            parts.append(f'Reused {reused} tok')
+        if parts and self.first is not None:
+            parts.append(f'First token {self.first - self.start:.1f} s')
         return '   '.join(parts)
+
+    def status(self):
+        """STATUS lines with what explains the speed: reuse, expert cache, SSD and KV cache. Only what was reported."""
+        if not self.calls:
+            return ''
+        last, phases = self.calls[-1], ('prefill_experts', 'decode_experts')
+        prompt, reused = self.tokens()
+        lines = [f'prompt_tokens {prompt}', f'reused_tokens {reused}'] if prompt else []
+        if self.first is not None:
+            lines.append(f'ttft_ms {(self.first - self.start) * 1000:.0f}')
+        memory, reads = (sum(amount(call, phase, key) for call in self.calls for phase in phases for key in keys)
+                         for keys in (('hits', 'slot_hits'), ('misses',)))
+        if memory + reads:
+            lines.append(f'cache_hit_pct {100 * memory / (memory + reads):.1f}')
+            lines.append(f'ssd_wait_ms {sum(amount(call, phase, "wait_ms") for call in self.calls for phase in phases):.0f}')
+        if kv := amount(last, 'kv_capacity_bytes'):
+            # With disk5 the rest of the cache is on the SSD, once there is a file.
+            hot = amount(last, 'kv_spill', 'resident_bytes') or kv
+            on_disk = isinstance(last.get('kv_spill'), dict) and last['kv_spill'].get('file_open') is True
+            lines += [f'kv_hot_bytes {hot}', f'kv_cold_bytes {max(0, kv - hot) if on_disk else 0}']
+        if any(amount(call, 'sme_expert_batches') for call in self.calls):
+            lines.append('sme on')
+        return '\n'.join(lines)
+
+
+def memory_is_tight():
+    """True while macOS is short of memory: pressure level 2 (warning) or 4 (critical), 1 is normal."""
+    try:
+        return int(subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level'],
+                                  capture_output=True, text=True, timeout=2).stdout) > 1
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def physical_memory_gib():
@@ -365,16 +433,20 @@ def physical_memory_gib():
 
 
 def default_memory_setting(info=None, total_gib=None):
-    """Derive a default MODEL_MEMORY cap from host RAM and embedded model weights."""
+    """Derive a default MODEL_MEMORY cap from host RAM and the model's weights and experts."""
     if total_gib is None:
         total_gib = physical_memory_gib()
-    weights = info.get('weights_bytes', 0) if isinstance(info, dict) else 0
-    weights = weights if type(weights) is int and weights > 0 else 0
+    weights, experts = model_bytes(info if isinstance(info, dict) else {})
     # Leave roughly half of physical RAM as OS headroom (3G fallback if unknown),
     # while always covering embedded weights plus 1 GiB for workspace and KV.
     base = min(total_gib, max(3, total_gib // 2)) if total_gib > 0 else 3
     minimum = (weights + 2 * GIB - 1) // GIB if weights > 0 else 0
     gib = max(base, minimum)
+    if experts and total_gib > 0:
+        # Each expert that stays in RAM is one less to read from the SSD for every token. Leave the system 7 GiB (half
+        # of a small Mac, 1 GiB more while it is short) and stop where all experts, workspace and KV fit.
+        spare = min(7, total_gib // 2) + memory_is_tight()
+        gib = max(gib, min(total_gib - spare, (weights + experts + 4 * GIB - 1) // GIB))
     if total_gib > 0:
         gib = min(total_gib, gib)
     return f'{gib}G'
@@ -388,6 +460,7 @@ class SessionEngine(Engine):
         self.errors = deque(maxlen=4)
         self.reader = None
         self.streaming = False
+        self.stop = Event()  # the wire's: set while the turn has to end
 
     def request(self, ids, max_tokens):
         if self.server is None or self.server.poll() is not None:
@@ -408,6 +481,8 @@ class SessionEngine(Engine):
         header = f'{len(ids)} ' + ' '.join(map(str, ids)) + '\n'
         self.server.stdin.write(f'generate {max_tokens}\n' + header)
         self.server.stdin.flush()
+        if self.stop.is_set():
+            self.abort()  # the STOP came while there was no process to end
         return self.server.stdout, None
 
     def stream(self, *args, **kwargs):
@@ -423,10 +498,12 @@ class SessionEngine(Engine):
 
     def abort(self):
         """Ends the running generation, from the wire thread. The native decoder cannot cancel one, so it is killed
-        like in a crash: stream() then fails, the next request starts it again and the prompt is prefilled anew."""
+        like in a crash: stream() then fails, the next request starts it again and the prompt is prefilled anew. Waits
+        for its end, so no request that is read after the STOP can go to a dying process."""
         server = self.server
         if self.streaming and server is not None and server.poll() is None:
             server.kill()
+            server.wait()
 
     def close(self, timeout=None):
         server = self.server
@@ -446,10 +523,10 @@ class Chat:
                  decoder=None):
         self.engine, self.tokenizer, self.encode = engine, tokenizer, encode
         self.spec, self.context, self.templated = spec, context, templated
-        self.context_max, self.used = context, 0
+        self.context_max = context
         self.output_limit = min(DEFAULT_OUTPUT_TOKENS, context)
         env = engine.environment.get('env', {})
-        self.ram = memory_bytes(env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY') or '3G')
+        self.ram = memory_bytes(env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY') or default_memory_setting())
         self.ram_max = physical_memory_gib()
         self.weights_bytes = weights_bytes
         self.effort, self.effort_options, self.render_effort = effort, effort_options, render_effort
@@ -459,10 +536,13 @@ class Chat:
         self.framed = (all(mark in controls for mark in (MODEL, TEXT, THINK, END, STOP))
                        and controls[STOP] in spec.stop_ids and controls[END] not in spec.stop_ids)
         self.reasoning = self.framed or qwen4.THINK in controls and qwen4.DONE in controls
-        self.messages = []
-        self.history_start, self.omit_reasoning = 0, False
-        self.partial_turn = None
         self.decoder = decoder
+        self.begin()
+
+    def begin(self, messages=()):
+        """Starts a conversation from these messages. The settings and the loaded model stay."""
+        self.messages, self.partial_turn, self.used = list(messages), None, 0
+        self.history_start, self.omit_reasoning = 0, False
 
     def settings(self, wire):
         modes = ','.join(self.effort_options) or '-'
@@ -629,6 +709,8 @@ class Chat:
             start, omit_reasoning, omitted = self.history_start, self.omit_reasoning, 0
         else:
             ids, start, omit_reasoning, omitted = self.fit_prompt(messages, turn_start)
+        if wire.stop.is_set():
+            raise TurnStopped('Stopped.')
         budget = min(cap, self.context - len(ids))
         output = ResponseStream(self, wire, ids, budget, resumed)
         if not ids or min(ids) < 0 or max(ids) >= self.spec.vocab:
@@ -695,13 +777,12 @@ class Chat:
                 break
             transcript = '… ' + transcript[len(transcript) // 4:]  # drop the oldest quarter until it fits
         reply, _, output = self.generate(messages, wire, cap=reserve)
-        stats.record(reply)
+        stats.record(reply, output.first)
         summary = output.text(reply).strip()
         if not summary:
             raise ValueError('The model wrote no summary. The conversation is unchanged.')
-        self.messages = [{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
-                         {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}]
-        self.history_start, self.omit_reasoning, self.partial_turn = 0, False, None
+        self.begin([{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
+                    {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}])
         self.used = len(self.encode(self.messages))
         wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
         wire.send('CONTEXT', f'{self.used} {self.context}')
@@ -746,7 +827,7 @@ class Chat:
                 notices.append(str(error))
                 break
 
-            stats.record(reply)
+            stats.record(reply, output.first)
             if auto:
                 extra -= len(reply.tokens)
             generated.extend(reply.tokens)
@@ -826,27 +907,29 @@ class Chat:
                     thinking = framed_thought
             if calls is None:
                 if not answer.strip():
-                    reply.thinking = output.state == 'THINK'
-                    raise ValueError(no_visible_answer(reply, budget, self.spec.stop_ids))
+                    where = ' while it was reasoning' if output.state == 'THINK' else ''
+                    raise ValueError(f'The model ended its reply{where}, without visible text. Rephrase the prompt or resend it.')
                 self.save_reply(messages, turn_start, answer, thinking, False)
                 break
 
             if any(c['function']['name'] not in self.tools for c in calls):
                 raise ValueError('The model requested an unadvertised workspace tool.')
             messages.append({'role': 'assistant', 'content': answer, 'reasoning_content': thinking, 'tool_calls': calls})
+            # Bytes for the results of these calls. At 3 to 4 bytes a token they leave about half of the free window.
+            room = 2 * (self.context - self.used)
             for call in calls:
                 fn = call['function']
                 name = fn['name']
                 path = fn['arguments'].get('path', '.') if isinstance(fn['arguments'], dict) else ''
                 wire.send('TOOL', f'{name}\t{path}')
-                result = self.workspace.execute(name, fn['arguments'], wire.approve)
+                result = self.workspace.execute(name, fn['arguments'], wire.approve, room)
                 if wire.closed:
                     return
                 if not isinstance(result, str):
                     raise ValueError('The workspace tool returned an invalid result.')
+                room -= len(result.encode())
                 wire.send('TOOLOUT', result)
-                wire.send('TOOLEND', 'error' if result.startswith('Error:') else
-                          'declined' if result.endswith('declined.') else 'ok')
+                wire.send('TOOLEND', self.workspace.outcome)
                 messages.append({'role': 'tool', 'name': name, 'content': result})
             # Carry completed side effects in history. Only newly generated calls can execute.
             self.messages = messages.copy()
@@ -868,7 +951,7 @@ class Chat:
 SKILL_NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
 TEMPLATE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 MAX_RESOURCE_BYTES = 64 * 1024
-MAX_SKILL_CHARS = 12000  # a skill shares the 8K-token window with the chat
+MAX_SKILL_CHARS = 12000  # of a skill: about a third of an 8K-token window, and of a smaller one
 # Typed in the interface these run its own commands, so a template with one of these names would never be reached.
 INTERFACE_COMMANDS = {'new', 'clear', 'reset', 'model', 'models', 'compact', 'copy', 'exit', 'quit', 'help', 'status',
                       'think', 'reasoning', 'tools', 'output', 'theme', 'interface', 'settings', 'experiments',
@@ -974,7 +1057,7 @@ def fill_template(body, arguments):
     return TEMPLATE_ARGUMENT.sub(value, body)
 
 
-def expand_command(prompt, resources):
+def expand_command(prompt, resources, context=8192):
     """/name args runs a prompt template and /skill:name args loads a skill, as in pi. Anything else is unchanged."""
     if not prompt.startswith('/'):
         return prompt
@@ -985,13 +1068,14 @@ def expand_command(prompt, resources):
     kind, _, path, body = entry
     if kind == 'prompt':
         return fill_template(body, arguments.strip())
-    if len(body) > MAX_SKILL_CHARS:
-        body = body[:MAX_SKILL_CHARS] + '\n[Cut to fit the context window.]'
+    limit = min(MAX_SKILL_CHARS, context * 3 // 2)
+    if len(body) > limit:
+        body = body[:limit] + '\n[Cut to fit the context window.]'
     request = f'\n\n{arguments.strip()}' if arguments.strip() else ''
     return f'<skill name="{name[6:]}" location="{path}">\n{body.strip()}\n</skill>{request}'
 
 
-def project_context(workspace):
+def project_context(workspace, limit):
     """AGENTS.md or CLAUDE.md from the workspace and the folders above it, outermost first, as pi reads them."""
     blocks, size = [], 0
     for folder in reversed((workspace, *workspace.parents)):
@@ -1000,34 +1084,35 @@ def project_context(workspace):
             try:
                 if not path.is_file():
                     continue
-                text = path.read_bytes()[:MAX_CONTEXT_BYTES + 1].decode('utf-8', errors='replace')
+                text = path.read_bytes()[:limit + 1].decode('utf-8', errors='replace')
             except OSError:
                 continue
             blocks.append((path, text))
             break  # one file per folder: AGENTS.md wins over CLAUDE.md
     kept = []
     for path, text in reversed(blocks):  # the nearest files matter most: keep them when the budget runs out
-        if size + len(text.encode()) > MAX_CONTEXT_BYTES:
-            text = text.encode()[:max(0, MAX_CONTEXT_BYTES - size)].decode('utf-8', errors='ignore')
+        if size + len(text.encode()) > limit:
+            text = text.encode()[:max(0, limit - size)].decode('utf-8', errors='ignore')
             text += '\n[Cut to fit the context budget.]'
         size += len(text.encode())
         kept.append(f'<project_instructions path="{path}">\n{text}\n</project_instructions>')
-        if size >= MAX_CONTEXT_BYTES:
+        if size >= limit:
             break
     return list(reversed(kept))
 
 
-def system_prompt(workspace):
-    blocks = project_context(workspace)
+def system_prompt(workspace, context=8192):
+    blocks = project_context(workspace, min(MAX_CONTEXT_BYTES, context // 2))
     context = ('\n\n<project_context>\nProject-specific instructions and guidelines:\n\n' + '\n\n'.join(blocks)
                + '\n</project_context>') if blocks else ''
     return f'{SYSTEM_PROMPT}{context}\n\nProject folder: {workspace}'
 
 
-def with_system(render_effort, prompt):
+def with_system(render_effort, workspace, context):
     """Put the system prompt before every view of the history, so token counts include it."""
     def render(mode):
         encode, names = render_effort(mode)
+        prompt = system_prompt(workspace, context)
         return (lambda messages: encode([{'role': 'system', 'content': prompt}, *messages])), names
     return render
 
@@ -1059,12 +1144,14 @@ def open_chat(binary, folder, workspace):
     env = dict(os.environ)
     # Query intrinsic capabilities even if a shell requested QSA on another model.
     info_env = {key: value for key, value in env.items() if key not in ('MODEL_QSA', 'QWEN_QSA')}
-    process = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True, timeout=15, env=info_env)
+    try:
+        process = subprocess.run([binary, 'info'], capture_output=True, text=True, check=True, timeout=15, env=info_env)
+    except subprocess.CalledProcessError as error:
+        raise ValueError((error.stderr or '').strip().rpartition('\n')[2] or str(error)) from error
     info = json.loads(process.stdout)
     if not isinstance(info, dict):
         raise ValueError('Native info must contain a JSON object.')
-    if 'MODEL_MEMORY' not in env:
-        env['MODEL_MEMORY'] = env['QWEN_MEMORY'] if 'QWEN_MEMORY' in env else default_memory_setting(info)
+    env['MODEL_MEMORY'] = env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY') or default_memory_setting(info)
     context = native_context(spec, info)
     if context is None:
         raise ValueError('Cannot determine the native context length.')
@@ -1149,7 +1236,7 @@ def open_chat(binary, folder, workspace):
             return encode, tool_names
 
     if target:  # only templates with tools are known to take a system turn
-        render_effort = with_system(render_effort, system_prompt(target.root))
+        render_effort = with_system(render_effort, target.root, context)
     encode, tool_names = render_effort(effort)
     weights = info.get('weights_bytes', 0)
     return Chat(SessionEngine(binary, env=env), tokenizer, encode, spec, context, controls=controls,
@@ -1158,13 +1245,33 @@ def open_chat(binary, folder, workspace):
                 qwen_tools=qwen_tools, decoder=decoder)
 
 
-def run(wire, chat, resources=None):
-    resources = resources or {}
+def greet(wire, chat, label, workspace):
+    """Tells the interface what it shows of a new conversation. Returns the skills and templates it offers."""
+    wire.send('READY', f'{label} · {"file tools" if chat.tools else "chat only"}')
+    for notice in chat.decoder.notices if chat.decoder else ():
+        wire.send('NOTICE', notice)
+    chat.settings(wire)
+    wire.send('CONTEXT', f'0 {chat.context}')
+    resources = pi_resources(workspace)
+    if resources:
+        wire.send('COMMANDS', '\n'.join(f'{name}\t{" ".join(entry[1].split())}' for name, entry in resources.items()))
+    return resources
+
+
+def run(wire, chat, start=dict):
+    """Answers requests until the wire closes. start() begins each conversation and returns its commands."""
+    resources = start()
     while (request := wire.receive()) is not None:
         verb, prompt = request
         if verb == b'STOP':
             continue  # nothing is running
-        wire.stop.clear()
+        if verb == b'NEW':
+            chat.begin()
+            if chat.render_effort:  # the project's instructions may have changed
+                chat.encode, _ = chat.render_effort(chat.effort)
+            resources = start()
+            wire.send('DONE')
+            continue
         if verb == b'SET':
             try:
                 chat.set(prompt)
@@ -1182,7 +1289,7 @@ def run(wire, chat, resources=None):
         stats, turn = TurnStats(), len(chat.messages)
         try:
             if verb == b'SEND':
-                chat.send(expand_command(prompt, resources), wire, stats)
+                chat.send(expand_command(prompt, resources, chat.context), wire, stats)
             else:
                 chat.compact(prompt, wire, stats)
         except TurnStopped:
@@ -1190,9 +1297,12 @@ def run(wire, chat, resources=None):
             wire.send('NOTICE', 'Stopped.' + resume)
         except (OSError, ValueError) as error:
             wire.send('ERROR', str(error))
+        except Exception as error:  # one bad turn must not end the session
+            wire.send('ERROR', f'{type(error).__name__}: {error}')
         finally:
-            if summary := stats.text():
-                wire.send('STATS', summary)
+            for kind, report in (('STATS', stats.text()), ('STATUS', stats.status())):
+                if report:
+                    wire.send(kind, report)
             wire.send('DONE')
 
 
@@ -1206,18 +1316,10 @@ def main(argv=None):
     chat = None
     try:
         chat = open_chat(args.binary.resolve(), args.model, args.workspace)
+        chat.engine.stop = wire.stop
         wire.watch(chat.engine.abort)
         label = args.binary.parent.resolve().name if args.binary.name in ('bin', 'model') else args.binary.name
-        mode = 'file tools' if chat.tools else 'chat only'
-        wire.send('READY', f'{label} · {mode}')
-        for notice in chat.decoder.notices if chat.decoder else ():
-            wire.send('NOTICE', notice)
-        chat.settings(wire)
-        wire.send('CONTEXT', f'0 {chat.context}')
-        resources = pi_resources(args.workspace.resolve())
-        if resources:
-            wire.send('COMMANDS', '\n'.join(f'{name}\t{" ".join(entry[1].split())}' for name, entry in resources.items()))
-        run(wire, chat, resources)
+        run(wire, chat, lambda: greet(wire, chat, label, args.workspace.resolve()))
         return 0
     except BrokenPipeError:
         return 0

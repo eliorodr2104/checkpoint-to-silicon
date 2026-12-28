@@ -75,25 +75,10 @@ def compact_kv_bytes(folder, binary, info, context):
     return _legacy_compact_kv_bytes(folder, binary, info, context)
 
 
-def _exceeds_memory_budget(folder, binary, info, env, context):
-    raw_mem = env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY')
-    if not raw_mem:
-        return False
-    try:
-        budget = memory_bytes(raw_mem)
-    except ValueError:
-        return False
-    ctx = context if type(context) is int and context > 0 else info.get('context_limit')
-    kv_bytes = compact_kv_bytes(folder, binary, info, ctx)
-    if kv_bytes is None:
-        return False
-    weights = info.get('weights_bytes', 0)
-    weights = weights if type(weights) is int and weights > 0 else 0
-    experts = info.get('expert_file_bytes', 0)
-    experts = experts if type(experts) is int and experts > 0 else 0
-    # Leave room for fixed/workspace allocations and, for MoE models, up to 1 GiB of expert residency.
-    reserve = (256 << 20) + min(experts, GIB)
-    return kv_bytes > budget - weights - reserve
+def model_bytes(info):
+    """The weights a decoder always holds in RAM, and its experts in a file of their own (0 for a dense model)."""
+    return tuple(size if type(size := info.get(key)) is int and size > 0 else 0
+                 for key in ('weights_bytes', 'expert_file_bytes'))
 
 
 def draft_assets(binary, folder, requested):
@@ -119,6 +104,11 @@ class DecoderSettings:
     def __init__(self, binary, folder, info, env, *, context=None):
         self.base_env = dict(env)
         self.modes = modes = {}
+        weights, experts = model_bytes(info)
+        # Leave room for fixed/workspace allocations and, for MoE models, up to 1 GiB of expert residency.
+        self.reserved = weights + (256 << 20) + min(experts, GIB)
+        self.kv_bytes = compact_kv_bytes(  # of a full context, None when the decoder does not say
+            folder, binary, info, context if type(context) is int and context > 0 else info.get('context_limit'))
         self.spill_dir = env.get('C2SI_CHAT_KV_SPILL') or env.get('MODEL_KV_SPILL')
         if env.get('C2SI_CHAT_NO_KV_SPILL') == '1':
             self.spill_dir = None
@@ -172,8 +162,9 @@ class DecoderSettings:
                       and 'MODEL_KV' not in env and not no_spill
                       and env.get('MODEL_DRAFT') == '2'
                       and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1')
+        room = self.kv_room(env)
         exceeds_ram = ('MODEL_KV' not in env and not no_spill
-                       and _exceeds_memory_budget(folder, binary, info, env, context))
+                       and None not in (room, self.kv_bytes) and self.kv_bytes > room)
         # An external draft head verifies against KV0 only (mtp.c); MODEL_DRAFT=0 turns it off.
         external = env.get('MODEL_DRAFT') != '0' and bool(env.get('MODEL_MTP_DIR') or env.get('QWEN_MTP_DIR'))
         # A forward-only decoder (disk5_turn_reuse) resumes a chat only from a disk5 checkpoint: in RAM every turn starts over.
@@ -222,6 +213,22 @@ class DecoderSettings:
             if current not in options:
                 options = ('default',) + options
             modes['draft'] = current, options
+
+    def kv_room(self, env):
+        """The bytes MODEL_MEMORY leaves for the KV cache, or None without a budget."""
+        try:
+            return memory_bytes(env.get('MODEL_MEMORY') or env.get('QWEN_MEMORY') or '') - self.reserved
+        except ValueError:
+            return None
+
+    def hot_kv(self, env):
+        """MODEL_KV_SPILL_RAM for a context that can outgrow the decoder's own limit of 1 GiB or the budget, else None.
+
+        KV on the SSD is read again for every token, so the hot part gets what the budget leaves. A quarter stays free:
+        the decoder ends when workspace and KV together pass MODEL_MEMORY."""
+        room = self.kv_room(env)
+        hot = max(room * 3 // 4, 256 << 20) if room is not None else GIB
+        return f'{hot >> 20}M' if self.kv_bytes and self.kv_bytes > min(hot, GIB) else None
 
     def lookup_storage(self, kv):
         if kv == 'disk5':
@@ -279,9 +286,10 @@ class DecoderSettings:
             if reuse == 'aligned' and (self.auto_prefix or draft == 'dflash2'):
                 env.setdefault('MODEL_ALIGNED_PREFIX', 'auto')
             env.update(MODEL_KV_SPILL=self.spill_dir or tempfile.gettempdir(), MODEL_REUSE=reuse)
-            for key in ('MODEL_KV_SPILL_RAM', 'QWEN_KV_SPILL_RAM'):
-                if key in self.base_env:
-                    env[key] = self.base_env[key]
+            chosen = {key: self.base_env[key] for key in ('MODEL_KV_SPILL_RAM', 'QWEN_KV_SPILL_RAM') if key in self.base_env}
+            if not chosen and (hot := self.hot_kv(env)):
+                chosen = {'MODEL_KV_SPILL_RAM': hot}
+            env.update(chosen)
 
         for key, variable in SWITCHES.items():
             if key in active:

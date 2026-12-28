@@ -3,6 +3,7 @@
 
 from io import BytesIO, StringIO
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import count as ticks
 import json
 import os
 from pathlib import Path
@@ -66,7 +67,7 @@ def events(stream, *, telemetry=False):
     for line in stream.getvalue().splitlines():
         event, text = line.split('\t', 1)
         text = bytes.fromhex(text).decode()
-        if not telemetry and event in ('THINK', 'CONTEXT'):
+        if not telemetry and event in ('THINK', 'CONTEXT', 'STATUS'):
             continue
         if event in ('TEXT', 'THINK') and result and result[-1][0] == event and text and result[-1][1]:
             result[-1] = event, result[-1][1] + text
@@ -98,6 +99,19 @@ def tool(name, args, *, header=True, end=True, stop=True):
     prefix = session.MODEL + name if header else ''
     return (prefix + session.INVOKE + json.dumps({'name': name, 'args': args}) +
             (session.END if end else '') + (session.STOP if stop else ''))
+
+
+# What `model info` of the promoted Qwen4-Mixed-16G bundle says, without its tuning tables.
+QWEN4_INFO = {
+    'kv': 4, 'kv_formats': 63, 'kv_spill_available': True, 'kv_spill_format': 5, 'kv_spill_default_hot_bytes': 1 << 30,
+    'compact_kv_fixed_bytes': 2621440, 'compact_kv_group_bytes': 1341440, 'compact_kv_group_tokens': 128,
+    'compact_greedy_q4': True, 'disk5_turn_reuse': True, 'disk5_aligned_replay': True, 'disk5_auto_prefix': True,
+    'forward_lookup_available': True, 'forward_lookup_kv_formats': 33, 'forward_lookup_disk5_available': True,
+    'legacy_lookup_disk5_available': False, 'ple_prefetch_available': True, 'expert_borrow_available': True,
+    'expert_schedule_available': True, 'expert_projection_version': 2, 'qsa_available': False, 'qsa': False, 'dspark': False,
+    'weights_bytes': 1789415680, 'expert_file_bytes': 14775812096, 'ple_file_bytes': 9234180576, 'layers': 40,
+    'context_limit': 2048, 'vocab_size': 248320, 'stop_ids': [248046, 248044], 'sme': True, 'sme_tokens': 32,
+    'gpu_hybrid': True, 'yarn_original': 0}
 
 
 class SessionTest(unittest.TestCase):
@@ -229,6 +243,204 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([kind for kind, _ in got], ['TEXT', 'NOTICE', 'DONE'])
         self.assertTrue(killed)
 
+    def idle_chat(self, engine=None, encode=lambda _: [1]):
+        return session.Chat(engine or Engine('mock-decoder', []), self.codec, encode, TextSpec(VOCAB, 64, ()), 64, controls={})
+
+    def test_a_stop_read_before_the_turn_starts_is_not_lost(self):
+        # SEND and STOP can both be waiting before the turn begins: only what comes before SEND is out of date.
+        with patch.object(Engine, 'request') as native:
+            out = self.answer_live(self.idle_chat(), frame('SEND', 'hello') + frame('STOP'), wait_for_stop=True)
+        native.assert_not_called()
+        self.assertEqual(events(out), [('NOTICE', 'Stopped.'), ('DONE', '')])
+
+    def answer_live(self, chat, request, replies=None, *, wait_for_stop=False):
+        """Runs one turn on a pipe that stays open until DONE. replies: what to write when an event is sent."""
+        reader, writer = os.pipe()
+
+        class Output(StringIO):
+            def write(self, text):
+                verb = text.partition('\t')[0]
+                if verb in (replies or {}):
+                    os.write(writer, replies[verb])
+                if verb == 'DONE':
+                    os.close(writer)
+                return super().write(text)
+        with os.fdopen(reader, 'rb') as source:
+            os.write(writer, request)
+            wire = session.Wire(source, out := Output())
+            wire.watch(chat.engine.abort)
+            if wait_for_stop:
+                self.assertTrue(wire.stop.wait(5))
+            session.run(wire, chat)
+        return out
+
+    def test_a_stop_declines_the_other_calls_of_the_reply_without_asking(self):
+        body = tool('write', {'path': 'a.txt', 'content': 'a'}, stop=False) + tool('write', {'path': 'b.txt', 'content': 'b'})
+        ids = self.codec.encode(body, add_special_tokens=False).ids
+        chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda _: [1], TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],)),
+                            4096, controls=CONTROLS, workspace=self.workspace, tools={'write'})
+        with patch.object(Engine, 'request', return_value=(iter([*(f'TOKEN {i}\n' for i in ids), 'METRICS {}\n']), None)):
+            out = self.answer_live(chat, frame('SEND', 'write both'), {'CONFIRM': frame('STOP')})
+        got = [event for event in events(out) if event[0] != 'CONFIRM']
+        self.assertEqual(len(events(out)) - len(got), 1)  # one question
+        self.assertEqual(got, [('TOOL', 'write\ta.txt'), ('TOOLOUT', 'Write declined.'), ('TOOLEND', 'declined'),
+                               ('TOOL', 'write\tb.txt'), ('TOOLOUT', 'Write declined.'), ('TOOLEND', 'declined'),
+                               ('NOTICE', 'Stopped.'), ('DONE', '')])
+        self.assertEqual([m['role'] for m in chat.messages], ['user', 'assistant', 'tool', 'tool'])
+        self.assertFalse(list(self.folder.glob('*.txt')))
+
+    def test_a_stop_while_the_prompt_is_encoded_never_reaches_the_decoder(self):
+        for verb in ('SEND', 'COMPACT'):
+            out = StringIO()
+            wire = session.Wire(BytesIO(frame(verb, 'hello')), out)
+
+            def encode(_):
+                wire.stop.set()
+                return [1]
+            chat = self.idle_chat(encode=encode)
+            chat.messages = [{'role': 'user', 'content': 'old'}, {'role': 'assistant', 'content': 'answer'}]
+            with self.subTest(verb), patch.object(Engine, 'request') as native:
+                session.run(wire, chat)
+                native.assert_not_called()
+                self.assertEqual(events(out), [('NOTICE', 'Stopped.'), ('DONE', '')])
+                self.assertEqual(len(chat.messages), 2)
+
+    def server(self, *body):
+        """A SessionEngine whose `serve` runs these Python lines for each request, and the processes it started."""
+        script = self.folder / 'serve.py'
+        script.write_text('import sys, time\nfor line in sys.stdin:\n    sys.stdin.readline()\n' +
+                          ''.join(f'    {line}\n' for line in body))
+        popen, started = subprocess.Popen, []
+
+        def fixture(args, **kwargs):
+            started.append(popen([sys.executable, script], **kwargs))
+            return started[-1]
+        patcher = patch.object(session.subprocess, 'Popen', side_effect=fixture)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        engine = session.SessionEngine('mock-decoder', env=dict(os.environ))
+        self.addCleanup(engine.close, timeout=3)
+        return engine, started
+
+    def test_a_stop_before_the_decoder_runs_ends_it_at_once(self):
+        # abort() finds no process to kill yet, so the request itself has to notice the STOP.
+        engine, started = self.server('time.sleep(3)', 'print("TOKEN 65\\nMETRICS {}", flush=True)')
+        out = StringIO()
+        wire = session.Wire(BytesIO(frame('SEND', 'hello')), out)
+        engine.stop = wire.stop
+        request = engine.request
+
+        def stop_first(*args):
+            wire.stop.set()
+            engine.abort()
+            return request(*args)
+        with patch.object(engine, 'request', side_effect=stop_first):
+            session.run(wire, self.idle_chat(engine))
+        self.assertEqual(events(out), [('NOTICE', 'Stopped.'), ('DONE', '')])
+        self.assertEqual(len(started), 1)
+
+    def test_a_killed_decoder_never_gets_the_next_request(self):
+        engine, started = self.server('print("TOKEN 65\\nMETRICS {}", flush=True)')
+        chat, out = self.idle_chat(engine), StringIO()
+        session.run(session.Wire(BytesIO(frame('SEND', 'one')), out), chat)
+        engine.streaming = True  # a STOP that arrives with the last token
+        engine.abort()
+        engine.streaming = False
+        self.assertIsNotNone(started[0].returncode)  # gone, and not only told to go
+        session.run(session.Wire(BytesIO(frame('SEND', 'two')), out), chat)
+        self.assertEqual(events(out), [('TEXT', 'A'), ('DONE', '')] * 2)
+        self.assertEqual(len(started), 2)
+
+    def test_new_forgets_the_conversation_and_keeps_the_decoder_and_the_settings(self):
+        engine, started = self.server('print("TOKEN 65\\nMETRICS {}", flush=True)')
+        chat, out, opened = self.idle_chat(engine), StringIO(), []
+        chat.render_effort = lambda _: (lambda messages: [1, 2], ())  # the project's instructions changed meanwhile
+        request = frame('SEND', 'one') + frame('SET', 'output 7') + frame('NEW') + frame('SEND', 'two')
+        session.run(session.Wire(BytesIO(request), out), chat, lambda: opened.append(chat.messages) or {})
+        self.assertEqual([len(messages) for messages in opened], [0, 0])  # both times it is told everything again
+        self.assertEqual([m['content'] for m in chat.messages], ['two', 'A'])
+        self.assertEqual((chat.output_limit, chat.used, len(started)), (7, 3, 1))
+
+    def test_an_unexpected_failure_ends_the_turn_and_not_the_session(self):
+        def encode(messages):
+            if messages[-1]['content'] == 'bad':
+                raise RuntimeError('broken template')
+            return [1]
+        engine, _ = self.server('print("TOKEN 65\\nMETRICS {}", flush=True)')
+        chat, out = self.idle_chat(engine, encode), StringIO()
+        session.run(session.Wire(BytesIO(frame('SEND', 'bad') + frame('SEND', 'good')), out), chat)
+        self.assertEqual(events(out), [('ERROR', 'RuntimeError: broken template'), ('DONE', ''), ('TEXT', 'A'), ('DONE', '')])
+
+    def test_text_reaches_the_interface_without_controls_and_with_its_spaces(self):
+        for text, shown in (('10\u00a0€\u202f/\u3000m\u2009²', None), ('👩\u200d💻 \ufeffco\u00adop\u200b', '👩💻 coop'),
+                            ('\x1b[31m\u202e\u2028\r', '\\u001b[31m\\u202e\\u2028\\u000d'), ('a\tb\n', None)):
+            with self.subTest(text=text):
+                out = StringIO()
+                session.Wire(BytesIO(), out).send('TEXT', text)
+                self.assertEqual(events(out), [('TEXT', text if shown is None else shown)])
+
+    def test_a_reply_without_text_is_reported_in_english(self):
+        result, _, _ = self.simulate(frame('SEND', 'ask'), [session.THINK + 'hm' + session.END + session.STOP])
+        self.assertEqual(result, [('ERROR', 'The model ended its reply, without visible text. Rephrase the prompt or resend it.'),
+                                  ('DONE', '')])
+
+    def test_tool_results_share_what_is_left_of_the_window(self):
+        body = tool('ls', {}, stop=False) + tool('read', {'path': 'a.txt'})
+        with patch.object(self.workspace, 'execute', return_value='é' * 50) as execute:
+            _, prompts, _ = self.simulate(frame('SEND', 'look'), [body, session.TEXT + 'Done.' + session.END + session.STOP])
+        free = 4096 - len(prompts[0]) - (len(self.generated[0]) - 1)  # the stop token takes no room
+        self.assertEqual([call.args[3] for call in execute.call_args_list], [2 * free, 2 * free - 100])
+
+    def test_the_end_of_a_call_does_not_depend_on_what_a_file_says(self):
+        (self.folder / 'log.txt').write_text('Error: disk full')
+        done = session.TEXT + 'Done.' + session.END + session.STOP
+        result, _, _ = self.simulate(frame('SEND', 'read'), [tool('read', {'path': 'log.txt'}), done])
+        self.assertIn(('TOOLEND', 'ok'), result)
+        result, _, _ = self.simulate(frame('SEND', 'read'), [tool('read', {'path': 'none.txt'}), done])
+        self.assertIn(('TOOLEND', 'error'), result)
+
+    def test_a_decoder_that_cannot_run_says_why(self):
+        failed = subprocess.CalledProcessError(1, ['model', 'info'], stderr='note\nthis binary needs FEAT_I8MM (USDOT)\n')
+        spec, output = TextSpec(VOCAB, 4096, ()), StringIO()
+        with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
+              patch.object(session, 'chat_assets', return_value=({}, False, None, spec)),
+              patch.object(session.subprocess, 'run', side_effect=failed),
+              patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO())), redirect_stdout(output)):
+            self.assertEqual(session.main(['--binary', 'model', '--model', '.', '--workspace', str(self.folder)]), 1)
+        self.assertEqual(events(output), [('ERROR', 'this binary needs FEAT_I8MM (USDOT)')])
+
+    def test_the_speed_of_a_streaming_reply_is_sent_a_few_times_a_second(self):
+        chat, out = self.idle_chat(), StringIO()
+        lines = ['TOKEN 65\n'] * 11 + ['METRICS {}\n']
+        with (patch.object(Engine, 'request', return_value=(iter(lines), None)),
+              patch.object(session.time, 'perf_counter', side_effect=ticks(100, .125))):  # 8 tokens a second
+            session.run(session.Wire(BytesIO(frame('SEND', 'ask')), out), chat)
+        reports = [text for kind, text in events(out, telemetry=True) if kind == 'STATUS']
+        self.assertEqual(reports, ['decode_tps 8.0'] * 5 + ['ttft_ms 125'])
+
+    def test_status_reports_what_explains_the_speed(self):
+        def experts(hits, slot_hits, misses, wait):
+            return {'hits': hits, 'slot_hits': slot_hits, 'misses': misses, 'wait_ms': wait}
+        stats = session.TurnStats()
+        self.assertEqual(stats.status(), '')
+        metrics = {'prompt_tokens': 812, 'reused_tokens': 640, 'prefill_ms': 1000, 'decode_ms': 1000,
+                   'prefill_experts': experts(0, 60, 20, 100.4), 'decode_experts': experts(10, 100, 10, 50),
+                   'sme_expert_batches': 3, 'kv_capacity_bytes': 9000, 'kv_spill': {'resident_bytes': 7000, 'file_open': False}}
+        stats.record(SimpleNamespace(tokens=[1, 2], metrics=metrics), stats.start + 1.25)
+        self.assertEqual(stats.status().splitlines(), [
+            'prompt_tokens 812', 'reused_tokens 640', 'ttft_ms 1250', 'cache_hit_pct 85.0', 'ssd_wait_ms 150',
+            'kv_hot_bytes 7000', 'kv_cold_bytes 0', 'sme on'])
+        # A second call adds to the turn. The KV cache is as the last call left it, now partly on the SSD.
+        metrics = metrics | {'reused_tokens': 812, 'kv_spill': {'resident_bytes': 7000, 'file_open': True}, 'sme_expert_batches': 0}
+        stats.record(SimpleNamespace(tokens=[1, 2], metrics=metrics), stats.start + 9)
+        self.assertEqual(stats.status().splitlines(), [
+            'prompt_tokens 1624', 'reused_tokens 1452', 'ttft_ms 1250', 'cache_hit_pct 85.0', 'ssd_wait_ms 301',
+            'kv_hot_bytes 7000', 'kv_cold_bytes 2000', 'sme on'])
+        # A dense model with its KV in RAM, and a decoder that says nothing.
+        dense = session.TurnStats()
+        dense.record(SimpleNamespace(tokens=[1], metrics={'kv_capacity_bytes': 9000, 'kv_spill': None, 'decode_experts': 3}))
+        self.assertEqual(dense.status(), 'kv_hot_bytes 9000\nkv_cold_bytes 0')
+
     def test_native_tool_result_then_visible_answer(self):
         f = self.folder / 'note.txt'
         f.write_text('before\n')
@@ -280,10 +492,12 @@ class SessionTest(unittest.TestCase):
         text = session.TEXT + 'Done.' + session.END + session.STOP
         readings = [dict(reused_tokens=7, prefill_ms=100, decode_ms=400, decode_steps=1),
                     dict(reused_tokens=11, prefill_ms=300, decode_ms=100, decode_steps=1)]
-        result, calls, _ = self.simulate(frame('SEND', 'Read my file'), [call, text], metrics=readings)
+        with patch.object(session.time, 'perf_counter', side_effect=ticks(100, .5)):
+            result, calls, _ = self.simulate(frame('SEND', 'Read my file'), [call, text], metrics=readings)
         fresh = sum(len(ids) - m['reused_tokens'] for ids, m in zip(calls, readings))
         decoded = sum(len(body) - 1 for body in self.generated)
         summary = f'Prefill {fresh} tok · {fresh / .4:.1f} tok/s   Decode {decoded} tok · {decoded / .5:.1f} tok/s'
+        summary += '   Reused 18 tok   First token 0.5 s'  # of the first call
         self.assertEqual(result[-3:], [('TEXT', 'Done.'), ('STATS', summary), ('DONE', '')])
         self.assertEqual(len([v for k, v in result if k == 'STATS']), 1)
 
@@ -293,7 +507,7 @@ class SessionTest(unittest.TestCase):
         stats = session.TurnStats()
         self.assertEqual(stats.text(), '')
         stats.record(reply)
-        self.assertEqual(stats.text(), 'Prefill 0 tok   Decode 0 tok')
+        self.assertEqual(stats.text(), 'Prefill 0 tok   Decode 0 tok   Reused 8 tok')
         stats.record(SimpleNamespace(tokens=[17, CONTROLS[session.STOP]],
                                      metrics={'prompt_tokens': 8, 'prefill_ms': 0, 'decode_ms': 2}))
         self.assertEqual(stats.text(), 'Decode 1 tok · 500.0 tok/s')
@@ -344,8 +558,9 @@ class SessionTest(unittest.TestCase):
         files = {name: self.folder / name for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')}
         info = SimpleNamespace(stdout=json.dumps({'vocab_size': spec.vocab, 'stop_ids': spec.stop_ids, 'context_limit': 512}))
         for initial, host_gib, expected in (
-                ({}, 16, '8G'), ({}, 8, '4G'), ({}, 0, '3G'),
-                ({'MODEL_MEMORY': '640M'}, 16, '640M'), ({'QWEN_MEMORY': '5G'}, 16, '5G')):
+                ({}, 16, '8G'), ({}, 8, '4G'), ({}, 0, '3G'), ({'MODEL_MEMORY': ''}, 16, '8G'),
+                ({'MODEL_MEMORY': '640M'}, 16, '640M'), ({'QWEN_MEMORY': '5G'}, 16, '5G'),
+                ({'MODEL_MEMORY': '', 'QWEN_MEMORY': '5G'}, 16, '5G')):
             with self.subTest(initial=initial, host_gib=host_gib):
                 with (patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=FixtureTokenizer)}),
                       patch.dict(session.os.environ, initial, clear=True),
@@ -385,6 +600,69 @@ class SessionTest(unittest.TestCase):
             chat = session.open_chat(self.folder / 'native', self.folder, self.folder)
         self.assertEqual(chat.engine.environment['env']['MODEL_MEMORY'], '5G')
         self.assertEqual(chat.ram, 5 * session.GIB)
+
+    def test_default_memory_gives_a_moe_model_what_the_mac_can_spare(self):
+        with patch.object(session, 'memory_is_tight', return_value=False):
+            budgets = [int(session.default_memory_setting(QWEN4_INFO, gib)[:-1]) for gib in range(129)]
+        self.assertEqual([budgets[gib] for gib in (0, 8, 16, 18, 24, 32, 36, 48, 64, 128)],
+                         [3, 4, 9, 11, 17, 19, 19, 24, 32, 64])
+        self.assertEqual(budgets[1:], sorted(budgets[1:]))  # more RAM never means a smaller budget
+        self.assertTrue(all(budget <= gib for gib, budget in enumerate(budgets) if gib))
+        # That is all experts, and 3 GiB for workspace and KV.
+        self.assertGreater(19 * session.GIB, QWEN4_INFO['weights_bytes'] + QWEN4_INFO['expert_file_bytes'] + 3 * session.GIB)
+        with patch.object(session, 'memory_is_tight', return_value=True):
+            self.assertEqual([session.default_memory_setting(QWEN4_INFO, gib) for gib in (8, 16, 24)], ['4G', '8G', '16G'])
+            self.assertEqual(session.default_memory_setting({'weights_bytes': 1 << 30}, 16), '8G')  # dense: no change
+
+    def test_memory_is_tight_follows_the_systems_pressure_level(self):
+        for out, tight in (('1\n', False), ('2\n', True), ('4\n', True), ('', False), ('unknown oid', False)):
+            with self.subTest(out=out), patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=out)):
+                self.assertIs(session.memory_is_tight(), tight)
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired('sysctl', 2)):
+            with self.subTest(error=error), patch.object(session.subprocess, 'run', side_effect=error):
+                self.assertIs(session.memory_is_tight(), False)
+
+    def qwen4_env(self, env=None, **changes):
+        info = QWEN4_INFO | changes
+        with patch.object(session, 'memory_is_tight', return_value=False):
+            budget = {'MODEL_MEMORY': session.default_memory_setting(info, 16)}
+        return session.DecoderSettings(self.folder / 'model', self.folder, info, budget | (env or {}),
+                                       context=info['context_limit']).environment()
+
+    def test_qwen4_starts_with_the_measured_configuration(self):
+        # All of it: no slot, thread, prefetch or lock setting may replace the decoder's own default.
+        self.assertEqual(self.qwen4_env(), {
+            'MODEL_MEMORY': '9G', 'MODEL_KV': '5', 'MODEL_KV_SPILL': tempfile.gettempdir(), 'MODEL_REUSE': 'aligned',
+            'MODEL_ALIGNED_PREFIX': 'auto', 'MODEL_HEAD_GREEDY': '1', 'MODEL_EXPERT_READY': '1', 'MODEL_DECODE': 'cpu',
+            'MODEL_SKIP': '0', 'MODEL_DRAFT': '0', 'MODEL_EXPERT_BORROW': '0', 'MODEL_EXPERT_SCHEDULER': '0',
+            'MODEL_PLE_PREFETCH': '0'})
+        for key, value in (('MODEL_MEMORY', '6G'), ('MODEL_KV', '0'), ('MODEL_REUSE', 'turn'), ('MODEL_REUSE', '0'),
+                           ('MODEL_SLOTS', '900'), ('MODEL_THREADS', '4'), ('MODEL_PREFETCH', '2'), ('MODEL_LOCK', '0'),
+                           ('MODEL_KV_SPILL', '/spill'), ('MODEL_KV_SPILL_RAM', '64M'), ('QWEN_KV_SPILL_RAM', '64M')):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(self.qwen4_env({key: value}).get(key), value)
+
+    def test_hot_kv_follows_the_context_and_what_the_budget_leaves(self):
+        def hot(env=None, **changes):
+            return self.qwen4_env(env, **changes).get('MODEL_KV_SPILL_RAM')
+        dense = {'expert_file_bytes': 0, 'context_limit': 1 << 18}  # 2.6 GiB of KV
+        self.assertIsNone(hot(context_limit=65536))  # 0.6 GiB always fits
+        self.assertEqual(hot(context_limit=1 << 18), '4672M')  # 9 GiB less weights, workspace and 1 GiB of experts
+        self.assertEqual(hot({'MODEL_MEMORY': '4G'}, context_limit=1 << 18), '832M')  # less than the decoder's 1 GiB
+        self.assertEqual(hot({'MODEL_MEMORY': '3G'}, context_limit=1 << 18), '256M')
+        self.assertEqual(hot({'MODEL_MEMORY': '3G'}, **dense), '832M')
+        self.assertEqual(hot({'MODEL_KV_SPILL_RAM': '100M'}, context_limit=1 << 18), '100M')
+        for budget in range(3, 65):  # weights, workspace and hot KV stay inside the budget
+            limit = hot({'MODEL_MEMORY': f'{budget}G'}, **dense)
+            self.assertLess(QWEN4_INFO['weights_bytes'] + session.memory_bytes(limit) + (256 << 20), budget * session.GIB)
+        # /ram sizes it again.
+        settings = session.DecoderSettings(self.folder / 'model', self.folder, QWEN4_INFO, {'MODEL_MEMORY': '9G'}, context=1 << 18)
+        self.assertEqual(settings.environment(memory='4G')['MODEL_KV_SPILL_RAM'], '832M')
+
+    def test_a_decoder_that_does_not_say_its_kv_size_keeps_it_in_ram(self):
+        info = {key: value for key, value in QWEN4_INFO.items() if not key.startswith('compact_kv')} | {'disk5_turn_reuse': False}
+        env = session.DecoderSettings(self.folder / 'model', self.folder, info, {'MODEL_MEMORY': '1G'}).environment()
+        self.assertEqual((env['MODEL_KV'], env.get('MODEL_KV_SPILL')), ('5', None))
 
     def test_disk_context_uses_the_selected_decoders_capability(self):
         spec = TextSpec(VOCAB, 4096, (CONTROLS[session.STOP],))
@@ -921,7 +1199,7 @@ class SessionTest(unittest.TestCase):
         with patch.object(Engine, 'request', fake_request), redirect_stderr(stderr):
             session.run(session.Wire(BytesIO(frame('SEND', 'ask')), output), chat)
         self.assertEqual(stderr.getvalue(), '')
-        transcript = events(output, telemetry=True)
+        transcript = [event for event in events(output, telemetry=True) if event[0] != 'STATUS']
         self.assertEqual(''.join(v for k, v in transcript if k == 'THINK'), thinking)
         self.assertEqual(events(output), [('TEXT', answer), ('DONE', '')])
         self.assertEqual(transcript[-2], ('CONTEXT', f'{len(ids) + len(body) - 1} 512'))
@@ -940,7 +1218,7 @@ class SessionTest(unittest.TestCase):
         result = StringIO()
         with patch.object(Engine, 'request', return_value=(iter(('TOKEN 65\n', 'METRICS {}\n')), None)):
             session.run(session.Wire(BytesIO(frame('SEND', 'ask')), result), chat)
-        self.assertEqual(events(result, telemetry=True),
+        self.assertEqual([event for event in events(result, telemetry=True) if event[0] != 'STATUS'],
                          [('CONTEXT', '1 32'), ('TEXT', 'A'), ('CONTEXT', '2 32'), ('DONE', '')])
 
     def test_full_and_excess_prompt_report_exact_count_without_native_request(self):
@@ -1016,13 +1294,15 @@ class SessionTest(unittest.TestCase):
             metrics = {'prompt_tokens': len(ids), 'reused_tokens': len(ids) - 1, 'prefill_ms': 2, 'decode_ms': 1}
             return iter([f'TOKEN {i}\n' for i in next(bodies)] + [f'METRICS {json.dumps(metrics)}\n']), None
 
-        with patch.object(Engine, 'request', side_effect=native) as request:
+        with (patch.object(Engine, 'request', side_effect=native) as request,
+              patch.object(session.time, 'perf_counter', return_value=100)):
             session.run(session.Wire(BytesIO(frame('SEND', 'question')), out), chat)
         answer = ''.join(chunks) + '!'
         self.assertEqual([call.args[0] for call in request.call_args_list],
                          [[42, *map(ord, ''.join(chunks[:i]))] for i in range(len(chunks) + 1)])
         self.assertEqual(events(out), [('TEXT', answer),
-                                     ('STATS', 'Prefill 7 tok · 500.0 tok/s   Decode 19 tok · 2714.3 tok/s'), ('DONE', '')])
+                                     ('STATS', 'Prefill 7 tok · 500.0 tok/s   Decode 19 tok · 2714.3 tok/s   '
+                                               'Reused 84 tok   First token 0.0 s'), ('DONE', '')])
         self.assertEqual([m['content'] for m in chat.messages], ['question', answer])
         self.assertIsNone(chat.partial_turn)
 
@@ -1174,18 +1454,19 @@ class SessionTest(unittest.TestCase):
     def test_ready_names_the_selected_bundle_and_quit_without_generation(self):
         for filename, label, tools in (('bin', self.folder.name, {'read'}), ('custom', 'custom', set())):
             output = StringIO()
-            chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda _: [1], TextSpec(VOCAB, 4096, ()),
+            chat = session.Chat(Engine('mock-decoder', [], env={'MODEL_MEMORY': '3G'}), self.codec, lambda _: [1], TextSpec(VOCAB, 4096, ()),
                                 4096, controls={}, tools=tools)
             chat.ram_max = 16
             args = ['--binary', str(self.folder / filename), '--model', str(self.folder / 'chat-metadata'),
                     '--workspace', str(self.folder)]
             with (patch.object(session, 'open_chat', return_value=chat),
                   patch.object(session, 'pi_resources', return_value={}),  # not the skills in this machine's home
-                  patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(frame('QUIT')))), redirect_stdout(output)):
+                  patch.object(sys, 'stdin', SimpleNamespace(buffer=BytesIO(frame('NEW') + frame('QUIT')))), redirect_stdout(output)):
                 self.assertEqual(session.main(args), 0)
             mode = 'file tools' if tools else 'chat only'
-            self.assertEqual(events(output, telemetry=True), [('READY', f'{label} · {mode}'),
-                ('SETTINGS', 'effort - -\nram 3221225472 16\ncontext 4096 4096\noutput 4096'), ('CONTEXT', '0 4096')])
+            opened = [('READY', f'{label} · {mode}'),
+                      ('SETTINGS', 'effort - -\nram 3221225472 16\ncontext 4096 4096\noutput 4096'), ('CONTEXT', '0 4096')]
+            self.assertEqual(events(output, telemetry=True), [*opened, *opened, ('DONE', '')])  # NEW opens it again
 
     def test_effort_and_context_updates_are_atomic_and_keep_history(self):
         def renderer(mode):
@@ -1195,7 +1476,7 @@ class SessionTest(unittest.TestCase):
             return (lambda _: [2] * size), ()
 
         initial, _ = renderer('low')
-        chat = session.Chat(Engine('mock-decoder', []), self.codec, initial, TextSpec(VOCAB, 12, ()), 12, controls={},
+        chat = session.Chat(Engine('mock-decoder', [], env={'MODEL_MEMORY': '3G'}), self.codec, initial, TextSpec(VOCAB, 12, ()), 12, controls={},
                             effort='low', effort_options=('low', 'high', 'off'), render_effort=renderer)
         history = [{'role': 'user', 'content': 'Question'}, {'role': 'assistant', 'content': 'Answer'}]
         chat.messages = history.copy()

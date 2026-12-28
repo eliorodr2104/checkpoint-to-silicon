@@ -4,17 +4,21 @@ wait for the user to approve the full diff."""
 from collections.abc import Callable
 from contextlib import contextmanager
 from difflib import unified_diff
+from itertools import accumulate
 import os
 from pathlib import Path, PurePosixPath
+import re
 from secrets import token_hex
 import stat
 from threading import Lock
+from unicodedata import category
 
 
 MAX_PATH_BYTES = 1024
 MAX_READ_BYTES = 1024 * 1024
 MAX_WRITE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 16 * 1024
+MIN_OUTPUT_BYTES = 256
 MAX_LINES = 200
 MAX_LIST_ENTRIES = 100
 MAX_DIRECTORY_SCAN = 4096
@@ -90,16 +94,25 @@ def _text(raw):
     return raw.decode('utf-8')
 
 
-def _visible(text):
-    return ''.join(char if char in '\n\t' or char.isprintable() else f'\\u{{{ord(char):x}}}' for char in text)
+def _visible(text, keep=lambda char: False):
+    return ''.join(char if char in '\n\t' or char.isprintable() or keep(char) else f'\\u{{{ord(char):x}}}' for char in text)
 
 
-def _bounded(text, notice):
+def _part_of_text(char):
+    """No-break and other spaces, and the joiners of emoji and scripts. An edit can only repeat what read has shown."""
+    return char in '\u200c\u200d' or category(char) == 'Zs'
+
+
+def _fitting(lines, limit):
+    """How many of the lines fit together in limit UTF-8 bytes, at least one."""
+    return max(1, sum(size <= limit for size in accumulate(len(line.encode('utf-8')) for line in lines)))
+
+
+def _bounded(text, limit, notice):
     raw = text.encode('utf-8')
-    if len(raw) <= MAX_OUTPUT_BYTES:
+    if len(raw) <= limit:
         return text
-    limit = MAX_OUTPUT_BYTES - len(notice.encode('utf-8'))
-    return raw[:limit].decode('utf-8', errors='ignore') + notice
+    return raw[:limit - len(notice.encode('utf-8'))].decode('utf-8', errors='ignore') + notice
 
 
 def _preview(name, previous, current, creating):
@@ -132,6 +145,7 @@ class WorkspaceTools:
             raise ValueError('the workspace must be a directory')
         self._root_inode = _inode(initial)
         self._write_lock = Lock()
+        self.outcome = 'ok'  # of the last call: ok, error or declined
         path = {'type': 'string', 'maxLength': MAX_PATH_BYTES, 'description': 'Path relative to the project root.'}
         self.schemas = [
             _schema('ls', 'List the files and folders directly inside a project folder.', {
@@ -170,10 +184,10 @@ class WorkspaceTools:
         finally:
             os.close(fd)
 
-    def _list(self, args):
+    def _list(self, args, limit):
         _arguments(args, (), ('path', 'limit'))
         parts = _parts(args.get('path', '.'), allow_root=True)
-        limit = _integer(args.get('limit', MAX_LIST_ENTRIES), 1, MAX_LIST_ENTRIES, 'limit')
+        count = _integer(args.get('limit', MAX_LIST_ENTRIES), 1, MAX_LIST_ENTRIES, 'limit')
         names, truncated = [], False
         with self._directory(parts) as fd, os.scandir(fd) as entries:
             for i, entry in enumerate(entries):
@@ -188,10 +202,11 @@ class WorkspaceTools:
                     names.append(entry.name)
         names.sort()
         notice = '\n[Listing truncated.]'
-        listing = '\n'.join(names[:limit]) or '(empty directory)'
-        return _bounded(listing + (notice if truncated or len(names) > limit else ''), notice)
+        shown = names[:min(count, _fitting([f'{name}\n' for name in names], limit - len(notice)))]
+        listing = '\n'.join(shown) or '(empty directory)'
+        return _bounded(listing + (notice if truncated or len(names) > len(shown) else ''), limit, notice)
 
-    def _read(self, args):
+    def _read(self, args, limit):
         _arguments(args, ('path',), ('offset', 'limit'))
         parts = _parts(args['path'])
         first = _integer(args.get('offset', 1), 1, MAX_READ_BYTES + 1, 'offset')
@@ -204,11 +219,14 @@ class WorkspaceTools:
             return f'{name} is empty.'
         if first > len(lines):
             raise ValueError(f'offset {first} is past the end of the file ({len(lines)} lines)')
-        last = min(first + count - 1, len(lines))
-        content = _visible(''.join(lines[first - 1:last]))
-        if last < len(lines):  # as pi says it: where the next part starts
-            content += f'\n[Showing lines {first}-{last} of {len(lines)}. Use offset={last + 1} to continue.]'
-        return _bounded(content, '\n[Output truncated. Use a smaller limit.]')
+
+        def hint(last):  # as pi says it: where the next part starts
+            return f'\n[Showing lines {first}-{last} of {len(lines)}. Use offset={last + 1} to continue.]'
+        shown = [_visible(line.replace('\r\n', '\n'), _part_of_text) for line in lines[first - 1:first - 1 + count]]
+        shown = shown[:_fitting(shown, limit - len(hint(len(lines))))]
+        last = first + len(shown) - 1
+        content = ''.join(shown) + (hint(last) if last < len(lines) else '')
+        return _bounded(content, limit, f'\n[Output truncated in line {first} of {len(lines)}.]')
 
     def _edit(self, args, approve):
         _arguments(args, ('path', 'oldText', 'newText'))
@@ -223,10 +241,14 @@ class WorkspaceTools:
         with self._directory(parts[:-1]) as parent:
             _, raw = _file(parent, parts[-1], MAX_WRITE_BYTES)
         text, name = _text(raw), '/'.join(parts)
-        if (found := text.count(old)) != 1:
+        # read shows CRLF as LF, so an LF in oldText matches both. New lines end as they do in the file.
+        found = list(re.finditer(re.escape(old.replace('\r\n', '\n')).replace('\\\n', '\r?\n'), text))
+        if len(found) != 1:
             raise ValueError(f'oldText was not found in {name}' if not found else
-                             f'oldText occurs {found} times in {name}: include more lines so it is unique')
-        result = self._replace(parts, text.replace(old, new, 1), approve)
+                             f'oldText occurs {len(found)} times in {name}: include more lines so it is unique')
+        if '\r\n' in text:
+            new = re.sub('\r?\n', '\r\n', new)
+        result = self._replace(parts, text[:found[0].start()] + new + text[found[0].end():], approve)
         return f'Replaced 1 block in {name}.' if result.startswith('Wrote') else result.replace('Write', 'Edit')
 
     def _write(self, args, approve):
@@ -248,6 +270,7 @@ class WorkspaceTools:
             return f'No changes to {name}.'
         preview = _preview(name, old, content, before is None)
         if approve(preview) is not True:
+            self.outcome = 'declined'
             return 'Write declined.'
         with self._write_lock, self._directory(parts[:-1]) as parent:
             if _inode(os.fstat(parent)) != parent_inode:
@@ -285,20 +308,24 @@ class WorkspaceTools:
             except FileNotFoundError:
                 pass
 
-    def execute(self, name: str, args: dict, approve: Callable[[str], bool]) -> str:
+    def execute(self, name: str, args: dict, approve: Callable[[str], bool], limit: int = MAX_OUTPUT_BYTES) -> str:
+        """Runs one call. Its result takes at most limit bytes, `outcome` says how the call ended."""
+        limit, self.outcome = max(MIN_OUTPUT_BYTES, min(limit, MAX_OUTPUT_BYTES)), 'ok'
         try:
             if name == 'ls':
-                return self._list(args)
+                return self._list(args, limit)
             if name == 'read':
-                return self._read(args)
+                return self._read(args, limit)
             if name == 'edit':
                 return self._edit(args, approve)
             if name == 'write':
                 return self._write(args, approve)
-            return 'Error: unknown workspace tool.'
+            raise ValueError('unknown workspace tool')
         except UnicodeError:
-            return 'Error: expected valid UTF-8 text and path.'
+            message = 'expected valid UTF-8 text and path'
         except OSError as error:
-            return f'Error: {error.strerror or "filesystem operation failed"}.'
+            message = error.strerror or 'filesystem operation failed'
         except ValueError as error:
-            return f'Error: {error}.'
+            message = str(error)
+        self.outcome = 'error'
+        return f'Error: {message}.'

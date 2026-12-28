@@ -75,6 +75,52 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.assertNotIn('\x1b', self.run_tool('read', path='a.txt'))
         self.assertIn('\\u{1b}', self.run_tool('read', path='a.txt'))
 
+    def test_a_small_output_limit_ends_between_lines_and_says_where_to_go_on(self):
+        lines = [f'line {i} of the file\n' for i in range(1, 91)]
+        (self.root / 'a.txt').write_text(''.join(lines))
+        seen, offset = '', 1
+        for _ in range(20):
+            part = self.tools.execute('read', {'path': 'a.txt', 'offset': offset}, self.approve, 600)
+            self.assertLessEqual(len(part.encode()), 600)
+            text, hint, rest = part.partition('\n[Showing lines ')
+            seen += text
+            if not hint:
+                break
+            offset = int(rest.rsplit('offset=', 1)[1].split()[0])
+        self.assertEqual(seen, ''.join(lines))
+        listing = self.tools.execute('ls', {}, self.approve, -1)  # no room left: still a short, valid answer
+        self.assertEqual(listing, 'a.txt')
+
+    def test_text_that_read_shows_can_be_edited(self):
+        file = self.root / 'a.txt'
+        for original, old, new, expected in (
+                ('prix\u202f: 10\u00a0€\n', 'prix\u202f: 10\u00a0€', 'prix : 12 €', 'prix : 12 €\n'),
+                ('👩\u200d💻 dev\n', '👩\u200d💻 dev', '👩\u200d💻 ops', '👩\u200d💻 ops\n'),
+                ('one\r\ntwo\r\nend\r\n', 'one\ntwo\n', 'one\n2\n', 'one\r\n2\r\nend\r\n'),
+                ('one\r\nend\r\n', 'one', '1\n2', '1\r\n2\r\nend\r\n'),
+                ('one\ntwo\r\nend\n', 'one\ntwo\n', '', 'end\n'),
+                ('cc \\\n  a.c\n', 'cc \\\n  a.c', 'cc a.c', 'cc a.c\n')):
+            with self.subTest(original=original):
+                file.write_bytes(original.encode())
+                self.assertIn(old, self.run_tool('read', path='a.txt'))
+                self.assertEqual(self.run_tool('edit', path='a.txt', oldText=old, newText=new), 'Replaced 1 block in a.txt.')
+                self.assertEqual(file.read_bytes(), expected.encode())
+        # What the user approves still spells out every character that cannot be seen.
+        self.run_tool('write', path='b.txt', content='a\u200db\u00a0c\u202ed')
+        self.assertIn('+a\\u{200d}b\\u{a0}c\\u{202e}d', self.approve.call_args.args[0])
+
+    def test_outcome_comes_from_the_call_and_not_from_its_text(self):
+        for content, name in (('Error: disk full\n', 'log.txt'), ('The offer was declined.', 'mail.txt')):
+            (self.root / name).write_text(content)
+            self.assertEqual(self.run_tool('read', path=name), content)
+            self.assertEqual(self.tools.outcome, 'ok')
+        self.run_tool('read', path='missing.txt')
+        self.assertEqual(self.tools.outcome, 'error')
+        self.approve.return_value = False
+        for name, args in (('write', {'content': 'x'}), ('edit', {'oldText': 'disk', 'newText': 'tape'})):
+            self.run_tool(name, path='log.txt', **args)
+            self.assertEqual(self.tools.outcome, 'declined')
+
     def test_refuse_traversal_symlinks_hardlinks_git_and_special_files(self):
         outside = self.base / 'outside'
         outside.mkdir()
