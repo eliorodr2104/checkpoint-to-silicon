@@ -1,4 +1,5 @@
 """Read the supported decoder layout and tokenizer from a local model directory."""
+from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json

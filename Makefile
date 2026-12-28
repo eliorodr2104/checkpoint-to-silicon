@@ -1,6 +1,10 @@
 # C2Si: the compiler binary, its tests and the C benchmarks. Plain make, system clang, no dependencies.
 CC      := xcrun clang
-CFLAGS  := -std=c17 -O3 -mcpu=apple-m4 -g -Wall -Wextra -Werror -Wno-unused-function -arch arm64
+MCPU    ?= native
+CFLAGS  := -std=c17 -O3 -mcpu=$(MCPU) -g -Wall -Wextra -Werror -Wno-unused-function -arch arm64
+# Accelerate's BLASSetThreading is macOS 15. On 14.x the compiler still builds (weak import) for `c2si tokenize`;
+# quantizing a model there is not supported.
+CFLAGS  += -Wno-error=unguarded-availability-new
 LDLIBS  := -framework CoreFoundation -framework Accelerate -framework IOKit -lIOReport
 RUNTIME := $(CURDIR)/runtime
 MODEL   ?= data/models/qwen2.5-0.5b-instruct
@@ -33,7 +37,7 @@ chat-debug: | build
 install-cli-debug: | build
 	$(MAKE) -C frontend/chat/tui BUILD="$(CURDIR)/build" BINDIR="$(BINDIR)" install-debug
 
-install-cli: chat-ui
+install-cli: build/c2si chat-ui
 	"$(PYTHON)" frontend/install_command.py "$(BINDIR)"
 
 test-chat: chat-ui

@@ -169,6 +169,9 @@ static void discard_runtime(void)
 void runtime_build(struct runtime *r, const char *schedule, const char *cpu)
 {
     r->storage = EMBEDDED_WEIGHTS;
+    // The oldest macOS the runtime builds for (os_sync_wait_on_address, 14.4); unset, a decoder requires the build
+    // Mac's own release. An already set MACOSX_DEPLOYMENT_TARGET wins. xcrun clang and metal both read it.
+    check(!setenv("MACOSX_DEPLOYMENT_TARGET", "14.4", 0), "link: cannot set MACOSX_DEPLOYMENT_TARGET");
     const char *base = compiler_tmpdir();
     r->scratch = path_join(base, "modelc.XXXXXX");
     check(!pending_runtime && !atexit(discard_runtime), "link: cannot register runtime cleanup");

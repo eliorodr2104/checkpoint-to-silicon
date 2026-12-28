@@ -33,7 +33,7 @@ def main():
             "include = Path(args[args.index('-I') + 1])\n"
             "output = Path(args[args.index('-o') + 1])\n"
             "record = dict(argv=args, schedule=(include / 'schedule.h').read_text(), "
-            "forward=(include / 'forward.h').read_text())\n"
+            "forward=(include / 'forward.h').read_text(), target=os.environ.get('MACOSX_DEPLOYMENT_TARGET'))\n"
             "Path(os.environ['TEST_CLANG_LOG']).write_text(json.dumps(record))\n"
             f"output.write_text({info_script!r})\n"
             "output.chmod(0o755)\n"
@@ -41,6 +41,8 @@ def main():
         xcrun.chmod(0o755)
         env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TEST_CLANG_LOG=str(clang_log), MODELC_TMPDIR=temp,
                    MODELC_METAL_HYBRID="0")
+
+        env.pop("MACOSX_DEPLOYMENT_TARGET", None)
 
         def link(extra, expected=None, error=None):
             clang_log.unlink(missing_ok=True)
@@ -52,9 +54,13 @@ def main():
             assert result.returncode == 0, result.stderr
             record = json.loads(clang_log.read_text())
             assert [arg for arg in record["argv"] if arg.startswith("-mcpu=")] == [f"-mcpu={expected}"]
+            assert record["target"] == env.get("MACOSX_DEPLOYMENT_TARGET", "14.4")
             assert record["schedule"].encode() == retained[schedule] and record["forward"].encode() == retained[forward]
 
         link([], expected="native")
+        env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
+        link([], expected="native")
+        del env["MACOSX_DEPLOYMENT_TARGET"]
         link(["--target", "m4"], expected="apple-m4")
         brand = ctypes.create_string_buffer(96)
         length = ctypes.c_size_t(len(brand))
