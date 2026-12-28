@@ -2,6 +2,7 @@
 #include "backend/child.h"
 
 #include <errno.h>
+#include <libproc.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -159,11 +160,16 @@ bool child_tick(struct child *child)
             /* The unreaped leader still pins the group ID. Clean up any backend descendants first. */
             (void)kill(-child->pid, SIGKILL);
             child->exited = true;
-            child->deadline = now + 1000;
+            child->deadline = now + 3000;
             close_fd(&child->input);
         }
     }
-    if (child->exited) return child->closing || child->output < 0 || now >= child->deadline;
+    if (child->exited) {
+        // The decoder stays in the group until all of its memory is back, which the next session counts on.
+        pid_t group[2];
+        const bool alone = proc_listpids(PROC_PGRP_ONLY, (uint32_t)child->pid, group, sizeof(group)) <= (int)sizeof(*group);
+        return (alone && (child->closing || child->output < 0)) || now >= child->deadline;
+    }
     if ((child->closing || child->output < 0) && now >= child->deadline) {
         (void)kill(-child->pid, child->term_sent ? SIGKILL : SIGTERM);
         child->term_sent = true;

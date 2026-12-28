@@ -61,17 +61,18 @@ static void sample_machine(struct app *app)
     app->redraw = true;
 }
 
-// How long poll() may sleep: until the backend must be closed, the stop grace period ends, the spinner needs its
-// next frame or the machine its next sample.
+// How long poll() may sleep: until the backend must be closed or what it leaves behind has ended, the stop grace period
+// ends, the spinner needs its next frame or the machine its next sample.
 static int poll_timeout(const struct app *app)
 {
     const struct child *child = &app->child;
     int timeout = session_timeout(app);
     if (child->closing || child->exited || (child->pid > 0 && child->output < 0)) {
-        const int64_t delay = child->deadline - clock_ms();
+        const int64_t delay = child->exited ? 10 : child->deadline - clock_ms();
         const int closing = delay < 0 ? 0 : (int)delay;
         if (timeout < 0 || closing < timeout) timeout = closing;
     }
+    if (app->quit) return timeout;  // nothing is drawn or sampled any more
     if (app->busy && (timeout < 0 || timeout > SPINNER_MS)) timeout = SPINNER_MS;
     const int64_t sample = app->next_sample - clock_ms();
     const int next = sample < 0 ? 0 : (int)sample;

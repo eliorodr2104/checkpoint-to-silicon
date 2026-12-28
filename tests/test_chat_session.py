@@ -261,6 +261,33 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([kind for kind, _ in got], ['TEXT', 'NOTICE', 'DONE'])
         self.assertTrue(killed)
 
+    def test_a_turn_stopped_during_the_prefill_leaves_nothing_behind(self):
+        # The prompt ends where the reasoning starts, but the interface hears of it with the first token. A request
+        # without an answer takes no space in the conversation.
+        from frontend.chat import qwen4
+        replies = iter([[ord('a'), 201, ord('A'), 202], []])
+
+        def request(engine, ids, cap):
+            tokens = next(replies)
+
+            def lines():
+                yield from (f'TOKEN {token}\n' for token in tokens)
+                if tokens:
+                    yield 'METRICS {}\n'
+                else:
+                    wire.stop.set()  # the killed decoder has written nothing
+            return lines(), None
+        chat = session.Chat(Engine('mock-decoder', []), self.codec, lambda messages: [1] * 10 * len(messages) + [200],
+                            TextSpec(VOCAB, 64, (202,)), 64, controls={qwen4.THINK: 200, qwen4.DONE: 201}, templated=True)
+        out = StringIO()
+        wire = session.Wire(BytesIO(frame('SEND', 'one') + frame('SEND', 'two')), out)
+        with patch.object(Engine, 'request', request):
+            session.run(wire, chat)
+        self.assertEqual([event for event in events(out, telemetry=True) if event[0] != 'STATUS'], [
+            ('CONTEXT', '11 64'), ('THINK', ''), ('THINK', 'a'), ('TEXT', 'A'), ('CONTEXT', '14 64'), ('DONE', ''),
+            ('CONTEXT', '31 64'), ('NOTICE', 'Stopped.'), ('CONTEXT', '14 64'), ('DONE', '')])
+        self.assertEqual([m['content'] for m in chat.messages], ['one', 'A'])
+
     def idle_chat(self, engine=None, encode=lambda _: [1]):
         return session.Chat(engine or Engine('mock-decoder', []), self.codec, encode, TextSpec(VOCAB, 64, ()), 64, controls={})
 
@@ -1263,7 +1290,7 @@ class SessionTest(unittest.TestCase):
                     request.assert_not_called()
                 self.assertEqual(events(out, telemetry=True), [('CONTEXT', f'{count} 8'),
                     ('ERROR', f'The prompt uses {count} tokens of 8 available. At least one token is needed '
-                              'for the reply. Shorten and resend this prompt.'), ('DONE', '')])
+                              'for the reply. Shorten and resend this prompt.'), ('CONTEXT', '0 8'), ('DONE', '')])
 
     def test_compaction_uses_a_bounded_reserve_and_keeps_the_inkling_transcript(self):
         def user(content):

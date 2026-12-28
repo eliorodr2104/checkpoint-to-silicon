@@ -287,6 +287,8 @@ class ResponseStream:
         now = time.perf_counter()
         if not self.received:
             self.first = self.told = now
+            if self.state == 'THINK':  # the prompt ends where the reasoning starts
+                self.wire.send('THINK')
         elif now - self.told >= SPEED_SECONDS:
             self.told = now
             self.wire.send('STATUS', f'decode_tps {self.received / (now - self.first):.1f}')
@@ -742,8 +744,6 @@ class Chat:
             else:
                 deferred.extend(part for part in notice if part not in deferred)
         self.history_start, self.omit_reasoning = start, omit_reasoning
-        if output.state == 'THINK':
-            wire.send('THINK')
         try:
             reply = self.engine.stream(ids, budget, self.tokenizer, None, stop_ids=self.spec.stop_ids,
                                        show_reasoning=False, reasoning_markers=(set(), set()),
@@ -779,25 +779,21 @@ class Chat:
             if len(self.encode(messages)) + reserve <= self.context or len(transcript) < 256:
                 break
             transcript = '… ' + transcript[len(transcript) // 4:]  # drop the oldest quarter until it fits
-        used = self.used  # of the conversation, which stays unless there is something shorter
-        try:
-            reply, _, output = self.generate(messages, wire, cap=reserve)
-            stats.record(reply, output.first)
-            summary = output.text(reply).strip()
-            if not summary:
-                raise ValueError('The model wrote no summary. The conversation is unchanged.')
-            messages = [{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
-                        {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}]
-            size = len(self.encode(messages))
-            if size < self.history_slots(self.encode, math.inf):
-                self.begin(messages)
-                used = size
-                wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
-            else:
-                wire.send('NOTICE', 'The conversation is already as short as its summary, so it stays as it is.')
-        finally:
-            self.used = used
-            wire.send('CONTEXT', f'{used} {self.context}')
+        reply, _, output = self.generate(messages, wire, cap=reserve)
+        stats.record(reply, output.first)
+        summary = output.text(reply).strip()
+        if not summary:
+            raise ValueError('The model wrote no summary. The conversation is unchanged.')
+        messages = [{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
+                    {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}]
+        size = len(self.encode(messages))
+        if size >= self.history_slots(self.encode, math.inf):
+            wire.send('NOTICE', 'The conversation is already as short as its summary, so it stays as it is.')
+            return
+        self.begin(messages)
+        self.used = size
+        wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
+        wire.send('CONTEXT', f'{self.used} {self.context}')
 
     def save_reply(self, messages, turn_start, answer, thinking, partial):
         self.messages = [*messages, {'role': 'assistant', 'content': answer, 'reasoning_content': thinking}]
@@ -1298,7 +1294,7 @@ def run(wire, chat, start=dict):
         if verb not in (b'SEND', b'COMPACT'):
             wire.send('ERROR', 'No write proposal is waiting for this command.')
             continue
-        stats, turn = TurnStats(), len(chat.messages)
+        stats, turn, messages, used = TurnStats(), len(chat.messages), chat.messages, chat.used
         try:
             if verb == b'SEND':
                 chat.send(expand_command(prompt, resources, chat.context), wire, stats)
@@ -1312,6 +1308,9 @@ def run(wire, chat, start=dict):
         except Exception as error:  # one bad turn must not end the session
             wire.send('ERROR', f'{type(error).__name__}: {error}')
         finally:
+            if chat.messages is messages and chat.used != used:  # nothing was kept, so the request takes no space
+                chat.used = used
+                wire.send('CONTEXT', f'{used} {chat.context}')
             for kind, report in (('STATS', stats.text()), ('STATUS', stats.status())):
                 if report:
                     wire.send(kind, report)

@@ -39,7 +39,8 @@ bool child_request_close(struct child *child);
 bool child_read(struct child *child, bool (*on_frame)(void *context, char *line, size_t length), void *context);
 void child_drain_errors(struct child *child);
 
-// Detects exit and escalates SIGTERM to SIGKILL. True when child_finish should be called.
+// Detects the exit of the session and of all it started, and escalates SIGTERM to SIGKILL. True when child_finish should
+// be called.
 bool child_tick(struct child *child);
 // Closes the pipes and reaps the process. False if it is not reaped yet. On success *child is reset to CHILD_NONE and
 // why says what went wrong, when that is known: the last line on stderr, or the signal that ended it.

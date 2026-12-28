@@ -412,6 +412,26 @@ class StoppedBackend(unittest.TestCase):
                 self.assertNotIn('Traceback', chat.text())
                 self.assertIn('Disconnected', chat.status_line())
 
+    def test_it_has_ended_when_its_decoder_has(self):
+        # A decoder needs a moment to give its memory back, and the next session counts on it. This one has little
+        # memory, in many pieces.
+        decoder = ('import mmap, time\n'
+                   'pieces = [mmap.mmap(-1, 16384, prot=1 + i % 2 * 2) for i in range(300000)]\n'
+                   'print(flush=True); time.sleep(60)')
+        chat = scripted_chat(self, SESSION + f'''
+import subprocess
+decoder = subprocess.Popen([sys.executable, '-c', {decoder!r}], stdout=subprocess.PIPE)
+decoder.stdout.readline()
+start()
+send('NOTICE', f'decoder {{decoder.pid}}.')
+sys.stdin.readline()
+''', sys.executable)
+        chat.shows('decoder ')
+        pid = int(re.search(r'decoder (\d+)\.', chat.text())[1])
+        chat.send('\x04')
+        chat.wait(lambda: chat.proc.poll() is not None)
+        self.assertRaises(ProcessLookupError, os.kill, pid, 0)
+
     def test_a_protocol_error_says_what_to_do(self):
         chat = scripted_chat(self, 'echo nonsense; sleep 5')
         chat.shows('Invalid or incomplete backend response. Use /reset to open a new session.')
