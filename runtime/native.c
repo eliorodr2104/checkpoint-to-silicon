@@ -664,6 +664,7 @@ static struct scratch attention_superpage_scratch;  // secondary bounds can be d
 
 #define FORWARD_COPY_MAX ((size_t)128 << 20)
 static struct scratch forward_copy;  // tech/forward_lookup.h: the state copy and logits of a verification, idle between two
+static struct scratch scan_scratch;  // tech/sme_attention.c: optional spilled-KV5 SME scan workspace, reclaimable
 static bool forward_copy_busy;
 
 static void *scratch_get(struct scratch *s, size_t bytes, size_t total)
@@ -4166,6 +4167,8 @@ static void memory_fit(void)
 #endif
     if (forward_copy.used && !forward_copy_busy
         && memory.fixed + memory.scratch + memory.kv + memory.kv_warm + kept > memory.total) scratch_release(&forward_copy);
+    if (scan_scratch.used && memory.fixed + memory.scratch + memory.kv + memory.kv_warm + kept > memory.total)
+        scratch_release(&scan_scratch);
     memory_room();
 #ifdef MODEL_EXPERTS
     if (tier.prefix || tier.slots) expert_fit();

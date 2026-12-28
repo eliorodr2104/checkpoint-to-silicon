@@ -3,8 +3,7 @@
 // the separate FP16 key ring.
 // Backing files are never mapped. F_NOCACHE asks Darwin to avoid retaining their data in the shared file cache. Records
 // start at multiples of KV_SPILL_ALIGN in the file and in RAM where that costs at most a 16th of them, so that a transfer
-// goes straight between the two: on the M4, runs of eight records read at 3.5 GB/s, packed ones at 2.0 through a bounce
-// buffer.
+// goes straight between the two instead of through a bounce buffer.
 //
 // Two ways to read. A lease loads one record on demand and evicts the least recently used one (sparse masks, random
 // access). A scan visits every record of a state, the states in a cycle: kv_spill_gather brings a range into RAM for
@@ -253,6 +252,7 @@ static inline bool kv_spill_io(int fd, struct iovec *part, int count, off_t at, 
 
 static inline void kv_spill_count(struct kv_spill *s, bool write, unsigned records, uint64_t ticks)
 {
+    // Logical payload bytes (record_bytes); disk I/O transfers padded stride-aligned records.
     const uint64_t bytes = (uint64_t)records * s->record_bytes;
     if (write) s->stats.write_ops += records, s->stats.write_bytes += bytes, s->stats.write_ticks += ticks;
     else s->stats.read_ops += records, s->stats.read_bytes += bytes, s->stats.read_ticks += ticks;

@@ -49,7 +49,11 @@ static void check_context(bool reference, unsigned sme, unsigned positions)
     static const unsigned splits[] = {1, 130, 33, 64, 1, 300, 95, 1000, 32, 2, 280, 1024, 31, 1024, 47, 1, 1, 340, 128, 1, 250};
     struct compiled_workspace ws = {0};
     struct compiled_model model = {.work = &ws, .format = KV_COMPACT};
+#if SME_PREFILL
     use_sme = sme;
+#else
+    (void)sme;
+#endif
     kv_open(&model);
     float *out = expected;
     unsigned position = 0;
@@ -77,7 +81,8 @@ static void check_context(bool reference, unsigned sme, unsigned positions)
         position += T;
     }
     if (kv_spill_enabled) {
-        assert(kv_spill.spilled && kv_spill.stats.evictions && kv_spill.stats.read_ops);
+        const struct kv_spill_stats stats = kv_spill_snapshot(&kv_spill);
+        assert(kv_spill.spilled && stats.evictions && stats.read_ops);
         kv_spill_finish();
         assert(!munmap(ws.cache, page_bytes(COMPACT_RING)));
     } else
@@ -129,6 +134,10 @@ int main(int argc, char **argv)
         assert(!sme_scan(&p, 1, BLOCK) && !p.task && !scan_scratch.used);
         ++memory.total;
         assert(sme_scan(&p, 1, BLOCK) && p.task == scan_unit && scan_scratch.used);
+        // Optional scan scratch must be reclaimable when a later mandatory allocation shrinks room.
+        memory.total = used + bytes - 1;
+        memory_fit();
+        assert(!scan_scratch.used);
         memory.bounded = false;
     }
 #endif

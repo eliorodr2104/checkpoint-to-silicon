@@ -150,7 +150,6 @@ struct scan_work {
     float scale[SCAN_GROUPS][2][16];
     unsigned serial, begin, end, group;             // what keys and values hold
 };
-static struct scratch scan_scratch;                 // one scan_work per thread
 static _Atomic unsigned scan_threads;
 static unsigned scan_serial;                        // of the phase: what another one packed is stale
 
@@ -214,7 +213,7 @@ __arm_locally_streaming __arm_new("za") static void scan_values(const struct sca
 }
 
 // The rows' queries against KIVI group g, in int8 on their own scales, and what that leaves, again: attend_group's
-// operations. No code passes 127, so narrowing needs no saturation.
+// operations. Normal magnitudes stay within 127; near-zero queries can clip harmlessly when narrowing.
 static void scan_query(struct scan_work *w, const float *channel, unsigned g)
 {
     for (unsigned r = 0; r < 16; ++r) {

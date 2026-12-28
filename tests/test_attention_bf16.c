@@ -246,7 +246,8 @@ static void check_spill(const char *scratch)
         assert(!memcmp(expected[replay % 2], actual, sizeof(actual)));
         assert(kv_spill_hot_bytes(&kv_spill) + hot_rings <= kv_spill_hot_limit);
         assert(kv_spill.ends[0] == 3 && kv_spill.ends[1] == 3);
-        assert(kv_spill.stats.read_bytes && kv_spill.stats.write_bytes && kv_spill.stats.evictions);
+        const struct kv_spill_stats stats = kv_spill_snapshot(&kv_spill);
+        assert(stats.read_bytes && stats.write_bytes && stats.evictions);
         struct kv_spill_lease lease;
         assert(kv_spill_acquire(&kv_spill, 0, 0, &lease));
         assert(!memcmp(lease.data, group0[v], sizeof(group0[v])));
