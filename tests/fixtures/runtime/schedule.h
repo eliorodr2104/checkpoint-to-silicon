@@ -7,11 +7,21 @@
 #define MODEL_HIDDEN 256
 #define MODEL_ROTATION_BLOCK_HIDDEN 128
 #endif
+#ifdef TEST_SCAN_HEAD_WIDTH  // attention alone, in the shape of Qwen4's: wide heads, several to a KV head
+#define MODEL_HEADS TEST_SCAN_HEADS
+#define MODEL_KV_HEADS 2
+#define MODEL_HEAD_WIDTH TEST_SCAN_HEAD_WIDTH
+#define MODEL_Q (MODEL_HEADS * MODEL_HEAD_WIDTH)
+#define MODEL_KV (MODEL_KV_HEADS * MODEL_HEAD_WIDTH)
+#define MODEL_ROTATION_BLOCK_Q 128
+static const signed char rotation_q[MODEL_Q];
+#else
 #define MODEL_HEADS 4
 #define MODEL_KV_HEADS 2
 #define MODEL_HEAD_WIDTH 32
 #define MODEL_Q 128
 #define MODEL_KV 64
+#endif
 #define MODEL_LAYERS 2
 #define MODEL_VOCAB 256
 #ifdef TEST_QSA_CONTEXT

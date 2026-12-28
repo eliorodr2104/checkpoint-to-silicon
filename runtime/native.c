@@ -1348,6 +1348,7 @@ struct phase {
     unsigned kv_format;
     struct partial *partials;
     unsigned position, chunks;
+    unsigned by_chunk, chunk_from;  // attend_group: tokens of a phase in chunk order from chunk_from on (0: in token order)
 #if MODEL_QSA
     const uint16_t *qsa_mask;  // [query row][positional tile], one bit per retained key/value pair
     unsigned qsa_stride;
@@ -6654,17 +6655,18 @@ static void run_tokens(struct compiled_model *model, unsigned *ids, unsigned lim
     printf(",\"qsa_index_bytes\":%zu", qsa_cache_bytes());
 #endif
     if (kv_spill_enabled) {
-        const struct kv_spill_stats *m = &kv_spill.stats;
+        const struct kv_spill_stats stats = kv_spill_snapshot(&kv_spill), *m = &stats;
         printf(",\"kv_spill\":{\"hot_limit_bytes\":%zu,\"hot_bytes\":%zu,\"ring_bytes\":%zu,"
                "\"sliding_ring_bytes\":%zu,\"resident_bytes\":%zu,\"block_bytes\":%zu,\"file_open\":%s,"
                "\"read_ops\":%llu,\"read_bytes\":%llu,\"read_ms\":%.6f,"
                "\"write_ops\":%llu,\"write_bytes\":%llu,\"write_ms\":%.6f,"
-               "\"hot_hits_after_spill\":%llu,\"misses\":%llu,\"evictions\":%llu}",
+               "\"hot_hits_after_spill\":%llu,\"misses\":%llu,\"evictions\":%llu,\"wait_ms\":%.6f}",
                kv_spill_hot_limit, kv_spill_hot_bytes(&kv_spill), page_bytes(COMPACT_RING), page_bytes(RING_BYTES),
                page_bytes(COMPACT_RING) + page_bytes(RING_BYTES) + kv_spill_memory_bytes(&kv_spill), KV_SPILL_COMPACT_BLOCK_BYTES,
                kv_spill.fd >= 0 ? "true" : "false", (unsigned long long)m->read_ops, (unsigned long long)m->read_bytes,
                m->read_ticks / 1e6, (unsigned long long)m->write_ops, (unsigned long long)m->write_bytes, m->write_ticks / 1e6,
-               (unsigned long long)m->hot_hits, (unsigned long long)m->misses, (unsigned long long)m->evictions);
+               (unsigned long long)m->hot_hits, (unsigned long long)m->misses, (unsigned long long)m->evictions,
+               m->wait_ticks / 1e6);
     }
 #if GPU_PREFILL
     if (adaptive_prefill_enabled) {
