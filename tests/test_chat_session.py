@@ -210,6 +210,9 @@ class SessionTest(unittest.TestCase):
         prompt = session.system_prompt(inner)
         self.assertIn('[Cut to fit the context budget.]', prompt)
         self.assertNotIn('outer rule', prompt)  # the nearest file used the whole budget
+        small = session.system_prompt(inner, 2048)  # half a byte per token of a smaller window, about an eighth of it
+        self.assertIn('x' * 1024, small)
+        self.assertNotIn('x' * 1025, small)
 
     def stopped_turn(self, wire_for, stop_after_first_token):
         """Run one SEND whose reply is cut off by a STOP after the first token. Returns the events and the chat."""
@@ -1654,6 +1657,10 @@ class PiResources(unittest.TestCase):
             self.assertTrue(skill.startswith('<skill name="pdf" location="'))
             self.assertIn('Use pdftotext.', skill)
             self.assertTrue(skill.endswith('</skill>\n\nread report.pdf'))
+            long = {'skill:long': ('skill', '', 'SKILL.md', 'x' * 20000)}
+            for context, size in ((8192, session.MAX_SKILL_CHARS), (2048, 3072)):  # about a third of the window
+                skill = session.expand_command('/skill:long', long, context)
+                self.assertIn('\n' + 'x' * size + '\n[Cut to fit the context window.]', skill)
             self.assertEqual(session.expand_command('/unknown x', found), '/unknown x')
             self.assertEqual(session.expand_command('plain text', found), 'plain text')
 
