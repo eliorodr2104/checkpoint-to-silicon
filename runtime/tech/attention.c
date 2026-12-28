@@ -158,14 +158,12 @@ static unsigned sme_decode_scores(const struct phase *p, const float (*query)[MO
 static unsigned sme8_from;
 static void sme8_attention(const float *query, const struct kv_layer *kv, unsigned format, unsigned T, unsigned position,
                            float *mixed);
+static bool sme_scan(struct phase *p, unsigned rows, unsigned T);
 #endif
 
-static void attend_group(const struct phase *p, unsigned task)
+// The partial of index task. done: its first positions, whole tiles, are in it already (scan_unit).
+static void attend_chunk(const struct phase *p, unsigned task, unsigned done)
 {
-    if (p->by_chunk) {  // the partials' order is by token
-        const unsigned r = task / p->by_chunk, t = task % p->by_chunk;
-        task = (t * MODEL_KV_HEADS + r % MODEL_KV_HEADS) * p->chunks + p->chunk_from + r / MODEL_KV_HEADS;
-    }
     uint64_t mark = attention_detail_start();
     const unsigned chunk = task % p->chunks, group = task / p->chunks % MODEL_KV_HEADS;
     const unsigned t = task / (p->chunks * MODEL_KV_HEADS), last = p->position + t;
@@ -177,8 +175,8 @@ static void attend_group(const struct phase *p, unsigned task)
         p->qsa_partials ? qsa_attention_span(last + 1 - from) :
 #endif
         attention_span(last + 1 - from);
-    const unsigned begin = from + chunk * span;
-    const unsigned end = begin + span < last + 1 ? begin + span : last + 1;
+    const unsigned begin = from + chunk * span + done;
+    const unsigned end = begin - done + span < last + 1 ? begin - done + span : last + 1;
     struct partial *out = p->partials + task;
     if (begin >= end) {
         // This block pads shorter rows to the same chunk count. The merge skips sums with zero denominator.
@@ -197,9 +195,11 @@ static void attend_group(const struct phase *p, unsigned task)
         const float *q = p->query + (size_t)t * MODEL_Q + (group * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
         for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 4)
             vst1q_f32(query[h] + j, vmulq_n_f32(vld1q_f32(q + j), MODEL_ATTENTION_SCALE));
-        out->maximum[h] = -INFINITY;
-        out->denominator[h] = 0;
-        memset(out->sum[h], 0, sizeof(out->sum[h]));
+        if (!done) {
+            out->maximum[h] = -INFINITY;
+            out->denominator[h] = 0;
+            memset(out->sum[h], 0, sizeof(out->sum[h]));
+        }
         if (key_type == KV_INT8) query_scale[h] = query_int8(query[h], query8[h]);
     }
     const bool compact = p->kv_format == KV_COMPACT;
@@ -423,6 +423,15 @@ static void attend_group(const struct phase *p, unsigned task)
     if (mark)
         for (unsigned i = 0; i < 4; ++i)
             atomic_fetch_add_explicit(&detail_ticks[DETAIL_ATTENTION_QK + i], stage[i], memory_order_relaxed);
+}
+
+static void attend_group(const struct phase *p, unsigned task)
+{
+    if (p->by_chunk) {  // the partials' order is by token
+        const unsigned r = task / p->by_chunk, t = task % p->by_chunk;
+        task = (t * MODEL_KV_HEADS + r % MODEL_KV_HEADS) * p->chunks + p->chunk_from + r / MODEL_KV_HEADS;
+    }
+    attend_chunk(p, task, 0);
 }
 
 // Softmax over all chunks of each (token, query head): rescale every chunk to the common maximum. One (token, KV head)
@@ -774,6 +783,9 @@ static void attention_scan(const struct phase *options, unsigned T, bool here)
         *p = *options;
         p->task = attend_group, p->first[0] = (to - from) * MODEL_KV_HEADS * T, p->kv_spill_hot_only = resident;
         if (options->kv_format == KV_COMPACT && (T > 1 || waves)) p->by_chunk = T, p->chunk_from = from;
+#if SME_PREFILL
+        if (T > 1) sme_scan(p, (to - from) * MODEL_KV_HEADS, T);
+#endif
         if (here) run_here(p);
         else {
             if (to == chunks) announce(p);

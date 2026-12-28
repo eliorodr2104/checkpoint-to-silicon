@@ -1,5 +1,5 @@
-// The chunk scan of a block of tokens over compact KV (attention_scan): chunk order and a spilled store's waves give
-// the bytes of the token-by-token NEON phase, over splits of a context. No checkpoint.
+// The chunk scan of a block of tokens over compact KV (attention_scan): chunk order, the SME unit's kernel and a spilled
+// store's waves give the bytes of the token-by-token NEON phase, over splits of a context. No checkpoint.
 #ifndef TEST_SCAN_HEAD_WIDTH
 #define TEST_SCAN_HEAD_WIDTH 256
 #define TEST_SCAN_HEADS 16
@@ -120,6 +120,18 @@ int main(int argc, char **argv)
             check_context(false, pass, slots[i] == 3 ? 624 : POSITIONS);
         }
     }
+#if SME_PREFILL && SCAN_SME
+    if (sme) {  // the kernel's workspace is optional
+        scratch_release(&scan_scratch);
+        const size_t used = memory.fixed + memory.scratch + memory.kv, bytes = page_bytes((workers + 1) * sizeof(struct scan_work));
+        struct phase p = {.kv_format = KV_COMPACT};
+        memory.bounded = true, memory.total = used + bytes - 1;
+        assert(!sme_scan(&p, 1, BLOCK) && !p.task && !scan_scratch.used);
+        ++memory.total;
+        assert(sme_scan(&p, 1, BLOCK) && p.task == scan_unit && scan_scratch.used);
+        memory.bounded = false;
+    }
+#endif
     free(queries), free(keys), free(values), free(expected);
     assert(!rmdir(directory));
     printf("test_attention_scan: %u heads of %u over %u positions, NEON%s, resident and spilled: byte for byte the serial phase\n",
