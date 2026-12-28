@@ -57,6 +57,8 @@ struct app {
 
     // Screen and turn state
     bool picker, quit, ready, busy, follow, redraw, confirm, discard_input;
+    bool pasting, paste_ok, paste_cr;
+    struct wide paste_buf;
     bool show_reasoning, show_tools, help, status_open, dismiss_suggestions;
 
     // Command palette (Ctrl-P): what was typed into it and the highlighted entry

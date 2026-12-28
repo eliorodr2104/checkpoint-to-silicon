@@ -85,38 +85,32 @@ static bool read_key(wint_t *key, bool *special)
     return true;
 }
 
-enum { PASTE_GAP_MS = 200 };
-
-// Reads a pasted block up to its end mark: line ends start new lines, tabs become spaces, other controls and escape
-// sequences are dropped. It is read whole here, so a question or a popup cannot come up halfway through it. A
-// terminal silent for PASTE_GAP_MS has lost the end mark.
-static bool read_paste(struct wide *text)
+// Pasted text goes into the prompt. A popup takes it as typing, on one line. It never answers a question.
+static void paste_finish(struct app *app)
 {
-    bool ok = true, special, after_return = false;
-    timeout(PASTE_GAP_MS);
-    for (wint_t key; read_key(&key, &special) && !(special && key == KEY_PASTE_END);) {
-        const wchar_t c = (wchar_t)(key & ~(wint_t)(KEY_META | KEY_SUPER));
-        const bool line = !special && (c == L'\r' || (c == L'\n' && !after_return));
-        after_return = !special && c == L'\r';
-        if (special || text->len > MAX_PROMPT) continue;  // too long already: only look for the end
-        if (line) ok &= wide_append(text, L"\n", 1);
-        else if (c == L'\t') ok &= wide_append(text, L"    ", 4);
-        else if (iswprint((wint_t)c) && !(c >= 127 && c <= 159)) ok &= wide_append(text, &c, 1);
-    }
-    nodelay(stdscr, TRUE);
-    return ok;
+    app->pasting = false;
+    app->paste_cr = false;
+    app->redraw = true;
+    if (!app->paste_ok) app->status = L"Out of memory";
+    else if (app->panel || app->palette || app->help || app->status_open || app->picker) {
+        for (size_t i = 0; i < app->paste_buf.len; i++)
+            if (app->paste_buf.data[i] != L'\n') app_handle_key(app, (wint_t)app->paste_buf.data[i], false);
+    } else if (!app->confirm && app->paste_buf.len) prompt_editor_paste(app, app->paste_buf.data, app->paste_buf.len);
+    wide_clear(&app->paste_buf);
 }
 
-// Pasted text goes into the prompt. A popup takes it as typing, on one line. It never answers a question.
-static void paste(struct app *app)
+// Consumes one key while inside a bracketed paste. State persists across idle gaps until KEY_PASTE_END arrives,
+// so delayed chunks can never fall through and become commands or write approvals.
+static void paste_key(struct app *app, wint_t key, bool special)
 {
-    struct wide text = {0};
-    app->redraw = true;
-    if (!read_paste(&text)) app->status = L"Out of memory";
-    else if (app->panel || app->palette || app->help || app->status_open || app->picker) {
-        for (size_t i = 0; i < text.len; i++) if (text.data[i] != L'\n') app_handle_key(app, (wint_t)text.data[i], false);
-    } else if (!app->confirm && text.len) prompt_editor_paste(app, text.data, text.len);
-    free(text.data);
+    if (special && key == KEY_PASTE_END) { paste_finish(app); return; }
+    const wchar_t c = (wchar_t)(key & ~(wint_t)(KEY_META | KEY_SUPER));
+    const bool line = !special && (c == L'\r' || (c == L'\n' && !app->paste_cr));
+    app->paste_cr = !special && c == L'\r';
+    if (special || app->paste_buf.len > MAX_PROMPT) return;  // too long already: only look for the end
+    if (line) app->paste_ok &= wide_append(&app->paste_buf, L"\n", 1);
+    else if (c == L'\t') app->paste_ok &= wide_append(&app->paste_buf, L"    ", 4);
+    else if (iswprint((wint_t)c) && !(c >= 127 && c <= 159)) app->paste_ok &= wide_append(&app->paste_buf, &c, 1);
 }
 
 unsigned app_read_keys(struct app *app, unsigned limit)
@@ -125,8 +119,13 @@ unsigned app_read_keys(struct app *app, unsigned limit)
     bool special;
     unsigned handled = 0;
     while (handled < limit && !app->quit && !app->discard_input && read_key(&key, &special)) {
-        if (special && key == KEY_PASTE) paste(app);
-        else app_handle_key(app, key, special);
+        if (app->pasting) paste_key(app, key, special);
+        else if (special && key == KEY_PASTE) {
+            app->pasting = true;
+            app->paste_ok = true;
+            app->paste_cr = false;
+            wide_clear(&app->paste_buf);
+        } else app_handle_key(app, key, special);
         handled++;
     }
     return handled;

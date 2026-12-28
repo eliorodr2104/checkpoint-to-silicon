@@ -774,6 +774,59 @@ class StatusArea(unittest.TestCase):
         at = rows.index(' │ Prefill 2 tok · 128.0 tok/s   Decode 3 tok · 16.0 tok/s   Reused 702 tok')
         self.assertEqual(rows[at + 1], ' │ First token 1.2 s')
 
+    def test_leading_spaces_in_stats_do_not_hang(self):
+        script = (
+            'import sys\n'
+            'def send(k, v=""): print(f"{k}\\t{v.encode().hex()}", flush=True)\n'
+            'send("READY", "s")\n'
+            'send("SETTINGS", "effort none none\\nram 4294967296 16\\ncontext 8192 8192\\noutput 4096")\n'
+            'send("CONTEXT", "0 8192")\n'
+            'for line in sys.stdin:\n'
+            '    if line.startswith("QUIT\\t"): break\n'
+            '    send("TEXT", "ok")\n'
+            '    send("STATS", "   Prefill 2 tok   Decode 3 tok")\n'
+            '    send("DONE")\n'
+        )
+        chat = scripted_chat(self, script, sys.executable)
+        chat.ready()
+        chat.send('go\r')
+        chat.shows('Prefill 2 tok')
+        chat.shows('Decode 3 tok')
+
+    def test_delayed_bracketed_paste_never_approves_a_write(self):
+        script = (
+            'import sys\n'
+            'def send(k, v=""): print(f"{k}\\t{v.encode().hex()}", flush=True)\n'
+            'send("READY", "s")\n'
+            'send("SETTINGS", "effort none none\\nram 4294967296 16\\ncontext 8192 8192\\noutput 4096")\n'
+            'send("CONTEXT", "0 8192")\n'
+            'for line in sys.stdin:\n'
+            '    if line.startswith("QUIT\\t"): break\n'
+            '    if line.startswith("SEND\\t"):\n'
+            '        send("TOOL", "write\\ttest")\n'
+            '        send("CONFIRM", "nonce-1\\n+hello")\n'
+            '    elif line.startswith("YES\\t"):\n'
+            '        send("TOOLOUT", "Wrote")\n'
+            '        send("TOOLEND", "ok")\n'
+            '        send("TEXT", "Saved")\n'
+            '        send("DONE")\n'
+            '    elif line.startswith("NO\\t"):\n'
+            '        send("TOOLOUT", "Declined")\n'
+            '        send("TOOLEND", "declined")\n'
+            '        send("TEXT", "Declined")\n'
+            '        send("DONE")\n'
+        )
+        chat = scripted_chat(self, script, sys.executable)
+        chat.ready()
+        chat.send('go\r')
+        chat.shows('Allow write?')
+        chat.send('\x1b[200~chunk ')
+        time.sleep(0.55)
+        chat.send('yes\r\x1b[201~')
+        chat.shows('Allow write?', absent='Saved')
+        chat.send('n')
+        chat.shows('Declined', absent='Saved')
+
     def test_the_wheel_moves_the_popup_in_front(self):
         chat = Chat(self)
         chat.ready()

@@ -77,13 +77,16 @@ class Wire:
         self.frames, self.on_stop = SimpleQueue(), on_stop
 
         def pump():
-            while (request := self.read()) is not None:
-                if request[0] == b'STOP':
-                    self.stop.set()
-                    on_stop()
-                self.frames.put(request)
-            on_stop()
-            self.frames.put(None)
+            try:
+                while (request := self.read()) is not None:
+                    if request[0] == b'STOP':
+                        self.stop.set()
+                        on_stop()
+                    self.frames.put(request)
+            finally:
+                self.stop.set()
+                on_stop()
+                self.frames.put(None)
 
         Thread(target=pump, daemon=True).start()
 
@@ -418,14 +421,14 @@ class TurnStats:
 
 
 def memory_in_use():
-    """Bytes the system, the apps and the compressor hold, "Memory Used" in Activity Monitor. 0 when unknown."""
+    """Bytes the system, the apps and the compressor hold, "Memory Used" in Activity Monitor. None when unknown."""
     try:
         text = subprocess.run(['/usr/bin/vm_stat'], capture_output=True, text=True, timeout=2).stdout
     except (OSError, subprocess.SubprocessError):
-        return 0
+        return None
     page = re.search(r'page size of (\d+) bytes', text)
     pages = re.findall(r'^(?:Pages wired down|Anonymous pages|Pages occupied by compressor): +(\d+)\.$', text, re.MULTILINE)
-    return int(page[1]) * sum(map(int, pages)) if page else 0
+    return int(page[1]) * sum(map(int, pages)) if page and len(pages) == 3 else None
 
 
 def physical_memory_gib():
@@ -449,9 +452,12 @@ def default_memory_setting(info=None, total_gib=None):
     if experts and total_gib > 0:
         # Each expert that stays in RAM is one less to read from the SSD for every token. Leave 7 GiB (half of a small
         # Mac), or what is in use now and 1 GiB for files when that is more: under memory pressure the decoder gives up
-        # half of its experts, then nearly all. Stop where all experts, workspace and KV fit.
-        spare = max(min(7, total_gib // 2), math.ceil(memory_in_use() / GIB + 1))
-        gib = max(gib, min(total_gib - spare, (weights + experts + 4 * GIB - 1) // GIB))
+        # half of its experts, then nearly all. Stop where all experts, workspace and KV fit. When usage cannot be
+        # read, stay at the conservative base budget instead of guessing 0 bytes in use.
+        used = memory_in_use()
+        if used is not None:
+            spare = max(min(7, total_gib // 2), math.ceil(used / GIB + 1))
+            gib = max(gib, min(total_gib - spare, (weights + experts + 4 * GIB - 1) // GIB))
     if total_gib > 0:
         gib = min(total_gib, gib)
     return f'{gib}G'
@@ -556,6 +562,11 @@ class Chat:
         wire.send('SETTINGS', f'effort {self.effort or "-"} {modes}\nram {self.ram} {self.ram_max}\n'
                               f'context {self.context} {self.context_max}\noutput {self.output_limit}{extra}')
 
+    def _encode_for(self, effort, context):
+        if getattr(self.render_effort, 'accepts_context', False):
+            return self.render_effort(effort, context)
+        return self.render_effort(effort)
+
     def set(self, request):
         match = re.fullmatch(r'(effort|ram|context|output|qsa|kv|borrow|scheduler|ple|draft) ([a-z0-9]+)', request)
         if not match:
@@ -579,7 +590,7 @@ class Chat:
             if value not in self.effort_options:
                 raise ValueError(f'Choose a supported effort: {", ".join(self.effort_options)}.')
             if value != self.effort:
-                encode, tools = self.render_effort(value)
+                encode, tools = self._encode_for(value, self.context)
                 if set(tools) != self.tools:
                     raise ValueError('This effort would change the available file tools.')
                 used = self.history_slots(encode, self.context)
@@ -599,8 +610,9 @@ class Chat:
             if amount != self.context:
                 if self.decoder:
                     self.decoder.check_context(amount)
-                self.used = self.history_slots(self.encode, amount)
-                self.context = amount
+                encode = self._encode_for(self.effort, amount)[0] if self.render_effort else self.encode
+                self.used = self.history_slots(encode, amount)
+                self.encode, self.context = encode, amount
             return
         if not 1 <= amount <= self.ram_max:
             if not self.ram_max:
@@ -750,11 +762,13 @@ class Chat:
                                        on_token=output.token)
             if not isinstance(reply.metrics, dict):
                 raise ValueError('The decoder returned invalid metrics.')
-        except (OSError, OverflowError, ValueError, SystemExit) as error:
+        except (Exception, SystemExit) as error:
             self.engine.close(timeout=3)
             if wire.stop.is_set():
                 raise ReplyStopped('Stopped.', output) from error
-            raise ReplyInterrupted(str(error), output) from error
+            if isinstance(error, (OSError, OverflowError, ValueError, SystemExit)):
+                raise ReplyInterrupted(str(error), output) from error
+            raise
         finally:
             output.context()
         return reply, budget, output
@@ -1118,10 +1132,11 @@ def system_prompt(workspace, context=8192):
 
 def with_system(render_effort, workspace, context):
     """Put the system prompt before every view of the history, so token counts include it."""
-    def render(mode):
+    def render(mode, window=context):
         encode, names = render_effort(mode)
-        prompt = system_prompt(workspace, context)
+        prompt = system_prompt(workspace, window)
         return (lambda messages: encode([{'role': 'system', 'content': prompt}, *messages])), names
+    render.accepts_context = True
     return render
 
 
@@ -1276,7 +1291,7 @@ def run(wire, chat, start=dict):
         if verb == b'NEW':
             chat.begin()
             if chat.render_effort:  # the project's instructions may have changed
-                chat.encode, _ = chat.render_effort(chat.effort)
+                chat.encode, _ = chat._encode_for(chat.effort, chat.context)
             resources = start()
             wire.send('DONE')
             continue
@@ -1295,6 +1310,7 @@ def run(wire, chat, start=dict):
             wire.send('ERROR', 'No write proposal is waiting for this command.')
             continue
         stats, turn, messages, used = TurnStats(), len(chat.messages), chat.messages, chat.used
+        view = chat.history_start, chat.omit_reasoning
         try:
             if verb == b'SEND':
                 chat.send(expand_command(prompt, resources, chat.context), wire, stats)
@@ -1308,9 +1324,11 @@ def run(wire, chat, start=dict):
         except Exception as error:  # one bad turn must not end the session
             wire.send('ERROR', f'{type(error).__name__}: {error}')
         finally:
-            if chat.messages is messages and chat.used != used:  # nothing was kept, so the request takes no space
-                chat.used = used
-                wire.send('CONTEXT', f'{used} {chat.context}')
+            if chat.messages is messages:  # nothing was kept, so the request takes no space or history drop
+                chat.history_start, chat.omit_reasoning = view
+                if chat.used != used:
+                    chat.used = used
+                    wire.send('CONTEXT', f'{used} {chat.context}')
             for kind, report in (('STATS', stats.text()), ('STATUS', stats.status())):
                 if report:
                     wire.send(kind, report)

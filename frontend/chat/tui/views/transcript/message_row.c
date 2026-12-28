@@ -43,6 +43,8 @@ static void draw_stats(struct viewport *view, const wchar_t *text)
 {
     static const wchar_t gap[] = L"   ";
     while (*text) {
+        while (*text == L' ') text++;
+        if (!*text) break;
         size_t size = 0;
         for (const wchar_t *stop = text; stop;) {  // the parts that fit, one at least
             stop = wcsstr(text + size + (size ? 3 : 0), gap);

@@ -209,7 +209,8 @@ static void session_finish(struct app *app)
     if (!child_finish(&app->child, &expected, &failed, why)) return;
     app_finish_tool(app, TOOL_FAILED);
     app_clear_confirmation(app);
-    app->ready = app->busy = app->applying = false;
+    app->ready = app->busy = app->applying = app->readings.live = false;
+    app->stop = STOP_NONE;
     app->assistant = SIZE_MAX;
     if (!expected) {
         const wchar_t *what = failed ? L"Backend stopped with an error. Use /reset to open a new session."

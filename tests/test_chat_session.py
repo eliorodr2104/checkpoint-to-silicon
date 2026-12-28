@@ -674,12 +674,12 @@ class SessionTest(unittest.TestCase):
                 'Pages wired down:                             356967.\n"Translation faults":                    12270705565.\n'
                 'File-backed pages:                            261058.\nAnonymous pages:                              246942.\n'
                 'Pages stored in compressor:                   105561.\nPages occupied by compressor:                  53792.\n')
-        for out, pages in ((text, 356967 + 246942 + 53792), ('', 0), ('vm_stat: failed', 0)):
+        for out, expected in ((text, 16384 * (356967 + 246942 + 53792)), ('', None), ('vm_stat: failed', None)):
             with self.subTest(out=out), patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=out)):
-                self.assertEqual(session.memory_in_use(), 16384 * pages)
+                self.assertEqual(session.memory_in_use(), expected)
         for error in (FileNotFoundError(), subprocess.TimeoutExpired('vm_stat', 2)):
             with self.subTest(error=error), patch.object(session.subprocess, 'run', side_effect=error):
-                self.assertEqual(session.memory_in_use(), 0)
+                self.assertIsNone(session.memory_in_use())
         if sys.platform == 'darwin':  # the real one: more than nothing, and no more than there is
             self.assertTrue(session.GIB < session.memory_in_use() < session.physical_memory_gib() * session.GIB)
 
@@ -1669,6 +1669,66 @@ class PiResources(unittest.TestCase):
         self.assertEqual(fill('$1|$2|$@|$ARGUMENTS', '"a b" c'), 'a b|c|a b c|a b c')
         self.assertEqual(fill('${2:-none}|${@:-all}|${@:2}|${@:1:1}', ''), 'none|all||')
         self.assertEqual(fill('$3', 'unbalanced "quote'), '')
+
+
+class ReviewFixes(unittest.TestCase):
+    def test_stopped_turn_restores_history_view(self):
+        seen = []
+
+        def encode(messages):
+            seen.append([m['content'] for m in messages])
+            return [1] * sum(len(m['content']) for m in messages)
+
+        engine = unittest.mock.Mock()
+        engine.stream.side_effect = ValueError('stopped')
+        engine.environment = {'env': {}}
+        chat = session.Chat(engine, FixtureTokenizer(), encode, TextSpec(VOCAB, 64, ()), 40, controls={})
+        chat.messages = [{'role': 'user', 'content': 'name is Ada'}, {'role': 'assistant', 'content': 'ok',
+                                                                     'reasoning_content': 'thinking'}]
+        chat.used = 15
+        wire = session.Wire(BytesIO(frame('SEND', 'x' * 30)), StringIO())
+        wire.stop.set()
+        session.run(wire, chat)
+        self.assertEqual(chat.history_start, 0)
+        self.assertFalse(chat.omit_reasoning)
+        self.assertEqual(chat.used, 15)
+        engine.stream.side_effect = None
+        engine.stream.return_value = SimpleNamespace(tokens=[65], metrics={})
+        wire2 = session.Wire(BytesIO(frame('SEND', 'who?')), StringIO())
+        session.run(wire2, chat)
+        self.assertIn('name is Ada', seen[-1])
+
+    def test_unexpected_stream_error_closes_decoder(self):
+        engine = unittest.mock.Mock()
+        engine.stream.side_effect = RuntimeError('boom')
+        engine.environment = {'env': {}}
+        chat = session.Chat(engine, FixtureTokenizer(), lambda _: [1], TextSpec(VOCAB, 64, ()), 64, controls={})
+        out = StringIO()
+        session.run(session.Wire(BytesIO(frame('SEND', 'hi')), out), chat)
+        engine.close.assert_called_once_with(timeout=3)
+        self.assertIn(('ERROR', 'RuntimeError: boom'), events(out))
+
+    def test_context_resize_rebuilds_project_instructions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / '.git').mkdir()
+            (root / 'AGENTS.md').write_text('x' * 10000)
+            render = session.with_system(lambda mode: (lambda msgs: [1] * len(msgs[0]['content']), ()), root, 8192)
+            chat = session.Chat(unittest.mock.Mock(environment={'env': {}}), FixtureTokenizer(), render('none')[0],
+                                TextSpec(VOCAB, 8192, ()), 8192, controls={}, render_effort=render, effort='none')
+            before = len(chat.encode([]))
+            chat.set('context 2048')
+            after = len(chat.encode([]))
+            self.assertGreater(before, after)
+            self.assertLessEqual(after, 2048)
+
+    def test_partial_vm_stat_uses_conservative_moe_budget(self):
+        partial = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages wired down: 100.\n'
+        completed = subprocess.CompletedProcess(['/usr/bin/vm_stat'], 0, partial, '')
+        with patch.object(session.subprocess, 'run', return_value=completed):
+            self.assertIsNone(session.memory_in_use())
+            info = {'weights_bytes': 2 * session.GIB, 'expert_bytes': 14 * session.GIB}
+            self.assertEqual(session.default_memory_setting(info, total_gib=16), '8G')
 
 
 if __name__ == '__main__':
