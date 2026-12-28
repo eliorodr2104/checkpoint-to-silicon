@@ -164,8 +164,8 @@ const char *quant_factor_variant(void)
     static _Thread_local char name[64];
     const unsigned rounds = joint_rounds();
     int at = snprintf(name, sizeof(name), "%s", tiled_cholesky() ? "tile-cholesky-256-v1" : "");
-    if (rounds) at += snprintf(name + at, sizeof(name) - at, "+joint-refine-v1-%u", rounds);
-    if (quant_compensate()) snprintf(name + at, sizeof(name) - at, "+compensate-v1");
+    if (rounds) at += snprintf(name + at, sizeof(name) - at, "+joint-refine-v2-%u", rounds);
+    if (quant_compensate()) snprintf(name + at, sizeof(name) - at, "+compensate-v2");
     return *name ? name : NULL;
 }
 
@@ -979,15 +979,16 @@ static void refine(const float *w, const struct prepared *p, size_t rows, unsign
     memcpy(old_codes, codes, rows * n);
     memcpy(old_offsets, offsets, rows * G * sizeof(float)), memcpy(old_scales, scales, rows * G * sizeof(float));
     for (size_t i = 0; i < n; ++i) trace += p->hf[i * n + i];
-    struct refine_job job = {w, p->hf, rows, n, (1u << bits) - 1, REFINE_SWEEPS, (float)(0.01 * trace / n), codes, offsets,
-                             scales, before};
+    const bool ternary = bits == WIDTH_TERNARY;
+    struct refine_job job = {w, p->hf, rows, n, ternary ? 2 : (1u << bits) - 1, REFINE_SWEEPS, (float)(0.01 * trace / n), codes,
+                             offsets, scales, before};
     for (unsigned round = 0; round <= rounds; ++round) {  // the last pass only measures
         if (round == rounds) job.sweeps = 0;
         const double start = seconds();
         apply(chunks, &job, refine_rows);
         timers[TIME_GPTQ] += seconds() - start;
         job.errors = after;
-        if (round < rounds) repair(w, p, rows, codes, units, offsets, scales, NULL, false, NULL, false);
+        if (round < rounds) repair(w, p, rows, codes, units, offsets, scales, NULL, false, NULL, ternary);
     }
     for (size_t r = 0; r < rows; ++r)
         if (!(after[r] < before[r])) {  // the units did not change: the repair does not search them here
@@ -1021,7 +1022,7 @@ void quantize_prepared(float *w, size_t rows, const struct prepared *p, unsigned
             for (size_t r = 0; r < rows; ++r) w[r * n + j] = 0;
     gptq(w, rows, n, p->u, bits, units, codes, offsets, scales, NULL);
     repair(original, p, rows, codes, units, offsets, scales, NULL, false, NULL, bits == WIDTH_TERNARY);
-    const unsigned rounds = bits >= 2 && bits <= 4 ? joint_rounds() : 0;
+    const unsigned rounds = bits <= 4 ? joint_rounds() : 0;
     if (rounds) refine(original, p, rows, bits, rounds, codes, units, offsets, scales);
     free(original);
     if (packed) pack_matrix(codes, units, offsets, scales, rows, n, bits, packed);

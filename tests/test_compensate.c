@@ -1,7 +1,8 @@
 // MODELC_COMPENSATE=1 (calibrate.c, compensated_pass; experts.c, compensate_down) on a dense or a routed MoE checkpoint:
 // - unset and 0 give the same codes, and their cache records are not the compensated ones;
 // - on rows that were not calibrated on, the quantized model's last hidden states are nearer the original's;
-// - the codes depend neither on the threads a memory limit starts nor on how many layers came from the cache.
+// - the codes depend neither on the threads a memory limit starts nor on how many layers came from the cache;
+// - an expert no calibration token reaches keeps its down matrix.
 // Usage: test_compensate MODEL
 #include <assert.h>
 #include <dirent.h>
@@ -80,6 +81,28 @@ static unsigned records(const char *cache, bool remove)
     return count;
 }
 
+// Two tokens reach at most 2 x top-k experts: the others' down matrices are rounded to nearest, not zeroed.
+static void check_unseen_experts(struct setup *s)
+{
+    const struct model *m = &s->m;
+    const size_t size = (size_t)m->expert_hidden * m->width;
+    const struct rows fit = s->fit;
+    s->fit = (struct rows){fit.ids, 1, 2};
+    struct quantized_model q = quantize(s, "1", NULL, 0);
+    struct reference r;
+    reference_map(&r, m);
+    float *a = checked_malloc(size * sizeof(float)), *b = checked_malloc(size * sizeof(float));
+    for (unsigned e = 0; e < m->experts; ++e) {
+        const float *w = reference_expert(m, reference_layer(&r, 0), e, 2, a).data;
+        const float *v = reference_expert(m, reference_layer(&q.values, 0), e, 2, b).data;
+        double error = 0, norm = 0;
+        for (size_t i = 0; i < size; ++i) error += ((double)w[i] - v[i]) * ((double)w[i] - v[i]), norm += (double)w[i] * w[i];
+        assert(error < 0.25 * norm);
+    }
+    s->fit = fit;
+    free(a), free(b), reference_close(&r), quantized_model_free(&q);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -95,7 +118,7 @@ int main(int argc, char **argv)
     s.fit = (struct rows){ids, FIT, TOKENS}, s.held = (struct rows){ids + FIT * TOKENS, HELD, TOKENS};
     s.widths = checked_malloc(count * sizeof(unsigned));
     for (size_t i = 0; i < count; ++i) s.widths[i] = i ? 2 : 4;
-    s.options = (struct expert_options){.weighting = 1, .prior = 256, .focus = -1};
+    s.options = (struct expert_options){.weighting = 1, .prior = 8, .focus = -1};
     struct reference r;
     reference_map(&r, &s.m);
     s.original = hidden(&s, &r);
@@ -119,6 +142,7 @@ int main(int argc, char **argv)
     struct quantized_model fresh = quantize(&s, "1", NULL, 0), resumed = quantize(&s, "1", cache, 0);
     assert(!same(&on, &fresh) && same(&fresh, &resumed) && records(cache, false) == 2 * entries + 1);
 
+    if (s.m.experts) check_unseen_experts(&s);
     struct quantized_model *all[] = {&off, &zero, &on, &threads, &cached, &fresh, &resumed};
     for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) quantized_model_free(all[i]);
     records(cache, true);

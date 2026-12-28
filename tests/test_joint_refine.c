@@ -85,7 +85,7 @@ static double row_errors(const float *w, const uint8_t *packed, size_t rows, siz
     for (size_t r = 0; r < rows; ++r)
         for (size_t i = 0; i < n; ++i) {
             const size_t g = r * G + i / QUANT_GROUP;
-            if (packed) assert(codes[r * n + i] < 1u << bits);
+            if (packed) assert(codes[r * n + i] <= (bits == WIDTH_TERNARY ? 2 : (1u << bits) - 1));
             e[r * n + i] = w[r * n + i] - (packed ? (double)codes[r * n + i] * scales[g] + offsets[g] : 0);
         }
     cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)rows, (int)n, (int)n, 1, e, (int)n, h, (int)n, 0, eh, (int)n);
@@ -135,7 +135,7 @@ static void check_problem(const char *name, struct problem q, const double *h)
             quantize_ms(&q, &p, bits, values, joint);
             unpack_matrix(joint, rows, n, bits, &rotation, back);
             assert(!memcmp(values, back, bytes));
-            if (bits < 2 || bits > 4) {
+            if (bits > 4) {
                 assert(!memcmp(base, joint, size));
                 continue;
             }

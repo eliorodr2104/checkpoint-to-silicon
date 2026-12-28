@@ -107,11 +107,26 @@ static double weighted_moment(const float *x, const float *gate, size_t n, size_
     return sum * sum / squares;
 }
 
-// The expert's moment shrunk toward the pooled one, the pool worth `prior` samples.
-static void shrink(double *h, const double *pool, size_t dim, double samples, double prior)
+// The expert's moment shrunk toward the pooled one, the pool worth `prior` samples; returns the weight of its own.
+// pool NULL (compensation): the pool of down's inputs mixes the experts' own hidden units, and unit i of one is not unit
+// i of another, so the expert's covariances shrink to zero instead and its powers to their mean, worth DIAGONAL_PRIOR
+// samples: units it never saw stay finite, and an expert without tokens is rounded to nearest. The covariances shrink at
+// least as much as the powers, which keeps the moment positive definite.
+enum { DIAGONAL_PRIOR = 64 };
+static double shrink(double *h, const double *pool, size_t dim, double samples, double prior)
 {
+    if (!pool && prior < DIAGONAL_PRIOR) prior = DIAGONAL_PRIOR;
     const double a = samples + prior > 0 ? samples / (samples + prior) : 0;
-    for (size_t i = 0; i < dim * dim; ++i) h[i] = a * h[i] + (1 - a) * pool[i];
+    if (pool) {
+        for (size_t i = 0; i < dim * dim; ++i) h[i] = a * h[i] + (1 - a) * pool[i];
+        return a;
+    }
+    double mean = 0;
+    for (size_t i = 0; i < dim; ++i) mean += h[i * dim + i] / (double)dim;
+    if (!(mean > 0)) mean = 1;
+    for (size_t i = 0; i < dim * dim; ++i)
+        h[i] = i % (dim + 1) ? a * h[i] : (samples * h[i] + DIAGONAL_PRIOR * mean) / (samples + DIAGONAL_PRIOR);
+    return a;
 }
 
 static void prepare_moment(double *h, size_t n, struct prepared *p)
@@ -391,8 +406,8 @@ static void fitting_read(const struct experts_job *j, unsigned e, int which, flo
 }
 
 // Compensation (quant.h): down (W x F) moved to answer on the inputs its quantized gate and up give as it did on the
-// original ones' (w->aim), over the expert's own n tokens weighted as its moment: right after down_moment, which leaves
-// that in w->hd and its rows in w->scratch.
+// original ones' (w->aim), over the expert's own n tokens weighted as its moment and shrunk as it: right after
+// down_moment, which leaves that in w->hd and its rows in w->scratch.
 static void compensate_down(const struct experts_job *j, struct expert_work *w, size_t n, float *down)
 {
     const size_t F = j->m->expert_hidden;
@@ -401,7 +416,9 @@ static void compensate_down(const struct experts_job *j, struct expert_work *w, 
     memcpy(h, w->hd, F * F * sizeof(double));
     for (size_t i = 0; i < F * F; ++i) c[i] = -h[i];  // (aim - d) d^T = aim d^T - h
     moment_cross(c, w->aim, w->scratch, n, F, F, (float)(1 / sum));
-    float *a = ridge_solve(h, c, F, F, sample_weight(w->gate, n, j->o->weighting));
+    const double samples = sample_weight(w->gate, n, j->o->weighting), own = shrink(h, NULL, F, samples, j->o->prior);
+    for (size_t i = 0; i < F * F; ++i) c[i] *= own;
+    float *a = ridge_solve(h, c, F, F, samples);
     compensate_read(down, model_expert_width(j->m), F, a);
     free(h), free(a);
 }
@@ -439,12 +456,13 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
         quantize_prepared(w->wu, F, &p, gate, w->vu, codes);
         quant_prepared_free(&p);
     }
-    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
     j->samples[e] = sample_weight(w->gate, n, o->weighting);
+    if (!j->down_pool) return;
+    down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
     down_products(w, F);
 }
 
-// Quantize, pass 2: down against its moment shrunk toward the pool, then the expert's output from its codes.
+// Quantize, pass 2: down against its shrunk moment, then the expert's output from its codes.
 static void quantize_down(void *context, unsigned worker, size_t item)
 {
     struct experts_job *j = context;
@@ -518,8 +536,8 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     for (unsigned i = 0; i < workers; ++i) work_open(work + i, most, W, F, false, false);
 
     // Pass 1, expert by expert: gate and up, then the moments of down's inputs through them. Pass 2: down against its
-    // moment shrunk toward their pool, and the expert's output. Several experts at once within the memory budget, the
-    // sums in expert order.
+    // moment shrunk toward their pool (compensation: its own diagonal), and the expert's output. Several experts at once
+    // within the memory budget, the sums in expert order.
     if (q->codes) q->packed[slot] = q->codes + q->codes_offset[slot];
     q->packed_bytes[slot] = layer_expert_bytes(m, bits, 0);
     if (!q->packed[slot]) q->packed[slot] = checked_malloc(q->packed_bytes[slot]);
@@ -527,13 +545,13 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     for (size_t e = 0, at = 0; e < E; at += expert_bytes(m, bits[e]), ++e) offset[e] = at;
     struct rotation rotation = rotation_make(W);
     struct experts_job job = {.m = m, .y = y, .stacked = stacked, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
-                              .pool = pool, .reads = reads, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
-                              .bits = bits,
+                              .pool = pool, .reads = reads, .down_pool = quant_compensate() ? NULL : moment_new(F),
+                              .samples = checked_malloc(E * sizeof(double)), .bits = bits,
                               .codes = q->packed[slot], .offset = offset, .rotation = &rotation,
                               .clamp = moe->p.moe.activation == ACT_SWIGLU ? 0 : moe->p.moe.clamp,
                               .round = stacked && stacked->up_each && stacked->up_each->round_input};
     ordered_for(E, workers, &job, quantize_gate_up, commit_down);
-    if (job.pairs) moment_scale(job.down_pool, F, job.pairs);
+    if (job.down_pool && job.pairs) moment_scale(job.down_pool, F, job.pairs);
     if (stream) {
         job.out = calloc(N * W, sizeof(float));
         check(job.out != NULL, "out of memory");
@@ -694,7 +712,7 @@ static void measure_outputs(void *context, unsigned worker, size_t item)
         product(w->d, n, w->wd, W, F, w->ye);
         if (j->samples) {
             j->samples[e] = sample_weight(w->gate, n, j->o->weighting);
-            down_products(w, F);
+            if (j->down_pool) down_products(w, F);
         }
     }
     if (!falls) return;
@@ -1214,7 +1232,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
             check(y->router.data != NULL, "experts: layer %u is dense", l);
             ffn_inputs(m, y, &stream, c, x);
         }
-        double *pool = restored ? NULL : pooled_moment(x, N, D), *down_pool = restored ? NULL : moment_new(F);
+        double *pool = restored ? NULL : pooled_moment(x, N, D), *down_pool = restored || quant_compensate() ? NULL : moment_new(F);
         float *logits = targets ? targets + (size_t)l * N * E : checked_malloc(N * E * sizeof(float));
         product(advanced ? routed : x, N, y->router.data, E, W, logits);
         float *p = checked_malloc(N * E * sizeof(float));
@@ -1269,7 +1287,7 @@ void measure_routed_experts(const struct reference *r, struct rows c, const stru
         // The FP contribution and its expert-order accumulation still advance the carry.
         ordered_for(E, workers, &job, measure_outputs, restored ? commit_out : commit_outputs);
         if (!restored) {
-            if (job.pairs) moment_scale(down_pool, F, job.pairs);
+            if (down_pool && job.pairs) moment_scale(down_pool, F, job.pairs);
             if (spill) {
                 scratch_drop(out);
                 scratch_drop(fall_out);

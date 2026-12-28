@@ -44,8 +44,9 @@ void word_cache_free(struct word_cache *cache);
 // Expert-wise MoE quantization. Each expert by GPTQ on the calibration tokens routed
 // to it: gate and up on their FFN inputs, down on its own inputs (SiLU(gate x) up x through the quantized gate and up),
 // each second moment weighted per token by the gate weight to the power `weighting` and shrunk toward the layer's
-// pooled moment with a prior worth `prior` tokens (rare experts see few tokens). With targets, the router is refit
-// first: a ridge regression of the FP router's logits on the FP model's inputs (targets) from the quantized model's.
+// pooled moment with a prior worth `prior` tokens (rare experts see few tokens; with MODELC_COMPENSATE=1 down's toward
+// its own diagonal, by at least 64). With targets, the router is refit first: a ridge regression of the FP router's
+// logits on the FP model's inputs (targets) from the quantized model's.
 struct expert_options {
     const unsigned *bits;     // layers x experts (NULL: every expert at its layer's gate width)
     unsigned weighting;       // 0, 1 or 2
