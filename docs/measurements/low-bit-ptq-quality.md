@@ -2,7 +2,7 @@
 
 28 December 2026, M4 with 16 GiB. Everything here is post-training: no gradient, no retraining. Real weights only:
 Qwen2.5-0.5B-Instruct complete, the experts of Qwen4-35B-A3B (layers 4 and 12) and of NemoChonk-Nano-95B-A7B (layer 6).
-[Every run, expert and format](low-bit-ptq-quality.json).
+[Recorded runs, experts and formats](low-bit-ptq-quality.json) (some exploratory runs noted in the text, such as English/Italian-only compensation, prior 1,024, and kernel micro-timings, are summarized directly here; the 0.60 vs 0.72 ratio applies to Qwen4 only, while Nano reads 0.28–0.39 with the flag vs 0.50–0.60 without).
 
 KL is nats per token against the FP32 model on 9,198 held-out tokens per domain. It is the figure to read: perplexity
 moves with luck at these sizes. Repeating a run with 1% more or less damping moves the five-domain KL by up to 3.4% and
@@ -251,7 +251,7 @@ Each setting has its own name in `quant_factor_variant`, which enters every cali
 staged build refuses to continue a stage made with other flags: 16 of 16 combinations. With the flags on, staged and ordinary
 builds of the tiny Qwen4 fixture give the same bytes.
 
-To repeat the 3-bit rows, with `BITS.json` setting every matrix to 3:
+To repeat the 3-bit rows, with `BITS.json` setting every matrix to 3 (note: default commands evaluate English and Italian only; the five-domain columns use `--languages en,it,code,math,reasoning`, which also prunes the vocabulary):
 
 ```sh
 build/c2si quantize data/models/qwen2.5-0.5b-instruct BITS.json --corpora data/corpora

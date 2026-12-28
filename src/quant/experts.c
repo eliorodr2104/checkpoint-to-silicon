@@ -411,11 +411,14 @@ static void fitting_read(const struct experts_job *j, unsigned e, int which, flo
 static void compensate_down(const struct experts_job *j, struct expert_work *w, size_t n, float *down)
 {
     const size_t F = j->m->expert_hidden;
-    double *h = checked_malloc(2 * F * F * sizeof(double)), *c = h + F * F, sum = 0;
+    double sum = 0;
     for (size_t t = 0; t < n; ++t) sum += j->o->weighting ? pow(w->gate[t], j->o->weighting) : 1;
+    if (!(sum > 0) || !isfinite(sum)) return;  // zero or non-finite routing mass: leave down unchanged
+    double *h = checked_malloc(2 * F * F * sizeof(double)), *c = h + F * F;
     memcpy(h, w->hd, F * F * sizeof(double));
-    for (size_t i = 0; i < F * F; ++i) c[i] = -h[i];  // (aim - d) d^T = aim d^T - h
-    moment_cross(c, w->aim, w->scratch, n, F, F, (float)(1 / sum));
+    memset(c, 0, F * F * sizeof(double));
+    moment_cross(c, w->aim, w->scratch, n, F, F, 1.0f);
+    for (size_t i = 0; i < F * F; ++i) c[i] = c[i] / sum - h[i];  // normalize in double to avoid FP32 inf
     const double samples = sample_weight(w->gate, n, j->o->weighting), own = shrink(h, NULL, F, samples, j->o->prior);
     for (size_t i = 0; i < F * F; ++i) c[i] *= own;
     float *a = ridge_solve(h, c, F, F, samples);
@@ -856,12 +859,16 @@ static void measure_widths(void *context, unsigned worker, size_t item)
             quantize_prepared(last ? w->wu : w->vu, F, &p, b, w->vu,
                               at ? at + gated * pack_bytes(F, W, b) : NULL);
             if (n) down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, d, j->clamp, j->round);
+            struct prepared pd_q = {0};
             if (w->aim && n) {
                 down_moment(j, w, d, n), compensate_down(j, w, n, last ? w->wd : vd);
                 if (pair) memcpy(w->pv[b - EXPERT_PAIR_TERNARY], last ? w->wd : vd, bytes);  // for this gate width's pairs
+                shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
+                prepare_moment(w->hd, F, &pd_q);
             }
-            quantize_prepared(last ? w->wd : vd, W, &pd, b, vd,
+            quantize_prepared(last ? w->wd : vd, W, w->aim && n ? &pd_q : &pd, b, vd,
                               at ? at + (gated + 1) * pack_bytes(F, W, b) : NULL);
+            if (w->aim && n) quant_prepared_free(&pd_q);
             if (n) {
                 product(d, n, vd, W, F, w->ye);
                 error = replay_error(j, w, n, language);
@@ -879,9 +886,14 @@ static void measure_widths(void *context, unsigned worker, size_t item)
         if (measured && n) {
             const unsigned gate = expert_pair_gate(i), down = expert_pair_down(i);
             const float *vd = w->pv[down - EXPERT_PAIR_TERNARY];
-            if (w->aim) {  // down fitted to this gate width's inputs
+            if (w->aim) {  // down fitted to this gate width's inputs and moment (matches quantize_down)
+                struct prepared pd_q;
                 vd = memcpy(w->vd, w->pv[gate - EXPERT_PAIR_TERNARY], F * W * sizeof(float));
-                quantize_prepared(w->vd, W, &pd, down, w->vd, NULL);
+                down_moment(j, w, w->pq[gate - EXPERT_PAIR_TERNARY], n);
+                shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
+                prepare_moment(w->hd, F, &pd_q);
+                quantize_prepared(w->vd, W, &pd_q, down, w->vd, NULL);
+                quant_prepared_free(&pd_q);
             }
             product(w->pq[gate - EXPERT_PAIR_TERNARY], n, vd, W, F, w->ye);
             error = replay_error(j, w, n, language);

@@ -841,6 +841,8 @@ static void segment_key(struct calibration *x, const struct segment *g)
     CC_SHA256_Final(x->key, &h);
 }
 
+static struct reference original_of(const struct reference *r);
+
 // The base of the chain: the rows, the routing options, and the codes of what embeds them.
 static void chain_start(struct calibration *x)
 {
@@ -863,6 +865,18 @@ static void chain_start(struct calibration *x)
     }
     const size_t i = x->m->tied_embeddings ? 0 : x->q->count - 1;
     hash_bytes(&h, x->q->packed[i], x->q->packed_bytes[i]);
+    if (quant_compensate() && (!x->m->experts || x->options)) {
+        // Compensation fits against the unquantized teacher embedding; include it even in cache-only mode.
+        struct reference orig = original_of(&x->q->values);
+        const size_t L = x->rows.length, W = x->m->width;
+        float *row = checked_malloc(L * W * sizeof(float));
+        for (size_t k = 0; k < x->rows.count; ++k) {
+            reference_embed(&orig, NULL, x->rows.ids + k * L, L, row);
+            hash_bytes(&h, row, L * W * sizeof(float));
+        }
+        free(row);
+        if (x->q->values.mapped) free(orig.layers);
+    }
     if (memory_budget) quantized_release(x->q, i);
     CC_SHA256_Final(x->key, &h);
     x->hits = true;

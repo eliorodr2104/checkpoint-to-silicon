@@ -1336,13 +1336,17 @@ float *ridge_solve(double *h, double *c, size_t n, size_t rows, double samples)
     for (size_t i = 0; i < n; ++i) trace += h[i * n + i];
     if (!(samples > 0) || !(trace > 0)) return move;  // no inputs: nothing to learn from
     const double ridge = COMPENSATE_RIDGE * (1 + (double)n / samples) * trace / (double)n;
+    if (!isfinite(trace) || !isfinite(ridge)) return move;
     for (size_t i = 0; i < n; ++i) h[i * n + i] += ridge;
     __LAPACK_int order = (__LAPACK_int)n, count = (__LAPACK_int)rows, info;
     BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: see the note above repair()
     dposv_("U", &order, &count, h, &order, c, &order, &info);  // h is symmetric; c's rows are LAPACK's columns
     BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
     check(info == 0, "compensation: dposv failed (%d)", (int)info);
-    for (size_t i = 0; i < rows * n; ++i) move[i] = (float)c[i];
+    for (size_t i = 0; i < rows * n; ++i) {
+        check(isfinite(c[i]), "compensation: non-finite solution");
+        move[i] = (float)c[i];
+    }
     return move;
 }
 
