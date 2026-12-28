@@ -21,6 +21,11 @@ BUILD = Path(__file__).resolve().parents[1] / 'build'
 UI, MOCK = BUILD / 'chat-ui', BUILD / 'debug/mock-session'
 
 
+def setUpModule():
+    if not MOCK.is_file():  # or every test waits in vain for its backend
+        raise FileNotFoundError(f'{MOCK} is not built. Run make test-chat.')
+
+
 class Screen:
     """The part of a terminal that curses uses on xterm-256color: enough to read the rows back as text."""
     CSI = re.compile(rb'\x1b\[([?<=>0-9;:]*)([@-~])')
