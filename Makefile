@@ -214,6 +214,9 @@ build/test_pool_wait: tests/test_pool_wait.c runtime/native.c runtime/expert_for
 build/test_attention_bf16: tests/test_attention_bf16.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
 	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
 
+build/test_attention_scan: tests/test_attention_scan.c runtime/native.c runtime/expert_format.h runtime/expert_layout.h $(wildcard runtime/tech/* tests/fixtures/runtime/*) | build
+	$(CC) -O3 -mcpu=native -Wl,-dead_strip -fblocks -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Itests/fixtures/runtime $< -o $@
+
 build/test_kv_spill: tests/test_kv_spill.c runtime/tech/kv_spill.h | build
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-function $< -o $@
 
@@ -283,7 +286,7 @@ test-audit: build/modelc build/test_eval_tune build/test_moe_rows build/test_sco
 	$(with_model) build/test_score_from "$(TINY_MOE)"
 	$(with_model) --check "$(TINY)"; s=$$?; if [ $$s -eq 0 ]; then python3 -B tests/check_cache_carry.py build/modelc "$(TINY)" tests/fixtures/tiny-qwen2-bits.json; elif [ $$s -ne 77 ]; then exit $$s; fi
 
-test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_attention_scan build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -292,6 +295,7 @@ test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-n
 	build/test_hyper_native
 	build/test_attention_pages
 	build/test_qsa_native build
+	build/test_attention_scan build
 	build/test_kv_spill build
 	build/test_tune_cache
 	build/test_score_rows

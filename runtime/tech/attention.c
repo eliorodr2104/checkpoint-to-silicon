@@ -158,9 +158,11 @@ static unsigned sme_decode_scores(const struct phase *p, const float (*query)[MO
 static unsigned sme8_from;
 static void sme8_attention(const float *query, const struct kv_layer *kv, unsigned format, unsigned T, unsigned position,
                            float *mixed);
+static bool sme_scan(struct phase *p, unsigned rows, unsigned T);
 #endif
 
-static void attend_group(const struct phase *p, unsigned task)
+// The partial of index task. done: its first positions, whole tiles, are in it already (scan_unit).
+static void attend_chunk(const struct phase *p, unsigned task, unsigned done)
 {
     uint64_t mark = attention_detail_start();
     const unsigned chunk = task % p->chunks, group = task / p->chunks % MODEL_KV_HEADS;
@@ -173,8 +175,8 @@ static void attend_group(const struct phase *p, unsigned task)
         p->qsa_partials ? qsa_attention_span(last + 1 - from) :
 #endif
         attention_span(last + 1 - from);
-    const unsigned begin = from + chunk * span;
-    const unsigned end = begin + span < last + 1 ? begin + span : last + 1;
+    const unsigned begin = from + chunk * span + done;
+    const unsigned end = begin - done + span < last + 1 ? begin - done + span : last + 1;
     struct partial *out = p->partials + task;
     if (begin >= end) {
         // This block pads shorter rows to the same chunk count. The merge skips sums with zero denominator.
@@ -193,9 +195,11 @@ static void attend_group(const struct phase *p, unsigned task)
         const float *q = p->query + (size_t)t * MODEL_Q + (group * GROUP_HEADS + h) * MODEL_HEAD_WIDTH;
         for (unsigned j = 0; j < MODEL_HEAD_WIDTH; j += 4)
             vst1q_f32(query[h] + j, vmulq_n_f32(vld1q_f32(q + j), MODEL_ATTENTION_SCALE));
-        out->maximum[h] = -INFINITY;
-        out->denominator[h] = 0;
-        memset(out->sum[h], 0, sizeof(out->sum[h]));
+        if (!done) {
+            out->maximum[h] = -INFINITY;
+            out->denominator[h] = 0;
+            memset(out->sum[h], 0, sizeof(out->sum[h]));
+        }
         if (key_type == KV_INT8) query_scale[h] = query_int8(query[h], query8[h]);
     }
     const bool compact = p->kv_format == KV_COMPACT;
@@ -419,6 +423,15 @@ static void attend_group(const struct phase *p, unsigned task)
     if (mark)
         for (unsigned i = 0; i < 4; ++i)
             atomic_fetch_add_explicit(&detail_ticks[DETAIL_ATTENTION_QK + i], stage[i], memory_order_relaxed);
+}
+
+static void attend_group(const struct phase *p, unsigned task)
+{
+    if (p->by_chunk) {  // the partials' order is by token
+        const unsigned r = task / p->by_chunk, t = task % p->by_chunk;
+        task = (t * MODEL_KV_HEADS + r % MODEL_KV_HEADS) * p->chunks + p->chunk_from + r / MODEL_KV_HEADS;
+    }
+    attend_chunk(p, task, 0);
 }
 
 // Softmax over all chunks of each (token, query head): rescale every chunk to the common maximum. One (token, KV head)
@@ -727,6 +740,60 @@ static void sme_attention(const float *query, const struct kv_layer *kv, unsigne
     sme_stage(SME_ATTEND, at);
 }
 #endif
+
+// The chunk phases of T rows on the CPU, everything in `options` set but the units. Compact blocks go chunk by chunk, all
+// rows of one before the next, so that its groups stay in the L2 and a spilled group is read once per block, not per row.
+// A spilled state is visited in waves of groups that fit in RAM together, each read by the store's threads while the wave
+// before it is scanned, and the first wave of the next state during the layers in between. The partials are the same in
+// any order. Sparse masks read few groups, on demand. One token's leases keep the order by KV head: the pool hands out runs
+// of units, and one worker taking a chunk's heads in turn would read its groups for each.
+static void attention_scan(const struct phase *options, unsigned T, bool here)
+{
+    const unsigned chunks = options->chunks, state = options->kv_spill_state, end = options->position + T;
+    const bool spilled = state && kv_spill.spilled;
+    bool waves = spilled && !options->window;
+    unsigned low = attention_span(options->position + 1), high = attention_span(end);
+#if MODEL_QSA
+    waves &= !options->qsa_mask;
+    if (options->qsa_partials) low = qsa_attention_span(options->position + 1), high = qsa_attention_span(end);
+#endif
+    const unsigned groups = (end + KIVI_GROUP - 1) / KIVI_GROUP, limit = groups <= kv_spill.slots ? groups : kv_spill.slots / 2;
+    // One token's waves of a single chunk would leave two units to the pool, and the disk idle in between: with so little
+    // RAM the workers' own reads are faster.
+    if (T == 1 && groups > kv_spill.slots && limit * KIVI_GROUP < 2 * high) waves = false;
+    for (unsigned from = 0, to; from < chunks; from = to) {
+        bool resident = !spilled;
+        to = chunks;
+        if (waves) {
+            const unsigned first = from * low / KIVI_GROUP;
+            unsigned last = first;
+            for (to = from; to < chunks; ++to) {
+                const unsigned need = to + 1 < chunks ? ((to + 1) * high + KIVI_GROUP - 1) / KIVI_GROUP : groups;
+                if ((need < groups ? need : groups) - first > limit) break;
+                last = need < groups ? need : groups;
+            }
+            resident = to > from;
+            if (!resident) to = chunks;  // not even one chunk fits: the workers lease the rest
+            else if (!kv_spill_gather(&kv_spill, state - 1, first, last)) {
+                fprintf(stderr, "MODEL_KV_SPILL: KV load failed: %s\n", strerror(errno));
+                exit(EXIT_FAILURE);
+            } else if (to < chunks) kv_spill_ahead(&kv_spill, state - 1, last, last + limit, first);
+        }
+        struct phase *p = next_phase();
+        *p = *options;
+        p->task = attend_group, p->first[0] = (to - from) * MODEL_KV_HEADS * T, p->kv_spill_hot_only = resident;
+        if (options->kv_format == KV_COMPACT && (T > 1 || waves)) p->by_chunk = T, p->chunk_from = from;
+#if SME_PREFILL
+        if (T > 1) sme_scan(p, (to - from) * MODEL_KV_HEADS, T);
+#endif
+        if (here) run_here(p);
+        else {
+            if (to == chunks) announce(p);
+            run_pool(p);
+        }
+    }
+    if (waves) kv_spill_ahead(&kv_spill, state % MODEL_KV_LAYERS, 0, limit, 0);
+}
 
 // Per token after q/k/v: biases, q/k norms, RoPE, the int8 formats' rotation.
 static void step_qkv(const struct phase *p, unsigned t)
@@ -1165,23 +1232,15 @@ static void attention_layer(const struct attention_c *c, const struct attention_
         check(T <= BLOCK, "attention: a pass longer than a block");
         struct partial *partials = scratch_workspace(&partial_scratch, tasks * sizeof(struct partial),
                                                      (size_t)BLOCK * MODEL_KV_HEADS * most * sizeof(struct partial));
-        struct phase *attention = next_phase();
-        *attention = (struct phase){.task = attend_group, .first = {tasks}, .kv = kv, .kv_format = model->format,
-                                    .query = query[0], .partials = partials, .position = position, .chunks = chunks};
-        if (kv_spill_enabled) {
-            attention->kv_spill_state = layer + 1;
-            attention->kv_spill_hot_only = !kv_spill.spilled;
-        }
+        struct phase attention = {.kv = kv, .kv_format = model->format, .query = query[0], .partials = partials,
+                                  .position = position, .chunks = chunks, .kv_spill_state = kv_spill_enabled ? layer + 1 : 0};
 #ifdef MODEL_DENSE_PAGE_SELECTION
-        if (attention_pages.enabled) attention->attention_pages = attention_page_mask(c, model, &kv, layer, T, position, query[0]);
+        if (attention_pages.enabled) attention.attention_pages = attention_page_mask(c, model, &kv, layer, T, position, query[0]);
 #endif
-        if (T == 1 && position < attend_main) run_here(attention);
-        else {
-            upcoming = pool_after(plan, T);
-            announce(attention);
-            run_pool(attention);
-        }
-        merge_attention(attention, T, mixed[0]);
+        const bool here = T == 1 && position < attend_main;
+        if (!here) upcoming = pool_after(plan, T);
+        attention_scan(&attention, T, here);
+        merge_attention(&attention, T, mixed[0]);
     }
     kscope = core;
     if (__builtin_expect(attention_trace.active, 0) && layer == attention_trace.layer)
@@ -1503,10 +1562,7 @@ static void attention_run_block(const struct attention_c *c, const struct attent
         kv_grow(model, position + T);
         kivi_rewrite(state, position);
         kv = attention_store(model, state, position, T, att.wide_key[0], att.wide_value[0]);
-        if (kv_spill_enabled) {
-            options.kv_spill_state = state + 1;
-            options.kv_spill_hot_only = !kv_spill.spilled;
-        }
+        if (kv_spill_enabled) options.kv_spill_state = state + 1;
     }
 #if MODEL_GPU_HYBRID_ATTENTION
     if (!index && hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION_FULL) && T > 1) {
@@ -1575,12 +1631,11 @@ static void attention_run_block(const struct attention_c *c, const struct attent
 #endif
             struct partial *partials = scratch_workspace(storage, tasks * sizeof(struct partial),
                                                          (size_t)BLOCK * MODEL_KV_HEADS * most * sizeof(struct partial));
-            struct phase *p = next_phase();
-            *p = options;
-            p->task = attend_group, p->first[0] = tasks, p->kv = kv, p->kv_format = format, p->query = query[t0];
-            p->partials = partials, p->position = position + t0, p->chunks = chunks;
-            if (p->sinks) p->sinks = sink[t0];
-            if (p->relative) p->relative = relative + (size_t)t0 * MODEL_HEADS * c->d_rel;
+            struct phase p = options;
+            p.kv = kv, p.kv_format = format, p.query = query[t0];
+            p.partials = partials, p.position = position + t0, p.chunks = chunks;
+            if (p.sinks) p.sinks = sink[t0];
+            if (p.relative) p.relative = relative + (size_t)t0 * MODEL_HEADS * c->d_rel;
 #if MODEL_GPU_HYBRID_ATTENTION
             if (hybrid_prefill && (hybrid_ops & HYBRID_ATTENTION) && m > 1) {
                 // Only the first two disk5 groups have contiguous FP16 keys from row zero.
@@ -1593,9 +1648,9 @@ static void attention_run_block(const struct attention_c *c, const struct attent
                         .window = c->window, .slots = options.slots, .heads = MODEL_HEADS, .kv_heads = MODEL_KV_HEADS,
                         .head_width = MODEL_HEAD_WIDTH, .scale = MODEL_ATTENTION_SCALE,
                     };
-                    p->hybrid_qk = gpu_hybrid_qk(&input);
+                    p.hybrid_qk = gpu_hybrid_qk(&input);
                 }
-                if (p->hybrid_qk.scores) {
+                if (p.hybrid_qk.scores) {
                     if (ring) ++hybrid_attention_ring_batches;
                     else ++hybrid_attention_full_batches;
                 } else ++hybrid_attention_fallbacks;
@@ -1604,13 +1659,10 @@ static void attention_run_block(const struct attention_c *c, const struct attent
 #if MODEL_QSA && defined(MODEL_EXPERTS)
             const uint64_t consume = mask_ready ? demand_tick() : 0;
 #endif
-            if (m == 1 && position < attend_main) run_here(p);
-            else {
-                upcoming = pool_after(plan + 1, T);
-                announce(p);
-                run_pool(p);
-            }
-            merge_attention(p, m, mixed[t0]);
+            const bool here = m == 1 && position < attend_main;
+            if (!here) upcoming = pool_after(plan + 1, T);
+            attention_scan(&p, m, here);
+            merge_attention(&p, m, mixed[t0]);
 #if MODEL_QSA && defined(MODEL_EXPERTS)
             if (consume) demand_mask(position, plan, state, index, demand_enter, mask_ready, consume,
                                      options.qsa_mask, options.qsa_stride);
