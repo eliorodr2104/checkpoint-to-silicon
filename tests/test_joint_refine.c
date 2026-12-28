@@ -158,18 +158,20 @@ static void check_problem(const char *name, struct problem q, const double *h)
 // The variant versions the saved sensitivity tables and layer caches: off it is unchanged, and no two settings share one.
 static void check_variants(void)
 {
-    char seen[20][64];
+    char seen[40][64];
     unsigned count = 0;
-    for (unsigned tiled = 0; tiled < 2; ++tiled)
+    for (unsigned setting = 0; setting < 4; ++setting)
         for (unsigned rounds = 0; rounds < 10; ++rounds, ++count) {
+            const bool tiled = setting & 1, compensated = setting & 2;
             assert(!setenv("MODELC_TILED_CHOLESKY", tiled ? "1" : "0", 1));
+            assert(!setenv("MODELC_COMPENSATE", compensated ? "1" : "0", 1));
             set_rounds(rounds);
             const char *name = quant_factor_variant();
-            if (!rounds) assert(tiled ? !strcmp(name, "tile-cholesky-256-v1") : !name);
+            if (!rounds && !compensated) assert(tiled ? !strcmp(name, "tile-cholesky-256-v1") : !name);
             snprintf(seen[count], sizeof(*seen), "%s", name ? name : "");
             for (unsigned i = 0; i < count; ++i) assert(strcmp(seen[i], seen[count]));
         }
-    assert(!unsetenv("MODELC_TILED_CHOLESKY"));
+    assert(!unsetenv("MODELC_TILED_CHOLESKY") && !unsetenv("MODELC_COMPENSATE"));
     set_rounds(0);
     const size_t off = quantize_prepared_bytes(64, 256);
     set_rounds(1);

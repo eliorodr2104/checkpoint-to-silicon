@@ -152,14 +152,21 @@ static unsigned joint_rounds(void)
     return mode ? (unsigned)(mode[0] - '0') : 0;
 }
 
+bool quant_compensate(void)
+{
+    const char *mode = getenv("MODELC_COMPENSATE");
+    check(!mode || !strcmp(mode, "0") || !strcmp(mode, "1"), "MODELC_COMPENSATE: expected 0 or 1");
+    return mode && mode[0] == '1';
+}
+
 const char *quant_factor_variant(void)
 {
-    static _Thread_local char name[48];
-    const char *tiled = tiled_cholesky() ? "tile-cholesky-256-v1" : NULL;
+    static _Thread_local char name[64];
     const unsigned rounds = joint_rounds();
-    if (!rounds) return tiled;
-    snprintf(name, sizeof(name), "%s+joint-refine-v1-%u", tiled ? tiled : "", rounds);
-    return name;
+    int at = snprintf(name, sizeof(name), "%s", tiled_cholesky() ? "tile-cholesky-256-v1" : "");
+    if (rounds) at += snprintf(name + at, sizeof(name) - at, "+joint-refine-v1-%u", rounds);
+    if (quant_compensate()) snprintf(name + at, sizeof(name) - at, "+compensate-v1");
+    return *name ? name : NULL;
 }
 
 struct cholesky_panel { double *matrix, *column; int n, first, width; };
@@ -1297,6 +1304,16 @@ double *moment_new(size_t n)
     return h;
 }
 
+void moment_cross(double *c, const float *y, const float *x, size_t count, size_t rows, size_t n, float scale)
+{
+    float *g = checked_malloc(rows * n * sizeof(float));
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: a long inner dimension (repair)
+    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)rows, (int)n, (int)count, scale, y, (int)rows, x, (int)n, 0, g, (int)n);
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t i = 0; i < rows * n; ++i) c[i] += g[i];
+    free(g);
+}
+
 void moment_scale(double *h, size_t n, size_t count)
 {
     for (size_t i = 0; i < n * n; ++i) h[i] /= (double)count;
@@ -1308,6 +1325,34 @@ double *second_moment(const float *x, size_t count, size_t n)
     moment_add(h, x, count, n);
     moment_scale(h, n, count);
     return h;
+}
+
+float *ridge_solve(double *h, double *c, size_t n, size_t rows, double samples)
+{
+    float *move = calloc(rows * n, sizeof(float));
+    check(move != NULL, "out of memory");
+    double trace = 0;
+    for (size_t i = 0; i < n; ++i) trace += h[i * n + i];
+    if (!(samples > 0) || !(trace > 0)) return move;  // no inputs: nothing to learn from
+    const double ridge = COMPENSATE_RIDGE * (1 + (double)n / samples) * trace / (double)n;
+    for (size_t i = 0; i < n; ++i) h[i * n + i] += ridge;
+    __LAPACK_int order = (__LAPACK_int)n, count = (__LAPACK_int)rows, info;
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: see the note above repair()
+    dposv_("U", &order, &count, h, &order, c, &order, &info);  // h is symmetric; c's rows are LAPACK's columns
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    check(info == 0, "compensation: dposv failed (%d)", (int)info);
+    for (size_t i = 0; i < rows * n; ++i) move[i] = (float)c[i];
+    return move;
+}
+
+void compensate_read(float *w, size_t rows, size_t n, const float *a)
+{
+    float *move = checked_malloc(rows * n * sizeof(float));
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)rows, (int)n, (int)n, 1, w, (int)n, a, (int)n, 0, move, (int)n);
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t i = 0; i < rows * n; ++i) w[i] += move[i];
+    free(move);
 }
 
 // The layout a width is stored in: WIDTH_TERNARY in the 2-bit one.

@@ -60,6 +60,10 @@ int gate_pinned_teacher(const struct compile_options *options, const char *binar
 // 8 + 8 rows), English and Italian; held-out 3 + 3 rows (english and italian may be NULL), disjoint from the
 // calibration. Free the ids.
 struct rows calibration_rows(const struct model *model, const char *corpora, struct rows *english, struct rows *italian);
+// The rows a dense model is quantized on: calibration itself, or with MODELC_COMPENSATE=1 (calibration freed) the rows of
+// every language that a MoE is fitted on. Compensation learns from them: on English and Italian alone the 0.5B at 3 bits
+// lost 6 to 29% of KL on code, mathematics and reasoning.
+struct rows fitting_rows(const struct model *model, const char *corpora, struct rows calibration);
 // MoE: calibration rows of every language (moe_calibration), the held-out rows and the expert options. Knobs in
 // the environment, for the lever measurements: MODELC_MOE_ROWS rows of MOE_ROW tokens per language (default
 // MOE_ROWS), MODELC_MOE_CALIBRATION_BOOST (PANEL:N train rows for one panel), MODELC_MOE_WEIGHTING (1),

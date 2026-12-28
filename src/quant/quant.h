@@ -46,8 +46,9 @@ struct prepared {
 };
 void quant_prepare(double *h, size_t columns, const struct rotation *rotation, struct prepared *prepared);
 void quant_prepared_free(struct prepared *prepared);
-// The quantizer experiments that are on (MODELC_TILED_CHOLESKY, MODELC_JOINT_REFINE), NULL for none: the name versions the
-// sensitivity and layer caches, so what one setting saved is not read under another. Per thread, valid until the next call.
+// The quantizer experiments that are on (MODELC_TILED_CHOLESKY, MODELC_JOINT_REFINE, MODELC_COMPENSATE), NULL for none: the
+// name versions the sensitivity and layer caches, so what one setting saved is not read under another. Per thread, valid
+// until the next call.
 const char *quant_factor_variant(void);
 // Peak bytes quant_prepare holds for columns inputs (the prepared tables and the factorization's copy), and the bytes
 // quantize_prepared allocates on the way for a rows x columns matrix: memory budgets (memory_workers).
@@ -105,11 +106,25 @@ double *second_moment(const float *x, size_t count, size_t n);
 double *moment_new(size_t n);
 void moment_add(double *h, const float *x, size_t count, size_t n);
 void moment_scale(double *h, size_t n, size_t count);
+// c (rows x n) += scale y^T x over count rows of y (rows wide) and x (n wide): what a least-squares fit of y on x reads.
+void moment_cross(double *c, const float *y, const float *x, size_t count, size_t rows, size_t n, float scale);
 // moment_add in two steps, for sums taken apart from their order: g (n x n floats) = x^T x, then h += g.
 void moment_product(const float *x, size_t count, size_t n, float *g);
 void moment_sum(double *h, const float *g, size_t n);
 // The identity as a second moment: GPTQ then rounds to nearest (an embedding's inputs are one-hot).
 double *identity_moment(size_t n);
+
+// Error compensation (MODELC_COMPENSATE=1, default 0): before a matrix is quantized it moves to the least-squares answer
+// that brings the quantized model's activations back to the original's, on the inputs it will really get (calibrate.c:
+// whole layers; experts.c: an expert's down matrix). Closed form, no gradients; codes, layout and runtime are unchanged.
+bool quant_compensate(void);
+// Its solve: c (h + r I)^-1 (rows x n, malloc'd), from c = sum y x^T (rows x n) and h = sum x x^T (n x n) over the same
+// `samples` rows, summed or averaged alike, both overwritten: the ridge regression of y on x. r = COMPENSATE_RIDGE
+// (1 + n / samples) times h's mean diagonal, so few samples correct little.
+#define COMPENSATE_RIDGE 0.3
+float *ridge_solve(double *h, double *c, size_t n, size_t rows, double samples);
+// w (rows x n) += w a: the matrix that reads x^ as w reads x, a (n x n) the regression of x - x^ on x^.
+void compensate_read(float *w, size_t rows, size_t n, const float *a);
 
 // The runtime's weight layout (interleaved tiles with compact headers). Per row: the FP16 unit; per row and group of
 // 64 codes: the scale code and the zero, then the codes split in fields: 4 bits as nibbles (byte j: codes j and 32 + j), 2 bits as crumbs (byte j: codes j, 16 + j,

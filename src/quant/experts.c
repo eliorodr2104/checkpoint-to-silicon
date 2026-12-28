@@ -172,22 +172,12 @@ static void solve_router(float *router, double *a, double *rhs, size_t W, size_t
     }
 }
 
-static void router_cross(double *rhs, const float *x, const float *z, size_t N, size_t W, size_t E, float scale)
-{
-    float *cross = checked_malloc(E * W * sizeof(float));
-    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: a long inner dimension (quant.c, repair)
-    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)E, (int)W, (int)N, scale, z, (int)E, x, (int)W, 0, cross, (int)W);
-    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
-    for (size_t i = 0; i < E * W; ++i) rhs[i] += cross[i];
-    free(cross);
-}
-
 static void refit_router(float *router, const float *x, const float *z, size_t N, size_t W, size_t E, const double *pool)
 {
     double *stats = checked_malloc((W + E) * W * sizeof(double)), *rhs = stats + W * W;
     memcpy(stats, pool, W * W * sizeof(double));
     memset(rhs, 0, W * E * sizeof(double));
-    router_cross(rhs, x, z, N, W, E, 1.0f / (float)N);
+    moment_cross(rhs, z, x, N, E, W, 1.0f / (float)N);
     solve_router(router, stats, rhs, W, E, false);
     free(stats);
 }
@@ -195,7 +185,7 @@ static void refit_router(float *router, const float *x, const float *z, size_t N
 void router_moments(double *stats, const float *x, const float *targets, size_t tokens, size_t width, size_t experts)
 {
     moment_add(stats, x, tokens, width);
-    router_cross(stats + width * width, x, targets, tokens, width, experts, 1.0f);
+    moment_cross(stats + width * width, targets, x, tokens, experts, width, 1.0f);
 }
 
 void fit_applied_router(float *router, double *stats, size_t tokens, size_t width, size_t experts)
@@ -209,6 +199,7 @@ void fit_applied_router(float *router, double *stats, size_t tokens, size_t widt
 struct expert_work {
     size_t *index, n, chunks, capacity;  // capacity: the rows the buffers hold
     float *gate, *xe, *scratch, *d, *ye, *yf, *wg, *wu, *wd, *vg, *vu, *vd, *g;
+    float *aim;  // compensation: the original gate and up's down inputs, weighted as a moment's rows (NULL: off)
     double *h, *hd;
     float *pq[EXPERT_PAIR_WIDTHS], *pv[EXPERT_PAIR_WIDTHS];  // measure with pairs: per width 1 to 4 the down inputs and the quantized down matrix
 };
@@ -233,6 +224,7 @@ static size_t work_bytes(size_t most, size_t W, size_t F, bool measure, bool pai
     return most * (sizeof(size_t) + sizeof(float) + (2 * W + (W > F ? W : F) + F + (measure ? W : 0)) * sizeof(float))
            + 6 * F * W * sizeof(float) + (W * W + F * F) * sizeof(double) + chunks * F * F * sizeof(float)
            + quant_prepare_bytes(W) + (measure ? quant_prepare_bytes(F) : 0) + (a > b ? a : b)
+           + (quant_compensate() ? (most * F + W * F + F * F) * sizeof(float) + 2 * F * F * sizeof(double) : 0)
            + (pairs ? EXPERT_PAIR_WIDTHS * (most * F + W * F) * sizeof(float) : 0);
 }
 
@@ -246,6 +238,7 @@ static void work_open(struct expert_work *w, size_t most, size_t W, size_t F, bo
     w->vg = checked_malloc(F * W * sizeof(float)), w->vu = checked_malloc(F * W * sizeof(float)), w->vd = checked_malloc(W * F * sizeof(float));
     w->g = checked_malloc((most + MOMENT_ROWS - 1) / MOMENT_ROWS * F * F * sizeof(float));
     w->h = moment_new(W), w->hd = moment_new(F);
+    w->aim = quant_compensate() ? checked_malloc(most * F * sizeof(float)) : NULL;
     for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) {
         w->pq[i] = pairs ? checked_malloc(most * F * sizeof(float)) : NULL;
         w->pv[i] = pairs ? checked_malloc(W * F * sizeof(float)) : NULL;
@@ -256,7 +249,7 @@ static void work_open(struct expert_work *w, size_t most, size_t W, size_t F, bo
 static void work_close(struct expert_work *w)
 {
     free(w->index), free(w->gate), free(w->xe), free(w->scratch), free(w->d), free(w->ye), free(w->yf), free(w->wg);
-    free(w->wu), free(w->wd), free(w->vg), free(w->vu), free(w->vd), free(w->g), free(w->h), free(w->hd);
+    free(w->wu), free(w->wd), free(w->vg), free(w->vu), free(w->vd), free(w->g), free(w->h), free(w->hd), free(w->aim);
     for (int i = 0; i < EXPERT_PAIR_WIDTHS; ++i) free(w->pq[i]), free(w->pv[i]);
 }
 
@@ -290,6 +283,7 @@ struct experts_job {
     size_t row_length;         // measure: tokens per calibration row (by_language)
     const uint8_t *language;
     const double *pool;
+    const float *reads;        // compensation: the layer's correction of gate and up for the inputs x (W x W), or NULL
     double *down_pool, *samples;
     float *out;
     const unsigned *bits;      // quantize: the experts' widths, their codes and offsets, the unpacking rotation
@@ -338,12 +332,12 @@ static void down_products(struct expert_work *w, size_t F)
     timers[TIME_MOMENTS] += seconds() - start;
 }
 
-// The expert's own down moment over its n rows of w->d into w->hd, rounded through float. Pass 2 computes it again rather
+// The expert's own down moment over its n rows of d into w->hd, rounded through float. Pass 2 computes it again rather
 // than keeping every expert's from pass 1: 512 experts of hidden 4096 would hold 34 GB.
-static void down_moment(const struct experts_job *j, struct expert_work *w, size_t n)
+static void down_moment(const struct experts_job *j, struct expert_work *w, const float *d, size_t n)
 {
     const size_t F = j->m->expert_hidden;
-    weighted_moment(w->d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
+    weighted_moment(d, w->gate, n, F, j->o->weighting, w->scratch, w->hd);
     for (size_t i = 0; i < F * F; ++i) w->hd[i] = (float)w->hd[i];
 }
 
@@ -389,6 +383,29 @@ static void mx4_matrix(const struct experts_job *j, unsigned e, int which, uint8
     for (size_t i = 0; i < rows * columns; ++i) check(isfinite(values[i]), "experts: %s: invalid E8M0 scale", t->name);
 }
 
+// The expert's gate or up as it is fitted: moved for the quantized layers' inputs when the layer has a correction.
+static void fitting_read(const struct experts_job *j, unsigned e, int which, float *into)
+{
+    fitting_weight(j, e, which, into);
+    if (j->reads) compensate_read(into, j->m->expert_hidden, model_expert_width(j->m), j->reads);
+}
+
+// Compensation (quant.h): down (W x F) moved to answer on the inputs its quantized gate and up give as it did on the
+// original ones' (w->aim), over the expert's own n tokens weighted as its moment: right after down_moment, which leaves
+// that in w->hd and its rows in w->scratch.
+static void compensate_down(const struct experts_job *j, struct expert_work *w, size_t n, float *down)
+{
+    const size_t F = j->m->expert_hidden;
+    double *h = checked_malloc(2 * F * F * sizeof(double)), *c = h + F * F, sum = 0;
+    for (size_t t = 0; t < n; ++t) sum += j->o->weighting ? pow(w->gate[t], j->o->weighting) : 1;
+    memcpy(h, w->hd, F * F * sizeof(double));
+    for (size_t i = 0; i < F * F; ++i) c[i] = -h[i];  // (aim - d) d^T = aim d^T - h
+    moment_cross(c, w->aim, w->scratch, n, F, F, (float)(1 / sum));
+    float *a = ridge_solve(h, c, F, F, sample_weight(w->gate, n, j->o->weighting));
+    compensate_read(down, model_expert_width(j->m), F, a);
+    free(h), free(a);
+}
+
 // Quantize, pass 1: gate and up against the expert's input moment shrunk toward the pool, then the moment of down's
 // inputs through them.
 static void quantize_gate_up(void *context, unsigned worker, size_t item)
@@ -414,11 +431,11 @@ static void quantize_gate_up(void *context, unsigned worker, size_t item)
         struct prepared p;
         prepare_moment(w->h, W, &p);
         if (!j->clamp) {
-            fitting_weight(j, e, 0, w->wg);
+            fitting_read(j, e, 0, w->wg);
             quantize_prepared(w->wg, F, &p, gate, w->vg, codes);
             codes += pack_bytes(F, W, gate);
         }
-        fitting_weight(j, e, 1, w->wu);
+        fitting_read(j, e, 1, w->wu);
         quantize_prepared(w->wu, F, &p, gate, w->vu, codes);
         quant_prepared_free(&p);
     }
@@ -446,11 +463,21 @@ static void quantize_down(void *context, unsigned worker, size_t item)
         if (!j->clamp) unpack_matrix(codes, F, W, gate, j->rotation, w->vg);
         unpack_matrix(codes + (j->clamp ? 0 : gate_bytes), F, W, gate, j->rotation, w->vu);
         down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, w->d, j->clamp, j->round);
-        down_moment(j, w, n);
+        if (w->aim) {
+            if (!j->clamp) fitting_read(j, e, 0, w->wg);
+            fitting_read(j, e, 1, w->wu);
+            down_inputs(w->xe, n, w->wg, w->wu, F, W, w->scratch, w->aim, j->clamp, j->round);
+            for (size_t t = 0; t < n; ++t) {
+                const float s = (float)sqrt(j->o->weighting ? pow(w->gate[t], j->o->weighting) : 1);
+                for (size_t k = 0; k < F; ++k) w->aim[t * F + k] *= s;
+            }
+        }
+        down_moment(j, w, w->d, n);
+        fitting_weight(j, e, 2, w->wd);
+        if (w->aim && n) compensate_down(j, w, n, w->wd);
         shrink(w->hd, j->down_pool, F, j->samples[e], j->o->prior);
         struct prepared p;
         prepare_moment(w->hd, F, &p);
-        fitting_weight(j, e, 2, w->wd);
         quantize_prepared(w->wd, W, &p, down, w->vd, codes + (model_expert_matrices(m) - 1) * gate_bytes);
         quant_prepared_free(&p);
     }
@@ -464,10 +491,11 @@ static void quantize_down(void *context, unsigned worker, size_t item)
 }
 
 // x: the experts' inputs (N x their width); z: the router's (N x width), NULL: x. bias: a sigmoid router's selection bias.
+// reads: the correction of gate and up for x (struct experts_job), or NULL.
 static void fit_experts(struct quantized_model *q, unsigned l, const struct stream *stream, struct rows c,
                         const struct expert_options *o, const struct op *moe, size_t slot, const struct reference_layer *y,
                         const struct stacked_expert_source *stacked, const float *router, const float *x, const double *pool,
-                        const float *z, const float *bias)
+                        const float *z, const float *bias, const float *reads)
 {
     const struct model *m = q->values.model;
     const size_t W = model_expert_width(m), F = m->expert_hidden, E = m->experts, K = m->experts_per_token, N = c.count * c.length;
@@ -499,7 +527,7 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     for (size_t e = 0, at = 0; e < E; at += expert_bytes(m, bits[e]), ++e) offset[e] = at;
     struct rotation rotation = rotation_make(W);
     struct experts_job job = {.m = m, .y = y, .stacked = stacked, .o = o, .x = x, .weight = weight, .chosen = chosen, .N = N, .work = work,
-                              .pool = pool, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
+                              .pool = pool, .reads = reads, .down_pool = moment_new(F), .samples = checked_malloc(E * sizeof(double)),
                               .bits = bits,
                               .codes = q->packed[slot], .offset = offset, .rotation = &rotation,
                               .clamp = moe->p.moe.activation == ACT_SWIGLU ? 0 : moe->p.moe.clamp,
@@ -529,8 +557,30 @@ static void fit_experts(struct quantized_model *q, unsigned l, const struct stre
     model_drop_pages(m);
 }
 
-void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct stream *stream, struct rows c,
-                             const struct expert_options *o)
+// The regression (W x W) of what the original model's FFN inputs differ by on this one's (x, their moment pool): original
+// holds its rows between attention and FFN.
+static float *read_correction(const struct model *m, const float *norm, const struct stream *original, struct rows c,
+                              const float *x, const double *pool)
+{
+    const size_t W = m->width, L = c.length, N = c.count * L;
+    float *row = checked_malloc(L * W * sizeof(float));
+    double *h = checked_malloc(W * W * sizeof(double)), *cross = calloc(W * W, sizeof(double));
+    check(cross != NULL, "out of memory");
+    for (size_t r = 0; r < c.count; ++r) {
+        const float *own = x + r * L * W;
+        stream_read(original, r, 1, row);
+        tech_rms(row, L, W, m->norm_eps, norm, row);
+        for (size_t i = 0; i < L * W; ++i) row[i] -= own[i];
+        moment_cross(cross, row, own, L, W, W, 1.0f / (float)N);
+    }
+    memcpy(h, pool, W * W * sizeof(double));
+    float *a = ridge_solve(h, cross, W, W, (double)N);
+    free(row), free(h), free(cross);
+    return a;
+}
+
+void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct stream *stream, const struct stream *original,
+                             struct rows c, const struct expert_options *o)
 {
     struct reference_layer *y = reference_layer(&q->values, l);
     const struct model *m = q->values.model;
@@ -556,9 +606,10 @@ void quantize_routed_experts(struct quantized_model *q, unsigned l, const struct
     } else {
         for (size_t i = 0; i < E * W; ++i) y->router.data[i] = (float)(_Float16)y->router.data[i];
     }
-    fit_experts(q, l, stream, c, o, moe, slot, y, NULL, y->router.data, x, pool, NULL, NULL);
+    float *reads = original ? read_correction(m, y->ffn_norm, original, c, x, pool) : NULL;
+    fit_experts(q, l, stream, c, o, moe, slot, y, NULL, y->router.data, x, pool, NULL, NULL, reads);
     y->packed = q->packed[slot], y->bits = bits[0], y->expert_bits = bits;
-    free(x), free(pool);
+    free(x), free(pool), free(reads);
 }
 
 void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c, const struct expert_options *o,
@@ -599,7 +650,7 @@ void quantize_bound_experts(struct quantized_model *q, unsigned l, struct rows c
     const size_t D = model_expert_width(m);
     check(D == W || routed, "calibrate: latent experts need their router's input");
     double *pool = pooled_moment(x, c.count * c.length, D);
-    fit_experts(q, l, NULL, c, o, moe, slot, NULL, &stacked, raw, x, pool, routed, bias);
+    fit_experts(q, l, NULL, c, o, moe, slot, NULL, &stacked, raw, x, pool, routed, bias, NULL);
     free(raw), free(pool), free(bias);
 }
 
@@ -749,7 +800,8 @@ static void measure_widths(void *context, unsigned worker, size_t item)
     struct prepared p = {0}, pd = {0};
     if (fit) {
         shrink(w->h, j->pool, W, weighted_moment(w->xe, w->gate, n, W, o->weighting, w->scratch, w->h), o->prior);
-        down_moment(j, w, n);
+        down_moment(j, w, w->d, n);
+        if (w->aim) memcpy(w->aim, w->scratch, n * F * sizeof(float));
         shrink(w->hd, j->down_pool, F, j->samples[e], o->prior);
         prepare_moment(w->h, W, &p);
         prepare_moment(w->hd, F, &pd);
@@ -776,7 +828,7 @@ static void measure_widths(void *context, unsigned worker, size_t item)
             const size_t bytes = F * W * sizeof(float);
             const bool pair = b == EXPERT_PAIR_TERNARY ? ternary_pairs : pairs && b >= EXPERT_PAIR_MIN && b <= EXPERT_PAIR_MAX;
             float *d = pair ? w->pq[b - EXPERT_PAIR_TERNARY] : w->d;
-            float *vd = pair ? w->pv[b - EXPERT_PAIR_TERNARY] : w->vd;
+            float *vd = pair && !w->aim ? w->pv[b - EXPERT_PAIR_TERNARY] : w->vd;
             if (!last) {
                 if (gated) memcpy(w->vg, w->wg, bytes);
                 memcpy(w->vu, w->wu, bytes);
@@ -785,10 +837,14 @@ static void measure_widths(void *context, unsigned worker, size_t item)
             if (gated) quantize_prepared(last ? w->wg : w->vg, F, &p, b, w->vg, at);
             quantize_prepared(last ? w->wu : w->vu, F, &p, b, w->vu,
                               at ? at + gated * pack_bytes(F, W, b) : NULL);
+            if (n) down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, d, j->clamp, j->round);
+            if (w->aim && n) {
+                down_moment(j, w, d, n), compensate_down(j, w, n, last ? w->wd : vd);
+                if (pair) memcpy(w->pv[b - EXPERT_PAIR_TERNARY], last ? w->wd : vd, bytes);  // for this gate width's pairs
+            }
             quantize_prepared(last ? w->wd : vd, W, &pd, b, vd,
                               at ? at + (gated + 1) * pack_bytes(F, W, b) : NULL);
             if (n) {
-                down_inputs(w->xe, n, w->vg, w->vu, F, W, w->scratch, d, j->clamp, j->round);
                 product(d, n, vd, W, F, w->ye);
                 error = replay_error(j, w, n, language);
             }
@@ -803,7 +859,13 @@ static void measure_widths(void *context, unsigned worker, size_t item)
         for (int k = 0; language && k < CORPUS_LANGUAGES; ++k) language[k] = measured ? 0 : NAN;
         double error = measured ? 0 : NAN;
         if (measured && n) {
-            product(w->pq[expert_pair_gate(i) - EXPERT_PAIR_TERNARY], n, w->pv[expert_pair_down(i) - EXPERT_PAIR_TERNARY], W, F, w->ye);
+            const unsigned gate = expert_pair_gate(i), down = expert_pair_down(i);
+            const float *vd = w->pv[down - EXPERT_PAIR_TERNARY];
+            if (w->aim) {  // down fitted to this gate width's inputs
+                vd = memcpy(w->vd, w->pv[gate - EXPERT_PAIR_TERNARY], F * W * sizeof(float));
+                quantize_prepared(w->vd, W, &pd, down, w->vd, NULL);
+            }
+            product(w->pq[gate - EXPERT_PAIR_TERNARY], n, vd, W, F, w->ye);
             error = replay_error(j, w, n, language);
         }
         j->pair_errors[at_error] = measured ? error / j->N : NAN;

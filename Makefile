@@ -283,7 +283,7 @@ test-audit: build/modelc build/test_eval_tune build/test_moe_rows build/test_sco
 	$(with_model) build/test_score_from "$(TINY_MOE)"
 	$(with_model) --check "$(TINY)"; s=$$?; if [ $$s -eq 0 ]; then python3 -B tests/check_cache_carry.py build/modelc "$(TINY)" tests/fixtures/tiny-qwen2-bits.json; elif [ $$s -ne 77 ]; then exit $$s; fi
 
-test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
+test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-native build/test_deltanet_native build/test_hyper_native build/test_message_schedule build/test_expert_io build/test_expert_unpack build/test_ple_prefetch build/test_ple_prefetch_mixed build/test_ple_mixed build/test_adaptive_prefill build/test_tune_cache build/test_score_rows build/test_gate build/test_sme_ring build/test_attention_bf16 build/test_attention_pages build/test_qsa_native build/test_kv_spill build/test_dspark_block build/test_widths_report build/test_json build/test_quant build/test_compensate build/test_group32 build/test_dflash_cache build/test_draft_residency build/test_draft_policy $(addprefix build/,$(MODEL_TESTS)) build/test_moe build/test_moe_native build/test_moe_small build/test_inkling build/test_inkling_native build/test_tech build/modelc build/test_table_native
 	MODEL_THREADS=1 build/test_sme_ring
 	build/test_sme_ring
 	build/test_attention_bf16
@@ -319,6 +319,7 @@ test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-n
 	build/test_draft_policy
 	python3 -I tools/check_tech.py build/tech.bin && build/test_tech build/tech.bin
 	@for t in $(MODEL_TESTS); do $(with_model) build/$$t "$(MODEL)" || exit 1; done
+	$(with_model) build/test_compensate data/models/tiny-qwen3
 	$(with_model) build/test_score_rows "$(TINY_MOE)" packed-score
 	$(with_model) build/test_moe "$(TINY_MOE)"
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-bits.json
@@ -327,6 +328,7 @@ test: test-planning test-audit runtime-check test-hybrid-reference test-hybrid-n
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-ternary-projection-bits.json
 	$(with_model) build/test_moe_native "$(TINY_MOE)" tests/fixtures/tiny-qwen3moe-sme-projection-bits.json
 	$(with_model) build/test_moe_small "$(TINY_MOE)"
+	$(with_model) build/test_compensate "$(TINY_MOE)"
 	$(with_model) --check "$(TINY_MOE)"; s=$$?; if [ $$s -eq 0 ]; then python3 -B tests/check_bits_resume.py build/modelc "$(TINY_MOE)" data/corpora; elif [ $$s -ne 77 ]; then exit $$s; fi
 	$(with_model) --check "$(TINY_INKLING)"; s=$$?; if [ $$s -eq 0 ]; then build/test_moe_small measurement-storage "$(TINY_INKLING)"; elif [ $$s -ne 77 ]; then exit $$s; fi
 	$(with_model) build/test_inkling "$(TINY_INKLING)"

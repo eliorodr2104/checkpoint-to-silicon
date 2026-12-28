@@ -75,6 +75,18 @@ static unsigned knob(const char *name, unsigned fallback)
     return v && *v ? (unsigned)atoi(v) : fallback;
 }
 
+struct rows fitting_rows(const struct model *m, const char *corpora, struct rows calibration)
+{
+    if (!quant_compensate()) return calibration;
+    size_t per_language[LANGUAGES];
+    for (unsigned l = 0; l < LANGUAGES; ++l) per_language[l] = knob("MODELC_MOE_ROWS", MOE_ROWS);
+    uint8_t *language;
+    free((uint32_t *)calibration.ids);
+    calibration = moe_calibration(m, corpora, per_language, NULL, &language);
+    free(language);
+    return calibration;
+}
+
 void compile_options_check(const struct model *m, const struct compile_options *o)
 {
     if (m->composition->checkpoint_layout != CHECKPOINT_BOUND_TEXT_V1) return;
@@ -1325,6 +1337,7 @@ int compile_model(const struct compile_options *o)
         fprintf(stderr, "compile: norm fold measured per layer: %u of %u norms folded\n", folded, 2 * m.layers);
         widths = from_quality ? widths_for_kl(&s, aim / factor, &room) : allocate_widths(&s, room);
     }
+    if (!experts) calibration = fitting_rows(&m, o->corpora, calibration);
     stage_time("calibration inputs, sensitivity and allocation", &stage);
     struct quality quality = {0};
     quality_reference_cached(&quality, &panels, &r, (const char (*)[65])checkpoint_hash, RUNTIME_DIR "/../build/cache");
