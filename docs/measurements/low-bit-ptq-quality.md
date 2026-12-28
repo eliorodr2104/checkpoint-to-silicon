@@ -179,7 +179,8 @@ Also measured and dropped, held-out amplitude unless noted:
 
 | Idea | Result |
 |---|---|
-| Signs before the Hadamard (`DH`) instead of after | ×1.000, 0.998, 1.000, 1.001 at ternary, 2, 3, 4 bits on the 0.5B; ×1.05, 1.02, 0.96, 0.97 in squared error on the Nano. The gain on synthetic correlated weights does not appear in real ones |
+| Signs before the Hadamard (`DH`) instead of after | ×1.000, 0.998, 1.000, 1.001 at ternary, 2, 3, 4 bits on the 0.5B; ×1.05, 1.02, 0.96, 0.97 in squared error on the Nano. The gain on synthetic correlated weights does not appear in real ones. Full model at 2 bits: KL ×1.02, English and Italian ×1.05 |
+| All columns mixed, instead of blocks of 128 ([Bonsai 2](https://github.com/PrismML-Eng/Bonsai-demo/blob/main/bonsai-2-27b-whitepaper.pdf) rotates blocks of 512 to 4,096) | KL ×1.03, 1.00 and 1.01 at ternary, 2 and 3 bits, English and Italian ×0.97, 0.98 and 0.96: noise. With no rotation ×1.50 at 2 bits and ×1.30 at 3 |
 | Whitening rotation | Attention ×0.54 to ×0.75, but the transform is as large as the matrices; gate and up ×0.93 to ×0.97 |
 | Scales on the output columns (D2Quant, RoleQ) | `o` ×0.96 to ×0.99, `down` ×0.98 to ×1.00; Qwen4 experts under 0.04 bit |
 | Header search, wider clips, iterated grid | ×0.99 to ×1.00 |

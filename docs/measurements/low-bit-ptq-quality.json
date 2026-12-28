@@ -1033,6 +1033,167 @@
     "reasoning": 4.0
    },
    "cpu_seconds": 854
+  },
+  {
+   "run": "rot-none-2",
+   "format": "word at 4 bits, layers at 2 bits, no rotation (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.7522,
+    "it": 0.9541,
+    "code": 0.8761,
+    "math": 1.0528,
+    "reasoning": 0.54
+   },
+   "kl_mean": 0.835,
+   "kl_en_it": 0.8531,
+   "delta_perplexity_pct": {
+    "en": 135.0,
+    "it": 180.9,
+    "code": 160.7,
+    "math": 80.4,
+    "reasoning": 57.8
+   },
+   "cpu_seconds": 331
+  },
+  {
+   "run": "rot-first-2",
+   "format": "word at 4 bits, layers at 2 bits, signs before the Hadamard (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.4804,
+    "it": 0.795,
+    "code": 0.4968,
+    "math": 0.7651,
+    "reasoning": 0.3109
+   },
+   "kl_mean": 0.5697,
+   "kl_en_it": 0.6377,
+   "delta_perplexity_pct": {
+    "en": 73.7,
+    "it": 139.9,
+    "code": 74.1,
+    "math": 40.9,
+    "reasoning": 24.4
+   },
+   "cpu_seconds": 324
+  },
+  {
+   "run": "rot-b256-2",
+   "format": "word at 4 bits, layers at 2 bits, Hadamard blocks up to 256: down only (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.4819,
+    "it": 0.7123,
+    "code": 0.5089,
+    "math": 0.7363,
+    "reasoning": 0.3098
+   },
+   "kl_mean": 0.5498,
+   "kl_en_it": 0.5971,
+   "delta_perplexity_pct": {
+    "en": 71.7,
+    "it": 116.5,
+    "code": 76.9,
+    "math": 35.5,
+    "reasoning": 23.2
+   },
+   "cpu_seconds": 325
+  },
+  {
+   "run": "rot-all-2",
+   "format": "word at 4 bits, layers at 2 bits, signs first and all columns mixed (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.4875,
+    "it": 0.7024,
+    "code": 0.4886,
+    "math": 0.8026,
+    "reasoning": 0.3039
+   },
+   "kl_mean": 0.557,
+   "kl_en_it": 0.595,
+   "delta_perplexity_pct": {
+    "en": 72.8,
+    "it": 113.7,
+    "code": 74.3,
+    "math": 45.7,
+    "reasoning": 24.0
+   },
+   "cpu_seconds": 446
+  },
+  {
+   "run": "rot-none-3",
+   "format": "word at 4 bits, layers at 3 bits, no rotation (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.1605,
+    "it": 0.2314,
+    "code": 0.1726,
+    "math": 0.382,
+    "reasoning": 0.1074
+   },
+   "kl_mean": 0.2108,
+   "kl_en_it": 0.1959,
+   "delta_perplexity_pct": {
+    "en": 18.9,
+    "it": 26.4,
+    "code": 21.4,
+    "math": 9.9,
+    "reasoning": 5.2
+   },
+   "cpu_seconds": 319
+  },
+  {
+   "run": "rot-all-3",
+   "format": "word at 4 bits, layers at 3 bits, signs first and all columns mixed (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.1158,
+    "it": 0.1749,
+    "code": 0.12,
+    "math": 0.3267,
+    "reasoning": 0.0788
+   },
+   "kl_mean": 0.1632,
+   "kl_en_it": 0.1453,
+   "delta_perplexity_pct": {
+    "en": 14.6,
+    "it": 20.1,
+    "code": 13.4,
+    "math": 12.2,
+    "reasoning": 3.0
+   },
+   "cpu_seconds": 332
+  },
+  {
+   "run": "rot-all-1",
+   "format": "word at 4 bits, layers at ternary, signs first and all columns mixed (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.8683,
+    "it": 1.2706,
+    "code": 1.1697,
+    "math": 1.1638,
+    "reasoning": 0.68
+   },
+   "kl_mean": 1.0305,
+   "kl_en_it": 1.0695,
+   "delta_perplexity_pct": {
+    "en": 165.5,
+    "it": 311.1,
+    "code": 262.4,
+    "math": 96.8,
+    "reasoning": 77.9
+   },
+   "cpu_seconds": 334
   }
  ],
  "experts_squared_error": {
