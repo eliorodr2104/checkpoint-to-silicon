@@ -179,6 +179,7 @@ void reconstruct_check(const struct model *m)
 {
     check(!m->experts && !m->composition->loop.passes && m->composition->residual.kind == RESIDUAL_SUM,
           "--reconstruct: dense decoder layers only (this model has experts, a loop or block residuals)");
+    check(!quant_compensate(), "--reconstruct: fits each block to its own output and undoes MODELC_COMPENSATE=1");
 }
 
 void reconstruct_blocks(struct quantized_model *q, const char *corpora)

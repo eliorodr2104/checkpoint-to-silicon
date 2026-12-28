@@ -152,14 +152,21 @@ static unsigned joint_rounds(void)
     return mode ? (unsigned)(mode[0] - '0') : 0;
 }
 
+bool quant_compensate(void)
+{
+    const char *mode = getenv("MODELC_COMPENSATE");
+    check(!mode || !strcmp(mode, "0") || !strcmp(mode, "1"), "MODELC_COMPENSATE: expected 0 or 1");
+    return mode && mode[0] == '1';
+}
+
 const char *quant_factor_variant(void)
 {
-    static _Thread_local char name[48];
-    const char *tiled = tiled_cholesky() ? "tile-cholesky-256-v1" : NULL;
+    static _Thread_local char name[64];
     const unsigned rounds = joint_rounds();
-    if (!rounds) return tiled;
-    snprintf(name, sizeof(name), "%s+joint-refine-v1-%u", tiled ? tiled : "", rounds);
-    return name;
+    int at = snprintf(name, sizeof(name), "%s", tiled_cholesky() ? "tile-cholesky-256-v1" : "");
+    if (rounds) at += snprintf(name + at, sizeof(name) - at, "+joint-refine-v2-%u", rounds);
+    if (quant_compensate()) snprintf(name + at, sizeof(name) - at, "+compensate-v2");
+    return *name ? name : NULL;
 }
 
 struct cholesky_panel { double *matrix, *column; int n, first, width; };
@@ -972,15 +979,16 @@ static void refine(const float *w, const struct prepared *p, size_t rows, unsign
     memcpy(old_codes, codes, rows * n);
     memcpy(old_offsets, offsets, rows * G * sizeof(float)), memcpy(old_scales, scales, rows * G * sizeof(float));
     for (size_t i = 0; i < n; ++i) trace += p->hf[i * n + i];
-    struct refine_job job = {w, p->hf, rows, n, (1u << bits) - 1, REFINE_SWEEPS, (float)(0.01 * trace / n), codes, offsets,
-                             scales, before};
+    const bool ternary = bits == WIDTH_TERNARY;
+    struct refine_job job = {w, p->hf, rows, n, ternary ? 2 : (1u << bits) - 1, REFINE_SWEEPS, (float)(0.01 * trace / n), codes,
+                             offsets, scales, before};
     for (unsigned round = 0; round <= rounds; ++round) {  // the last pass only measures
         if (round == rounds) job.sweeps = 0;
         const double start = seconds();
         apply(chunks, &job, refine_rows);
         timers[TIME_GPTQ] += seconds() - start;
         job.errors = after;
-        if (round < rounds) repair(w, p, rows, codes, units, offsets, scales, NULL, false, NULL, false);
+        if (round < rounds) repair(w, p, rows, codes, units, offsets, scales, NULL, false, NULL, ternary);
     }
     for (size_t r = 0; r < rows; ++r)
         if (!(after[r] < before[r])) {  // the units did not change: the repair does not search them here
@@ -1014,7 +1022,7 @@ void quantize_prepared(float *w, size_t rows, const struct prepared *p, unsigned
             for (size_t r = 0; r < rows; ++r) w[r * n + j] = 0;
     gptq(w, rows, n, p->u, bits, units, codes, offsets, scales, NULL);
     repair(original, p, rows, codes, units, offsets, scales, NULL, false, NULL, bits == WIDTH_TERNARY);
-    const unsigned rounds = bits >= 2 && bits <= 4 ? joint_rounds() : 0;
+    const unsigned rounds = bits <= 4 ? joint_rounds() : 0;
     if (rounds) refine(original, p, rows, bits, rounds, codes, units, offsets, scales);
     free(original);
     if (packed) pack_matrix(codes, units, offsets, scales, rows, n, bits, packed);
@@ -1297,6 +1305,16 @@ double *moment_new(size_t n)
     return h;
 }
 
+void moment_cross(double *c, const float *y, const float *x, size_t count, size_t rows, size_t n, float scale)
+{
+    float *g = checked_malloc(rows * n * sizeof(float));
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: a long inner dimension (repair)
+    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)rows, (int)n, (int)count, scale, y, (int)rows, x, (int)n, 0, g, (int)n);
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t i = 0; i < rows * n; ++i) c[i] += g[i];
+    free(g);
+}
+
 void moment_scale(double *h, size_t n, size_t count)
 {
     for (size_t i = 0; i < n * n; ++i) h[i] /= (double)count;
@@ -1308,6 +1326,38 @@ double *second_moment(const float *x, size_t count, size_t n)
     moment_add(h, x, count, n);
     moment_scale(h, n, count);
     return h;
+}
+
+float *ridge_solve(double *h, double *c, size_t n, size_t rows, double samples)
+{
+    float *move = calloc(rows * n, sizeof(float));
+    check(move != NULL, "out of memory");
+    double trace = 0;
+    for (size_t i = 0; i < n; ++i) trace += h[i * n + i];
+    if (!(samples > 0) || !(trace > 0)) return move;  // no inputs: nothing to learn from
+    const double ridge = COMPENSATE_RIDGE * (1 + (double)n / samples) * trace / (double)n;
+    if (!isfinite(trace) || !isfinite(ridge)) return move;
+    for (size_t i = 0; i < n; ++i) h[i * n + i] += ridge;
+    __LAPACK_int order = (__LAPACK_int)n, count = (__LAPACK_int)rows, info;
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);  // reproducible: see the note above repair()
+    dposv_("U", &order, &count, h, &order, c, &order, &info);  // h is symmetric; c's rows are LAPACK's columns
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    check(info == 0, "compensation: dposv failed (%d)", (int)info);
+    for (size_t i = 0; i < rows * n; ++i) {
+        check(isfinite(c[i]), "compensation: non-finite solution");
+        move[i] = (float)c[i];
+    }
+    return move;
+}
+
+void compensate_read(float *w, size_t rows, size_t n, const float *a)
+{
+    float *move = checked_malloc(rows * n * sizeof(float));
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)rows, (int)n, (int)n, 1, w, (int)n, a, (int)n, 0, move, (int)n);
+    BLASSetThreading(BLAS_THREADING_MULTI_THREADED);
+    for (size_t i = 0; i < rows * n; ++i) w[i] += move[i];
+    free(move);
 }
 
 // The layout a width is stored in: WIDTH_TERNARY in the 2-bit one.

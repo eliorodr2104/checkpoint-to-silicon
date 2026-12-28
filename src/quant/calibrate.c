@@ -10,7 +10,8 @@
 // matrix waits for its prepared input), expert quantization on routed inputs when enabled, and forward (the state
 // through the quantized layers,
 // with routing counts). A segment's outputs (codes, refit routers, routing counts, the state after it) are what the
-// per-layer cache stores under a chain key (calibrate_cache), so a hit skips every pass.
+// per-layer cache stores under a chain key (calibrate_cache), so a hit skips every pass. MODELC_COMPENSATE=1 replaces taps,
+// prepare and quantize by one pass that takes a layer's inputs in order and corrects its matrices (compensated_pass).
 //
 // The weights come from a store: the dense reference (reference.h, a running-sum model's carry streamed row by row) or
 // the Inkling reference (inkling.h, the carry of all rows in memory). Each store keeps its batching and reduction
@@ -109,6 +110,11 @@ struct calibration {
     struct layer_work *work;          // per stored layer
     struct stream park;
     long park_end;
+    // Error compensation (compensated_pass): the original model on the same rows. teacher (fd 0: off) holds its state
+    // before layer `taught`, middle its stream between that layer's predecessor's attention and FFN.
+    struct reference original;
+    struct stream teacher, middle;
+    unsigned taught;
     // The cache (calibrate_cache): the chain key, whether the chain still hits, the base keys' parts.
     unsigned char key[CC_SHA256_DIGEST_LENGTH];
     bool hits;
@@ -835,6 +841,8 @@ static void segment_key(struct calibration *x, const struct segment *g)
     CC_SHA256_Final(x->key, &h);
 }
 
+static struct reference original_of(const struct reference *r);
+
 // The base of the chain: the rows, the routing options, and the codes of what embeds them.
 static void chain_start(struct calibration *x)
 {
@@ -857,6 +865,18 @@ static void chain_start(struct calibration *x)
     }
     const size_t i = x->m->tied_embeddings ? 0 : x->q->count - 1;
     hash_bytes(&h, x->q->packed[i], x->q->packed_bytes[i]);
+    if (quant_compensate() && (!x->m->experts || x->options)) {
+        // Compensation fits against the unquantized teacher embedding; include it even in cache-only mode.
+        struct reference orig = original_of(&x->q->values);
+        const size_t L = x->rows.length, W = x->m->width;
+        float *row = checked_malloc(L * W * sizeof(float));
+        for (size_t k = 0; k < x->rows.count; ++k) {
+            reference_embed(&orig, NULL, x->rows.ids + k * L, L, row);
+            hash_bytes(&h, row, L * W * sizeof(float));
+        }
+        free(row);
+        if (x->q->values.mapped) free(orig.layers);
+    }
     if (memory_budget) quantized_release(x->q, i);
     CC_SHA256_Final(x->key, &h);
     x->hits = true;
@@ -1090,8 +1110,6 @@ static unsigned next_use(const struct calibration *x, const struct segment *g, u
     return a;
 }
 
-static bool always(const struct calibration *x, const struct segment *g) { (void)x, (void)g; return true; }
-
 // Under --memory, the streamed passes run a chunk's rows side by side (at most 4: the forwards are BLAS-bound and the
 // SME units are shared per cluster). Each row's application is the one it had alone (its own carry, per-thread scratch,
 // interpret.c), the taps write disjoint places of the chunk's buffers and the moments are still summed per chunk in
@@ -1292,6 +1310,7 @@ static void quantize_layer(struct calibration *x, unsigned l)
             const size_t bytes = m->rows * m->columns * 2 * sizeof(float) + quantize_prepared_bytes(m->rows, m->columns);
             largest = bytes > largest ? bytes : largest;
         }
+        if (x->teacher.fd && input >= 0 && task_of[input] < 0) continue;  // compensated_pass: another input's turn
         check(input >= 0 && task_of[input] >= 0, "calibrate: %s has no tapped input", x->c->matrices[i].label);
         after[tasks] = task_of[input], job.entries[tasks++ - job.prepares] = i;
     }
@@ -1389,6 +1408,133 @@ static void quantize_pass(struct calibration *x, struct segment *g)
     for (unsigned j = 0; j < g->count; ++j) quantize_layer(x, g->layers[j]);
 }
 
+// ---- Error compensation (MODELC_COMPENSATE=1) ----
+//
+// The original model runs beside the quantized one on the calibration rows. A layer's inputs are taken in order (q k v; o;
+// gate up; down), each through the matrices quantized before it, and a matrix moves to the least-squares answer for the
+// inputs x^ it will really get, H = sum x^ x^^T, before it is quantized against that H:
+//   a read (q, k, v, gate, up) gives on x^ what the original gives on its x:  W += W (sum (x - x^) x^^T) (H + r)^-1
+//   a write (o, down) brings the stream s^ after it to the original's s:      W +=   (sum (s - s^) x^^T) (H + r)^-1
+// s - s^ is the stream's whole error, so each write also takes out what the layers before it left.
+
+struct teacher_job { const struct calibration *x; const struct reference_layer *y; size_t batch; float *rows; };
+
+static void teacher_rows(void *context, unsigned worker, size_t k)
+{
+    const struct teacher_job *j = context;
+    const struct calibration *x = j->x;
+    const size_t values = x->rows.length * x->m->width, first = k * j->batch;
+    const size_t rows = x->rows.count - first < j->batch ? x->rows.count - first : j->batch;
+    float *h = j->rows + worker * 2 * j->batch * values, *middle = h + j->batch * values;
+    stream_read(&x->teacher, first, rows, h);
+    memcpy(middle, h, rows * values * sizeof(float));
+    for (size_t r = 0; r < rows; ++r)
+        reference_block(x->m, j->y, middle + r * values, x->rows.length, &(struct block_inputs){.attention_only = true});
+    stream_write(&x->middle, first, rows, middle);
+    reference_blocks(x->m, j->y, h, rows, x->rows.length, NULL);
+    stream_write(&x->teacher, first, rows, h);
+}
+
+// The original's rows through its layers below end: the next one, or all those the cache skipped.
+static void teacher_until(struct calibration *x, unsigned end)
+{
+    const size_t batch = x->m->experts ? sweep_batch_rows(x->rows.length) : 1, count = (x->rows.count + batch - 1) / batch;
+    const unsigned workers = memory_budget && batch == 1 ? row_workers(x, count) : 1;
+    struct teacher_job job = {.x = x, .batch = batch};
+    job.rows = checked_malloc(workers * 2 * batch * x->rows.length * x->m->width * sizeof(float));
+    for (; x->taught < end; ++x->taught) {
+        job.y = reference_layer(&x->original, x->taught);
+        ordered_for(count, workers, &job, teacher_rows, NULL);
+        reference_release(&x->original, x->taught);
+    }
+    free(job.rows);
+}
+
+struct compensate_job {
+    const struct calibration *x;
+    const struct reference_layer *y;
+    int slot;
+    size_t columns, first;        // the input's width; the chunk's first row
+    float *input, *error, *rows;  // the chunk's x^ and x - x^ or s - s^; [worker][a row of both models]
+};
+
+static void compensate_row(void *context, unsigned worker, size_t k)
+{
+    const struct compensate_job *j = context;
+    const struct model *m = j->x->m;
+    const size_t W = m->width, L = j->x->rows.length, row = j->first + k;
+    float *input = j->input + k * L * j->columns, *error = j->error + k * L * W;
+    float *own = j->rows + worker * 2 * L * W, *aim = own + L * W;
+    const bool ffn = j->slot == TAP_MLP;
+    stream_read(&j->x->stream, row, 1, own);
+    stream_read(j->slot == TAP_O || ffn ? &j->x->middle : &j->x->teacher, row, 1, aim);
+    if (j->slot == TAP_O) reference_block(m, j->y, own, L, &(struct block_inputs){.output = input, .attention_only = true});
+    if (j->slot == TAP_DOWN) reference_block(m, j->y, own, L, &(struct block_inputs){.down = input});
+    if (ffn) reference_block(m, j->y, own, L, &(struct block_inputs){.attention_only = true});
+    if (j->slot == TAP_Q || ffn) {
+        const float *gain = ffn ? j->y->ffn_norm : j->y->attention_norm;
+        tech_rms(own, L, W, m->norm_eps, gain, input), tech_rms(aim, L, W, m->norm_eps, gain, aim);
+        own = input;
+    }
+    for (size_t i = 0; i < L * W; ++i) error[i] = aim[i] - own[i];
+}
+
+// Input slot (columns wide) of layer l: its moment h for the quantizer and the solved correction (width x columns).
+static float *compensation(struct calibration *x, unsigned l, int slot, size_t columns, double *h)
+{
+    const size_t W = x->m->width, L = x->rows.length, count = x->rows.count;
+    const size_t chunk = count < CALIBRATION_CHUNK ? count : CALIBRATION_CHUNK;
+    const unsigned workers = memory_budget ? row_workers(x, chunk) : 1;
+    struct compensate_job job = {x, reference_layer(&x->q->values, l), slot, columns, 0,
+                                 checked_malloc(chunk * L * columns * sizeof(float)), checked_malloc(chunk * L * W * sizeof(float)),
+                                 checked_malloc(workers * 2 * L * W * sizeof(float))};
+    double *c = calloc(W * columns, sizeof(double));
+    check(c, "out of memory");
+    for (; job.first < count; job.first += chunk) {
+        const size_t rows = count - job.first < chunk ? count - job.first : chunk;
+        ordered_for(rows, workers, &job, compensate_row, NULL);
+        moment_add(h, job.input, rows * L, columns);
+        moment_cross(c, job.error, job.input, rows * L, W, columns, 1);
+    }
+    free(job.input), free(job.error), free(job.rows);
+    double *solve = checked_malloc(columns * columns * sizeof(double));
+    memcpy(solve, h, columns * columns * sizeof(double));
+    float *move = ridge_solve(solve, c, columns, W, (double)(count * L));
+    free(solve), free(c);
+    return move;
+}
+
+static bool compensated(const struct calibration *x, const struct segment *g) { (void)g; return x->teacher.fd != 0; }
+static bool plain(const struct calibration *x, const struct segment *g) { return !compensated(x, g); }
+
+static void compensated_pass(struct calibration *x, struct segment *g)
+{
+    const unsigned l = g->layers[0];
+    const struct { int slot; size_t columns; } inputs[] = {{TAP_Q, x->m->width}, {TAP_O, (size_t)x->m->heads * x->m->head_dim},
+                                                           {TAP_MLP, x->m->width}, {TAP_DOWN, x->m->hidden}};
+    size_t first, end;
+    layer_entries(x->c, l, &first, &end);
+    teacher_until(x, l);
+    for (int k = 0; k < (routed(x, l) ? 2 : 4); ++k) {  // routed: the experts correct their own (experts.c)
+        const int slot = inputs[k].slot;
+        const size_t n = inputs[k].columns;
+        double *h = moment_new(n);
+        float *move = compensation(x, l, slot, n, h);
+        if (!k) teacher_until(x, l + 1);  // q, k and v read the state before the layer, the others follow it
+        for (size_t i = first; i < end; ++i) {
+            enum slot s;
+            entry_op(x->c, i, &s);
+            if (input_of(s, true) != slot) continue;
+            const struct matrix *w = x->store->matrix(x, l, s);
+            if (slot == TAP_Q || slot == TAP_MLP) compensate_read(w->data, w->rows, n, move);
+            else for (size_t e = 0; e < w->rows * n; ++e) w->data[e] += move[e];
+        }
+        free(move);
+        x->work[l].h[slot] = h, x->work[l].n[slot] = n, x->work[l].tokens = x->rows.count * x->rows.length;
+        quantize_layer(x, l);
+    }
+}
+
 // ---- Experts that take their own inputs (GPTQ on routed tokens): they also run the layer forward ----
 
 static bool experts_apply(const struct calibration *x, const struct segment *g)
@@ -1405,7 +1551,7 @@ static void experts_pass(struct calibration *x, struct segment *g)
     for (size_t i = first; i < end; ++i) {
         enum slot s;
         if (entry_op(x->c, i, &s)->tech == TECH_MOE && collection_first(x->c, i))
-            quantize_routed_experts(x->q, l, &x->stream, x->rows, x->options);
+            quantize_routed_experts(x->q, l, &x->stream, x->teacher.fd ? &x->middle : NULL, x->rows, x->options);
     }
 }
 
@@ -1548,8 +1694,9 @@ static void forward_pass(struct calibration *x, struct segment *g)
 
 // The passes in order. A pass runs when it applies and its inputs are produced; a cache hit produces R_CACHED at once.
 static const struct pass passes[] = {
-    {"taps", R_STATE | R_WEIGHTS, R_MOMENTS, always, taps_pass},
-    {"prepare + quantize", R_MOMENTS | R_WEIGHTS, R_PREPARED | R_CODES, always, quantize_pass},
+    {"taps", R_STATE | R_WEIGHTS, R_MOMENTS, plain, taps_pass},
+    {"prepare + quantize", R_MOMENTS | R_WEIGHTS, R_PREPARED | R_CODES, plain, quantize_pass},
+    {"compensate + quantize", R_STATE | R_WEIGHTS, R_PREPARED | R_CODES, compensated, compensated_pass},
     {"experts", R_STATE | R_CODES | R_WEIGHTS, R_CODES | R_ROUTERS | R_USES | R_STATE, experts_apply, experts_pass},
     {"router refit", R_STATE | R_CODES | R_WEIGHTS, R_ROUTERS, applied_refit, refit_pass},
     {"forward", R_STATE | R_CODES, R_STATE | R_USES | R_ROUTERS, forward_applies, forward_pass},
@@ -1722,13 +1869,21 @@ static bool head_beside(const struct calibration *x)
     return memory_workers(0, bytes, 2) == 2;
 }
 
+// The original model as it was before the loop: a mapped one with layer slots of its own and no codes, an open one's
+// layers until they are quantized; the embedding from the checkpoint.
+static struct reference original_of(const struct reference *r)
+{
+    struct reference own = *r;
+    if (r->mapped) own.layers = calloc(r->model->layers, sizeof(*own.layers));
+    check(own.layers, "out of memory");
+    own.embedding = NULL, own.packed = NULL, own.bits = NULL, own.expert_bits = NULL, own.routers = NULL;
+    return own;
+}
+
 static void head_start(struct head_thread *h, struct calibration *x, struct word_cache *cache)
 {
     h->y = *x, h->y.cached_seconds = 0, h->cache = cache;
-    h->fp = x->q->values;
-    h->fp.layers = calloc(x->m->layers, sizeof(*h->fp.layers));
-    check(h->fp.layers, "out of memory");
-    h->fp.packed = NULL, h->fp.bits = NULL, h->fp.expert_bits = NULL, h->fp.routers = NULL;
+    h->fp = original_of(&x->q->values);
     h->y.fp = &h->fp;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
@@ -2295,6 +2450,12 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
         float *row = checked_malloc(L * W * sizeof(float));
         for (size_t k = 0; k < calibration.count; ++k)
             reference_embed(&q->values, NULL, calibration.ids + k * L, L, row), stream_write(&x.stream, k, 1, row);
+        if (quant_compensate() && (!m->experts || x.options)) {
+            x.original = original_of(&q->values);
+            x.teacher = stream_open(L * W * sizeof(float)), x.middle = stream_open(L * W * sizeof(float));
+            for (size_t k = 0; k < calibration.count; ++k)
+                reference_embed(&x.original, NULL, calibration.ids + k * L, L, row), stream_write(&x.teacher, k, 1, row);
+        }
         free(row);
     } else if (!calibrate_cache_only) {
         x.store->begin(&x, &x.carry);
@@ -2334,6 +2495,7 @@ void quantize_model(struct reference *reference, struct rows calibration, const 
     free(layers), free(x.work);
     quant_prepared_free(&x.expert_identity);
     if (x.park.fd) stream_close(&x.park);
+    if (x.teacher.fd) stream_close(&x.teacher), stream_close(&x.middle), free(mapped ? x.original.layers : NULL);
     if (calibrate_cache_only) fprintf(stderr, "cache-only: skipped %zu bytes of calibration carry\n", x.cached_carry_bytes);
     else if (x.store->streamed) stream_close(&x.stream);
     else carry_free(&x.carry);

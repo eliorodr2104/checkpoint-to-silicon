@@ -1961,7 +1961,7 @@ size_t moe_sensitivity_cached(const char *file, const char (*checkpoint)[65], co
             sha256_bytes((const uint8_t *)run, n + sizeof(key) + sizeof(config), run_key);
             free(run);
             sprintf(path, "%s.targets.applied-%s", file, run_key);
-        } else sprintf(path, "%s.targets", file);
+        } else sprintf(path, "%s.targets.%s", file, table_key);
     }
     char *temp = NULL;
     bool fresh = false;

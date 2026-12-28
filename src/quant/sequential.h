@@ -44,8 +44,9 @@ void word_cache_free(struct word_cache *cache);
 // Expert-wise MoE quantization. Each expert by GPTQ on the calibration tokens routed
 // to it: gate and up on their FFN inputs, down on its own inputs (SiLU(gate x) up x through the quantized gate and up),
 // each second moment weighted per token by the gate weight to the power `weighting` and shrunk toward the layer's
-// pooled moment with a prior worth `prior` tokens (rare experts see few tokens). With targets, the router is refit
-// first: a ridge regression of the FP router's logits on the FP model's inputs (targets) from the quantized model's.
+// pooled moment with a prior worth `prior` tokens (rare experts see few tokens; with MODELC_COMPENSATE=1 down's toward
+// its own diagonal, by at least 64). With targets, the router is refit first: a ridge regression of the FP router's
+// logits on the FP model's inputs (targets) from the quantized model's.
 struct expert_options {
     const unsigned *bits;     // layers x experts (NULL: every expert at its layer's gate width)
     unsigned weighting;       // 0, 1 or 2
@@ -118,9 +119,10 @@ size_t matrix_file_bytes(size_t rows, size_t columns, unsigned bits);
 // The bytes of a layer's experts at widths bits (NULL: all at uniform).
 size_t layer_expert_bytes(const struct model *model, const unsigned *bits, unsigned uniform);
 // One MoE layer under expert_options (quantize_model's loop, once the layer's q, k, v and o are quantized): the
-// stream's rows (the layer's input) become its output through the quantized layer. Counts expert_uses.
+// stream's rows (the layer's input) become its output through the quantized layer. Counts expert_uses. original: the
+// original model's rows between the layer's attention and FFN (error compensation), or NULL.
 void quantize_routed_experts(struct quantized_model *quantized, unsigned layer, const struct stream *stream,
-                             struct rows calibration, const struct expert_options *options);
+                             const struct stream *original, struct rows calibration, const struct expert_options *options);
 
 // The same routed fitter for a bound MoE; inputs (the experts' inputs, N x their width) are already tapped and its
 // router is BF16. routed: the router's input (N x width) when it is not the experts' (a latent MoE's second input), or NULL.

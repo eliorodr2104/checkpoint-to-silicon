@@ -492,7 +492,7 @@ static void quantize(const struct compile_options *o)
     struct moe_setup moe, *experts = m.experts ? &moe : NULL;
     struct rows calibration;
     if (experts) moe_setup_open(&moe, &m, o->corpora, o->focus), calibration = moe.calibration;
-    else calibration = calibration_rows(&m, o->corpora, NULL, NULL);
+    else calibration = fitting_rows(&m, o->corpora, calibration_rows(&m, o->corpora, NULL, NULL));
     struct reference r;
     open_reference(&r, &m, o->reconstruct);
     struct sensitivity s = {0};
@@ -543,7 +543,7 @@ static void lower_command(const struct compile_options *o)
     struct moe_setup moe, *experts = m.experts ? &moe : NULL;
     struct rows calibration;
     if (experts) moe_setup_open(&moe, &m, o->corpora, o->focus), calibration = moe.calibration;
-    else calibration = calibration_rows(&m, o->corpora, NULL, NULL);
+    else calibration = fitting_rows(&m, o->corpora, calibration_rows(&m, o->corpora, NULL, NULL));
     struct reference r;
     open_reference(&r, &m, o->reconstruct);
     struct sensitivity s = {0};
