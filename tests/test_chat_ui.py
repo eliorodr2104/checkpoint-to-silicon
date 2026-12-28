@@ -9,6 +9,7 @@ import subprocess
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import termios
 import time
@@ -126,16 +127,18 @@ class Screen:
 class Chat:
     """One interface process on its own terminal. `screen` holds the bytes drawn since the last mark()."""
 
-    def __init__(self, test, rows=30, columns=100, path=None, env=None, kitty=False, backend=(MOCK, 'mock')):
+    def __init__(self, test, rows=30, columns=100, path=None, env=None, kitty=False, backend=(MOCK, 'mock'),
+                 models=('Mock model', 'mock', 'mock')):
         """kitty: answer the keyboard query as a terminal with the kitty keyboard protocol; otherwise as one without.
-        backend: the interpreter and the session script the interface starts."""
+        backend: the interpreter and the session script the interface starts.
+        models: the name, decoder and folder of each model it offers."""
         self.test, self.screen, self.kitty, self.queried = test, bytearray(), kitty, False
         self.display = Screen(rows, columns)
         self.workspace = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
         test.addCleanup(self.workspace.cleanup)
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
-        self.proc = subprocess.Popen([UI, *backend, self.workspace.name, 'Mock model', 'mock', 'mock'],
+        self.proc = subprocess.Popen([UI, *backend, self.workspace.name, *models],
                                      stdin=slave, stdout=slave, stderr=slave,
                                      env={**os.environ, 'TERM': 'xterm-256color', 'LC_ALL': 'en_US.UTF-8',
                                           **({'PATH': path} if path else {}), **(env or {})})
@@ -220,6 +223,30 @@ class Chat:
         self.wait(lambda: 'ctx 0/8192' in self.text())  # drawn once the backend reported its settings
 
 
+def scripted_chat(test, script, interpreter='/bin/sh', **options):
+    """A chat whose backend is this script instead of the mock."""
+    folder = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
+    test.addCleanup(folder.cleanup)
+    file = Path(folder.name) / 'session'
+    file.write_text(script)
+    return Chat(test, backend=(interpreter, file), **options)
+
+
+# The start of a scripted backend in Python.
+SESSION = '''
+import sys, time
+from pathlib import Path
+def send(verb, text=''):
+    print(verb, text.encode().hex(), sep='\\t', flush=True)
+def start(commands=''):
+    send('READY', 'Scripted')
+    send('SETTINGS', f'effort low low,high\\nram {4 << 30} 16\\ncontext 8192 8192\\noutput 100')
+    send('CONTEXT', '0 8192')
+    if commands:
+        send('COMMANDS', commands)
+'''
+
+
 class SettingsDuringReply(unittest.TestCase):
     def test_interface_settings_apply_at_once_and_model_settings_wait_for_the_reply(self):
         chat = Chat(self)
@@ -244,6 +271,19 @@ class SettingsDuringReply(unittest.TestCase):
         chat.mark()
         chat.send('\x04')
         chat.wait(lambda: chat.proc.poll() is not None)
+
+    def test_the_seconds_count_from_the_change(self):
+        chat = scripted_chat(self, SESSION + '''
+start()
+for line in sys.stdin:
+    if line.startswith('SET'):
+        time.sleep(.5)
+        start()
+        send('DONE')
+''', sys.executable)
+        chat.ready()
+        chat.send('/effort high\r')
+        chat.wait(lambda: re.search(r'Applying settings… 0s', chat.status_line()))
 
 
 class StoppingAReply(unittest.TestCase):
@@ -281,6 +321,18 @@ class StoppingAReply(unittest.TestCase):
         chat.wait(lambda: chat.proc.poll() is not None)
         self.assertEqual(chat.proc.wait(timeout=5), 0)
 
+    def test_ctrl_c_at_rest_clears_a_draft_before_it_exits(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('a long draft')
+        chat.shows('› a long draft')
+        chat.send('\x03')
+        chat.shows('Write a message')
+        chat.send('\x19')  # Ctrl-Y brings it back
+        chat.shows('› a long draft')
+        chat.send('\x03\x03')
+        chat.wait(lambda: chat.proc.poll() is not None)
+
     def test_stopping_a_confirmation_declines_it_and_ends_the_turn(self):
         chat = Chat(self)
         chat.ready()
@@ -312,27 +364,56 @@ class DecliningAWrite(unittest.TestCase):
         self.assertNotIn('backend response', chat.text())
 
 
-class StoppedBackend(unittest.TestCase):
-    def backend(self, script):
-        folder = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-ui-')
-        self.addCleanup(folder.cleanup)
-        file = Path(folder.name) / 'session.sh'
-        file.write_text(script)
-        return Chat(self, backend=('/bin/sh', file))
+class NewConversation(unittest.TestCase):
+    def backend(self, chat):
+        """The process id of the running backend."""
+        return subprocess.run(['pgrep', '-P', str(chat.proc.pid)], capture_output=True, text=True).stdout.split()
 
+    def test_an_idle_backend_stays_with_its_settings(self):
+        chat = Chat(self)
+        chat.ready()
+        pid = self.backend(chat)
+        chat.send('/ram 6\r')
+        chat.wait(lambda: '/6.0G' in chat.status_line())
+        chat.escape()
+        chat.send('hello\r')
+        chat.shows('You said: hello')
+        chat.idle()
+        self.assertRegex(chat.status_line(), r'Ready · 16.0 tok/s .* ctx [1-9]')
+        chat.send('draft\x10new\r')  # from the palette, which keeps what the prompt holds
+        chat.shows('New conversation.', absent='You said')
+        chat.wait(lambda: re.search(r'✓ Ready +RAM \d\.\d/6\.0G .*ctx 0/8192$', chat.status_line()))  # no old speed
+        self.assertEqual((len(pid), self.backend(chat)), (1, pid))
+        self.assertIn('│ › draft', chat.text())
+        chat.send('\x15again\r')
+        chat.shows('You said: again')
+
+    def test_a_busy_backend_gives_way_to_a_new_one(self):
+        chat = Chat(self)
+        chat.ready()
+        pid = self.backend(chat)
+        chat.send('long\r')
+        chat.shows('You said')
+        chat.send('/new\r')
+        chat.shows('New conversation.', absent='You said')
+        chat.ready()
+        self.assertNotEqual(self.backend(chat), pid)
+
+
+class StoppedBackend(unittest.TestCase):
     def test_the_notice_says_why(self):
         for script, reason in (('echo Traceback >&2; echo "ModuleNotFoundError: No module named x" >&2; exit 1',
                                 'ModuleNotFoundError: No module named x'), ('kill -9 $$', 'Killed: 9'),
                                ('exec >&-; sleep .3; echo late >&2; exit 1', 'late')):  # its output ends first
             with self.subTest(script=script):
-                chat = self.backend(script)
+                chat = scripted_chat(self, script)
                 chat.shows('Backend stopped with an error. Use /reset to open a new session.')
                 self.assertIn(f' │ {reason}', chat.rows())
                 self.assertNotIn('Traceback', chat.text())
                 self.assertIn('Disconnected', chat.status_line())
 
     def test_a_protocol_error_says_what_to_do(self):
-        chat = self.backend('echo nonsense; sleep 5')
+        chat = scripted_chat(self, 'echo nonsense; sleep 5')
         chat.shows('Invalid or incomplete backend response. Use /reset to open a new session.')
         chat.wait(lambda: 'Disconnected' in chat.status_line())
 
@@ -522,6 +603,14 @@ class Conveniences(unittest.TestCase):
         chat.send('/copy\r')
         chat.shows('Copied the last answer.')
         self.assertEqual((bin_dir / 'clipboard').read_text(), 'You said: hello')
+        chat.send('long\r')
+        chat.wait(lambda: 'Thinking' in chat.status_line())
+        chat.escape()  # a reply stopped before its first word is not the last answer
+        chat.shows('Stopped.')
+        (bin_dir / 'clipboard').unlink()
+        chat.send('/copy\r')
+        chat.wait(lambda: chat.text().count('Copied the last answer.') == 2)
+        self.assertEqual((bin_dir / 'clipboard').read_text(), 'You said: hello')
 
     def test_the_status_line_shows_a_spinner_and_the_seconds_while_a_reply_runs(self):
         chat = Chat(self)
@@ -545,6 +634,7 @@ class ToolCalls(unittest.TestCase):
         self.assertRegex(waiting, r'^ │ ▾ \? write  notes\.md +waiting for you$')
         self.assertIn(' │   │ +hello', rows)  # the preview of a call waiting for approval is always open
         chat.send('y')
+        chat.wait(lambda: 'Processing prompt' in chat.status_line())  # the model reads the result
         chat.shows('Fixed the typo in notes.md.')
         chat.idle()
         rows = chat.rows()
@@ -577,6 +667,17 @@ class ToolCalls(unittest.TestCase):
         chat.send('\x0f')
         chat.wait(lambda: 'line 1 of src/main.c' not in chat.text())
 
+    def test_a_question_closes_the_popup_over_it(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('tools\r')
+        chat.shows('I will look')
+        chat.send('\x10')
+        chat.shows('Commands and keys')
+        chat.shows('Allow write?', absent='Commands and keys')
+        chat.send('y')
+        chat.shows('Fixed the typo')
+
 
 class StatusArea(unittest.TestCase):
     def test_the_status_line_shows_state_resources_and_speed(self):
@@ -587,27 +688,84 @@ class StatusArea(unittest.TestCase):
         chat.send('long\r')
         chat.wait(lambda: re.search(r'Responding \d+s · 1\d\.\d tok/s', chat.status_line()))  # live, from STATUS
         chat.idle()
-        self.assertIn('Ready · 16.0 tok/s', chat.status_line())  # the last reply, from STATS
+        self.assertIn('Ready · 16.0 tok/s', chat.status_line())  # the last reply
 
-    def test_the_status_popup_marks_what_the_runtime_does_not_report(self):
+    MACHINE = ['RAM budget', 'Backend RAM', 'System RAM', 'Swap', 'CPU', 'GPU', 'SME', 'Tools']
+
+    def popup(self, chat):
+        """The rows of the status popup as {label: value}."""
+        rows = [re.fullmatch(r'.*│ (\S.{12}) (\S.*?) *│.*', row) for row in chat.rows()]
+        return {row[1].rstrip(): row[2] for row in rows if row}
+
+    def test_the_status_popup_shows_what_is_known(self):
         chat = Chat(self)
         chat.ready()
         chat.send('/status\r')
-        chat.shows('Status')
-        text = chat.text()
-        for label in ('Model', 'RAM budget', 'Backend RAM', 'System RAM', 'CPU', 'GPU', 'SME', 'Speed', 'SSD wait', 'Context', 'Tools'):
-            self.assertIn(label, text)
-        self.assertRegex(text, r'SSD wait +n/d ¹')
-        self.assertIn('¹ the runtime does not report it yet', text)
+        chat.shows('╭─ Status')
+        shown = self.popup(chat)
+        self.assertEqual(list(shown), ['Model', 'Context', 'Speed', *self.MACHINE])
+        self.assertEqual(shown['Speed'], 'after a reply')
+        self.assertNotRegex(' '.join(shown.values()), r'nan|n/d')
         chat.escape()
-        chat.wait(lambda: 'SSD wait' not in chat.text())
-        chat.send('status\r')  # the mock reports every optional value for this prompt
+        chat.send('long\r')
+        chat.wait(lambda: 'Responding' in chat.status_line() and 'tok/s' in chat.status_line())
+        chat.send('/status\r')  # a reply that streams has one speed
+        chat.wait(lambda: re.fullmatch(r'decode 1\d\.\d tok/s live', self.popup(chat).get('Speed', '')))
+        chat.escape()
+        chat.idle()
+        chat.send('status\r')  # the mock reports every value for this prompt
         chat.idle()
         chat.send('/status\r')
-        chat.shows('420 ms this reply')
-        text = chat.text()
-        self.assertIn('in use yes', text)
-        self.assertNotIn('¹ the runtime', text)
+        chat.shows('╭─ Status')
+        shown = self.popup(chat)
+        self.assertEqual(list(shown), ['Model', 'Context', 'Speed', 'First token', 'KV cache', 'Expert cache', 'SSD wait',
+                                       *self.MACHINE])
+        self.assertEqual([shown[label] for label in ('Speed', 'First token', 'KV cache', 'Expert cache', 'SSD wait')],
+                         ['decode 16.0 tok/s · prefill 128.0 tok/s', 'after 1.2 s · 702 of 811 prompt tokens reused',
+                          '1.0 GiB in RAM · 2.3 GiB on the SSD', '87% of expert reads from memory', '420 ms in the last reply'])
+        self.assertIn('in use yes', shown['SME'])
+
+    def test_the_status_line_shows_a_kv_cache_on_disk_where_there_is_room(self):
+        chat = Chat(self, columns=140)
+        chat.ready()
+        self.assertNotIn('KV', chat.status_line())
+        chat.send('status\r')
+        chat.idle()
+        self.assertRegex(chat.status_line(), r'RAM .*  KV 70% on SSD  ctx \d+/8192$')
+        chat.resize(30, 60)
+        chat.wait(lambda: re.search(r'✓ Ready · 16\.0 tok/s +RAM \S+  ctx \d+/8192$', chat.status_line()))
+
+    def test_the_footnote_breaks_between_its_parts(self):
+        chat = Chat(self, columns=90)
+        chat.ready()
+        chat.send('status\r')
+        chat.idle()
+        rows = chat.rows()
+        at = rows.index(' │ Prefill 2 tok · 128.0 tok/s   Decode 3 tok · 16.0 tok/s   Reused 702 tok')
+        self.assertEqual(rows[at + 1], ' │ First token 1.2 s')
+
+    def test_the_wheel_moves_the_popup_in_front(self):
+        chat = Chat(self)
+        chat.ready()
+        chat.send('/')
+        chat.shows('Esc close')
+        row = next(i for i, line in enumerate(chat.rows()) if '/model ' in line)
+        chat.send('\x15\x07')  # empty the prompt, open the help
+        chat.shows('╭─ Help')
+        self.assertIn('Send the prompt.', chat.text())
+        chat.send('\x1b[Ma!!')  # wheel down
+        chat.wait(lambda: 'Send the prompt.' not in chat.text())
+        chat.send('\x1b[M`!!')
+        chat.shows('Send the prompt.')
+        click = '\x1b[M{}' + '%' + chr(33 + row)
+        chat.send(click.format(' ') + click.format('#'))  # press and release where /model was
+        time.sleep(.3)  # longer than a double click
+        chat.escape()
+        chat.send('/')
+        chat.shows('╭─ Commands')
+        chat.send('\x1b[Ma!!x')  # the wheel, then a character that shows it was read
+        chat.shows('│ › /x')
+        self.assertNotIn('╭─ Models', chat.text())  # the click on the help is over
 
 
 class Popups(unittest.TestCase):
@@ -632,6 +790,25 @@ class Popups(unittest.TestCase):
         chat.escape()
         chat.wait(lambda: 'Commands' not in chat.text())
 
+    def test_the_selection_stays_in_a_list_that_gets_shorter(self):
+        chat = scripted_chat(self, SESSION + '''
+again = Path(__file__ + '.again')
+start('' if again.exists() else 'last\\tThe last entry')
+again.touch()
+for line in sys.stdin:
+    if line.startswith('NEW'):
+        start()
+        send('DONE')
+''', sys.executable)
+        chat.ready()
+        chat.send('/\x1bOA')  # Up from the first entry: the last one
+        chat.wait(lambda: re.search(r'› /last +The last entry', chat.text()))
+        chat.send('\x10new\r')  # the next conversation has no such command
+        chat.shows('New conversation.')
+        chat.wait(lambda: re.search(r'› /new +New conversation', chat.text()))
+        chat.send('\t')
+        chat.wait(lambda: '│ › /new ' in chat.text())
+
     def test_help_and_settings_are_popups_over_the_chat(self):
         chat = Chat(self)
         chat.ready()
@@ -645,6 +822,8 @@ class Popups(unittest.TestCase):
         self.assertRegex(chat.text(), r'│ › Reasoning effort +low')
         chat.escape()
         chat.wait(lambda: 'Local model settings' not in chat.text())
+        chat.send('/interface\r')
+        chat.shows("The terminal's own colors, or fixed ones")  # the themes there are
 
 
 class Sizes(unittest.TestCase):
@@ -784,6 +963,7 @@ class Markdown(unittest.TestCase):
         self.assertIn('Some bold, italic, code and a link (https://example.com).', rows)
         self.assertIn('• first item', rows)
         self.assertIn('  • nested item', rows)
+        self.assertIn(' ' * 16 + '• deep item', rows)      # as far as an indent goes
         self.assertIn('1. numbered', rows)
         self.assertIn('▏ a quoted line', rows)
         self.assertIn('  python', rows)                    # the language labels the block

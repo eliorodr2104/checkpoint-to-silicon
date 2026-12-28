@@ -12,8 +12,20 @@
 
 void terminal_set_mouse(bool on)
 {
-    // Clicks, and the wheel: up is button 4; down is button 5, which the macOS ncurses cannot name (see chat_view).
+    // Clicks, and the wheel: up is button 4; down is button 5, which the macOS ncurses cannot name (see below).
     (void)mousemask(on ? BUTTON1_CLICKED | BUTTON4_PRESSED : 0, NULL);
+}
+
+int terminal_mouse(MEVENT *event)
+{
+    // ponytail: the macOS ncurses (mouse version 1) has no button 5, so a wheel-down report reaches us as a
+    // KEY_MOUSE that getmouse() refuses. Nothing else in the mask does that. A newer ncurses reports it.
+    if (getmouse(event) == ERR) return 1;
+    if (event->bstate & BUTTON4_PRESSED) return -1;
+#ifdef BUTTON5_PRESSED
+    if (event->bstate & BUTTON5_PRESSED) return 1;
+#endif
+    return 0;
 }
 
 void terminal_bind_keys(void)

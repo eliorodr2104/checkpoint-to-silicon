@@ -86,9 +86,19 @@ void app_clear_chat(struct app *app)
     app->stop = STOP_NONE;
     app->help = false;
     app->context_limit = 0;
+    status_forget(&app->readings);
     app_clear_prompt(app);
     wide_clear(&app->label);
     app_clear_confirmation(app);
+}
+
+void app_begin_request(struct app *app, const wchar_t *status)
+{
+    app->assistant = SIZE_MAX;
+    app->turn_first = app->count;
+    app->busy = true;
+    app->turn_start = clock_ms();
+    app->status = status;
 }
 
 struct wide *app_new_message(struct app *app, const wchar_t *role)

@@ -20,8 +20,6 @@
 #include "views/shared/theme.h"
 #include "views/transcript/transcript_view.h"
 
-enum { WHEEL_LINES = 3 };
-
 // The command suggestions above the status line, sized to the commands that match.
 static struct rect menu_rect(const struct app *app, const struct layout *layout, const size_t *matches, size_t count)
 {
@@ -63,16 +61,8 @@ static bool chat_view_mouse(struct app *app, const size_t *matches, size_t count
 {
     MEVENT event;
     const struct layout layout = layout_compute(app);
-    if (getmouse(&event) == ERR) {
-        // ponytail: the macOS ncurses (mouse version 1) has no button 5, so a wheel-down report reaches us as a
-        // KEY_MOUSE that getmouse() refuses. Nothing else in the mask does that. A newer ncurses reports it.
-        transcript_view_scroll(app, WHEEL_LINES);
-        return false;
-    }
-    if (event.bstate & BUTTON4_PRESSED) { transcript_view_scroll(app, -WHEEL_LINES); return false; }
-#ifdef BUTTON5_PRESSED
-    if (event.bstate & BUTTON5_PRESSED) { transcript_view_scroll(app, WHEEL_LINES); return false; }
-#endif
+    const int wheel = terminal_mouse(&event);
+    if (wheel) { transcript_view_scroll(app, wheel * WHEEL_LINES); return false; }
     if (!(event.bstate & BUTTON1_CLICKED) || app->confirm || !layout.fits) return false;
     if (app->picker) return model_picker_click(app, event.y, enter);
     const struct rect menu = menu_rect(app, &layout, matches, count);

@@ -1,20 +1,14 @@
 """Drive the compiled ncurses interface over a pseudo-terminal using a small session fixture."""
-import fcntl
 import json
 import os
 from pathlib import Path
-import pty
-import select
 import signal
-import struct
-import subprocess
 import sys
-import tempfile
-import termios
-import time
 import unittest
 
-UI = Path(__file__).resolve().parents[1] / 'build/chat-ui'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_chat_ui import scripted_chat
+
 FIXTURE = '''import argparse, json, os, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser()
@@ -94,247 +88,170 @@ class ChatTerminal(unittest.TestCase):
         self.run_scenario(180)
 
     def run_scenario(self, columns):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, prefix='.chat-terminal-') as temp:
-            root = Path(temp)
-            backend = root / 'backend.py'
-            backend.write_text(FIXTURE)
-            master, slave = pty.openpty()
-            self.addCleanup(os.close, master)
-            try:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, columns, 0, 0))
-                proc = subprocess.Popen([UI, sys.executable, backend, root,
-                                         'Alpha', 'first', root, 'Beta', 'second', root],
-                                        stdin=slave, stdout=slave, stderr=slave,
-                                        env={**os.environ, 'TERM':'xterm-256color', 'LC_ALL':'en_US.UTF-8'})
-            finally:
-                os.close(slave)
-            screen = bytearray()
+        chat = scripted_chat(self, FIXTURE, sys.executable, columns=columns,
+                             models=('Alpha', 'first', '.', 'Beta', 'second', '.'))
+        folder = Path(chat.workspace.name)
 
-            def events():
-                path = root / 'events'
-                return [json.loads(v) for v in path.read_text().splitlines()] if path.exists() else []
+        def events(*start):
+            """What the backends recorded that begins so: events('open', 'first')."""
+            path = folder / 'events'
+            lines = path.read_text().splitlines() if path.exists() else []
+            return [event for event in map(json.loads, lines) if event[:len(start)] == list(start)]
 
-            def wait_for(check, timeout=10):
-                end = time.monotonic() + timeout
-                while time.monotonic() < end:
-                    if check():
-                        return
-                    if select.select([master], [], [], .05)[0]:
-                        try:
-                            screen.extend(os.read(master, 16384))
-                        except OSError:
-                            break
-                if check():
-                    return
-                self.fail(f'UI did not reach expected state, events={events()} terminal={bytes(screen[-500:])!r}')
+        def end_backends():
+            for *_, pid in events('open'):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        self.addCleanup(end_backends)
 
-            def escape():
-                os.write(master, b'\x1b')
-                # Escape and a character in one burst would be Alt with that character: let the UI read the
-                # Escape first, draining its output so a full terminal buffer cannot hold it back
-                end = time.monotonic() + .15
-                while time.monotonic() < end:
-                    if select.select([master], [], [], .02)[0]:
-                        screen.extend(os.read(master, 16384))
+        def escape(closes, text='Write a message'):
+            """Each step waits for what the one before it changed, so no key arrives before the view it is for."""
+            chat.escape()
+            chat.shows(text, absent=closes)
 
-            def resize(rows, width):
-                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, width, 0, 0))
-                os.kill(proc.pid, signal.SIGWINCH)
+        chat.shows('Alpha')
+        chat.wait(lambda: events('open', 'first'))
+        chat.shows('palette')
+        chat.send('/model\r')
+        chat.shows('Beta')
+        escape('Beta')
+        chat.send('/')
+        chat.shows('Keys and commands')
+        chat.shows('Switch model')
+        chat.send('mo\t')
+        chat.shows('› /model')
+        chat.send('\r')
+        chat.shows('Beta')
+        escape('Beta')
 
-            try:
-                wait_for(lambda: b'Alpha' in screen)
-                wait_for(lambda: any(e[:2] == ['open','first'] for e in events()))
-                wait_for(lambda: b'palette' in screen)
-                os.write(master, b'/model\r')
-                wait_for(lambda: b'Beta' in screen)
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                screen.clear()
-                os.write(master, b'/')
-                wait_for(lambda: b'Keys and commands' in screen and b'Switch model' in screen)
-                screen.clear()
-                os.write(master, b'mo\t')
-                wait_for(lambda: b'/model' in screen or b'del' in screen)
-                os.write(master, b'\r')
-                wait_for(lambda: b'Beta' in screen)
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                screen.clear()
-                os.write(master, b'draft\x13')  # Ctrl-S with a draft in the composer
-                wait_for(lambda: b'Local model settings' in screen)
-                os.write(master, b'\r\x1bOB\r')
-                wait_for(lambda: ['SET', 'effort low'] in events())
-                screen.clear()
-                resize(30, columns)  # curses sends changed cells only, so force a full repaint before scraping
-                wait_for(lambda: b'RAM budget' in screen and b'Context window' in screen)
-                screen.clear()
-                os.write(master, b'\x1bOB\r')
-                wait_for(lambda: b'Budget in GiB' in screen)
-                os.write(master, b'4\r')
-                wait_for(lambda: ['SET','ram 4'] in events())
-                resize(30, columns + 1)
-                wait_for(lambda: b'4 GiB' in screen)
-                screen.clear()
-                os.write(master, b'\x1bOB\r8192\r')
-                wait_for(lambda: ['SET','context 8192'] in events())
-                resize(30, columns)
-                wait_for(lambda: b'8192 tokens' in screen)
-                escape()
-                wait_for(lambda: b'draft' in screen)
-                os.write(master, b'\x15/output 1024\r')
-                wait_for(lambda: ['SET', 'output 1024'] in events())
-                resize(30, columns + 1)
-                wait_for(lambda: b'1024 tokens' in screen)
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                for width, command, setting in ((columns + 3, b'/qsa on', 'qsa on'),
-                                                (columns + 4, b'/kv disk5', 'kv disk5')):
-                    screen.clear()
-                    os.write(master, command + b'\r')
-                    wait_for(lambda: ['SET', setting] in events())
-                    resize(30, width)
-                    wait_for(lambda: b'edit' in screen)
-                    escape()
-                    resize(30, columns + 1)
-                    wait_for(lambda: b'Write a message' in screen)
-                screen.clear()
-                os.write(master, b'/exp')
-                wait_for(lambda: b'/experiments' in screen)
-                os.write(master, b'\t\r')
-                wait_for(lambda: b'Decoder experiments' in screen and b'Expert borrowing' in screen)
-                wait_for(lambda: b'Not in this build' in screen and b'PLE read-ahead' in screen)
-                os.write(master, b'\x1bOB\r')  # KV cache choices explain the highlighted format
-                wait_for(lambda: b'KIVI' in screen)
-                os.write(master, b'\x1b\x1bOA')
-                wait_for(lambda: b'Where attention keeps past tokens' in screen or b'edit' in screen)
-                os.write(master, b'\x1bOB\x1bOB\r\x1bOB\r')
-                wait_for(lambda: ['SET', 'borrow on'] in events())
-                resize(12, 42)
-                wait_for(lambda: b'interface' in screen)
-                screen.clear()
-                os.write(master, b'\t\t')  # experiments, interface, then the model settings again
-                wait_for(lambda: b'Local model settings' in screen)
-                resize(30, columns + 1)
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                os.write(master, b'/ram 30\r')
-                wait_for(lambda: b'Invalid local setting' in screen)
-                self.assertIn(['SET','ram 30'], events())
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                screen.clear()
-                reasoning = 'internal café reasoning'.encode()
-                os.write(master, b'reasoning-test\r')
-                wait_for(lambda: b'128/512' in screen)
-                self.assertIn(b'Thinking', screen)
-                self.assertNotIn(reasoning, screen)
-                os.write(master, b'\x14')  # Ctrl-T while the model is still responding
-                wait_for(lambda: reasoning in screen)
-                self.assertNotIn(b'Separate response', screen)
-                (root / 'release-reasoning').touch()
-                wait_for(lambda: b'Separate response' in screen)
-                wait_for(lambda: b'System' in screen and b'Omitted older turns from the prompt.' in screen
-                         and b'Reply ended at its token limit.' in screen)
-                wait_for(lambda: b'Prefill 32 tok' in screen and b'Decode 8 tok' in screen)
-                screen.clear()
-                screen.clear()
-                os.write(master, b'/think\r')
-                wait_for(lambda: '▸'.encode() in screen)  # the reasoning caption is folded now
-                screen.clear()
-                resize(16, 28)
-                wait_for(lambda: b'25%' in screen)
-                self.assertIn(b'Write a message', screen)
-                self.assertNotIn(b'internal', screen)
-                screen.clear()
-                resize(30, columns)
-                wait_for(lambda: b'Separate response' in screen)
-                screen.clear()
-                os.write(master, b'/think\r')
-                wait_for(lambda: reasoning in screen)
-                self.assertEqual([e for e in events() if e[0] == 'SEND'], [['SEND', 'reasoning-test']])
-                screen.clear()
-                os.write(master, b'/help\r')
-                wait_for(lambda: b'Navigation' in screen)
-                os.write(master, b'\x1b[6~' * 3)  # the help is longer than the screen: scroll to the end
-                wait_for(lambda: b'Project folder' in screen)
-                # curses sends only changed cells; repaint fully so the path does not depend on earlier rows.
-                screen.clear()
-                resize(30, columns)
-                wait_for(lambda: str(root.parent.parent).encode() in screen and b'File tools' in screen)
-                os.write(master, b'\x07')  # Ctrl-G closes help
-                wait_for(lambda: b'a message' in screen)
-                screen.clear()
-                resize(30, columns + 1)
-                wait_for(lambda: b'128/512' in screen)
-                screen.clear()
-                os.write(master, 'caffè\r'.encode())
-                wait_for(lambda: b'+hello' in screen)
-                self.assertIn(['SEND', 'caffè'], events())
-                screen.clear()
-                os.write(master, b'\x07')
-                wait_for(lambda: b'Navigation' in screen)
-                screen.clear()
-                os.write(master, b'y\x07y')  # Approval in help and input queued at close are ignored.
-                wait_for(lambda: b'Navigation' not in screen[-200:])
-                resize(30, columns)  # repaint whole rows: the help covered only part of them
-                wait_for(lambda: b'+hello' in screen)
-                self.assertFalse(any(e[0] == 'YES' for e in events()))
-                os.write(master, b'n')
-                wait_for(lambda: b'Declined' in screen)
-                self.assertIn(['NO', 'nonce-123'], events())
-                old_pid = events()[0][2]
-                os.write(master, b'cancellation-test\r')
-                wait_for(lambda: b'Visible partial before cancellation' in screen)
-                os.write(master, b'\x03')
-                # This backend never reads the STOP frame, so the interface gives up waiting and cancels hard.
-                wait_for(lambda: ['STOP', ''] in events() or sum(e[:2] == ['open','first'] for e in events()) == 2)
-                wait_for(lambda: sum(e[:2] == ['open','first'] for e in events()) == 2, timeout=10)
-                screen.clear()
-                resize(30, columns + 1)
-                wait_for(lambda: b'Visible partial before cancellation' in screen and b'Request cancelled.' in screen)
-                self.assertNotIn(b'Must never reach the transcript', screen)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(old_pid, 0)
-                old_pid = next(e[2] for e in reversed(events()) if e[:2] == ['open','first'])
-                screen.clear()
-                os.write(master, b'unsent draft\t')
-                wait_for(lambda: b'Beta' in screen)
-                os.write(master, b'\x1bOB\r')  # xterm application-cursor Down, then Enter
-                wait_for(lambda: any(e[:2] == ['open','second'] for e in events()))
-                wait_for(lambda: b'Write a message' in screen or b'unsent draft' in screen)
-                resize(30, 240)  # the mode shows only beside the whole path, however long this checkout's is
-                wait_for(lambda: b'file tools' in screen)
-                resize(30, columns + 1)
-                self.assertNotIn(reasoning, screen)
-                # The draft survives the model switch, so remove it before the command and type it again after.
-                os.write(master, b'\x7f' * len('unsent draft'))
-                screen.clear()
-                os.write(master, b'/experiments\r')
-                wait_for(lambda: b'No experiments are available' in screen)
-                self.assertNotIn(b'Expert borrowing', screen)
-                escape()
-                wait_for(lambda: b'Write a message' in screen)
-                new_pid = next(e[2] for e in events() if e[:2] == ['open','second'])
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(old_pid, 0)
-                os.write(master, b'unsent draft\r')
-                wait_for(lambda: ['SEND', 'unsent draft'] in events())
-                os.write(master, b'\x04')
-                # Darwin's terminal-mode restore waits for the PTY output to drain.
-                wait_for(lambda: proc.poll() is not None)
-                self.assertEqual(proc.wait(timeout=5), 0)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(new_pid, 0)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                for event in events():
-                    if event[0] == 'open':
-                        try:
-                            os.kill(event[2], signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
+        chat.send('draft\x13')  # Ctrl-S with a draft in the composer
+        chat.shows('Local model settings')
+        chat.send('\r\x1bOB\r')
+        chat.wait(lambda: events('SET', 'effort low'))
+        chat.shows('RAM budget')
+        chat.shows('Context window')
+        chat.send('\x1bOB\r')
+        chat.shows('Budget in GiB')
+        chat.send('4\r')
+        chat.wait(lambda: events('SET', 'ram 4'))
+        chat.shows('4 GiB', absent='Budget in GiB')
+        chat.send('\x1bOB\r8192\r')
+        chat.wait(lambda: events('SET', 'context 8192'))
+        chat.shows('8192 tokens')
+        escape('Local model settings', 'draft')
+        chat.send('\x15/output 1024\r')
+        chat.wait(lambda: events('SET', 'output 1024'))
+        chat.shows('1024 tokens')
+        escape('1024 tokens')
+        for command, setting in (('/qsa on', 'qsa on'), ('/kv disk5', 'kv disk5')):
+            chat.send(command + '\r')
+            chat.wait(lambda: events('SET', setting))
+            chat.shows('Decoder experiments')
+            escape('Decoder experiments')
+
+        chat.send('/exp')
+        chat.shows('/experiments')
+        chat.send('\t\r')
+        for text in ('Decoder experiments', 'Expert borrowing', 'Not in this build', 'PLE read-ahead'):
+            chat.shows(text)
+        chat.send('\x1bOB\r')  # KV cache choices explain the highlighted format
+        chat.shows('KIVI')
+        chat.send('\x1b\x1bOA')  # Escape and Up in one burst are two keys
+        chat.shows('edit', absent='KIVI')
+        chat.send('\x1bOB\x1bOB\r\x1bOB\r')
+        chat.wait(lambda: events('SET', 'borrow on'))
+        chat.resize(12, 42)
+        chat.shows('interface')
+        chat.send('\t\t')  # experiments, interface, then the model settings again
+        chat.shows('Local model settings')
+        chat.resize(30, columns)
+        chat.shows('Local model settings')
+        escape('Local model settings')
+        chat.send('/ram 30\r')
+        chat.shows('Invalid local setting')
+        self.assertTrue(events('SET', 'ram 30'))
+        escape('Invalid local setting')
+
+        reasoning = 'internal café reasoning'
+        chat.send('reasoning-test\r')
+        chat.shows('128/512')
+        chat.shows('Thinking', absent=reasoning)
+        chat.send('\x14')  # Ctrl-T while the model is still responding
+        chat.shows(reasoning, absent='Separate response')
+        (folder / 'release-reasoning').touch()
+        for text in ('Separate response', 'System', 'Omitted older turns from the prompt.',
+                     'Reply ended at its token limit.', 'Prefill 32 tok', 'Decode 8 tok'):
+            chat.shows(text)
+        chat.send('/think\r')
+        chat.shows('▸', absent=reasoning)  # the reasoning caption is folded now
+        chat.resize(16, 28)
+        chat.shows('25%', absent='internal')
+        chat.shows('Write a message')
+        chat.resize(30, columns)
+        chat.shows('Separate response')
+        chat.send('/think\r')
+        chat.shows(reasoning)
+        self.assertEqual(events('SEND'), [['SEND', 'reasoning-test']])
+
+        chat.send('/help\r')
+        chat.shows('Navigation')
+        chat.send('\x1b[6~' * 3)  # the help is longer than the screen: scroll to the end
+        for text in ('Project folder', str(folder.parent.parent), 'File tools'):
+            chat.shows(text)
+        chat.send('\x07')  # Ctrl-G closes help
+        chat.shows('a message', absent='Project folder')
+        chat.shows('128/512')
+
+        chat.send('caffè\r')
+        chat.shows('+hello')
+        self.assertTrue(events('SEND', 'caffè'))
+        chat.send('\x07')
+        chat.shows('Navigation')
+        chat.send('y\x07y')  # Approval in help and input queued at close are ignored.
+        chat.shows('+hello', absent='Navigation')
+        self.assertFalse(events('YES'))
+        chat.send('n')
+        chat.shows('Declined')
+        self.assertTrue(events('NO', 'nonce-123'))
+        self.assertFalse(events('YES'))
+
+        old_pid = events('open')[0][2]
+        chat.send('cancellation-test\r')
+        chat.shows('Visible partial before cancellation')
+        chat.send('\x03')
+        # This backend never reads the STOP frame, so the interface gives up waiting and cancels hard.
+        chat.wait(lambda: len(events('open', 'first')) == 2, timeout=10)
+        chat.shows('Request cancelled.', absent='Must never reach the transcript')
+        chat.shows('Visible partial before cancellation')
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old_pid, 0)
+        old_pid = events('open', 'first')[-1][2]
+        chat.send('unsent draft\t')
+        chat.shows('Beta')
+        chat.send('\x1bOB\r')  # xterm application-cursor Down, then Enter
+        chat.wait(lambda: events('open', 'second'))
+        chat.resize(30, 240)  # the mode shows only beside the whole path, however long this checkout's is
+        chat.shows('file tools', absent=reasoning)
+        chat.resize(30, columns)
+        chat.shows('unsent draft')
+        # The draft survives the model switch, so remove it before the command and type it again after.
+        chat.send('\x7f' * len('unsent draft') + '/experiments\r')
+        chat.shows('No experiments are available', absent='Expert borrowing')
+        escape('No experiments are available')
+        new_pid = events('open', 'second')[0][2]
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old_pid, 0)
+        chat.send('unsent draft\r')
+        chat.shows('Allow write?')  # keys typed before a question appears are dropped
+        self.assertTrue(events('SEND', 'unsent draft'))
+        chat.send('\x04')
+        # Darwin's terminal-mode restore waits for the PTY output to drain.
+        chat.wait(lambda: chat.proc.poll() is not None)
+        self.assertEqual(chat.proc.returncode, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(new_pid, 0)
 
 
 if __name__ == '__main__':

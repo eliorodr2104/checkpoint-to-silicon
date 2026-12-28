@@ -11,9 +11,9 @@ translated to a grid of cells: one clear hierarchy, every value in one place, co
    activity and speed on the left of the status line, resources on its right. Details live in one popup (`/status`).
 2. **Hierarchy by weight before color.** Normal text for content, bold for who speaks, dim for everything secondary.
    Color adds a second channel, never the only one: everything reads the same with `NO_COLOR`.
-3. **One accent, violet.** It marks what is active or actionable: the selected row, the agent label, key names in
-   hints, the spinner. Green, yellow and red mean states (done, waiting or pressure, failed) and blue is left out, so
-   violet is the one hue that never means a state. It is a theme token like every other color.
+3. **One accent**, cyan in the terminal theme and violet in the fixed ones. It marks what is active or actionable: the
+   selected row, the agent label, key names in hints, the spinner. Green, yellow and red mean states (done, waiting or
+   pressure, failed) and blue is left out, so the accent never means a state. It is a theme token like every other color.
 4. **Consistent spacing.** Column 1 is the left margin of every row. Content in the transcript starts at column 3,
    after a gutter at column 1. Popups have a one-cell border and two cells of padding.
 5. **Nothing moves on its own.** The layout is computed once per frame from the screen size; a reply never shifts
@@ -36,7 +36,7 @@ translated to a grid of cells: one clear hierarchy, every value in one place, co
  │ ✓ read  notes.md                                                                         0.2s
  │ ✓ edit  notes.md                                                                         1.4s
  │ Fixed: "teh" became "the".
- │ 42 tok · 16.0 tok/s                                                                             ← turn footnote
+ │ Prefill 120 tok · 98.0 tok/s   Decode 42 tok · 16.0 tok/s   Reused 640 tok   First token 1.2 s   ← turn footnote
  ╰
                                                                                                    ← transcript ends
  Mock model  ✓ Ready · 16.0 tok/s                       RAM 6.2/10G  CPU 4%  GPU 18%  ctx 640/8192 ← status line
@@ -47,9 +47,9 @@ translated to a grid of cells: one clear hierarchy, every value in one place, co
 
 | Row | Holds | Never holds |
 |---|---|---|
-| Header | product name, workspace (cut on the left), the session mode from `READY` in dim | state, numbers |
+| Header | product name, workspace (cut on the left), the session mode from `READY` in dim where it fits beside the whole path | state, numbers |
 | Transcript | turns; tool calls and the speed footnote inside the turn that made them | global state |
-| Status line | left: model, state, spinner, elapsed seconds, tok/s. right: RAM, CPU, GPU, context | keys |
+| Status line | left: model, state, spinner, elapsed seconds, tok/s. right: RAM, CPU, GPU, KV on the SSD, context | keys |
 | Composer box | the prompt, or the allow/decline question; contextual keys in its bottom border | values |
 
 The model is text in the status line, not a button: Tab, `/model` or the palette open the Models card.
@@ -62,10 +62,11 @@ The model is text in the status line, not a button: Tab, `/model` or the palette
  Mock model  ⠹ 12s · 15.8 tok/s             RAM 6.2/10G  ctx 15%                               (60 cols)
 ```
 
-The model takes at most a third of the width. Pieces leave in this order: GPU, CPU, then the context turns into a
+The model takes at most a third of the width. Pieces leave in this order: GPU, CPU, KV, then the context turns into a
 percentage, then RAM goes; the speed on the left gives way before the context does. RAM turns yellow under system
-memory pressure "warn" and red at "critical"; context turns yellow past 80%. A value that is not known shows nothing
-in the line and "n/d ¹" in `/status`.
+memory pressure "warn" and red at "critical"; context turns yellow past 80%. `KV 70% on SSD` appears once disk5 has
+moved a part of the KV cache out of RAM, where every token reads it back. A value that is not known shows nothing in
+the line and has no row in `/status`. The seconds count from the request that runs, a setting included.
 
 ## Composer
 
@@ -94,8 +95,8 @@ Explanations are never mixed with choices: they sit at the bottom, under a rule,
                   ╭─ Commands and keys ──────────────────────────────────────────╮
                   │ › thm                                                        │
                   │ ──────────────────────────────────────────────────────────── │
-                  │ › Theme: auto, dark, light   /theme                          │
-                  │   Show or hide reasoning     /think                   Ctrl-T │
+                  │ › Theme: terminal, dark, light  /theme                       │
+                  │   Show or hide reasoning        /think                Ctrl-T │
                   ╰──────────────────────────── ↑↓ choose  Enter run  Esc close ─╯
 ```
 
@@ -121,7 +122,7 @@ the first row of each group.
 
 | Command | Does | Key |
 |---|---|---|
-| `/new` (`/clear`, `/reset`) | New conversation | |
+| `/new` (`/clear`, `/reset`) | New conversation; an idle backend keeps the model loaded and the settings | |
 | `/model` | Switch model | Tab |
 | `/compact [what to keep]` | Summarize the history to free context | |
 | `/copy` | Copy the last answer | |
@@ -130,7 +131,7 @@ the first row of each group.
 | `/status` | Memory, speed, context | |
 | `/think` | Show or hide reasoning | Ctrl-T |
 | `/tools` | Show or hide tool output | Ctrl-O |
-| `/theme` | Theme: auto, dark, light | |
+| `/theme` | Theme: terminal, dark, light | |
 | `/settings` | Model settings | Ctrl-S |
 | `/experiments` | Decoder experiments | |
 
@@ -168,20 +169,26 @@ marked "queued" and sent when the reply ends.
 ### Status (`/status`)
 
 ```
- ╭─ Status ────────────────────────────────────────────────────────╮
- │ Model        Mock model · file tools                            │
- │ RAM budget   10 GiB                                             │
- │ …                                                               │
- │ Context      1,204 / 8,192 tokens (15%)                         │
- │ Tools        ls, read, edit, write in the folder · edits ask first│
- │ ─────────────────────────────────────────────────────────────── │
- │ ¹ the runtime does not report it yet                            │
- ╰──────────────────────────────────────────────────── Esc close ──╯
+ ╭─ Status ─────────────────────────────────────────────────────────────╮
+ │ Model         Mock model · file tools                                │
+ │ Context       1204 / 8192 tokens (14.7%)                             │
+ │ Speed         decode 16.0 tok/s · prefill 128.0 tok/s                │
+ │ First token   after 1.2 s · 702 of 811 prompt tokens reused          │
+ │ KV cache      1.0 GiB in RAM · 2.3 GiB on the SSD                    │
+ │ Expert cache  87% of expert reads from memory                        │
+ │ SSD wait      420 ms in the last reply                               │
+ │ RAM budget    9.0 GiB                                                │
+ │ …                                                                    │
+ │ Tools         ls, read, edit, write in the folder · edits ask first  │
+ ╰────────────────────────────────────────────────────────── Esc close ─╯
 ```
 
-Sources: model, budget and context come from `READY`, `SETTINGS` and `CONTEXT`; speed from `STATS` after each reply,
-or live from the optional `STATUS` frame; RAM, CPU and GPU are read by the interface from macOS for the backend
-process and its children (no privileges needed); SME hardware from `sysctl`.
+What explains the speed comes first, the machine after it. A value nobody has reported has no row: a model without
+experts has no expert cache, and nothing is measured before the first reply.
+
+Sources: model, budget and context come from `READY`, `SETTINGS` and `CONTEXT`; speed, reuse, first token, caches and
+SSD wait from the `STATUS` frame, live or after each reply; RAM, CPU and GPU are read by the interface from macOS for
+the backend process and its children (no privileges needed); SME hardware from `sysctl`.
 
 ## A reply with tool calls
 
@@ -228,7 +235,7 @@ Answers are drawn from a small Markdown subset with curses attributes, never by 
 | `**bold**`, `*italic*`, `_italic_` | bold, italic (where the terminal has it) |
 | `` `code` `` | the `code` color |
 | ```` ```lang ```` fenced block | the language in dim italic, then the lines indented 2 in the `code` color, cut at the edge, no syntax colors |
-| `-`, `*`, `+` and `1.` lists | `•` and numbers, nested by indent |
+| `-`, `*`, `+` and `1.` lists | `•` and numbers, nested by indent up to 16 columns |
 | `> quote` | a `▏` bar on every row, in the reasoning color |
 | `[label](url)` | the label underlined in the accent, the URL dim after it |
 | `| a | b |` tables | columns with `│` and a `┼` rule, up to 8 columns; text again when too wide |
@@ -259,6 +266,7 @@ reaches for first:
 | Ctrl-T / Ctrl-O | reasoning / tool output | as in pi |
 | Tab | models | the composer has no completion outside `/` |
 | Esc | back one step | |
+| Ctrl-C | stop the reply; at rest clear the draft, then quit | a shell clears the line too; Ctrl-Y brings the draft back |
 
 ### Cmd through the kitty keyboard protocol
 
@@ -286,7 +294,7 @@ is `CSI 112;9u` and Cmd-A `CSI 97;9u`.
   configurations. The help therefore always lists the Ctrl key next to the Cmd key.
 - **Cmd-C, Cmd-V, Cmd-Z.** Left to the terminal. Copy and paste of the screen are the terminal's job (the prompt has
   no clipboard of its own beyond Ctrl-Y), and there is no undo yet; binding them would only break the terminal's
-  own copy and paste.
+  own copy and paste. What the terminal pastes arrives between two marks (bracketed paste) and is taken as text.
 - `C2SI_KITTY_KEYS=0` skips the query: no protocol, Ctrl hints, as before.
 
 Which terminals: kitty, Ghostty, WezTerm (with `enable_kitty_keyboard = true`), foot, Alacritty and iTerm2 (with
@@ -304,7 +312,8 @@ commands. Adopted, adapted to our wire protocol and the 8K context of a local mo
   occurrences, empty, unchanged), `write(path, content)`.
 - **Context files:** `AGENTS.md` (or `CLAUDE.md`) from the workspace and every folder above it, outermost first, in
   `<project_instructions path=…>` blocks under "Project-specific instructions and guidelines:", after a short
-  system prompt that lists the tools and ends with the project folder. 4 KB at most, nearest files kept first.
+  system prompt that lists the tools and ends with the project folder. 4 KB at most, and no more bytes than half the
+  window's tokens; nearest files kept first.
 - **Compaction:** `/compact [what to keep]` asks the model for a summary with pi's sections (Goal, Constraints &
   Preferences, Progress, Key Decisions, Next Steps, Critical Context), tool results cut to 2000 characters, and
   replaces the history with it. The transcript on screen stays.
@@ -318,7 +327,8 @@ Left out, and why:
   need a JSON parameter; one edit per call keeps it to strings.
 - **`write` creating parent folders.** Our writes walk the path with `O_NOFOLLOW` and refuse what they cannot check;
   creating folders is a separate decision.
-- **Output limits of 2000 lines / 50 KB.** Ours stay at 200 lines and 16 KB, which fits an 8K window.
+- **Output limits of 2000 lines / 50 KB.** Ours stay at 200 lines and 16 KB, which fits an 8K window, and at two bytes
+  for each token that is free in a smaller one.
 - **Automatic compaction** when the context fills, **`/resume`**, **sessions as trees**, **`/export`** and
   **model cycling with Ctrl-P**: they need saved sessions or runtime work (see IDEAS.md).
 
@@ -362,9 +372,10 @@ to the repository root, then `~/.pi/agent/skills` and `~/.agents/skills`; `.pi/p
 `~/.pi/agent/prompts`. It sends them to the interface as one `COMMANDS` frame (`name<TAB>description` lines), and
 they join the `/` menu (groups "prompt" and "skill") and the palette. Typing one sends the line as typed; the backend
 expands it: a template with its arguments filled in, a skill as `<skill name=… location=…>` with its instructions
-(cut at 12,000 characters) followed by the arguments. Safe by construction: only Markdown is read, at most 64 KB a
-file and 256 skills a folder, nothing runs, a template named like an interface command is skipped, and the text
-reaches the model only when the user types the command, as if they had pasted it.
+(cut at 12,000 characters, or 1.5 for each token of a smaller window) followed by the arguments. Safe by
+construction: only Markdown is read, at most 64 KB a file and 256 skills a folder, nothing runs, a template named like
+an interface command is skipped, and the text reaches the model only when the user types the command, as if they had
+pasted it.
 
 Left out on purpose: pi's automatic skill list in the system prompt. 59 skills on this Mac would cost about 2,500
 tokens of an 8,192-token window in every turn, and the model's `read` tool cannot open files outside the workspace,

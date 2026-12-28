@@ -7,10 +7,12 @@
 #include "app/app.h"
 #include "views/shared/menu_list.h"
 
-size_t command_menu_matches(const struct app *app, size_t matches[COMMAND_COUNT])
+size_t command_menu_matches(struct app *app, size_t matches[COMMAND_COUNT])
 {
     if (app->confirm || app->picker || app->dismiss_suggestions || !app->prompt.len || app->prompt.data[0] != L'/') return 0;
-    return command_match(app->prompt.data, app->prompt.len, &app->settings, matches);
+    const size_t count = command_match(app->prompt.data, app->prompt.len, &app->settings, matches);
+    if (app->suggestion >= count) app->suggestion = 0;
+    return count;
 }
 
 static void command_row(const void *context, size_t choice, struct menu_row *out)

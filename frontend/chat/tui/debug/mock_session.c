@@ -4,9 +4,9 @@
 //
 // Prompts with a special answer: "long" (a reply long enough to stop), "confirm" (a write that asks first),
 // "tools" (a turn with several tool calls, long output, a failure and an approval), "status" (reports every
-// value of the optional STATUS frame, including the ones the real runtime does not send yet), "markdown" (an
+// value of the STATUS frame, as a reply of a model with experts and a KV cache on disk does), "markdown" (an
 // answer with every Markdown element, the color markup and terminal escape sequences that must not get through),
-// "many" (3000 lines, to scroll). COMPACT answers with a notice and a smaller context.
+// "many" (3000 lines, to scroll). COMPACT answers with a notice and a smaller context, NEW with an empty one.
 #include "core/platform.h"
 
 #include <poll.h>
@@ -154,6 +154,22 @@ static void confirm_then_answer(void)
     send_text("DONE", "");
 }
 
+#define STATUS_PROMPT "status"
+#define STATS_ALL "   Reused 702 tok   First token 1.2 s"
+#define STATUS_ALL "\nprompt_tokens 811\nreused_tokens 702\nttft_ms 1240\nsme on\nssd_wait_ms 420\ncache_hit_pct 87" \
+                   "\nkv_hot_bytes 1073741824\nkv_cold_bytes 2505397589"
+
+// The numbers of a finished reply, for people and for the interface.
+static void send_stats(size_t prefill, size_t decode, bool all)
+{
+    char stats[256];
+    snprintf(stats, sizeof(stats), "Prefill %zu tok · 128.0 tok/s   Decode %zu tok · 16.0 tok/s%s", prefill, decode,
+             all ? STATS_ALL : "");
+    send_text("STATS", stats);
+    snprintf(stats, sizeof(stats), "prefill_tps 128.0\ndecode_tps 16.0%s", all ? STATUS_ALL : "");
+    send_text("STATUS", stats);
+}
+
 #define TOOLS_PROMPT "tools"
 
 // A tool call with its output. Returns true if the reply must end.
@@ -181,16 +197,13 @@ static void use_tools(void)
         end_stopped();
         return;
     }
+    if (pause_ms(300)) { end_stopped(); return; }  // the model reads the result
     send_text("TEXT", answer == 'Y' ? "Fixed the typo in notes.md." : "Left notes.md as it was.");
-    send_text("STATS", "Prefill 120 tok · 128.0 tok/s   Decode 24 tok · 16.0 tok/s");
+    send_stats(120, 24, false);
     send_text("DONE", "");
 }
 
-#define STATUS_PROMPT "status"
-#define STATUS_ALL "decode_tps 15.8\nprefill_tps 131.0\nsme on\nssd_wait_ms 420\ncache_hit_pct 87"
-
-// The speed while the reply streams, as the optional STATUS frame reports it. A real backend may send it a few
-// times a second.
+// The speed while the reply streams, as the STATUS frame reports it a few times a second.
 static void send_speed(size_t words)
 {
     char speed[64];
@@ -202,7 +215,7 @@ static void send_speed(size_t words)
 // C1 CSI, a bell, a bidi override and a carriage return. All of it must reach the screen as plain characters.
 static const char *const MARKDOWN[] = {
     "# Report\n", "Some **bold**, *italic*, `code` and a [link](https://example.com).\n",
-    "## Steps\n", "- first item\n", "  - nested item\n", "1. numbered\n", "> a quoted line\n", "---\n",
+    "## Steps\n", "- first item\n", "  - nested item\n", "                                        - deep item\n", "1. numbered\n", "> a quoted line\n", "---\n",
     "```python\n", "def main():\n", "    return 42\n", "```\n",
     "| name | value |\n", "|---|---|\n", "| alpha | 1 |\n", "| beta | 22 |\n",
     "{success}All tests passed{/} and {danger}one failure{/}, {bogus}not a color{/}.\n",
@@ -247,7 +260,6 @@ static void respond(const char *prompt)
     if (!strcmp(prompt, TOOLS_PROMPT)) { use_tools(); return; }
     if (!strcmp(prompt, "markdown")) { send_markdown(); return; }
     if (!strcmp(prompt, "many")) { send_many(); return; }
-    if (!strcmp(prompt, STATUS_PROMPT)) send_text("STATUS", STATUS_ALL);
     const size_t words = count_words(prompt);
     if (strcmp(effort, "none")) {
         char thought[96];
@@ -273,20 +285,25 @@ static void respond(const char *prompt)
     used += strlen(prompt) / 4 + 1 + words;
     if (used > context) used = context;
     send_context();
-    char stats[96];
-    snprintf(stats, sizeof(stats), "Prefill %zu tok · 128.0 tok/s   Decode %zu tok · 16.0 tok/s", words + 1, words + 2);
-    send_text("STATS", stats);
+    send_stats(words + 1, words + 2, !strcmp(prompt, STATUS_PROMPT));
     send_text("DONE", "");
 }
 
-int main(void)
+// Begins a conversation: at the start and on NEW.
+static void start(void)
 {
-    setvbuf(stdin, NULL, _IONBF, 0);
+    used = 0;
     send_text("READY", "Mock model · file tools (mock)");
     send_settings();
     send_context();
     // What session.py finds in pi's folders: a prompt template and a skill. Typed, they come back as "You said".
     send_text("COMMANDS", "review\tReview the staged changes [focus]\nskill:pdf-tools\tExtract text and tables from PDF files");
+}
+
+int main(void)
+{
+    setvbuf(stdin, NULL, _IONBF, 0);
+    start();
     char *line = NULL;
     size_t capacity = 0;
     ssize_t length;
@@ -301,6 +318,7 @@ int main(void)
         if (!strcmp(verb, "SEND")) respond(payload);
         else if (!strcmp(verb, "SET")) apply_setting(payload);
         else if (!strcmp(verb, "COMPACT")) { stop_requested = false; compact(); }
+        else if (!strcmp(verb, "NEW")) { start(); send_text("DONE", ""); }
     }
     free(line);
     return 0;

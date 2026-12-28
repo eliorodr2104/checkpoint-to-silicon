@@ -428,12 +428,14 @@ class SessionTest(unittest.TestCase):
                    'sme_expert_batches': 3, 'kv_capacity_bytes': 9000, 'kv_spill': {'resident_bytes': 7000, 'file_open': False}}
         stats.record(SimpleNamespace(tokens=[1, 2], metrics=metrics), stats.start + 1.25)
         self.assertEqual(stats.status().splitlines(), [
+            'prefill_tps 172.0', 'decode_tps 1.0',
             'prompt_tokens 812', 'reused_tokens 640', 'ttft_ms 1250', 'cache_hit_pct 85.0', 'ssd_wait_ms 150',
             'kv_hot_bytes 7000', 'kv_cold_bytes 0', 'sme on'])
         # A second call adds to the turn. The KV cache is as the last call left it, now partly on the SSD.
         metrics = metrics | {'reused_tokens': 812, 'kv_spill': {'resident_bytes': 7000, 'file_open': True}, 'sme_expert_batches': 0}
         stats.record(SimpleNamespace(tokens=[1, 2], metrics=metrics), stats.start + 9)
         self.assertEqual(stats.status().splitlines(), [
+            'prefill_tps 86.0', 'decode_tps 1.0',
             'prompt_tokens 1624', 'reused_tokens 1452', 'ttft_ms 1250', 'cache_hit_pct 85.0', 'ssd_wait_ms 301',
             'kv_hot_bytes 7000', 'kv_cold_bytes 2000', 'sme on'])
         # A dense model with its KV in RAM, and a decoder that says nothing.
@@ -511,6 +513,7 @@ class SessionTest(unittest.TestCase):
         stats.record(SimpleNamespace(tokens=[17, CONTROLS[session.STOP]],
                                      metrics={'prompt_tokens': 8, 'prefill_ms': 0, 'decode_ms': 2}))
         self.assertEqual(stats.text(), 'Decode 1 tok · 500.0 tok/s')
+        self.assertEqual(stats.status(), 'decode_tps 500.0')
 
     def test_plain_json_and_literal_tool_markers_stay_visible(self):
         text = tool('write', {'path': 'no.txt', 'content': 'never'})

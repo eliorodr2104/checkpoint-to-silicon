@@ -33,7 +33,7 @@ Zed: `.zed/tasks.json` here (open this folder) and at the repository root (open 
 
 ## Stopping a reply
 
-Esc or Ctrl-C while a reply streams sends a `STOP` frame (empty payload) and keeps the chat open. The backend must end the turn at once, keep what it has already sent, and finish with `DONE`, as it does after any reply. A pending tool confirmation is declined first (`NO`, then `STOP`). If `DONE` has not arrived after 4 seconds, or Ctrl-C is pressed again meanwhile, the interface falls back to the hard cancel: it closes the backend and opens a new session, which keeps the transcript but not the model's history. With no reply running, Ctrl-C exits.
+Esc or Ctrl-C while a reply streams sends a `STOP` frame (empty payload) and keeps the chat open. The backend must end the turn at once, keep what it has already sent, and finish with `DONE`, as it does after any reply. A pending tool confirmation is declined first (`NO`, then `STOP`). If `DONE` has not arrived after 4 seconds, or Ctrl-C is pressed again meanwhile, the interface falls back to the hard cancel: it closes the backend and opens a new session, which keeps the transcript but not the model's history. With no reply running, Ctrl-C clears a draft (Ctrl-Y brings it back) and exits when there is none.
 
 `session.py` reads `STOP` on a thread (`Wire.watch`). It kills the native decoder, since a running generation cannot be cancelled, keeps the partial reply so "Continue" works, and sends `NOTICE` then `DONE`. The decoder restarts on the next request and prefills the whole prompt again. `debug/mock_session.c` stops between words.
 
@@ -61,24 +61,29 @@ What a terminal sends decides what works:
 - **Alt needs Option as Meta.** Terminal.app: Settings → Profiles → Keyboard → "Use Option as Meta key". iTerm2: Profiles → Keys → "Left Option key: Esc+". Ghostty: `macos-option-as-alt = true`. kitty: `macos_option_as_alt yes`. WezTerm: `send_composed_key_when_left_alt_is_pressed = false`. Terminals that send Esc then the letter work with no setting (Linux terminals do).
 - **Cmd needs the kitty keyboard protocol.** At start the interface asks the terminal (`CSI ? u`) and, if it answers, turns the protocol on; then Cmd-P opens the palette and Cmd-A selects the prompt, and the placeholder, palette and help name the Cmd keys. kitty, Ghostty, WezTerm (`enable_kitty_keyboard = true`), foot and iTerm2 (Profiles → Keys → "Report keys using CSI u") answer; Terminal.app does not, and there the hints name Ctrl-P and Ctrl-A Ctrl-A. A terminal may still keep a Cmd key for itself: Rex binds `cmd+a` by default, so in `~/.config/rex/init.lua` add `rex.bind("cmd+a", "pane.send_key", { key = "cmd+a" })` (and the same for `cmd+p` if it is taken). Elsewhere, bind the key to send the Ctrl bytes: iTerm2 `⌘A` → "Send Hex Code" `0x01 0x01`; Ghostty `keybind = super+a=text:\x01\x01`; kitty `map cmd+a send_text all \x01\x01`; Cmd-P with `0x10`. None of these was tried on a real terminal yet. `C2SI_KITTY_KEYS=0` turns the query off.
 - Cmd-← / Cmd-→ (`CSI 1;9D/C`, line start / end) work only where the terminal sends them: kitty and Ghostty do, Terminal.app and iTerm2 need a binding that sends Ctrl-A / Ctrl-E.
-- An Escape sent together with the next character in one burst, for example pasted text, is read as Alt with that character. A lone Esc is told apart after 25 ms.
+- An Escape sent together with the next character in one burst is read as Alt with that character. A lone Esc is told apart after 25 ms.
+- **Pasted text is text.** The interface turns bracketed paste on (`CSI ? 2004 h`). A pasted block goes into the prompt whole: its line ends start new lines, tabs become spaces, other controls and escape sequences are dropped. It never sends a prompt or answers a question. In a terminal without bracketed paste, a pasted line end is Enter.
 
 ## Status and tool frames
 
-`session.py` sends `TOOL`, `TOOLOUT` and `TOOLEND` for every call; `STATUS` is optional. A backend that sends none
-of them still works: the interface infers what it can. The interface sends `COMPACT` (payload: optional
-instructions) for `/compact`; the backend answers with the summary as `TEXT`, then `NOTICE`, `CONTEXT` and `DONE`.
+`session.py` sends `TOOL`, `TOOLOUT` and `TOOLEND` for every call, `STATUS` while a reply streams and `STATS` then
+`STATUS` when it ends. A backend that sends none of them still works: the interface infers what it can. The interface
+sends `COMPACT` (payload: optional instructions) for `/compact`; the backend answers with the summary as `TEXT`, then
+`NOTICE`, `CONTEXT` and `DONE`. For `/new` it sends `NEW` to an idle backend, which forgets the conversation, keeps the
+model and the settings, and answers as it does at the start (`READY`, `SETTINGS`, `CONTEXT`, `COMMANDS`), then `DONE`.
+A backend that is busy is closed instead and a new one starts.
 
 | Frame | Payload | Without it |
 |---|---|---|
 | `TOOL` | `name<TAB>short arguments`, e.g. `read<TAB>src/main.c` (`Workspace tool name` is still read as `name`) | (required) |
 | `TOOLOUT` | output of the running call, appended; shown folded under its line | no output to unfold; a confirmation preview becomes the output |
 | `TOOLEND` | `ok`, `error` or `declined` | the call ends as done when any other frame arrives (failed on `ERROR`), declined when the user answers n; the duration is measured by the interface |
-| `STATUS` | `key value` lines: `decode_tps`, `prefill_tps`, `sme on\|off`, `ssd_wait_ms`, `cache_hit_pct`; unknown keys are ignored | tok/s comes from the `STATS` line after the reply; SME use, SSD wait and expert cache show "n/d ¹" in `/status` |
+| `STATS` | the footnote of the reply, as text | no footnote |
+| `STATUS` | `key value` lines: `decode_tps`, `prefill_tps`, `prompt_tokens`, `reused_tokens`, `ttft_ms`, `ssd_wait_ms`, `cache_hit_pct`, `kv_hot_bytes`, `kv_cold_bytes`, `sme on\|off`; unknown keys are ignored. The one after `STATS` replaces all that was known of the reply before | no tok/s, and `/status` leaves those rows out |
 
 RAM, CPU and GPU are read by the interface itself (`core/machine.c`): the physical footprint and CPU time of the backend process and all its descendants (`proc_pid_rusage`), system memory and pressure (`host_statistics64`, `kern.memorystatus_vm_pressure_level`, `vm.swapusage`), CPU load (`HOST_CPU_LOAD_INFO`), GPU "Device Utilization %" (IOKit `IOAccelerator`) and SME hardware (`hw.optional.arm.FEAT_SME`). None of it needs privileges; it is sampled once a second.
 
-`debug/mock_session.c` sends all four: `tools` runs a turn with several calls, `status` reports every `STATUS` key, and every reply reports its speed while it streams.
+`debug/mock_session.c` sends all of them: `tools` runs a turn with several calls, `status` reports every `STATUS` key, and every reply reports its speed while it streams.
 
 ## Markdown and colors
 
@@ -93,7 +98,7 @@ The backend reads pi's skills (`SKILL.md` under `.pi/skills` or `.agents/skills`
 | Directory | Contents | Depends on |
 |---|---|---|
 | `core/` | Buffers, wide text, wrapping, parsing, file descriptors, signals, and `machine` (memory, CPU, GPU from macOS). | libc, IOKit |
-| `model/` | Plain data: `message` (with its tool calls), `status` (speed and runtime facts, and their parsers), `settings` (and its parser), `command` table, `catalog`. | `core/` |
+| `model/` | Plain data: `message` (with its tool calls), `status` (speed and runtime facts, and their parser), `settings` (and its parser), `command` table, `catalog`. | `core/` |
 | `backend/` | The Python session process: spawn, frame queue, exit handling, wire decoding. | `core/` |
 | `app/` | `struct app`, applying backend frames (`session`), user intents (`actions`), key dispatch (`input`), event loop (`loop`). | all of the above, `views/` |
 | `views/` | Everything that draws or reads keys, in one folder per section of the screen. | `app/`, `model/`, `core/` |

@@ -7,6 +7,12 @@ void format_gib(wchar_t *out, size_t size, uint64_t bytes)
     (void)swprintf(out, size, gib < 99.95 ? L"%.1f" : L"%.0f", gib);
 }
 
+void format_size(wchar_t *out, size_t size, double bytes)
+{
+    if (bytes < 1073741824.0) (void)swprintf(out, size, L"%.0f MiB", bytes / 1048576.0);
+    else (void)swprintf(out, size, L"%.1f GiB", bytes / 1073741824.0);
+}
+
 void format_count(wchar_t *out, size_t size, uint64_t count)
 {
     if (count < 10000) (void)swprintf(out, size, L"%ju", (uintmax_t)count);

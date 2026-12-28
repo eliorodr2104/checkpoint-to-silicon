@@ -38,6 +38,23 @@ static void draw_reasoning(const struct app *app, struct viewport *view, const s
     if (app->show_reasoning) viewport_wrap(view, msg->thought.data, msg->thought.len, theme[ROLE_THOUGHT]);
 }
 
+// The footnote of a reply. A row ends only between two parts, which are three spaces apart.
+static void draw_stats(struct viewport *view, const wchar_t *text)
+{
+    static const wchar_t gap[] = L"   ";
+    while (*text) {
+        size_t size = 0;
+        for (const wchar_t *stop = text; stop;) {  // the parts that fit, one at least
+            stop = wcsstr(text + size + (size ? 3 : 0), gap);
+            const size_t next = stop ? (size_t)(stop - text) : wcslen(text);
+            if (size && next > (size_t)view->width) break;
+            size = next;
+        }
+        viewport_wrap(view, text, size, theme[ROLE_MUTED]);
+        for (text += size; *text == L' ';) text++;
+    }
+}
+
 void message_row_render(const struct app *app, struct viewport *view, size_t index)
 {
     const struct message *msg = &app->messages[index];
@@ -54,7 +71,7 @@ void message_row_render(const struct app *app, struct viewport *view, size_t ind
     if (!wcscmp(msg->role, L"Assistant")) markdown_render(view, msg->text.data, msg->text.len, theme[ROLE_TEXT]);
     else viewport_wrap(view, msg->text.data, msg->text.len, theme[footnote ? ROLE_MUTED : ROLE_TEXT]);
     for (size_t i = 0; i < msg->tool_count; i++) tool_row_render(app, view, &msg->tools[i]);
-    if (msg->stats.len) viewport_wrap(view, msg->stats.data, msg->stats.len, theme[ROLE_MUTED]);
+    if (msg->stats.len) draw_stats(view, msg->stats.data);
     if (!next_continues) {
         view->edge = footnote ? NULL : glyphs.turn_end;
         (void)viewport_row(view);

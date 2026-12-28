@@ -61,7 +61,7 @@ static int piece_width(const struct piece *p)
     return text_cells(p->label) + 1 + text_cells(p->value);
 }
 
-// Right side, in priority order: context, RAM, CPU, GPU. Each returns false when its value is not known.
+// Right side, in priority order: context, RAM, KV, CPU, GPU. Each returns false when its value is not known.
 static bool context_piece(const struct app *app, struct piece *p, bool brief)
 {
     if (!app->context_limit) return false;
@@ -99,21 +99,33 @@ static bool percent_piece(struct piece *p, const wchar_t *label, double value)
     return true;
 }
 
+// How much of the KV cache is on the SSD, where every token reads it back. Nothing while it is all in RAM.
+static bool kv_piece(const struct app *app, struct piece *p)
+{
+    const struct status *s = &app->readings;
+    if (!(s->kv_cold > 0 && s->kv_hot >= 0)) return false;
+    swprintf(p->label, 8, L"KV");
+    swprintf(p->value, 32, L"%.0f%% on SSD", 100 * s->kv_cold / (s->kv_hot + s->kv_cold));
+    p->attr = theme[ROLE_TEXT];
+    return true;
+}
+
 void status_line_draw(const struct app *app, int row)
 {
-    struct piece pieces[4];
+    struct piece pieces[5];
     // The speed gives way to the context, the last piece to leave the right side.
     const int brief = context_piece(app, &pieces[0], true) ? piece_width(&pieces[0]) + 2 : 0;
     const int left = draw_activity(app, row, COLS - 1 - brief);
     const struct machine *m = &app->readings.machine;
-    // Try the full line, then drop GPU, CPU, shorten the context, and drop RAM, until it fits. Reading order is
-    // RAM, CPU, GPU, then the context at the right edge.
-    for (int step = 0; step < 5; step++) {
+    // Try the full line, then drop GPU, CPU, KV, shorten the context, and drop RAM, until it fits. Reading order is
+    // RAM, CPU, GPU, KV, then the context at the right edge.
+    for (int step = 0; step < 6; step++) {
         size_t n = 0;
-        if (step < 4 && ram_piece(app, &pieces[n])) n++;
+        if (step < 5 && ram_piece(app, &pieces[n])) n++;
         if (step < 2 && percent_piece(&pieces[n], L"CPU", m->backend_known ? m->backend_cpu : NAN)) n++;
         if (step < 1 && percent_piece(&pieces[n], L"GPU", m->gpu)) n++;
-        if (context_piece(app, &pieces[n], step >= 3)) n++;
+        if (step < 3 && kv_piece(app, &pieces[n])) n++;
+        if (context_piece(app, &pieces[n], step >= 4)) n++;
         int width = 0;
         for (size_t i = 0; i < n; i++) width += (i ? 2 : 0) + piece_width(&pieces[i]);
         if (left + 2 + width > COLS - 1) continue;

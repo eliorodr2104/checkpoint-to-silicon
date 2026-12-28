@@ -16,13 +16,18 @@
 #include "views/shared/terminal.h"
 
 // Ctrl-C stops the running reply and stays in the chat. Pressed again while the backend is still stopping, it
-// cancels hard. With nothing running it exits.
+// cancels hard. With nothing running it cuts the draft, which Ctrl-Y puts back, and exits when there is none.
 static void interrupt(struct app *app)
 {
     if (app->applying) return;
     if (app->stop != STOP_NONE) session_cancel(app);
     else if (app->busy || app->confirm) session_stop_turn(app);
-    else app->quit = true;
+    else if (app->prompt.len) {
+        const struct wide draft = app->prompt;
+        app->prompt = app->killed;
+        app->killed = draft;
+        app_clear_prompt(app);
+    } else app->quit = true;
 }
 
 void app_handle_key(struct app *app, wint_t key, bool special)

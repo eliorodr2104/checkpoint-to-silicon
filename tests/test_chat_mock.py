@@ -24,7 +24,7 @@ class MockSession(unittest.TestCase):
         out = converse(frame('SEND', 'héllo big world'))
         verbs = [v for v, _ in out]
         self.assertEqual(verbs[:4], ['READY', 'SETTINGS', 'CONTEXT', 'COMMANDS'])
-        self.assertEqual(verbs[-2:], ['STATS', 'DONE'])
+        self.assertEqual(verbs[-3:], ['STATS', 'STATUS', 'DONE'])
         first_text = verbs.index('TEXT')
         self.assertTrue(all(v == 'THINK' for v in verbs[4:first_text]) and first_text > 4)
         self.assertEqual(''.join(t for v, t in out if v == 'TEXT'), 'You said: héllo big world')
@@ -46,7 +46,7 @@ class MockSession(unittest.TestCase):
     def test_long_replies_report_their_speed_while_they_stream(self):
         out = converse(frame('SEND', 'long'))
         status = [t for v, t in out if v == 'STATUS']
-        self.assertTrue(status and all(t.startswith('decode_tps ') for t in status))
+        self.assertTrue(status[1:] and all(t.startswith('decode_tps ') for t in status[:-1]))
 
     def test_tools_prompt_makes_calls_with_output_and_ends(self):
         out = converse(frame('SEND', 'tools'), frame('YES', 'mock-nonce'))
@@ -54,7 +54,12 @@ class MockSession(unittest.TestCase):
         self.assertEqual(calls, ['ls', 'read', 'edit', 'write'])
         self.assertEqual([t for v, t in out if v == 'TOOLEND'], ['ok', 'error', 'declined'])  # unanswered: declined
         self.assertIn('line 30 of src/main.c', ''.join(t for v, t in out if v == 'TOOLOUT'))
-        self.assertEqual([v for v, _ in out][-3:], ['TEXT', 'STATS', 'DONE'])
+        self.assertEqual([v for v, _ in out][-4:], ['TEXT', 'STATS', 'STATUS', 'DONE'])
+
+    def test_new_starts_a_conversation_and_keeps_the_settings(self):
+        out = converse(frame('SET', 'ram 8'), frame('NEW'))
+        self.assertEqual([v for v, _ in out][-5:], ['READY', 'SETTINGS', 'CONTEXT', 'COMMANDS', 'DONE'])
+        self.assertIn(f'ram {8 << 30} 16', out[-4][1])
 
 
 if __name__ == '__main__':

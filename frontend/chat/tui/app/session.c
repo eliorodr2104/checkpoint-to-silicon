@@ -53,6 +53,7 @@ static bool end_tool(struct app *app, const char *wire, size_t size)
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++) {
         if (strlen(states[i].word) != size || memcmp(states[i].word, wire, size)) continue;
         app_finish_tool(app, states[i].state);
+        app->status = L"Processing prompt…";  // the model reads the result
         return true;
     }
     return false;
@@ -81,15 +82,16 @@ static bool ask_confirmation(struct app *app, const char *wire, size_t size)
     if (!end_line(&call->output) || !wide_append_utf8(&call->output, boundary + 1, size - nonce_size - 1) ||
         !end_line(&call->output)) return false;
     app->confirm = app->discard_input = app->follow = true;
-    app->panel = app->editing = app->picker = app->help = app->status_open = false;
+    app->panel = app->editing = app->picker = app->palette = app->help = app->status_open = false;
     app->status = L"Waiting for confirmation";
     return true;
 }
 
-// STATS after a reply: its speed becomes the footnote of the turn, and the status line's tok/s.
+// STATS after a reply becomes the footnote of the turn. The STATUS behind it has the numbers, and what that one leaves
+// out is not known: the numbers of the reply before must not stand in for it.
 static bool record_stats(struct app *app, const char *wire, size_t size)
 {
-    (void)status_read_stats(&app->readings, wire, size);
+    status_forget(&app->readings);
     const bool answered = app->count > app->turn_first && !wcscmp(app->messages[app->count - 1].role, L"Assistant");
     struct wide *out = answered ? &app->messages[app->count - 1].stats : app_new_message(app, L"Performance");
     return size && out && wide_append_utf8(out, wire, size);
@@ -274,9 +276,22 @@ void session_select_model(struct app *app, int index, const wchar_t *message)
     app->redraw = true;
 }
 
+void session_new(struct app *app)
+{
+    if (!app->ready || app->busy || !settings_queue_empty(&app->queue) || !child_enqueue(&app->child, "NEW", "", 0)) {
+        session_select_model(app, app->pending >= 0 ? app->pending : app->active, L"New conversation.");
+        return;
+    }
+    app_clear_chat(app);
+    app_notice(app, L"New conversation.");
+    app_begin_request(app, L"Starting the conversation…");
+    app->applying = true;
+}
+
 void session_cancel(struct app *app)
 {
     session_stop(app);
+    status_forget(&app->readings);
     app->assistant = SIZE_MAX;
     app->context_used = app->context_limit = 0;
     app->pending = app->active;

@@ -351,6 +351,7 @@ void markdown_render(struct viewport *view, const wchar_t *text, size_t length, 
             emit(view, &line, NULL, 0, false);
         } else {
             const size_t at = skip_spaces(source, size, 0);
+            const int indent = at < 16 ? (int)(at / 2 * 2) : 16;  // of a list item; a prefix has room for no more
             size_t hashes = 0;
             while (at + hashes < size && source[at + hashes] == L'#' && hashes < 7) hashes++;
             if (hashes && hashes <= 6 && (at + hashes == size || source[at + hashes] == L' ')) {
@@ -365,7 +366,7 @@ void markdown_render(struct viewport *view, const wchar_t *text, size_t length, 
                 emit_prefixed(view, &line, glyphs.quote, theme[ROLE_BORDER], true, false);
             } else if (at + 1 < size && wcschr(L"-*+", source[at]) && source[at + 1] == L' ') {
                 wchar_t prefix[24];
-                swprintf(prefix, 24, L"%*ls%ls ", (int)(at / 2 * 2), L"", glyphs.bullet);
+                swprintf(prefix, 24, L"%*ls%ls ", indent, L"", glyphs.bullet);
                 inline_spans(&line, source, skip_spaces(source, size, at + 2), size, attr);
                 emit(view, &line, prefix, theme[ROLE_MUTED], false);
             } else {
@@ -373,7 +374,7 @@ void markdown_render(struct viewport *view, const wchar_t *text, size_t length, 
                 while (digits < size && iswdigit((wint_t)source[digits]) && digits - at < 4) digits++;
                 if (digits > at && digits + 1 < size && (source[digits] == L'.' || source[digits] == L')') && source[digits + 1] == L' ') {
                     wchar_t prefix[24];
-                    swprintf(prefix, 24, L"%*ls%.*ls ", (int)(at / 2 * 2), L"", (int)(digits + 1 - at), source + at);
+                    swprintf(prefix, 24, L"%*ls%.*ls ", indent, L"", (int)(digits + 1 - at), source + at);
                     inline_spans(&line, source, skip_spaces(source, size, digits + 1), size, attr);
                     emit(view, &line, prefix, theme[ROLE_MUTED], false);
                 } else {

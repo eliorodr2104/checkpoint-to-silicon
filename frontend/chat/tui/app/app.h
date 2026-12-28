@@ -53,7 +53,7 @@ struct app {
     // Stopping the running reply: the STOP frame is queued, then the backend has STOP_GRACE_MS to end the turn
     enum stop_state { STOP_NONE, STOP_WANTED, STOP_SENT } stop;
     int64_t stop_deadline;
-    int64_t turn_start;  // clock_ms() when the prompt was sent, for the elapsed time in the header
+    int64_t turn_start;  // clock_ms() when the running request was sent, for the seconds in the status line
 
     // Screen and turn state
     bool picker, quit, ready, busy, follow, redraw, confirm, discard_input;
@@ -75,6 +75,8 @@ void app_clear_confirmation(struct app *app);
 // Resets the conversation, prompt and settings. The model catalog and the backend are untouched.
 void app_clear_chat(struct app *app);
 void app_clear_prompt(struct app *app);
+// Marks the backend busy with a request that was just queued, until its DONE.
+void app_begin_request(struct app *app, const wchar_t *status);
 
 // Appends an empty message and returns its text, or NULL on allocation failure.
 struct wide *app_new_message(struct app *app, const wchar_t *role);

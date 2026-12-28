@@ -2,9 +2,9 @@
 
 Small features seen in other terminal chats, left out to keep each change small. One line of motivation each.
 Built from this list: input history (Up/Down), `/copy`, the spinner with elapsed seconds, the editing keys, resize,
-folded tool output (Ctrl-O), live tokens per second (shown when the backend sends `STATUS`), mouse-wheel scroll,
+folded tool output (Ctrl-O), live tokens per second, mouse-wheel scroll,
 the command palette, Markdown in answers, `/compact`, Cmd-P and Cmd-A through the kitty keyboard protocol, the
-terminal's own palette as the default theme, pi's skills and prompt templates.
+terminal's own palette as the default theme, pi's skills and prompt templates, bracketed paste.
 
 - **Wheel down without the workaround.** ncurses 6.0 reports wheel up as button 4 but fails `getmouse()` on wheel
   down, so that failure is read as wheel down. A newer ncurses (mouse version 2) or reading SGR sequences by hand
@@ -25,8 +25,6 @@ terminal's own palette as the default theme, pi's skills and prompt templates.
   it automatically needs the backend to decide before a turn, and a measured threshold on the real model.
 - **A `bash` tool.** pi's fourth tool. It needs a sandbox and an approval for each command before a local model may
   run shell commands.
-- **Bracketed paste.** A pasted block with newlines or an Escape should stay text and never submit or become Alt keys.
-  Needs `CSI ? 2004 h` and one more key source in `read_key`.
 - **Persist interface settings.** Theme, mouse and reasoning view reset every run. A tiny file under
   `~/.config/c2si` would keep them.
 - **Persist the input history.** Up works across restarts in a shell. Same file idea, 100 lines at most.
@@ -42,7 +40,5 @@ terminal's own palette as the default theme, pi's skills and prompt templates.
   background tab gets noticed.
 - **Fold one tool call, not all.** Ctrl-O opens every call's output. A focus on one call (Up into the transcript)
   would open just that one.
-- **Send STATUS from session.py.** The runtime's METRICS line already has the footprint, the KV bytes and the
-  timings; forwarding them as `STATUS` would fill the live speed without any runtime change.
 - **24-bit color.** The tokens are written in hex but mapped to the 256-color palette, because the system ncurses
   (6.0) has no direct color. A newer ncurses, or drawing SGR sequences by hand, would use them as they are.

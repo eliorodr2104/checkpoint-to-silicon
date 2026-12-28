@@ -370,20 +370,18 @@ class TurnStats:
         """The prompt tokens of the turn and how many of them came from a cache, zeros unless every call says both."""
         return map(sum, zip(*self.counts)) if self.counts and None not in self.counts else (0, 0)
 
-    def text(self):
-        parts = []
-        for label, samples in (('Prefill', self.prefill), ('Decode', self.decode)):
+    def speeds(self):
+        """(phase, tokens, tokens per second or None) of the phases that every call timed."""
+        for phase, samples in (('Prefill', self.prefill), ('Decode', self.decode)):
             if not samples or any(n is None or type(ms) not in (int, float) or not 0 <= ms <= sys.maxsize
                                   for n, ms in samples):
                 continue
-            n = sum(tokens for tokens, _ in samples)
-            elapsed = math.fsum(ms for _, ms in samples)
-            summary = f'{label} {n} tok'
-            if n and elapsed > 0:
-                rate = n * 1000 / elapsed
-                if math.isfinite(rate):
-                    summary += f' · {rate:.1f} tok/s'
-            parts.append(summary)
+            n, elapsed = sum(tokens for tokens, _ in samples), math.fsum(ms for _, ms in samples)
+            rate = n * 1000 / elapsed if n and elapsed > 0 else math.inf
+            yield phase, n, rate if math.isfinite(rate) else None
+
+    def text(self):
+        parts = [f'{phase} {n} tok' + (f' · {rate:.1f} tok/s' if rate else '') for phase, n, rate in self.speeds()]
         _, reused = self.tokens()
         if parts and reused:
             parts.append(f'Reused {reused} tok')
@@ -392,12 +390,14 @@ class TurnStats:
         return '   '.join(parts)
 
     def status(self):
-        """STATUS lines with what explains the speed: reuse, expert cache, SSD and KV cache. Only what was reported."""
+        """STATUS lines: the speed and what explains it (reuse, expert cache, SSD, KV cache). Only what was reported."""
         if not self.calls:
             return ''
         last, phases = self.calls[-1], ('prefill_experts', 'decode_experts')
         prompt, reused = self.tokens()
-        lines = [f'prompt_tokens {prompt}', f'reused_tokens {reused}'] if prompt else []
+        lines = [f'{phase.lower()}_tps {rate:.1f}' for phase, _, rate in self.speeds() if rate]
+        if prompt:
+            lines += [f'prompt_tokens {prompt}', f'reused_tokens {reused}']
         if self.first is not None:
             lines.append(f'ttft_ms {(self.first - self.start) * 1000:.0f}')
         memory, reads = (sum(amount(call, phase, key) for call in self.calls for phase in phases for key in keys)

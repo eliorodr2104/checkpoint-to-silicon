@@ -70,7 +70,7 @@ static const wchar_t *field_detail(const struct app *app)
     case EXPERT_SCHEDULER: return L"Start expert reads early when a compiled schedule, spare slots and timing allow. Hides disk latency. Off reads on demand.";
     case PLE_PREFETCH: return L"Read per-layer embedding rows ahead of use during single-token decode. Hides disk latency. Off reads on demand.";
     case DRAFT: return L"Propose up to two tokens and verify them before use. Same output, fewer steps when drafts are right. Off advances one token at a time.";
-    case THEME: return L"Colors for dark or light terminal backgrounds. Auto reads COLORFGBG and assumes dark when it is not set. Takes effect at once.";
+    case THEME: return L"The terminal's own colors, or fixed ones for a dark or a light background. Takes effect at once.";
     case REASONING: return L"Show the model's reasoning in the transcript. Same as Ctrl-T and /think. Takes effect at once.";
     case MOUSE: return L"On: the wheel scrolls the chat and clicks choose in menus. Off: the terminal selects and copies text. Takes effect at once.";
     default: return L"";

@@ -114,8 +114,8 @@ void app_flush_settings(struct app *app)
         settings_queue_put(&app->queue, field, value);
         return;
     }
-    app->applying = app->busy = true;
-    app->status = L"Applying settings…";
+    app_begin_request(app, L"Applying settings…");
+    app->applying = true;
 }
 
 void app_answer_confirmation(struct app *app, bool yes)
@@ -145,7 +145,7 @@ static void run_setting_command(struct app *app, enum setting field, const wchar
 static void copy_last_answer(struct app *app)
 {
     size_t at = app->count;
-    while (at && wcscmp(app->messages[at - 1].role, L"Assistant")) at--;
+    while (at && (wcscmp(app->messages[at - 1].role, L"Assistant") || !app->messages[at - 1].text.len)) at--;
     size_t bytes = 0;
     char *encoded = at ? wide_to_utf8(app->messages[at - 1].text.data, app->messages[at - 1].text.len, &bytes) : NULL;
     if (!bytes) { app_notice(app, L"There is no answer to copy yet."); return; }
@@ -165,12 +165,7 @@ static void compact(struct app *app, const wchar_t *instructions)
     char *encoded = wide_to_utf8(instructions, wcslen(instructions), &bytes);
     const bool queued = child_enqueue(&app->child, "COMPACT", encoded ? encoded : "", encoded ? bytes : 0);
     free(encoded);
-    if (!queued) return;
-    app->assistant = SIZE_MAX;
-    app->turn_first = app->count;
-    app->busy = true;
-    app->turn_start = clock_ms();
-    app->status = L"Compacting…";
+    if (queued) app_begin_request(app, L"Compacting…");
 }
 
 void app_run_command(struct app *app, const struct command *command, const wchar_t *argument)
@@ -193,11 +188,11 @@ void app_run_command(struct app *app, const struct command *command, const wchar
         else app->cursor = app->prompt.len = 0;
         break;
     case CMD_NEW: {
-        // A new session clears the chat; a draft in the prompt (from the palette) stays.
+        // A draft in the prompt (from the palette) stays.
         struct wide draft = app->prompt;
         const size_t cursor = app->cursor;
         app->prompt = (struct wide){0};
-        session_select_model(app, app->active, L"New conversation.");
+        session_new(app);
         app_clear_prompt(app);
         free(app->prompt.data);
         app->prompt = draft;
@@ -254,11 +249,8 @@ void app_submit_prompt(struct app *app)
         session_stop(app);
         return;
     }
-    app->assistant = SIZE_MAX;
-    app->turn_first = app->count;
-    app->busy = app->follow = true;
-    app->turn_start = clock_ms();
-    app->status = L"Processing prompt…";
+    app_begin_request(app, L"Processing prompt…");
+    app->follow = true;
     (void)history_add(&app->history, &app->prompt);
     app_clear_prompt(app);
 }

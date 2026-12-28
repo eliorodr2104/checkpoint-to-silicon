@@ -6,6 +6,10 @@
 
 // Mouse reporting for clicks. Off, the terminal handles the mouse itself, so text can be selected.
 void terminal_set_mouse(bool on);
+// Reads the event of a KEY_MOUSE: -1 is the wheel up, 1 the wheel down, 0 anything else, which *event describes. Every
+// view that gets a KEY_MOUSE must read it, used or not: an event left in the queue comes back with a later one.
+int terminal_mouse(MEVENT *event);
+enum { WHEEL_LINES = 3 };  // what one step of the wheel scrolls
 
 // Key codes the interface adds to curses' own. terminal_bind_keys() teaches curses the escape sequences.
 enum {

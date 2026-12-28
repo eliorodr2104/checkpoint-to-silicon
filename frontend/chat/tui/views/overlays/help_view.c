@@ -19,7 +19,7 @@ static const struct { const wchar_t *keys, *text; } rows[] = {
     {L"Esc, Ctrl-C", L"Stop the reply and stay in the chat. What was printed is kept; \"Continue\" resumes it. Ctrl-C again while it stops cancels hard and opens a new session."},
     {L"Ctrl-T", L"Show or hide the model's reasoning."},
     {L"Ctrl-O", L"Show or hide the output of tool calls."},
-    {L"Ctrl-D", L"Quit, on an empty prompt. Also Ctrl-C at rest, and /exit."},
+    {L"Ctrl-D", L"Quit, on an empty prompt. Also /exit, and Ctrl-C at rest, which clears a draft first."},
     {NULL, L"Editing"},
     {L"Ctrl-A Ctrl-A, Alt-A", L"Select the whole prompt: the next key replaces it, Esc or an arrow cancels, Ctrl-Y brings it back. The first Ctrl-A goes to the start of the line."},
     {L"Ctrl-A / Ctrl-E", L"Start / end of the line (also Home / End)."},
@@ -110,13 +110,15 @@ void help_view_handle_key(struct app *app, wint_t key, bool special)
 {
     const int height = help_rect(app).height;
     const size_t page = height > 3 ? (size_t)(height - 3) : 1;
+    MEVENT event;
+    const int wheel = special && key == KEY_MOUSE ? terminal_mouse(&event) : 0;
     if (!special && (key == 7 || key == 27)) {  // Ctrl-G, Esc
         app->help = false;
         if (app->confirm) app->discard_input = true;
-    } else if (special && (key == KEY_UP || key == KEY_PPAGE)) {
-        const size_t step = key == KEY_UP ? 1 : page;
+    } else if (wheel < 0 || (special && (key == KEY_UP || key == KEY_PPAGE))) {
+        const size_t step = wheel ? WHEEL_LINES : key == KEY_UP ? 1 : page;
         app->help_top = app->help_top > step ? app->help_top - step : 0;
-    } else if (special && (key == KEY_DOWN || key == KEY_NPAGE)) {
-        app->help_top += key == KEY_DOWN ? 1 : page;
+    } else if (wheel > 0 || (special && (key == KEY_DOWN || key == KEY_NPAGE))) {
+        app->help_top += wheel ? WHEEL_LINES : key == KEY_DOWN ? 1 : page;
     }
 }
