@@ -162,7 +162,7 @@ class SessionTest(unittest.TestCase):
         return events(stdout), captured, chat.messages
 
     def test_compact_replaces_the_history_with_the_summary(self):
-        request = frame('SEND', 'hello') + frame('COMPACT', 'keep the file names')
+        request = frame('SEND', 'hello ' * 40) + frame('COMPACT', 'keep the file names')
         result, requests, messages = self.simulate(request, ['Hi there.' + session.STOP,
                                                              '## Goal\nSay hello.' + session.STOP])
         prompt = self.codec.decode(requests[1], skip_special_tokens=False)
@@ -176,6 +176,24 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(result[-1], ('DONE', ''))
         result, requests, _ = self.simulate(frame('COMPACT', ''), [])
         self.assertEqual(result, [('ERROR', 'There is nothing to summarize yet.'), ('DONE', '')])
+
+    def test_compact_keeps_a_conversation_that_its_summary_does_not_shorten(self):
+        for summary, told in (
+                ('## Goal\n' + 'Say hello. ' * 20,
+                 ('NOTICE', 'The conversation is already as short as its summary, so it stays as it is.')),
+                ('', ('ERROR', 'The model wrote no summary. The conversation is unchanged.'))):
+            with self.subTest(told=told[1]):
+                result, _, messages = self.simulate(frame('SEND', 'hello') + frame('COMPACT'),
+                                                    ['Hi there.' + session.STOP, summary + session.STOP])
+                self.assertEqual([m['content'] for m in messages], ['hello', 'Hi there.'])
+                self.assertIn(told, result)
+                self.assertEqual(result[-1], ('DONE', ''))
+                # The counter shows the conversation again, not the request for the summary.
+                turn = self.telemetry.index(('DONE', ''))
+                before, after = ([text for kind, text in part if kind == 'CONTEXT']
+                                 for part in (self.telemetry[:turn], self.telemetry[turn:]))
+                self.assertEqual(after[-1], before[-1])
+                self.assertNotEqual(after[0], before[-1])
 
     def test_project_instructions_come_from_agents_or_claude_files_nearest_last(self):
         inner = self.folder / 'inner'
@@ -605,7 +623,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(chat.ram, 5 * session.GIB)
 
     def test_default_memory_gives_a_moe_model_what_the_mac_can_spare(self):
-        with patch.object(session, 'memory_is_tight', return_value=False):
+        with patch.object(session, 'memory_in_use', return_value=0):
             budgets = [int(session.default_memory_setting(QWEN4_INFO, gib)[:-1]) for gib in range(129)]
         self.assertEqual([budgets[gib] for gib in (0, 8, 16, 18, 24, 32, 36, 48, 64, 128)],
                          [3, 4, 9, 11, 17, 19, 19, 24, 32, 64])
@@ -613,21 +631,31 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(all(budget <= gib for gib, budget in enumerate(budgets) if gib))
         # That is all experts, and 3 GiB for workspace and KV.
         self.assertGreater(19 * session.GIB, QWEN4_INFO['weights_bytes'] + QWEN4_INFO['expert_file_bytes'] + 3 * session.GIB)
-        with patch.object(session, 'memory_is_tight', return_value=True):
-            self.assertEqual([session.default_memory_setting(QWEN4_INFO, gib) for gib in (8, 16, 24)], ['4G', '8G', '16G'])
-            self.assertEqual(session.default_memory_setting({'weights_bytes': 1 << 30}, 16), '8G')  # dense: no change
+        # What the Mac already uses, and 1 GiB for files, stays out of it, down to half of the RAM.
+        for used, expected in ((6, ['4G', '9G', '17G', '19G']), (6.1, ['4G', '8G', '16G', '19G']),
+                               (9, ['4G', '8G', '14G', '19G']), (14, ['4G', '8G', '12G', '17G'])):
+            with self.subTest(used=used), patch.object(session, 'memory_in_use', return_value=int(used * session.GIB)):
+                self.assertEqual([session.default_memory_setting(QWEN4_INFO, gib) for gib in (8, 16, 24, 32)], expected)
+                self.assertEqual(session.default_memory_setting({'weights_bytes': 1 << 30}, 16), '8G')  # dense: no change
 
-    def test_memory_is_tight_follows_the_systems_pressure_level(self):
-        for out, tight in (('1\n', False), ('2\n', True), ('4\n', True), ('', False), ('unknown oid', False)):
+    def test_memory_in_use_counts_the_system_the_apps_and_the_compressor(self):
+        text = ('Mach Virtual Memory Statistics: (page size of 16384 bytes)\n'
+                'Pages free:                                    89306.\nPages active:                                 217540.\n'
+                'Pages wired down:                             356967.\n"Translation faults":                    12270705565.\n'
+                'File-backed pages:                            261058.\nAnonymous pages:                              246942.\n'
+                'Pages stored in compressor:                   105561.\nPages occupied by compressor:                  53792.\n')
+        for out, pages in ((text, 356967 + 246942 + 53792), ('', 0), ('vm_stat: failed', 0)):
             with self.subTest(out=out), patch.object(session.subprocess, 'run', return_value=SimpleNamespace(stdout=out)):
-                self.assertIs(session.memory_is_tight(), tight)
-        for error in (FileNotFoundError(), subprocess.TimeoutExpired('sysctl', 2)):
+                self.assertEqual(session.memory_in_use(), 16384 * pages)
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired('vm_stat', 2)):
             with self.subTest(error=error), patch.object(session.subprocess, 'run', side_effect=error):
-                self.assertIs(session.memory_is_tight(), False)
+                self.assertEqual(session.memory_in_use(), 0)
+        if sys.platform == 'darwin':  # the real one: more than nothing, and no more than there is
+            self.assertTrue(session.GIB < session.memory_in_use() < session.physical_memory_gib() * session.GIB)
 
     def qwen4_env(self, env=None, **changes):
         info = QWEN4_INFO | changes
-        with patch.object(session, 'memory_is_tight', return_value=False):
+        with patch.object(session, 'memory_in_use', return_value=0):
             budget = {'MODEL_MEMORY': session.default_memory_setting(info, 16)}
         return session.DecoderSettings(self.folder / 'model', self.folder, info, budget | (env or {}),
                                        context=info['context_limit']).environment()

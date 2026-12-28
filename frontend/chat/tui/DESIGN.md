@@ -316,7 +316,7 @@ commands. Adopted, adapted to our wire protocol and the 8K context of a local mo
   window's tokens; nearest files kept first.
 - **Compaction:** `/compact [what to keep]` asks the model for a summary with pi's sections (Goal, Constraints &
   Preferences, Progress, Key Decisions, Next Steps, Critical Context), tool results cut to 2000 characters, and
-  replaces the history with it. The transcript on screen stays.
+  replaces the history with it when it is the shorter of the two. The transcript on screen stays.
 - **Commands and keys:** `/new`, `/model`, `/compact`, `/copy`, `/settings`, Ctrl-T reasoning, Ctrl-O tools.
 
 Left out, and why:

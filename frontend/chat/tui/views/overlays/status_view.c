@@ -28,13 +28,13 @@ static const wchar_t *status_row(const struct app *app, int i, wchar_t value[VAL
     const wchar_t *label = NULL;
     switch (i) {
     case 0:
-        swprintf(value, VALUE_SIZE, L"%ls", app->label.len ? app->label.data : L"n/d");
+        if (!app->label.len) return NULL;
+        swprintf(value, VALUE_SIZE, L"%ls", app->label.data);
         return L"Model";
     case 1:
-        if (app->context_limit)
-            swprintf(value, VALUE_SIZE, L"%ju / %ju tokens (%.1f%%)", (uintmax_t)app->context_used,
-                     (uintmax_t)app->context_limit, 100.0 * (double)app->context_used / (double)app->context_limit);
-        else swprintf(value, VALUE_SIZE, L"n/d");
+        if (!app->context_limit) return NULL;
+        swprintf(value, VALUE_SIZE, L"%ju / %ju tokens (%.1f%%)", (uintmax_t)app->context_used,
+                 (uintmax_t)app->context_limit, 100.0 * (double)app->context_used / (double)app->context_limit);
         return L"Context";
     case 2:
         if (!isnan(s->decode_tps)) swprintf(a, PART_SIZE, L"decode %.1f tok/s%ls", s->decode_tps, s->live ? L" live" : L"");
@@ -67,8 +67,9 @@ static const wchar_t *status_row(const struct app *app, int i, wchar_t value[VAL
         label = L"SSD wait";
         break;
     case 7:
+        if (!app->settings.ram_bytes) break;
         format_size(size, 16, (double)app->settings.ram_bytes);
-        swprintf(a, PART_SIZE, L"%ls", app->settings.ram_bytes ? size : L"n/d");
+        swprintf(a, PART_SIZE, L"%ls", size);
         label = L"RAM budget";
         break;
     case 8:
@@ -94,22 +95,21 @@ static const wchar_t *status_row(const struct app *app, int i, wchar_t value[VAL
         label = L"CPU";
         break;
     case 12:
-        if (isnan(m->gpu)) swprintf(a, PART_SIZE, L"n/d");
-        else swprintf(a, PART_SIZE, L"%.0f%% whole device", m->gpu);
+        if (isnan(m->gpu)) break;
+        swprintf(a, PART_SIZE, L"%.0f%% whole device", m->gpu);
         label = L"GPU";
         break;
     case 13:
-        swprintf(a, PART_SIZE, L"hardware %ls", m->sme_hardware < 0 ? L"n/d" : m->sme_hardware ? L"yes" : L"no");
+        if (m->sme_hardware < 0) break;
+        swprintf(a, PART_SIZE, L"hardware %ls", m->sme_hardware ? L"yes" : L"no");
         if (s->sme >= 0) swprintf(b, PART_SIZE, L"in use %ls", s->sme ? L"yes" : L"no");
         label = L"SME";
         break;
-    default: {
-        // What READY says the session can do in the workspace.
-        const bool tools = app->label.data && wcsstr(app->label.data, L"file tools");
-        swprintf(value, VALUE_SIZE, tools ? L"ls, read, edit, write in the folder · edits ask first"
-                                          : app->label.len ? L"none: this model only chats" : L"n/d");
+    default:  // what READY says the session can do in the workspace
+        if (!app->label.len) return NULL;
+        swprintf(value, VALUE_SIZE, wcsstr(app->label.data, L"file tools")
+                 ? L"ls, read, edit, write in the folder · edits ask first" : L"none: this model only chats");
         return L"Tools";
-    }
     }
     swprintf(value, VALUE_SIZE, L"%ls%ls%ls", a, *a && *b ? glyphs.separator : L"", b);
     return label;

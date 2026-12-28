@@ -415,13 +415,15 @@ class TurnStats:
         return '\n'.join(lines)
 
 
-def memory_is_tight():
-    """True while macOS is short of memory: pressure level 2 (warning) or 4 (critical), 1 is normal."""
+def memory_in_use():
+    """Bytes the system, the apps and the compressor hold, "Memory Used" in Activity Monitor. 0 when unknown."""
     try:
-        return int(subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level'],
-                                  capture_output=True, text=True, timeout=2).stdout) > 1
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
+        text = subprocess.run(['/usr/bin/vm_stat'], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    page = re.search(r'page size of (\d+) bytes', text)
+    pages = re.findall(r'^(?:Pages wired down|Anonymous pages|Pages occupied by compressor): +(\d+)\.$', text, re.MULTILINE)
+    return int(page[1]) * sum(map(int, pages)) if page else 0
 
 
 def physical_memory_gib():
@@ -443,9 +445,10 @@ def default_memory_setting(info=None, total_gib=None):
     minimum = (weights + 2 * GIB - 1) // GIB if weights > 0 else 0
     gib = max(base, minimum)
     if experts and total_gib > 0:
-        # Each expert that stays in RAM is one less to read from the SSD for every token. Leave the system 7 GiB (half
-        # of a small Mac, 1 GiB more while it is short) and stop where all experts, workspace and KV fit.
-        spare = min(7, total_gib // 2) + memory_is_tight()
+        # Each expert that stays in RAM is one less to read from the SSD for every token. Leave 7 GiB (half of a small
+        # Mac), or what is in use now and 1 GiB for files when that is more: under memory pressure the decoder gives up
+        # half of its experts, then nearly all. Stop where all experts, workspace and KV fit.
+        spare = max(min(7, total_gib // 2), math.ceil(memory_in_use() / GIB + 1))
         gib = max(gib, min(total_gib - spare, (weights + experts + 4 * GIB - 1) // GIB))
     if total_gib > 0:
         gib = min(total_gib, gib)
@@ -757,7 +760,7 @@ class Chat:
         return reply, budget, output
 
     def compact(self, instructions, wire, stats):
-        """Replace the history with a summary written by the model, in pi's sections. The transcript stays in the UI."""
+        """Replace the history with a shorter summary by the model, in pi's sections. The transcript stays in the UI."""
         if not self.messages:
             raise ValueError('There is nothing to summarize yet.')
         parts = []
@@ -776,16 +779,25 @@ class Chat:
             if len(self.encode(messages)) + reserve <= self.context or len(transcript) < 256:
                 break
             transcript = '… ' + transcript[len(transcript) // 4:]  # drop the oldest quarter until it fits
-        reply, _, output = self.generate(messages, wire, cap=reserve)
-        stats.record(reply, output.first)
-        summary = output.text(reply).strip()
-        if not summary:
-            raise ValueError('The model wrote no summary. The conversation is unchanged.')
-        self.begin([{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
-                    {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}])
-        self.used = len(self.encode(self.messages))
-        wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
-        wire.send('CONTEXT', f'{self.used} {self.context}')
+        used = self.used  # of the conversation, which stays unless there is something shorter
+        try:
+            reply, _, output = self.generate(messages, wire, cap=reserve)
+            stats.record(reply, output.first)
+            summary = output.text(reply).strip()
+            if not summary:
+                raise ValueError('The model wrote no summary. The conversation is unchanged.')
+            messages = [{'role': 'user', 'content': 'Summary of the conversation so far:\n\n' + summary},
+                        {'role': 'assistant', 'content': 'Understood. I will continue from this summary.'}]
+            size = len(self.encode(messages))
+            if size < self.history_slots(self.encode, math.inf):
+                self.begin(messages)
+                used = size
+                wire.send('NOTICE', 'Summarized the earlier conversation to free context.')
+            else:
+                wire.send('NOTICE', 'The conversation is already as short as its summary, so it stays as it is.')
+        finally:
+            self.used = used
+            wire.send('CONTEXT', f'{used} {self.context}')
 
     def save_reply(self, messages, turn_start, answer, thinking, partial):
         self.messages = [*messages, {'role': 'assistant', 'content': answer, 'reasoning_content': thinking}]

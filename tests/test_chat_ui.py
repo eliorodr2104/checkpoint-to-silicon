@@ -698,6 +698,11 @@ class StatusArea(unittest.TestCase):
         return {row[1].rstrip(): row[2] for row in rows if row}
 
     def test_the_status_popup_shows_what_is_known(self):
+        chat = scripted_chat(self, 'sleep 9')  # a backend that is starting has reported nothing
+        chat.shows('Starting session')
+        chat.send('/status\r')
+        chat.shows('╭─ Status')
+        self.assertEqual(list(self.popup(chat)), ['Speed', *self.MACHINE[1:-1]])  # no RAM budget and no Tools
         chat = Chat(self)
         chat.ready()
         chat.send('/status\r')
