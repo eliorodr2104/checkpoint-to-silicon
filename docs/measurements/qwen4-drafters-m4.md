@@ -122,8 +122,9 @@ At 9 GiB the embedded drafter takes 195 of 5,066 expert slots, also with drafts 
 ## Chat defaults
 
 `/draft dflash2` now sets `MODEL_DRAFT=7 MODEL_DRAFT_ADAPT=1 MODEL_DFLASH_CONF=1`, and `MODEL_DELTANET_DIRECT_TOKENS=8` on a binary
-without a sparse attention index: the runtime cuts the depth to that value minus one, so the former 3 would have limited it to 2. Drafts remain off
-until selected. Shell values win. With `MODEL_DFLASH_AUTO` set the chat keeps depth 2 and adds neither controller,
+without a sparse attention index: the runtime cuts the depth to that value minus one, so the former 3 would have limited it to 2. Since
+`a9874d8`, chat enables `dflash2` by default on links reporting `dflash: true` with `disk5` replay (when the context fits any dynamic
+YaRN limit); `/draft off` or `MODEL_DRAFT=0` disables it. Shell values win. With `MODEL_DFLASH_AUTO` set the chat keeps depth 2 and adds neither controller,
 because the runtime refuses the combination.
 
 `MODEL_VERIFY_FIXED` stays `auto`. Every finalist used 2 and no run compares the two. `auto` can pick the same kernels and
