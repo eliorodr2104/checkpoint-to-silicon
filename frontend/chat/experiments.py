@@ -208,8 +208,15 @@ class DecoderSettings:
             # Preserve a deliberate shell override, including nonstandard depths.
             default = 'default' if configured or not self.forward_lookup else 'off'
             current = 'off' if configured == '0' else default
-            if ('dflash2' in options and configured in DFLASH_DEPTHS and use_disk
-                    and env.get('MODEL_DFLASH', env.get('QWEN_DFLASH')) == '1'):
+            dflash_flag = env.get('MODEL_DFLASH', env.get('QWEN_DFLASH'))
+            effective_context = context if type(context) is int and context > 0 else info.get('context_limit')
+            if ('dflash2' in options and info.get('dflash') is True and use_disk
+                    and configured is None and dflash_flag != '0'
+                    and not (self.yarn_limit > 0 and type(effective_context) is int
+                             and effective_context > self.yarn_limit)):
+                current = 'dflash2'
+            elif ('dflash2' in options and configured in DFLASH_DEPTHS and use_disk
+                    and dflash_flag == '1'):
                 current = 'dflash2'
             if current not in options:
                 options = ('default',) + options

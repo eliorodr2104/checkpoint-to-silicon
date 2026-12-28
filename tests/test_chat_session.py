@@ -877,9 +877,16 @@ class SessionTest(unittest.TestCase):
         info.update(disk5_dflash_replay=True, expert_projection_version=2,
                     compact_greedy_q4=True, draft_shortlist=True)
         decoder = session.DecoderSettings(binary, self.folder, info, {})
-        self.assertEqual(decoder.modes['draft'][0], 'off')
+        self.assertEqual(decoder.modes['draft'][0], 'dflash2')
         self.assertEqual(decoder.environment()['MODEL_HEAD_GREEDY'], '1')
-        self.assertNotIn('MODEL_DFLASH_ROWS', decoder.environment())
+        self.assertNotIn('MODEL_DFLASH_ROWS', decoder.environment(decoder.select('draft', 'off')))
+        self.assertEqual(session.DecoderSettings(binary, self.folder, info, {'MODEL_DRAFT': '0'}).modes['draft'][0], 'off')
+        self.assertEqual(session.DecoderSettings(binary, self.folder, info, {'MODEL_DFLASH': '0'}).modes['draft'][0], 'off')
+        self.assertEqual(session.DecoderSettings(binary, self.folder, info, {'MODEL_KV': '0'}).modes['draft'][0], 'off')
+        self.assertEqual(
+            session.DecoderSettings(binary, self.folder, info, {}, context=512).modes['draft'][0], 'off')
+        self.assertEqual(
+            session.DecoderSettings(binary, self.folder, info | {'dflash': False}, {}).modes['draft'][0], 'off')
         decoder.modes = decoder.select('kv', 'disk5')
         decoder.modes = decoder.select('draft', 'dflash2')
         env = decoder.environment()
