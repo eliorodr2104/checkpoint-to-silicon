@@ -135,7 +135,9 @@ same error, less the bits this one takes. A gain in this column is in the weight
 | D4 lattice, 256 points | 2.08 | 0.1502 | +0.26 | as 256 entries |
 | E8 lattice, 65,536 points ⁴ | 2.08 | 0.1719 against 0.1942 | +0.37 | 645 s per matrix to search |
 
-³ One performance core, weights in cache, other work on the machine. ⁴ 32 rows of three matrices, with its own baseline.
+³ One performance core, weights in cache, other work on the machine. The tables were timed with a scale byte per 64
+columns, so with the row unit only they are no slower. A quieter repeat gave 3 to 12% more to all, and pairs and today's 2
+bits tied at 92. ⁴ 32 rows of three matrices, with its own baseline.
 
 With the correction on, 8 rows per domain and the word at 4 bits:
 
@@ -145,15 +147,23 @@ With the correction on, 8 rows per domain and the word at 4 bits:
 | 2 bits | 2.27 | 0.557 | 0.608 | 0 |
 | 2 bits and `JOINT_REFINE=1` | 2.27 | 0.547 | 0.590 | +0.01 |
 | 4 Lloyd-Max levels, scale per 64 | 2.14 | 0.565 | 0.631 | +0.11 |
-| **Pairs, 16 entries, scale per 64** | 2.14 | **0.517** | 0.565 | **+0.19** |
-| **Pairs, 32 entries, scale per 64** | 2.64 | **0.264** | 0.267 | **+0.23** |
+| Pairs, 16 entries, one codebook for all, scale per 64 | 2.14 | 0.517 | 0.565 | +0.19 |
+| **Pairs, 16 entries, own codebook, row unit only** | **2.02** | 0.593 | 0.654 | **+0.20** |
+| Pairs, 32 entries, one codebook for all, scale per 64 | 2.64 | 0.264 | 0.267 | +0.23 |
+| Pairs, 32 entries, own codebook, row unit only | 2.52 | 0.315 | 0.323 | +0.21 |
 | 3 bits | 3.27 | 0.162 | 0.151 | 0 |
 | 3 bits and `JOINT_REFINE=1` | 3.27 | 0.159 | 0.150 | +0.02 |
 | 8 Lloyd-Max levels, scale per 64 | 3.14 | 0.156 | 0.143 | +0.16 |
-| **Pairs, 64 entries, scale per 64** | 3.14 | **0.141** | 0.127 | **+0.24** |
+| Pairs, 64 entries, one codebook for all, scale per 64 | 3.14 | 0.141 | 0.127 | +0.24 |
+| Pairs, 64 entries, own codebook, row unit only | 3.02 | 0.179 | 0.169 | +0.17 |
 
-⁵ Against the line through today's 2 and 3 bits with the correction on, in log KL. One bit divides KL by 3.4. So on a dense
-model the joint refinement is within noise and pairs keep in KL what they save in the weights.
+⁵ Against the line through today's 2 and 3 bits with the correction on, in log KL. One bit divides KL by 3.4 and the noise
+is about 0.03 bit. So on a dense model the joint refinement is within noise, and pairs keep in KL most of what they save in
+the weights.
+
+Eight entries, at 1.52 bits, give a KL of 1.429 (1.393 on English and Italian) against 0.999 (1.099) for ternary, which takes
+2.27 bits in today's layout. By the same line extended below 2 bits they save nothing on five domains and 0.16 bit on
+English and Italian.
 
 ## Verdicts
 
@@ -204,8 +214,17 @@ The sensitivity table prices errors on the calibration tokens. With the flags th
 ## Pair codebooks: the format worth a kernel
 
 Two weights share a 4-bit code into 16 pairs of int8. The codebook is fitted per matrix by weighted k-means, GPTQ runs over
-pairs, and only the FP16 row unit remains.
+pairs, and only the FP16 row unit remains. On the 0.5B it takes 11% fewer bytes than 2 bits for a KL of 0.593 against 0.557,
+which is 0.20 bit saved at equal KL.
 
+- **Quantizer, as measured.** Rotate as today, then two passes of three steps, with `u` GPTQ's factor. Codebook: 12 rounds of
+  k-means on up to 2^18 of the matrix's pairs, each over its row's scale (the root mean square in the first pass, the fitted
+  scale in the second) and weighted by `(scale / u_ii)²`. Codes: GPTQ two columns at a time, the row's scale at its root mean
+  square weighted by `1 / u_ii²`; with `B` the 2 × 2 diagonal block of `u` and `v` the pair's value now, the entry `c` is the
+  one with the least `‖(v − scale c) B⁻¹‖`, and that vector times the two rows of `u` leaves the columns that follow. Scale:
+  its least-squares fit under `H` with the codes fixed. The entries stayed FP32: as int8 they should add about 0.03% to the
+  squared error (estimate). One codebook of the unit Gaussian for every matrix costs 0.02 bit more in the weights' error and
+  would drop the prefix.
 - **Layout.** Tag `WEIGHT_TABLE | 2`. Prefix 32 bytes, 16 pairs. Panels of 32 rows: 64 bytes of units, then 32 bytes for each
   4 columns, two nibbles per row, nibble `i` for columns `4q + 2i` and `4q + 2i + 1`. 2 + 16 / columns bits per weight.
 - **SME.** Load the 16 pairs in ZT0, one per 32-bit entry. One 64-byte load covers eight columns of a panel, and `svluti4_lane_zt_u16(0, c, 0..3)`
@@ -220,8 +239,9 @@ pairs, and only the FP16 row unit remains.
 - **Not measured.** The SME kernel, the panel layout on NEON and Metal.
 
 On Qwen4's experts with the correction on, 16 pairs at 2.01 bits match today's 2-bit format at 2.26 (×0.88 and ×0.93 of
-today's error against ×0.87 and ×0.93), and 8 pairs at 1.51 bits match today's ternary (×1.00 and ×1.06). Because four-bit
-experts dominate the current plan, the file shrinks by only 0.35 GB. The format pays in plans under 3 bits.
+today's error against ×0.87 and ×0.93), and 8 pairs at 1.51 bits match today's ternary (×1.00 and ×1.06), which on the 0.5B
+they do not. Because four-bit experts dominate the current plan, the file shrinks by only 0.35 GB. The format pays in plans
+under 3 bits.
 
 ## Checks
 

@@ -622,7 +622,7 @@
   },
   {
    "run": "r2-pair",
-   "format": "word at 4 bits, layers at pair codebook of 16, scale byte per 64 (lab)",
+   "format": "word at 4 bits, layers at pairs from one 16-entry codebook for all matrices, scale byte per 64 (lab)",
    "rows_per_domain": 8,
    "flags": "compensate",
    "kl": {
@@ -644,8 +644,54 @@
    "cpu_seconds": 824
   },
   {
+   "run": "r2-pairu",
+   "format": "word at 4 bits, layers at pairs from the matrix's own 16-entry codebook, row unit only (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.5656,
+    "it": 0.7422,
+    "code": 0.5389,
+    "math": 0.7834,
+    "reasoning": 0.3349
+   },
+   "kl_mean": 0.593,
+   "kl_en_it": 0.6539,
+   "delta_perplexity_pct": {
+    "en": 89.1,
+    "it": 122.8,
+    "code": 82.9,
+    "math": 42.1,
+    "reasoning": 23.9
+   },
+   "cpu_seconds": 786
+  },
+  {
+   "run": "r15-pairu",
+   "format": "word at 4 bits, layers at pairs from the matrix's own 8-entry codebook, row unit only (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 1.2846,
+    "it": 1.5005,
+    "code": 1.6276,
+    "math": 1.7592,
+    "reasoning": 0.9714
+   },
+   "kl_mean": 1.4287,
+   "kl_en_it": 1.3925,
+   "delta_perplexity_pct": {
+    "en": 333.9,
+    "it": 439.0,
+    "code": 496.1,
+    "math": 251.7,
+    "reasoning": 143.4
+   },
+   "cpu_seconds": 757
+  },
+  {
    "run": "r25-pair",
-   "format": "word at 4 bits, layers at pair codebook of 32, scale byte per 64 (lab)",
+   "format": "word at 4 bits, layers at pairs from one 32-entry codebook for all matrices, scale byte per 64 (lab)",
    "rows_per_domain": 8,
    "flags": "compensate",
    "kl": {
@@ -665,6 +711,29 @@
     "reasoning": 6.7
    },
    "cpu_seconds": 1209
+  },
+  {
+   "run": "r25-pairu",
+   "format": "word at 4 bits, layers at pairs from the matrix's own 32-entry codebook, row unit only (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.2569,
+    "it": 0.3888,
+    "code": 0.2575,
+    "math": 0.5028,
+    "reasoning": 0.1675
+   },
+   "kl_mean": 0.3147,
+   "kl_en_it": 0.3229,
+   "delta_perplexity_pct": {
+    "en": 32.5,
+    "it": 51.6,
+    "code": 33.2,
+    "math": 19.1,
+    "reasoning": 8.5
+   },
+   "cpu_seconds": 801
   },
   {
    "run": "w2-compact",
@@ -921,7 +990,7 @@
   },
   {
    "run": "r3-pair",
-   "format": "word at 4 bits, layers at pair codebook of 64, scale byte per 64 (lab)",
+   "format": "word at 4 bits, layers at pairs from one 64-entry codebook for all matrices, scale byte per 64 (lab)",
    "rows_per_domain": 8,
    "flags": "compensate",
    "kl": {
@@ -941,6 +1010,29 @@
     "reasoning": 3.3
    },
    "cpu_seconds": 791
+  },
+  {
+   "run": "r3-pairu",
+   "format": "word at 4 bits, layers at pairs from the matrix's own 64-entry codebook, row unit only (lab)",
+   "rows_per_domain": 8,
+   "flags": "compensate",
+   "kl": {
+    "en": 0.1343,
+    "it": 0.2036,
+    "code": 0.1376,
+    "math": 0.3302,
+    "reasoning": 0.0894
+   },
+   "kl_mean": 0.179,
+   "kl_en_it": 0.169,
+   "delta_perplexity_pct": {
+    "en": 15.5,
+    "it": 24.5,
+    "code": 17.4,
+    "math": 10.2,
+    "reasoning": 4.0
+   },
+   "cpu_seconds": 854
   }
  ],
  "experts_squared_error": {
