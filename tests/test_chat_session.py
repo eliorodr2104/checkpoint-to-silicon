@@ -884,7 +884,9 @@ class SessionTest(unittest.TestCase):
         decoder.modes = decoder.select('draft', 'dflash2')
         env = decoder.environment()
         self.assertEqual((env['MODEL_KV'], env['MODEL_REUSE'], env['MODEL_ALIGNED_PREFIX']), ('5', 'aligned', 'auto'))
-        self.assertEqual((env['MODEL_DRAFT'], env['MODEL_DFLASH'], env['MODEL_YARN']), ('2', '1', '0'))
+        self.assertEqual((env['MODEL_DRAFT'], env['MODEL_DFLASH'], env['MODEL_YARN']), ('7', '1', '0'))
+        self.assertEqual((env['MODEL_DRAFT_ADAPT'], env['MODEL_DFLASH_CONF']), ('1', '1'))
+        self.assertNotIn('MODEL_DELTANET_DIRECT_TOKENS', env)  # an indexed binary scans every width directly
         self.assertEqual(env['MODEL_VERIFY_FIXED'], 'auto')
         self.assertEqual((env['MODEL_DFLASH_FUSED'], env['MODEL_DFLASH_ROWS']), ('1', '16384'))
         for flag in ('DFLASH_FAST', 'DFLASH_KV16', 'DRAFT_REPAIR', 'VERIFY_SHARE', 'EXPERT_READY'):
@@ -904,6 +906,48 @@ class SessionTest(unittest.TestCase):
             self.assertNotIn('MODEL_DFLASH', decoder.environment(decoder.select('draft', choice)))
         decoder = session.DecoderSettings(binary, self.folder, info, shell | dict(MODEL_REUSE='0'))
         self.assertEqual(decoder.environment()['MODEL_REUSE'], '0')
+
+    def test_dflash_depth_controllers_and_overrides(self):
+        info = dict(kv=5, kv_formats=33, kv_spill_available=True, kv_spill_format=5,
+                    forward_lookup_available=True, forward_lookup_disk5_available=True, forward_lookup_kv_formats=33,
+                    disk5_turn_reuse=True, disk5_aligned_replay=True, disk5_dflash_replay=True,
+                    compact_greedy_q4=True, sme=True, sme_tokens=32)
+
+        def env(shell=None, draft='dflash2', **changes):
+            decoder = session.DecoderSettings(self.folder / 'bin', self.folder, info | changes, shell or {})
+            return decoder.environment(decoder.select('kv', 'disk5') | decoder.select('draft', draft))
+
+        keys = ('MODEL_DRAFT', 'MODEL_DRAFT_ADAPT', 'MODEL_DFLASH_CONF', 'MODEL_DELTANET_DIRECT_TOKENS')
+
+        def pick(result):
+            return tuple(result.get(key) for key in keys)
+
+        self.assertEqual(pick(env()), ('7', '1', '1', '8'))
+        self.assertNotIn('MODEL_VERIFY_FIXED', env())  # no routed experts
+        # The SME prefill rule is independent of the depth: the runtime cuts the block below the SME threshold.
+        for tokens, prefill in ((32, 'cpu'), (4, 'cpu'), (3, 'neon')):
+            self.assertEqual(env(sme_tokens=tokens)['MODEL_PREFILL'], prefill)
+        self.assertEqual(env({'MODEL_PREFILL': 'neon'})['MODEL_PREFILL'], 'neon')
+        # Prompt lookup keeps its depth and gets no controller.
+        self.assertEqual(pick(env(draft='lookup2')), ('2', None, None, '3'))
+        for shell, expected in (
+                ({'MODEL_DRAFT_ADAPT': '0'}, ('7', '0', '1', '8')),
+                ({'MODEL_DFLASH_CONF': '0'}, ('7', '1', '0', '8')),
+                ({'MODEL_DELTANET_DIRECT_TOKENS': '4'}, ('7', '1', '1', '4')),
+                ({'MODEL_DELTANET_DIRECT_TOKENS': '16'}, ('7', '1', '1', '16')),
+                ({'MODEL_DFLASH': '1', 'MODEL_DRAFT': '2'}, ('2', '1', '1', '3')),
+                ({'MODEL_DFLASH': '1', 'MODEL_DRAFT': '4'}, ('4', '1', '1', '5')),
+                ({'MODEL_DRAFT': '2'}, ('7', '1', '1', '8')),  # a depth for prompt lookup
+                ({'MODEL_DRAFT': '0'}, ('7', '1', '1', '8')),
+                ({'MODEL_DFLASH_AUTO': '0'}, ('7', '1', '1', '8')),
+                ({'MODEL_DFLASH_AUTO': '2'}, ('2', None, None, '3'))):  # the runtime refuses two controllers
+            with self.subTest(shell=shell):
+                self.assertEqual(pick(env(shell)), expected)
+        for depth in ('2', '7'):
+            decoder = session.DecoderSettings(self.folder / 'bin', self.folder, info,
+                                              {'MODEL_DFLASH': '1', 'MODEL_DRAFT': depth})
+            self.assertEqual((decoder.modes['draft'][0], decoder.modes['kv'][0]), ('dflash2', 'disk5'))
+            self.assertEqual(decoder.environment()['MODEL_DRAFT'], depth)
 
     def test_kv5_in_ram_is_default_while_context_fits_and_avoids_forced_neon(self):
         info = {'kv': 5, 'kv_formats': 49, 'kv_spill_available': True, 'kv_spill_format': 5,
