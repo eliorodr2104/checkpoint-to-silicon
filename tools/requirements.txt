@@ -1,2 +1,2 @@
-tokenizers
+tokenizers<1
 jinja2
