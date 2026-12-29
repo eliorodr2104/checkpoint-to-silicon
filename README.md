@@ -46,7 +46,14 @@ If `c2si` finds no model in an interactive terminal, drag the model folder or it
 
 ## Download a compiled model
 
-**Qwen4-Mixed-16G** · Download link pending publication on Hugging Face Hub.
+**Qwen4-Mixed-16G (experimental)** · [Download on Hugging Face (`eliorodr2104/c2si-qwen4-35b-a3b-compiled-m4`)](https://huggingface.co/eliorodr2104/c2si-qwen4-35b-a3b-compiled-m4)
+
+```sh
+.venv/bin/hf download eliorodr2104/c2si-qwen4-35b-a3b-compiled-m4 \
+  --local-dir ~/c2si-models/Qwen4-Mixed-16G
+chmod +x ~/c2si-models/Qwen4-Mixed-16G/model
+c2si chat --model ~/c2si-models/Qwen4-Mixed-16G --save
+```
 
 The full package takes about **24.4 GiB (26.2 GB)** on disk (`model` 2.0 GiB, `model.experts` 13.8 GiB, `model.ple` 8.6 GiB, JSON and tokenizer files ~9 MB). Keep all files together in one folder.
 
